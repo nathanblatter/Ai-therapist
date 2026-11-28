@@ -679,6 +679,8 @@ interface LiveSessionState {
   regrounding: NodeJS.Timeout | null;
   /** Pending restore of delegation tool_choice after an admin-forced tool. */
   toolChoiceReset: NodeJS.Timeout | null;
+  /** The tool an admin-forced tool_choice is pinned to, while it is pinned. */
+  toolChoicePin: string | null;
   /**
    * Per-role turn counters, used to mint a transcript row id that is stable
    * within a turn and distinct between turns. See emitTranscript.
@@ -806,8 +808,10 @@ export class SidebandManager {
    */
   private readonly turnGapMs = 900;
   /**
-   * How long an admin-forced delegation tool_choice stays pinned. GPT-Live emits
-   * no per-turn completion event to restore on, so this is a fixed window.
+   * The longest an admin-forced delegation tool_choice stays pinned. The pin
+   * is normally released as soon as the forced tool is called
+   * (releaseToolChoicePin); this window only covers a trigger the model never
+   * acts on, since GPT-Live emits no per-turn completion event to restore on.
    */
   private readonly toolChoiceResetMs = 45000;
   /**
@@ -926,6 +930,7 @@ export class SidebandManager {
       speakFirstTimers: [],
       regrounding: null,
       toolChoiceReset: null,
+      toolChoicePin: null,
       userTurnIndex: 0,
       assistantTurnIndex: 0,
       attachSeq: this.nextAttachSeq(sessionId),
@@ -2760,6 +2765,12 @@ export class SidebandManager {
     const call = state?.pendingCalls.get(callId);
     if (!state || !call) return;
 
+    // The forced tool has been called, so the pin has done its job. Release it
+    // before the result goes back: the continuation that turns the result into
+    // an answer runs under the session's tool_choice, and while that still
+    // names the function the backend cannot answer in words (ai-therapist-422).
+    if (state.toolChoicePin === call.name) this.releaseToolChoicePin(sessionId);
+
     let args: Record<string, unknown> = {};
     let parseError: string | null = null;
     try {
@@ -3388,12 +3399,18 @@ export class SidebandManager {
    * restored 'auto' on the next response.done. The Live equivalent pins
    * tool_choice on the DELEGATED BACKEND and nudges the live model to delegate.
    *
-   * The reset is a plain timer rather than being driven off a response event.
-   * GPT-Live has no response.done for the spoken turn, so there is no reliable
-   * "the forced turn finished" signal to hang the restore on; a short fixed
-   * window is the honest implementation. It is deliberately generous, because
-   * leaving tool_choice pinned would make the backend call the same tool for
-   * the rest of the session.
+   * The pin is released when the forced tool's call arrives
+   * (executePendingCall), before its result is returned. Until 2026-11-28 it
+   * was only released by a 45 s timer, so the result of a tool that was called
+   * promptly went back to a backend still pinned to that function: the
+   * continuation failed with "Responses handoff incomplete." and the
+   * participant heard the stalled-backend fallback instead of the answer
+   * (ai-therapist-422).
+   *
+   * The timer stays as the backstop for a trigger the model never acts on.
+   * GPT-Live has no response.done for the spoken turn, so there is no other
+   * signal to hang that restore on, and leaving tool_choice pinned would make
+   * the backend call the same tool for the rest of the session.
    */
   async triggerTool(sessionId: string, toolName: string, args?: Record<string, unknown>): Promise<void> {
     const delegate = this.delegateFor(sessionId);
@@ -3416,16 +3433,27 @@ export class SidebandManager {
     const state = this.sessions.get(sessionId);
     if (state) {
       if (state.toolChoiceReset) clearTimeout(state.toolChoiceReset);
-      const timer = setTimeout(() => {
-        this.updateDelegation(sessionId, { tool_choice: 'auto' })
-          .then(() => console.log(`[Live] tool_choice reset to auto for ${sessionId.substring(0, 12)}...`))
-          .catch((err) => console.error('[Live] tool_choice reset failed:', err));
-        const s = this.sessions.get(sessionId);
-        if (s) s.toolChoiceReset = null;
-      }, this.toolChoiceResetMs);
+      state.toolChoicePin = toolName;
+      const timer = setTimeout(() => this.releaseToolChoicePin(sessionId), this.toolChoiceResetMs);
       timer.unref?.();
       state.toolChoiceReset = timer;
     }
+  }
+
+  /**
+   * Restore the delegated backend's tool_choice to 'auto' after an
+   * admin-forced tool, and cancel the backstop timer. No-op when nothing is
+   * pinned, so the call that releases the pin and the timer cannot both send.
+   */
+  private releaseToolChoicePin(sessionId: string): void {
+    const state = this.sessions.get(sessionId);
+    if (!state || state.toolChoicePin === null) return;
+    if (state.toolChoiceReset) clearTimeout(state.toolChoiceReset);
+    state.toolChoiceReset = null;
+    state.toolChoicePin = null;
+    this.updateDelegation(sessionId, { tool_choice: 'auto' })
+      .then(() => console.log(`[Live] tool_choice reset to auto for ${sessionId.substring(0, 12)}...`))
+      .catch((err) => console.error('[Live] tool_choice reset failed:', err));
   }
 
   /**
@@ -3608,6 +3636,7 @@ export class SidebandManager {
     state.keepalive = null;
     state.regrounding = null;
     state.toolChoiceReset = null;
+    state.toolChoicePin = null;
     state.phaseTimers = [];
   }
 

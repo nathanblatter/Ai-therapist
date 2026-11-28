@@ -2267,6 +2267,62 @@ describe('admin control surface', () => {
     expect(sb.sessions.get(sessionId).toolChoiceReset).toBeNull();
   });
 
+  // ai-therapist-422: the result of a forced tool went back while tool_choice
+  // still named the function, and the Live API answered "Responses handoff
+  // incomplete." instead of continuing.
+  it('releases the pin when the forced tool is called, before its result is returned', async () => {
+    const sessionId = 's-trigger-release';
+    const ws = await attach(sessionId);
+    executeToolMock.mockResolvedValue({ results: [] });
+
+    await sidebandManager.triggerTool(sessionId, 'retrieve_psychoeducation');
+    ws.send.mockClear();
+
+    await fire(sessionId, {
+      type: 'response.event',
+      delegation_id: 'item_forced',
+      event: {
+        type: 'response.output_item.done',
+        item: { type: 'function_call', call_id: 'call_forced', name: 'retrieve_psychoeducation', arguments: '{}' },
+      },
+    });
+    await flush();
+
+    const events = sentEvents(ws);
+    expect(events.map((e) => e.type)).toEqual(['session.update', 'response.item.create', 'response.create']);
+    expect(events[0].session.delegation.responses.tool_choice).toBe('auto');
+    expect(sb.sessions.get(sessionId).toolChoiceReset).toBeNull();
+    expect(sb.sessions.get(sessionId).toolChoicePin).toBeNull();
+
+    // The backstop timer was cancelled: no second restore 45 s later.
+    ws.send.mockClear();
+    await vi.advanceTimersByTimeAsync(45_000);
+    await flush();
+    expect(sentEvents(ws).filter((e) => e.type === 'session.update')).toEqual([]);
+  });
+
+  it('keeps the pin when a different tool is called first', async () => {
+    const sessionId = 's-trigger-other';
+    const ws = await attach(sessionId);
+    executeToolMock.mockResolvedValue({ ok: true });
+
+    await sidebandManager.triggerTool(sessionId, 'retrieve_psychoeducation');
+    ws.send.mockClear();
+
+    await fire(sessionId, {
+      type: 'response.event',
+      delegation_id: 'item_other',
+      event: {
+        type: 'response.output_item.done',
+        item: { type: 'function_call', call_id: 'call_other', name: 'find_worksheet', arguments: '{}' },
+      },
+    });
+    await flush();
+
+    expect(sentEvents(ws).map((e) => e.type)).toEqual(['response.item.create', 'response.create']);
+    expect(sb.sessions.get(sessionId).toolChoicePin).toBe('retrieve_psychoeducation');
+  });
+
   it('triggerTool omits the args context when no args are given', async () => {
     const sessionId = 's-trigger-noargs';
     const ws = await attach(sessionId);
