@@ -75,4 +75,32 @@ describe('restrictParticipantsToUs', () => {
       expect(run(mockReq('81.2.69.142', { path })).next).toHaveBeenCalledOnce();
     }
   });
+
+  // ai-therapist-421: a researcher in California whose relay address the
+  // database places in Sweden got 403 on /login, the page the 403 points
+  // staff to. 146.75.154.193 is that address.
+  it.each([
+    '/login',
+    '/api/auth/squawk/config',
+    '/api/auth/squawk/start',
+    '/api/auth/squawk/callback',
+    '/api/auth/squawk/password',
+    '/api/auth/squawk/passkey/begin',
+    '/api/auth/cognito/config',
+    '/api/auth/cognito/start',
+    '/api/auth/cognito/callback',
+  ])('lets a signed-out visitor outside the US reach the sign-in path %s', (path) => {
+    const { res, next } = run(mockReq('146.75.154.193', { path }));
+    expect(next).toHaveBeenCalledOnce();
+    expect(res.status).not.toHaveBeenCalled();
+  });
+
+  it.each(['/', '/login/extra', '/loginx', '/api/auth/status', '/api/auth/squawk', '/api/consent/status'])(
+    'does not widen the exemption to %s',
+    (path) => {
+      const { res, next } = run(mockReq('146.75.154.193', { path }));
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(403);
+    },
+  );
 });
