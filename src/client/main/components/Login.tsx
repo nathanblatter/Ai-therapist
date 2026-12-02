@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useLocation } from 'react-router';
-import { Shield, Key, Lock, User, LogIn } from 'react-feather';
+import { Shield, Key, Lock, User, LogIn, CheckCircle } from 'react-feather';
 import { decodeAssertionOptions, encodeAssertion, isCancelled, passkeysSupported } from '../../shared/lib/webauthn';
 import { savePendingDeepLink } from '../../admin/utils/pendingDeepLink';
-import { COGNITO_START, planSignIn } from '../lib/signInMode';
-import TotpEnrol from './TotpEnrol';
+import { COGNITO_RESTART, COGNITO_START, cognitoRetryUrl, planSignIn } from '../lib/signInMode';
+import PasskeyEnrol from './PasskeyEnrol';
 
 /** How long the page waits to learn which sign-in runs before offering a retry. */
 const CONFIG_TIMEOUT_MS = 8000;
@@ -22,6 +22,12 @@ const CALLBACK_ERRORS: Record<string, string> = {
   owner_not_mapped: 'The owner passkey is not mapped to an account here yet.',
   server_error: 'The sign-in service is unavailable. Try again shortly.',
   too_many_attempts: 'Too many sign-in attempts from this network. Wait a few minutes and try again.',
+  // Staff under Cognito sign in with a passkey.
+  passkey_required:
+    'This account signs in with a passkey, not a password. If you no longer have it, a study researcher can reset it.',
+  passkey_setup_needed:
+    'This account has no passkey set up here yet. Sign in with your password (choose "Use password instead" on the sign-in page) to set one up, or ask a study researcher to reset it.',
+  setup_expired: 'The passkey setup expired. Sign in again.',
 };
 
 interface SquawkConfig {
@@ -47,9 +53,12 @@ export default function Login() {
   const params = new URLSearchParams(location.search);
   const loginChallenge = params.get('login_challenge');
   const callbackError = params.get('error');
-  // The Cognito callback is holding a staff sign-in until an authenticator
-  // app is set up (ai-therapist-396).
-  const enrolling = params.get('enrol') === 'totp';
+  // The Cognito callback is holding a staff password sign-in until a passkey
+  // is set up; ?setup= says why the sign-in page came back without one.
+  const enrolling = params.get('enrol') === 'passkey';
+  const enrolSetup = params.get('setup');
+  // The passkey was just saved: the person signs in with it now.
+  const passkeyReady = params.get('passkey') === 'ready';
   // null = not asked yet; the sign-in mode is decided once per page load.
   const [squawk, setSquawk] = useState<SquawkConfig | null>(null);
   const [cognitoMode, setCognitoMode] = useState(false);
@@ -117,6 +126,7 @@ export default function Login() {
         loginChallenge,
         callbackError,
         enrolling,
+        passkeyReady,
       });
       setCognitoMode(plan.mode === 'cognito');
       // In Cognito mode the Squawk form is never shown, whatever Squawk says.
@@ -126,7 +136,7 @@ export default function Login() {
     return () => {
       cancelled = true;
     };
-  }, [loginChallenge, callbackError, enrolling]);
+  }, [loginChallenge, callbackError, enrolling, passkeyReady]);
 
   const squawkMode = squawk?.enabled === true;
 
@@ -311,7 +321,7 @@ export default function Login() {
               {mfaRequired
                 ? 'Two-Factor Authentication'
                 : cognitoMode && enrolling
-                  ? 'Set up two-step sign-in'
+                  ? 'Set up your passkey'
                   : 'Sign in to start your session'}
             </p>
           </div>
@@ -337,7 +347,26 @@ export default function Login() {
               Loading sign-in...
             </p>
           ) : cognitoMode && enrolling ? (
-            <TotpEnrol />
+            <PasskeyEnrol setup={enrolSetup} />
+          ) : cognitoMode && passkeyReady && !error ? (
+            <div className="space-y-6">
+              <div className="rounded-lg bg-green-50 border border-green-200 p-4 flex items-start gap-3">
+                <CheckCircle className="text-green-700 flex-shrink-0 mt-0.5" size={20} />
+                <div>
+                  <p className="text-sm text-green-900 font-medium">Your passkey is saved.</p>
+                  <p className="text-xs text-green-800 mt-1">
+                    Sign in with it now. Your password no longer works for this account.
+                  </p>
+                </div>
+              </div>
+              <a
+                href={COGNITO_RESTART}
+                className="w-full flex items-center justify-center gap-2 py-3 px-4 border border-transparent text-base font-semibold rounded-lg text-white bg-royal hover:bg-navy focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-royal transition-all shadow-lg"
+              >
+                <Key size={18} />
+                Sign in with your passkey
+              </a>
+            </div>
           ) : cognitoMode ? (
             // The password is typed on the study's hosted sign-in page, not here.
             <div className="space-y-6">
@@ -347,7 +376,7 @@ export default function Login() {
                 </div>
               )}
               <a
-                href={COGNITO_START}
+                href={cognitoRetryUrl(callbackError)}
                 className="w-full flex items-center justify-center gap-2 py-3 px-4 border border-transparent text-base font-semibold rounded-lg text-white bg-royal hover:bg-navy focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-royal transition-all shadow-lg"
               >
                 <LogIn size={18} />

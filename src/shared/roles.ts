@@ -42,9 +42,10 @@ export function isStaffCommsRole(role: string | undefined | null): role is Staff
   return isCareTeamRole(role) || role === 'researcher';
 }
 
-/** Roles that must sign in with an authenticator-app code (decided
- *  2026-11-25, ai-therapist-393): everyone who can read participant data.
- *  Participants and demo accounts may add one but are not required to. */
+/** Roles that need more than a password to sign in: everyone who can read
+ *  participant data (decided 2026-11-25, ai-therapist-393). Under Cognito
+ *  they sign in with a passkey (decided 2026-12-02); participants and demo
+ *  accounts sign in with a password. */
 export function requiresSecondFactor(role: string | undefined | null): boolean {
   return isStaffCommsRole(role);
 }

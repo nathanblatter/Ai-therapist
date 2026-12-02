@@ -51,6 +51,13 @@ export function signedOutUri(): string {
   return `${APP_URL}/login`;
 }
 
+/** Where the hosted page sends the browser after its "add a passkey" page.
+ *  Must be listed as a callback URL on the app client, next to redirectUri():
+ *  the hosted page shows "Invalid request" for anything else. */
+export function passkeyDoneUri(): string {
+  return `${APP_URL}/api/auth/cognito/passkey/done`;
+}
+
 /** A non-2xx answer from Cognito's token endpoint, carrying its error code. */
 export class CognitoError extends Error {
   constructor(
@@ -87,7 +94,7 @@ async function raiseFor(resp: Response): Promise<Json> {
 }
 
 /** `openid` for the ID token. `aws.cognito.signin.user.admin` so the access
- *  token of a staff sign-in can enrol an authenticator app for that same user
+ *  token of a staff sign-in can list and delete that same user's passkeys
  *  (cognitoAdmin.service.ts); the token stays on the server and is dropped
  *  when it is not needed. The app client must allow both scopes. */
 export const SCOPE = 'openid aws.cognito.signin.user.admin';
@@ -113,6 +120,16 @@ export function authorizeUrl(p: { state: string; challenge: string; nonce: strin
 export function logoutUrl(): string {
   const params = new URLSearchParams({ client_id: CLIENT_ID, logout_uri: signedOutUri() });
   return `${DOMAIN}/logout?${params.toString()}`;
+}
+
+/** The hosted page's "add a passkey" page. It only works in a browser that
+ *  still holds the hosted page's session from a sign-in. The page comes back
+ *  to passkeyDoneUri() with `?result=success`, or with nothing when the person
+ *  chose "Not now"; the app does not trust either (it asks the pool). A
+ *  `state` parameter is not echoed back, so none is sent. */
+export function passkeyAddUrl(): string {
+  const params = new URLSearchParams({ client_id: CLIENT_ID, redirect_uri: passkeyDoneUri() });
+  return `${DOMAIN}/passkeys/add?${params.toString()}`;
 }
 
 // ── Authorization code exchange ─────────────────────────────────────────────
@@ -146,6 +163,11 @@ export interface CognitoClaims {
   nonce?: string;
   /** When the person authenticated at the hosted page (seconds). */
   auth_time?: number;
+  /** How the person authenticated at the hosted page: `pwd` for a password,
+   *  `swk` for a passkey on a phone or computer, `hwk` for a hardware security
+   *  key. verifyIdToken always returns an array: a token with no `amr`, or one
+   *  that is not an array, comes back with none (a password sign-in). */
+  amr?: string[];
   'cognito:username'?: string;
   'cognito:groups'?: string[];
   iat: number;
@@ -248,7 +270,15 @@ export async function verifyIdToken(
     return null;
   }
   if (typeof claims.sub !== 'string' || !claims.sub) return null;
-  return claims;
+  const amr: unknown = claims.amr;
+  return { ...claims, amr: Array.isArray(amr) ? amr.filter((m): m is string => typeof m === 'string') : [] };
+}
+
+/** Did this sign-in use a passkey? Read from the claims verifyIdToken
+ *  returned and from nothing else (never the access token, never a query
+ *  parameter). Anything that does not say so is a password sign-in. */
+export function usedPasskey(claims: Pick<CognitoClaims, 'amr'>): boolean {
+  return Array.isArray(claims.amr) && (claims.amr.includes('swk') || claims.amr.includes('hwk'));
 }
 
 /** The app role an account holds in the pool: the one group named after an

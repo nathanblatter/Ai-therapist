@@ -12,8 +12,8 @@ const log = createLogger('mfaRoutes');
 /** With Cognito signing people in, this app's own authenticator secret and
  *  backup codes are checked by nothing (only the legacy login reads them), and
  *  confirming a change with the local password would be a second password
- *  check. The authenticator lives in the pool instead: staff enrol at sign-in
- *  and a researcher resets it from User Management (ai-therapist-396). */
+ *  check. Staff sign in with a passkey instead: they set it up at their first
+ *  sign-in and a researcher resets it from User Management. */
 function refuseUnderCognito(_req: Request, res: Response, next: () => void): void {
   if (cognito.enabled()) {
     res.status(409).json({
@@ -32,8 +32,8 @@ export default function mfaRoutes(): Router {
   router.get('/api/mfa/status', requireAuth, async (req, res) => {
     try {
       if (cognito.enabled()) {
-        // Staff cannot hold a session without an authenticator under Cognito
-        // (cognitoAuth.routes.ts); other roles are not required to have one.
+        // Staff cannot hold a session without a passkey sign-in under Cognito
+        // (cognitoAuth.routes.ts); other roles sign in with a password.
         const { requiresSecondFactor } = await import('../../../shared/roles.js');
         return res.json({
           success: true,

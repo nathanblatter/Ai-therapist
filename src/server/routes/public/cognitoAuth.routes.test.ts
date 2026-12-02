@@ -14,8 +14,8 @@ vi.stubEnv('COGNITO_DOMAIN', 'https://study-test.auth.us-west-1.amazoncognito.co
 vi.stubEnv('APP_URL', 'https://app.test');
 
 const dbMocks = vi.hoisted(() => ({
-  getCognitoTotpEnrolledAt: vi.fn(),
-  setCognitoTotpEnrolledAt: vi.fn(),
+  getCognitoPasskeyEnrolledAt: vi.fn(),
+  insertAccountAudit: vi.fn(),
   getUserByCognitoSub: vi.fn(),
   getUserById: vi.fn(),
   getUserByUsernameForCognito: vi.fn(),
@@ -33,17 +33,11 @@ vi.mock('../../services/cognito.service.js', async (importOriginal) => {
   return { ...actual, ...cognitoMocks };
 });
 
-// Staff sign-ins ask the pool whether the account has an authenticator app
-// (cognitoAuth.totp.routes.test.ts covers that path); here every staff
-// account has one.
-const adminMocks = vi.hoisted(() => ({
-  getTotpEnabled: vi.fn(),
-  beginTotpEnrolment: vi.fn(),
-  verifyTotpEnrolment: vi.fn(),
-  setTotpEnabled: vi.fn(),
-}));
-vi.mock('../../services/cognitoAdmin.service.js', () => adminMocks);
-vi.mock('../../services/mfa.service.js', () => ({ generateQRCode: vi.fn() }));
+// Staff sign in with a passkey (cognitoAuth.passkey.routes.test.ts covers
+// every branch of that rule); here every staff account has one set up and
+// signs in with it.
+vi.mock('../../services/cognitoAdmin.service.js', () => ({ listPasskeys: vi.fn(), deletePasskeys: vi.fn() }));
+vi.mock('../../services/accounts.service.js', () => ({ completePasskeyEnrolment: vi.fn() }));
 const emailMocks = vi.hoisted(() => ({ clearEmailIfIneligible: vi.fn() }));
 vi.mock('../../services/researcherEmail.service.js', () => emailMocks);
 
@@ -114,8 +108,7 @@ beforeEach(() => {
   cognitoMocks.verifyIdToken.mockResolvedValue(claims());
   dbMocks.getUserByCognitoSub.mockResolvedValue(row());
   dbMocks.getUserByUsernameForCognito.mockResolvedValue(null);
-  adminMocks.getTotpEnabled.mockResolvedValue(true);
-  dbMocks.getCognitoTotpEnrolledAt.mockResolvedValue(null);
+  dbMocks.getCognitoPasskeyEnrolledAt.mockResolvedValue(new Date('2026-12-01T00:00:00Z'));
 });
 
 describe('GET /api/auth/cognito/config', () => {
@@ -180,7 +173,7 @@ describe('GET /api/auth/cognito/callback', () => {
   });
 
   it.each(['therapist', 'researcher', 'caseworker'])('lands %s on /admin', async (role) => {
-    cognitoMocks.verifyIdToken.mockResolvedValue(claims({ 'cognito:groups': [role] }));
+    cognitoMocks.verifyIdToken.mockResolvedValue(claims({ 'cognito:groups': [role], amr: ['swk'] }));
     dbMocks.getUserByCognitoSub.mockResolvedValue(row({ role }));
     const { agent, state } = await started();
     const res = await agent.get('/api/auth/cognito/callback').query({ code: 'c1', state });
@@ -230,7 +223,7 @@ describe('GET /api/auth/cognito/callback', () => {
   });
 
   it('copies a changed role from the pool into the local row and the session', async () => {
-    cognitoMocks.verifyIdToken.mockResolvedValue(claims({ 'cognito:groups': ['therapist'] }));
+    cognitoMocks.verifyIdToken.mockResolvedValue(claims({ 'cognito:groups': ['therapist'], amr: ['swk'] }));
     const { agent, state } = await started();
     const res = await agent.get('/api/auth/cognito/callback').query({ code: 'c1', state });
     expect(dbMocks.syncRoleFromCognito).toHaveBeenCalledWith(7, 'therapist');
@@ -311,8 +304,9 @@ describe('GET /api/auth/cognito/callback', () => {
 
 describe('pool username and local username', () => {
   it('refuses a row found by its subject whose username no longer matches the pool username', async () => {
-    // Every later pool call (the authenticator check, a reset) is addressed by
-    // username: a mismatch would check another pool user, or none.
+    // Every later pool call (the password replaced at passkey setup, a reset)
+    // is addressed by username: a mismatch would address another pool user,
+    // or none.
     dbMocks.getUserByCognitoSub.mockResolvedValue(row({ username: 'renamed_locally' }));
     const { agent, state } = await started();
     const res = await agent.get('/api/auth/cognito/callback').query({ code: 'c1', state });

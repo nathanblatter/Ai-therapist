@@ -1,6 +1,6 @@
 // Invite links on a Cognito deployment (review C1, ai-therapist-396): a staff
-// account gets an app session only from a verified sign-in that used an
-// authenticator code. An invite route that stamped the session itself would
+// account gets an app session only from a verified sign-in that used a
+// passkey. An invite route that stamped the session itself would
 // hand out a staff session on a password alone, so for staff roles it
 // creates the account and sends the person to sign in.
 import { describe, it, expect, vi, beforeEach } from 'vitest';

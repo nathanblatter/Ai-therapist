@@ -13,7 +13,10 @@ export type AccountAuditAction =
   | 'password_changed'
   | 'username_changed'
   | 'email_changed'
-  | 'authenticator_reset';
+  /** Rows written before 2026-12-02, when staff used an authenticator app. */
+  | 'authenticator_reset'
+  | 'passkey_enrolled'
+  | 'passkey_reset';
 
 export interface AccountAuditInput {
   action: AccountAuditAction;

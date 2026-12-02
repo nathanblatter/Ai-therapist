@@ -12,7 +12,6 @@
         "cognito-idp:AdminAddUserToGroup",
         "cognito-idp:AdminRemoveUserFromGroup",
         "cognito-idp:AdminListGroupsForUser",
-        "cognito-idp:AdminSetUserMFAPreference",
         "cognito-idp:AdminUserGlobalSignOut"
       ],
       "Resource": "arn:aws:cognito-idp:us-west-1:104181502887:userpool/REPLACE_WITH_POOL_ID"

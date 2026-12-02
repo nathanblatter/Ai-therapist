@@ -1,6 +1,6 @@
 // The notice an account's open pages get when a researcher changes the role
 // of, or deletes, the account while it is signed in (accounts.service
-// endSessions). An authenticator reset sends none. The server
+// endSessions). A passkey reset sends none. The server
 // ends the account's app sessions and closes its sockets; this is what it says
 // first, so the page can explain itself instead of going dead.
 
