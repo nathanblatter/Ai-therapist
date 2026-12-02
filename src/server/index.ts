@@ -97,6 +97,7 @@ import adminMessagingRoutes from './routes/admin/messaging.routes.js';
 import publicMessagingRoutes from './routes/public/messaging.routes.js';
 import sandboxInvitesRoutes from './routes/admin/sandboxInvites.routes.js';
 import { restrictParticipantsToUs } from './middleware/ipFilter.js';
+import { startPrivateRelayRefresh } from './services/privateRelay.service.js';
 import { startScheduler as startContentWipeScheduler } from './services/contentWipe.service.js';
 import { startScheduler as startDataRetentionScheduler } from './services/dataRetention.service.js';
 import { startDemoCleanupScheduler } from './services/demoCleanup.service.js';
@@ -1121,6 +1122,11 @@ if (isEntrypoint) {
     } catch (err) {
       log.error({ err }, 'Failed to start data retention scheduler');
     }
+
+    // iCloud Private Relay address list for the US-only gate (ai-therapist-421):
+    // fetched now and daily. The gate works without it, on the location
+    // database alone.
+    startPrivateRelayRefresh();
 
     // Daily sweep of expired magic-link demo accounts and their data
     startDemoCleanupScheduler();
