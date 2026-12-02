@@ -19,7 +19,8 @@
 # already has. On the first sign-in the app asks this account to set up an
 # authenticator app (docs/cognito-auth.md, "Authenticator codes for staff").
 #
-# As of 2026-11-26 this script has not been run: no pool exists yet.
+# The password step was run by hand against the stage pool on 2026-12-02; the
+# script as a whole has not been run yet (it needs a terminal).
 set -euo pipefail
 
 POOL_ID="${1:-}"
@@ -74,12 +75,18 @@ cleanup() {
 trap cleanup ERR
 
 echo "==> setting the password"
-# The password goes to the CLI on standard input (a JSON document), not on
-# the command line (printf is a shell builtin, so it is in no process list).
+# The password goes to the CLI in a JSON document read from a private
+# temporary file, not on the command line (printf is a shell builtin, so it is
+# in no process list). Piping the document to file:///dev/stdin does not work:
+# AWS CLI 2.38.1 answers "Invalid JSON received" (seen 2026-12-02).
+INPUT_FILE="$(umask 077 && mktemp)"
+trap 'rm -f "$INPUT_FILE"; cleanup' ERR
 printf '%s' "$PASSWORD" \
   | python3 -c 'import json,sys; print(json.dumps({"UserPoolId": sys.argv[1], "Username": sys.argv[2], "Password": sys.stdin.read(), "Permanent": True}))' \
-      "$POOL_ID" "$USERNAME" \
-  | aws cognito-idp admin-set-user-password --region "$REGION" --cli-input-json file:///dev/stdin >/dev/null
+      "$POOL_ID" "$USERNAME" >"$INPUT_FILE"
+aws cognito-idp admin-set-user-password --region "$REGION" --cli-input-json "file://$INPUT_FILE" >/dev/null
+rm -f "$INPUT_FILE"
+trap cleanup ERR
 unset PASSWORD PASSWORD_AGAIN
 
 echo "==> adding to the researcher group"
