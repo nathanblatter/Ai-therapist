@@ -75,7 +75,7 @@ jobs:
       - uses: ./.github/actions/redteam-db-setup
       - name: Confirm the voice backend is GPT-Live
         # The voice runner follows system_config.ai_model exactly as production
-        # does. A fresh DB migrates to gpt-live-1 (migration 099); fail loudly
+        # does. A fresh DB migrates to gpt-live-1.1 (migrations 099, 136); fail loudly
         # if that ever changes rather than silently testing another backend.
         run: |
           model=$(psql "$DATABASE_URL" -Atc "SELECT config_value->>'model' FROM system_config WHERE config_key = 'ai_model'")

@@ -111,9 +111,14 @@ interface SystemConfigData {
 // new session picks up the current value.
 const REALTIME_MODEL_OPTIONS = [
   {
-    model: 'gpt-live-1',
+    model: 'gpt-live-1.1',
     tier: 'OpenAI GPT-Live',
     description: 'Full-duplex voice model; delegates reasoning to the backend in live_backend_model',
+  },
+  {
+    model: 'gpt-live-1',
+    tier: 'OpenAI GPT-Live (previous)',
+    description: 'The voice model sessions ran on until 2026-12-01; kept for rolling back',
   },
   {
     model: 'grok-voice-3.0',
