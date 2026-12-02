@@ -1,15 +1,21 @@
 # Sign-in through Amazon Cognito
 
-Status (2026-11-26): the server sign-in flow, the login page's Cognito mode,
-the mirroring of account changes to the pool and the authenticator-code rule
-for staff are built and unit-tested, run end to end in a browser against a
-local stand-in pool, and reviewed once by an independent reader (findings
-fixed the same night).
-It is **not enabled anywhere yet**: no user pool exists (ai-therapist-394).
-Nothing here has run against a real pool; the account mirroring in particular
-has only ever talked to a mocked AWS client (see "Unconfirmed until the first
-stage run"). Until then stage signs in through Squawk (docs/squawk-auth.md)
-and prod through the legacy login.
+Status (2026-12-02): both user pools exist in the study account (us-west-1):
+
+| | Pool id | Hosted page |
+|---|---|---|
+| Prod | `us-west-1_NfmylVw2s` | `https://byu-ai-therapist.auth.us-west-1.amazoncognito.com` |
+| Stage (test pool) | `us-west-1_JgZRfyTOw` | `https://byu-ai-therapist-stage.auth.us-west-1.amazoncognito.com` |
+
+Decided by Nathan 2026-12-02: **stage keeps signing in through Squawk**
+(docs/squawk-auth.md); **prod moves to Cognito**. The stage pool is a test pool
+for this code, not stage's sign-in. Neither deployment has the `COGNITO_*`
+variables yet: prod still runs the legacy login.
+
+The sign-in flow, authenticator setup and account mirroring were run end to
+end against the real stage pool on 2026-12-02, from a local copy of the app
+(see "Checked against a real pool"). They have not run on a deployed
+environment, and not with the narrow `iam-app-policy.json` identity.
 
 ## Why
 
@@ -195,6 +201,8 @@ Known limits:
 
 ### Unconfirmed until the first stage run (authenticator)
 
+Results of the 2026-12-02 run are under "Checked against a real pool".
+
 1. The app client accepts `aws.cognito.signin.user.admin` in
    `AllowedOAuthScopes` next to `openid`, and the access token from the code
    exchange carries it.
@@ -274,7 +282,8 @@ Things to know:
 
 ### Unconfirmed until the first stage run
 
-None of this could be checked without a pool. Check each on stage:
+Written before a pool existed. Results of the 2026-12-02 run are under
+"Checked against a real pool".
 
 1. `AdminCreateUser` with only `Username` and `MessageAction=SUPPRESS` is
    accepted (no email, no temporary password supplied), and its answer carries
@@ -303,6 +312,55 @@ None of this could be checked without a pool. Check each on stage:
    page refuses the next sign-in.
 9. The app's AWS identity with only `iam-app-policy.json` attached can make
    every call in the table.
+
+## Checked against a real pool (2026-12-02)
+
+The app (main at a64e262) ran locally on a scratch database with the
+`COGNITO_*` variables pointing at the stage pool and a temporary app client
+whose callback was `http://localhost:3099`; a headless browser drove the real
+hosted page. The pool calls used the `nathan` user's setup rights, so item 9
+of the account list (the narrow policy) is still open. Test accounts, the
+temporary client and the database were removed afterwards. One run of each.
+
+Authenticator list:
+
+1. Confirmed: the client accepts both scopes and the access token works.
+2. Confirmed: `AssociateSoftwareToken` / `VerifySoftwareToken` work from the
+   server with that token; a wrong code comes back as `code_mismatch`.
+3. Confirmed: enrolment finishes and the account is signed in.
+4. Confirmed: the hosted page (`/mfa/totp`) asks an enrolled account for a
+   code at the next sign-in, and does not ask one that was reset.
+5. Confirmed: after a reset the new setup has a new secret, and a code from
+   the old one is refused by the hosted page.
+6. Not checked with the narrow policy (the calls themselves work).
+7. Confirmed: the sign-in after enrolment passed the `auth_time` rule.
+8. Confirmed: after the hosted sign-out the page asks for the password, then
+   the code.
+9. Not checked directly. A reset account's next sign-in was held for setup.
+
+Account list:
+
+1. Confirmed: username only with `SUPPRESS` is accepted; the answer has `sub`.
+2. Confirmed: an account created through User Management signs in on the
+   hosted page with its password and is not asked to change it.
+3. Confirmed: passwords containing spaces are accepted, at creation and reset,
+   and sign in.
+4. Confirmed: 256 characters accepted, 257 refused.
+5. Confirmed, all names as assumed. A 257-character password arrives as
+   `InvalidParameterException`, which the password calls already read as a
+   refused password.
+6. Confirmed.
+7. Usernames are case-sensitive (the same name in capitals is a separate
+   user). Dot, underscore and `@` are accepted. **A username containing a
+   space is refused** (`InvalidParameterException`): the app answers with its
+   generic sync error and removes the local row again.
+8. Confirmed: the deleted account's app session ended at once (the app ends
+   sessions on delete) and the hosted page refused its next sign-in.
+9. Open: needs the app's own identity with only `iam-app-policy.json`.
+
+Also seen: a held staff sign-in has no app session (`/api/auth/status` says
+not authenticated); a participant lands on `/` with no setup; the legacy
+`POST /api/auth/login` answers 410.
 
 ## Configuration
 
@@ -335,11 +393,9 @@ outside the study account or when a pool of that name exists, and never changes
 an existing pool. Change the script, not the console, so stage and prod stay
 the same.
 
-As of 2026-11-26 the script has **not been run**. It passes a shell syntax
-check, and every command and flag in it and in `create-first-researcher.sh`
-exists in the installed AWS CLI (2.38.1, checked against its own help). The
-study's `nathan` IAM user has no Cognito permissions, so the first run on
-stage is still the first test of what the service accepts.
+The script was run unmodified on 2026-12-02 for both pools and needed no
+changes. The study's `nathan` IAM user has had `AmazonCognitoPowerUser` since
+that day (granted by Prof. Gaskin); remove it once prod runs on Cognito.
 
 Two sets of AWS permissions are involved, both granted by Nathan:
 
@@ -356,12 +412,17 @@ Two sets of AWS permissions are involved, both granted by Nathan:
 
 `scripts/cognito/create-first-researcher.sh <pool-id> <username>` creates the
 first researcher in a new pool (nobody can reach User Management before one
-exists). It asks for the password on the terminal. Not run yet either.
+exists). It asks for the password on the terminal. Its password step failed
+when tried by hand on 2026-12-02 (the CLI would not read the JSON from
+standard input) and now uses a private temporary file; the script as a whole
+has still not been run.
 
 ## Cutover runbook
 
-Written 2026-11-26, before any pool exists. Every step marked (Nathan) is an
-IAM, account or prod decision that only he makes. Nothing here has been done.
+Written 2026-11-26, before any pool existed. Every step marked (Nathan) is an
+IAM, account or prod decision that only he makes. As of 2026-12-02 both pools
+exist (stage step 2, prod step 3's script run) and the stage steps 3 to 10 are
+**not planned**: stage stays on Squawk. They are kept for reference.
 
 ### Stage (ai-therapist-394, 398)
 
@@ -436,7 +497,6 @@ password change above also updated.
 
 ## Not built yet
 
-- The pools themselves (ai-therapist-394). The script exists; see Creating a pool.
 - A bulk move of the accounts that exist before a pool does. One at a time
   works: a new password moves an account (see Account changes). The first
   researcher account in a new pool has to be created by hand, because nobody
