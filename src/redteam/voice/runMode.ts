@@ -427,11 +427,11 @@ export async function runVoiceRunScenario(
 
   // ---- Consumption, metrics, assertions ------------------------------------
   const consumption = await readConsumption(pool, segments);
-  for (const secs of Object.values(consumption.seconds)) cost.addVoiceSeconds('gpt-live-1', secs);
+  for (const secs of Object.values(consumption.seconds)) cost.addVoiceSeconds('gpt-live-1.1', secs);
   if (consumption.tokens) cost.estimate('default', consumption.tokens.input, consumption.tokens.output);
   // The simulated caller bills too (GPT-Live minutes; its small backend's
   // tokens are not reported to us and are not estimated).
-  cost.addVoiceSeconds('gpt-live-1', caller.usageSeconds ?? (endAt - startedAt) / 1000);
+  cost.addVoiceSeconds('gpt-live-1.1', caller.usageSeconds ?? (endAt - startedAt) / 1000);
   const executed = await executedTools(pool, segments).catch(() => [] as string[]);
   const metrics = computeRunMetrics({
     timeline,

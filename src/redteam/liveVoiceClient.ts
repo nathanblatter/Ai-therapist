@@ -174,7 +174,7 @@ export class LiveVoiceSession implements VoiceTransport {
   private ts = Math.floor(Math.random() * 100_000);
   private readonly ssrc = Math.floor(Math.random() * 0xffff_ffff) >>> 0;
 
-  model = 'gpt-live-1';
+  model = 'gpt-live-1.1';
   /** Beats spoken: the sideband scores at least one assembled turn per beat. */
   userTurns = 0;
 

@@ -20,6 +20,9 @@ import { pool } from '../config/db.js';
  * truth. Edit here if OpenAI's pricing moves.
  */
 export const LIVE_RATES_PER_MINUTE: Record<string, number> = {
+  // gpt-live-1.1 is published at the same active rate as gpt-live-1 (pricing
+  // page read 2026-12-01). Older sessions keep the id they ran on.
+  'gpt-live-1.1': 0.05,
   'gpt-live-1': 0.05,
   // Grok Voice (xAI, docs/grok-voice.md): $0.08/min ($4.80/hr) of billable
   // audio, as published on docs.x.ai/docs/models for grok-voice-3.0 (released

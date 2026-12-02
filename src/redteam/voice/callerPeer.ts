@@ -184,7 +184,7 @@ export class CallerPeer {
     if (!sdp) throw new Error('caller: werift produced no local SDP');
 
     const session = (withBackend: boolean): Record<string, unknown> => ({
-      model: 'gpt-live-1',
+      model: 'gpt-live-1.1',
       instructions: buildCallerInstructions(caller),
       audio: { output: { voice: CALLER_VOICE } },
       ...(withBackend
