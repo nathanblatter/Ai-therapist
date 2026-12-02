@@ -132,7 +132,7 @@ interface MFAStatus {
   enabled: boolean;
   backupCodesRemaining: number;
   enabledAt?: string;
-  /** Set when a sign-in service holds the authenticator, not this app. */
+  /** Set when a sign-in service holds the credentials, not this app. */
   managedBy?: 'cognito';
 }
 
@@ -292,17 +292,16 @@ export default function MFASetup() {
           Sign-in security
         </h2>
         <div className="bg-white p-6 rounded-lg shadow space-y-3">
-          <p className="text-gray-700">
-            Your password and authenticator app are held by the study sign-in service, not by this screen.
-          </p>
+          <p className="text-gray-700">Sign-in is handled by the study sign-in service, not by this screen.</p>
           <p className="text-gray-700">
             {mfaStatus.enabled
-              ? 'Your account signs in with a password and a code from your authenticator app.'
-              : 'An authenticator app is not required for your account.'}
+              ? 'Your account signs in with a passkey. It has no password.'
+              : 'Your account signs in with a password. A passkey is not required.'}
           </p>
           <p className="text-sm text-gray-500">
-            New phone, lost authenticator app, or a password to change? Ask a study researcher: they can reset either
-            from User Management, and you set up the new authenticator app the next time you sign in.
+            {mfaStatus.enabled
+              ? 'New device or lost passkey? Ask a study researcher to reset it from User Management. They give you a one-time password, and you set up a new passkey the next time you sign in.'
+              : 'Need a new password? Ask a study researcher: they set one from User Management.'}
           </p>
         </div>
       </div>

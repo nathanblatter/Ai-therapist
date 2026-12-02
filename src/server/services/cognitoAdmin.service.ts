@@ -17,16 +17,15 @@
 //    scripts/cognito/iam-app-policy.json and nothing more: every action used
 //    here is listed there.
 //
-//  * Authenticator-app codes (TOTP, ai-therapist-396): the pool leaves a second
-//    factor optional, so the hosted page never offers to set one up. Staff
-//    are enrolled by this app instead, with the access token of the sign-in
-//    that found them without one (AssociateSoftwareToken, VerifySoftwareToken:
-//    public operations authorised by that token, not by IAM), then switched on
-//    with AdminSetUserMFAPreference. From then on the hosted page asks for a
-//    code at every sign-in.
+//  * Passkeys (decided 2026-12-02): staff sign in with one. The pool has no
+//    admin calls for passkeys. The two used here (ListWebAuthnCredentials,
+//    DeleteWebAuthnCredential) are authorised by the signed-in user's own
+//    access token (scope aws.cognito.signin.user.admin), not by IAM. Adding a
+//    passkey happens on the hosted page, never through this module.
 //
-// Status: written against the SDK's types and exercised over a mocked client
-// only. Nothing here has run against a real pool.
+// Status: the account calls ran against the real stage pool on 2026-12-02;
+// the passkey calls were tried by hand that day and have only run from this
+// module against a mocked client.
 import {
   CognitoIdentityProviderClient,
   AdminCreateUserCommand,
@@ -36,10 +35,9 @@ import {
   AdminListGroupsForUserCommand,
   AdminDeleteUserCommand,
   AdminGetUserCommand,
-  AdminSetUserMFAPreferenceCommand,
   AdminUserGlobalSignOutCommand,
-  AssociateSoftwareTokenCommand,
-  VerifySoftwareTokenCommand,
+  ListWebAuthnCredentialsCommand,
+  DeleteWebAuthnCredentialCommand,
   type AttributeType,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { USER_ROLES } from '../../shared/roles.js';
@@ -263,73 +261,45 @@ export async function createUser(username: string, password: string, role: strin
   return { sub };
 }
 
-// ── Authenticator-app codes (TOTP) ──────────────────────────────────────────
+// ── Passkeys ────────────────────────────────────────────────────────────────
 
-/** Does the pool ask this user for an authenticator code at sign-in? Throws
- *  `user_not_found` when the pool has no such user. */
-export async function getTotpEnabled(username: string): Promise<boolean> {
-  const out = await call<{ UserMFASettingList?: string[] }>('AdminGetUser', new AdminGetUserCommand(target(username)));
-  return (out.UserMFASettingList ?? []).includes('SOFTWARE_TOKEN_MFA');
-}
-
-/** Start enrolling an authenticator app for the user who holds this access
- *  token (scope aws.cognito.signin.user.admin). Returns the shared secret to
- *  show as a QR code. A second call replaces the secret of the first. */
-export async function beginTotpEnrolment(accessToken: string): Promise<{ secret: string }> {
-  const out = await call<{ SecretCode?: string }>(
-    'AssociateSoftwareToken',
-    new AssociateSoftwareTokenCommand({ AccessToken: accessToken }),
-    // The request carries a bearer token: keep AWS's message out of the error.
-    { password: true },
-  );
-  if (!out.SecretCode) {
-    throw new CognitoAdminError('failed', 'AssociateSoftwareToken', 'NoSecretCode', 'the pool returned no secret');
-  }
-  return { secret: out.SecretCode };
-}
-
-/** Check the first code from the authenticator app. False when the code is
- *  wrong; throws for anything else (an expired token, the pool down). */
-export async function verifyTotpEnrolment(accessToken: string, code: string): Promise<boolean> {
-  try {
-    const out = await call<{ Status?: string }>(
-      'VerifySoftwareToken',
-      new VerifySoftwareTokenCommand({
-        AccessToken: accessToken,
-        UserCode: code,
-        FriendlyDeviceName: 'Authenticator app',
-      }),
+/** The ids of the passkeys on the account that holds this access token. */
+export async function listPasskeys(accessToken: string): Promise<string[]> {
+  const ids: string[] = [];
+  let nextToken: string | undefined;
+  do {
+    const out = await call<{ Credentials?: { CredentialId?: string }[]; NextToken?: string }>(
+      'ListWebAuthnCredentials',
+      new ListWebAuthnCredentialsCommand({ AccessToken: accessToken, NextToken: nextToken }),
+      // The request carries a bearer token: keep AWS's message out of the error.
       { password: true },
     );
-    return out.Status === 'SUCCESS';
-  } catch (err) {
-    if (
-      err instanceof CognitoAdminError &&
-      (err.awsName === 'CodeMismatchException' || err.awsName === 'EnableSoftwareTokenMFAException')
-    ) {
-      return false;
+    for (const c of out.Credentials ?? []) if (c.CredentialId) ids.push(c.CredentialId);
+    nextToken = out.NextToken || undefined;
+  } while (nextToken);
+  return ids;
+}
+
+/** Delete every passkey on the account that holds this access token, and
+ *  return how many there were. A passkey that is already gone is not an error. */
+export async function deletePasskeys(accessToken: string): Promise<number> {
+  const ids = await listPasskeys(accessToken);
+  for (const id of ids) {
+    try {
+      await call(
+        'DeleteWebAuthnCredential',
+        new DeleteWebAuthnCredentialCommand({ AccessToken: accessToken, CredentialId: id }),
+        { password: true },
+      );
+    } catch (err) {
+      if (!(err instanceof CognitoAdminError && err.awsName === 'ResourceNotFoundException')) throw err;
     }
-    // { password: true } reads a bad parameter as a rejected password; here it
-    // is a malformed code or token, which is a failure, not a wrong code.
-    throw err;
   }
+  return ids.length;
 }
 
-/** Turn the authenticator-app challenge on (a verified authenticator must
- *  exist) or off. Off does not erase the registered authenticator; the next
- *  enrolment replaces its secret. */
-export async function setTotpEnabled(username: string, enabled: boolean): Promise<void> {
-  await call(
-    'AdminSetUserMFAPreference',
-    new AdminSetUserMFAPreferenceCommand({
-      ...target(username),
-      SoftwareTokenMfaSettings: { Enabled: enabled, PreferredMfa: enabled },
-    }),
-  );
-}
-
-/** Revoke the refresh tokens the pool has issued to this user (the app keeps
- *  none, but the hosted page's own session rides on them). */
+/** Revoke the tokens the pool has issued to this user. The app keeps none
+ *  beyond a held sign-in's access token, which stops working at once. */
 export async function globalSignOut(username: string): Promise<void> {
   await call('AdminUserGlobalSignOut', new AdminUserGlobalSignOutCommand(target(username)));
 }

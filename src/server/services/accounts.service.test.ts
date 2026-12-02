@@ -13,7 +13,8 @@ const db = vi.hoisted(() => ({
   getSquawkUserId: vi.fn(),
   setCognitoSub: vi.fn(),
   replaceCognitoSub: vi.fn(),
-  setCognitoTotpEnrolledAt: vi.fn(),
+  getCognitoPasskeyEnrolledAt: vi.fn(),
+  setCognitoPasskeyEnrolledAt: vi.fn(),
   getUserByUsernameForCognito: vi.fn(),
   deleteSessionsForUser: vi.fn(),
   activeSessionIdsForUser: vi.fn(),
@@ -64,7 +65,6 @@ const pool = vi.hoisted(() => {
     setRole: vi.fn(),
     deleteUser: vi.fn(),
     getUserSub: vi.fn(),
-    setTotpEnabled: vi.fn(),
     globalSignOut: vi.fn(),
   };
 });
@@ -77,7 +77,8 @@ const {
   registerAccount,
   updateAccount,
   removeAccount,
-  resetAuthenticator,
+  completePasskeyEnrolment,
+  passwordSetResetsPasskey,
   PASSWORD_REJECTED_MESSAGE,
   NOT_IN_POOL_MESSAGE,
 } = await import('./accounts.service.js');
@@ -108,7 +109,8 @@ beforeEach(() => {
   db.getUserById.mockResolvedValue({ ...ROW });
   db.setCognitoSub.mockResolvedValue(undefined);
   db.replaceCognitoSub.mockResolvedValue(undefined);
-  db.setCognitoTotpEnrolledAt.mockResolvedValue(undefined);
+  db.getCognitoPasskeyEnrolledAt.mockResolvedValue(null);
+  db.setCognitoPasskeyEnrolledAt.mockResolvedValue(undefined);
   db.getUserByUsernameForCognito.mockResolvedValue(null);
   db.deleteSessionsForUser.mockResolvedValue(0);
   db.activeSessionIdsForUser.mockResolvedValue([]);
@@ -374,55 +376,183 @@ describe('Cognito configured', () => {
   });
 });
 
-describe('resetAuthenticator', () => {
+describe('a password set under Cognito is the passkey reset', () => {
   const STAFF = { userid: 7, username: 'dr_one', role: 'therapist' };
+  const ENROLLED = new Date('2026-12-01T10:00:00Z');
   beforeEach(() => {
+    cognito.enabled.mockReturnValue(true);
     db.getUserById.mockResolvedValue({ ...STAFF });
-    pool.setTotpEnabled.mockResolvedValue(undefined);
+    db.updateUser.mockResolvedValue({ ...STAFF });
+    db.getCognitoPasskeyEnrolledAt.mockResolvedValue(ENROLLED);
   });
 
-  it('switches the challenge off, forgets the enrolment, revokes pool tokens and ends app sessions', async () => {
-    cognito.enabled.mockReturnValue(true);
-    await expect(resetAuthenticator(7)).resolves.toMatchObject({ userid: 7, username: 'dr_one' });
-    expect(pool.setTotpEnabled).toHaveBeenCalledWith('dr_one', false);
-    expect(db.setCognitoTotpEnrolledAt).toHaveBeenCalledWith(7, null);
+  it('staff: forgets the passkey setup before the pool gets the password, then revokes tokens and ends sessions', async () => {
+    await expect(updateAccount(7, { password: 'a one-time passphrase' })).resolves.toMatchObject({ userid: 7 });
+    expect(db.setCognitoPasskeyEnrolledAt).toHaveBeenCalledExactlyOnceWith(7, null);
+    expect(pool.setPassword).toHaveBeenCalledWith('dr_one', 'a one-time passphrase');
+    expect(db.setCognitoPasskeyEnrolledAt.mock.invocationCallOrder[0]).toBeLessThan(
+      pool.setPassword.mock.invocationCallOrder[0],
+    );
+    expect(pool.globalSignOut).toHaveBeenCalledExactlyOnceWith('dr_one');
+    expect(db.deleteSessionsForUser).toHaveBeenCalledExactlyOnceWith(7);
+  });
+
+  it.each(['therapist', 'researcher', 'caseworker'])('applies to %s', async (role) => {
+    db.getUserById.mockResolvedValue({ ...STAFF, role });
+    db.updateUser.mockResolvedValue({ ...STAFF, role });
+    await updateAccount(7, { password: 'a one-time passphrase' });
+    expect(db.setCognitoPasskeyEnrolledAt).toHaveBeenCalledWith(7, null);
+    expect(pool.globalSignOut).toHaveBeenCalledWith('dr_one');
+  });
+
+  it('participant: the setup record is cleared too, but nobody is signed out', async () => {
+    db.getUserById.mockResolvedValue({ ...ROW });
+    db.updateUser.mockResolvedValue({ ...ROW });
+    await updateAccount(7, { password: 'another passphrase' });
+    expect(db.setCognitoPasskeyEnrolledAt).toHaveBeenCalledExactlyOnceWith(7, null);
+    expect(pool.globalSignOut).not.toHaveBeenCalled();
+    expect(db.deleteSessionsForUser).not.toHaveBeenCalled();
+  });
+
+  it('a participant promoted to staff with a new password in one save is reset as staff', async () => {
+    db.getUserById.mockResolvedValue({ ...ROW });
+    db.updateUser.mockResolvedValue({ ...ROW, role: 'therapist' });
+    await updateAccount(7, { role: 'therapist', password: 'a one-time passphrase' });
+    expect(db.setCognitoPasskeyEnrolledAt).toHaveBeenCalledWith(7, null);
+    expect(pool.globalSignOut).toHaveBeenCalledWith('p_one');
+    // The role change already ended the app sessions: not a second time.
+    expect(db.deleteSessionsForUser).toHaveBeenCalledTimes(1);
+  });
+
+  it('a save without a password leaves the passkey setup alone', async () => {
+    db.updateUser.mockResolvedValue({ ...STAFF, role: 'researcher' });
+    await updateAccount(7, { role: 'researcher' });
+    expect(db.setCognitoPasskeyEnrolledAt).not.toHaveBeenCalled();
+    expect(db.getCognitoPasskeyEnrolledAt).not.toHaveBeenCalled();
+    expect(pool.globalSignOut).not.toHaveBeenCalled();
+  });
+
+  it('a password the pool refuses puts the setup record back: the passkey still stands', async () => {
+    pool.setPassword.mockRejectedValue(new pool.CognitoAdminError('password_rejected'));
+    await expect(updateAccount(7, { password: 'a one-time passphrase' })).rejects.toThrow(PASSWORD_REJECTED_MESSAGE);
+    expect(db.setCognitoPasskeyEnrolledAt.mock.calls).toEqual([
+      [7, null],
+      [7, ENROLLED],
+    ]);
+    expect(pool.globalSignOut).not.toHaveBeenCalled();
+    expect(db.deleteSessionsForUser).not.toHaveBeenCalled();
+  });
+
+  it('any other pool failure leaves the record cleared (the password may have been set)', async () => {
+    pool.setPassword.mockRejectedValue(new pool.CognitoAdminError('failed'));
+    await expect(updateAccount(7, { password: 'a one-time passphrase' })).rejects.toMatchObject({
+      name: 'AccountSyncError',
+    });
+    expect(db.setCognitoPasskeyEnrolledAt.mock.calls).toEqual([[7, null]]);
+  });
+
+  it('if the record cannot be cleared, the pool is never given the password', async () => {
+    db.setCognitoPasskeyEnrolledAt.mockRejectedValue(new Error('db down'));
+    await expect(updateAccount(7, { password: 'a one-time passphrase' })).rejects.toMatchObject({
+      name: 'AccountSyncError',
+    });
+    expect(pool.setPassword).not.toHaveBeenCalled();
+  });
+
+  it('a failure after the password is set (token revocation, session cleanup) does not fail the reset', async () => {
+    pool.globalSignOut.mockRejectedValue(new pool.CognitoAdminError('failed'));
+    db.deleteSessionsForUser.mockRejectedValue(new Error('db down'));
+    await expect(updateAccount(7, { password: 'a one-time passphrase' })).resolves.toMatchObject({ userid: 7 });
+  });
+
+  it('a staff account the pool does not have is moved there, and reset the same way', async () => {
+    pool.setPassword.mockRejectedValue(new pool.CognitoAdminError('user_not_found'));
+    await updateAccount(7, { password: 'a one-time passphrase' });
+    expect(pool.createUser).toHaveBeenCalledWith('dr_one', 'a one-time passphrase', 'therapist');
+    expect(db.setCognitoPasskeyEnrolledAt.mock.calls).toEqual([[7, null]]);
     expect(pool.globalSignOut).toHaveBeenCalledWith('dr_one');
     expect(db.deleteSessionsForUser).toHaveBeenCalledWith(7);
   });
 
-  it('is refused for an account that is not staff, before the pool is touched', async () => {
+  it('creating a staff account records no passkey setup', async () => {
+    db.createUser.mockResolvedValue({ ...STAFF });
+    await registerAccount('dr_one', 'a long passphrase', 'therapist');
+    expect(pool.createUser).toHaveBeenCalledWith('dr_one', 'a long passphrase', 'therapist');
+    expect(db.setCognitoPasskeyEnrolledAt).not.toHaveBeenCalled();
+  });
+
+  it('without Cognito (legacy, Squawk) a password set touches no passkey record', async () => {
+    cognito.enabled.mockReturnValue(false);
+    await updateAccount(7, { password: 'another passphrase' });
+    squawk.enabled.mockReturnValue(true);
+    db.getSquawkUserId.mockResolvedValue('sq-1');
+    await updateAccount(7, { password: 'another passphrase' });
+    expect(db.setCognitoPasskeyEnrolledAt).not.toHaveBeenCalled();
+    expect(db.getCognitoPasskeyEnrolledAt).not.toHaveBeenCalled();
+    expect(pool.globalSignOut).not.toHaveBeenCalled();
+  });
+});
+
+describe('passwordSetResetsPasskey', () => {
+  it('is true for staff roles under Cognito only', () => {
+    expect(passwordSetResetsPasskey('therapist')).toBe(false);
+    squawk.enabled.mockReturnValue(true);
+    expect(passwordSetResetsPasskey('researcher')).toBe(false);
     cognito.enabled.mockReturnValue(true);
-    db.getUserById.mockResolvedValue({ ...ROW });
-    await expect(resetAuthenticator(7)).rejects.toMatchObject({ name: 'AccountSyncError', code: 'not_staff' });
-    expect(pool.setTotpEnabled).not.toHaveBeenCalled();
-    expect(db.deleteSessionsForUser).not.toHaveBeenCalled();
+    for (const role of ['therapist', 'researcher', 'caseworker']) expect(passwordSetResetsPasskey(role)).toBe(true);
+    for (const role of ['participant', 'demo', undefined, null]) expect(passwordSetResetsPasskey(role)).toBe(false);
+  });
+});
+
+describe('completePasskeyEnrolment', () => {
+  const STAFF = { userid: 7, username: 'dr_one' };
+  beforeEach(() => cognito.enabled.mockReturnValue(true));
+
+  it('replaces the pool password with a long random value, then records the setup, then revokes tokens', async () => {
+    await completePasskeyEnrolment(STAFF);
+    expect(pool.setPassword).toHaveBeenCalledTimes(1);
+    const [username, password] = pool.setPassword.mock.calls[0] as [string, string];
+    expect(username).toBe('dr_one');
+    expect(password.length).toBeGreaterThanOrEqual(64);
+    expect(password.length).toBeLessThanOrEqual(256);
+    expect(password).not.toMatch(/\s/);
+    expect(db.setCognitoPasskeyEnrolledAt).toHaveBeenCalledExactlyOnceWith(7, expect.any(Date));
+    expect(pool.setPassword.mock.invocationCallOrder[0]).toBeLessThan(
+      db.setCognitoPasskeyEnrolledAt.mock.invocationCallOrder[0],
+    );
+    expect(pool.globalSignOut).toHaveBeenCalledExactlyOnceWith('dr_one');
+    // The local row is not written: no hash of a password nobody knows.
+    expect(db.updateUser).not.toHaveBeenCalled();
+  });
+
+  it('uses a different password every time', async () => {
+    await completePasskeyEnrolment(STAFF);
+    await completePasskeyEnrolment(STAFF);
+    expect(pool.setPassword.mock.calls[0][1]).not.toBe(pool.setPassword.mock.calls[1][1]);
+  });
+
+  it('records nothing when the pool will not take the password', async () => {
+    pool.setPassword.mockRejectedValue(new pool.CognitoAdminError('failed'));
+    await expect(completePasskeyEnrolment(STAFF)).rejects.toMatchObject({ code: 'failed' });
+    expect(db.setCognitoPasskeyEnrolledAt).not.toHaveBeenCalled();
+    expect(pool.globalSignOut).not.toHaveBeenCalled();
+  });
+
+  it('fails when the setup cannot be recorded (the account is then refused, not left half set up)', async () => {
+    db.setCognitoPasskeyEnrolledAt.mockRejectedValue(new Error('db down'));
+    await expect(completePasskeyEnrolment(STAFF)).rejects.toThrow('db down');
+  });
+
+  it('a failed token revocation does not fail the setup', async () => {
+    pool.globalSignOut.mockRejectedValue(new pool.CognitoAdminError('failed'));
+    await expect(completePasskeyEnrolment(STAFF)).resolves.toBeUndefined();
+    expect(db.setCognitoPasskeyEnrolledAt).toHaveBeenCalled();
   });
 
   it('is refused when Cognito is not the provider', async () => {
-    await expect(resetAuthenticator(7)).rejects.toMatchObject({ name: 'AccountSyncError' });
-    squawk.enabled.mockReturnValue(true);
-    await expect(resetAuthenticator(7)).rejects.toMatchObject({ name: 'AccountSyncError' });
-    expect(pool.setTotpEnabled).not.toHaveBeenCalled();
-  });
-
-  it('reports an unknown account, an account the pool does not have, and a pool failure', async () => {
-    cognito.enabled.mockReturnValue(true);
-    db.getUserById.mockResolvedValueOnce(null);
-    await expect(resetAuthenticator(99)).rejects.toThrow('User not found');
-    pool.setTotpEnabled.mockRejectedValueOnce(new pool.CognitoAdminError('user_not_found'));
-    await expect(resetAuthenticator(7)).rejects.toThrow(NOT_IN_POOL_MESSAGE);
-    pool.setTotpEnabled.mockRejectedValueOnce(new pool.CognitoAdminError('failed'));
-    await expect(resetAuthenticator(7)).rejects.toMatchObject({ name: 'AccountSyncError' });
-    // Nothing after the failed pool call ran.
-    expect(db.deleteSessionsForUser).not.toHaveBeenCalled();
-  });
-
-  it('a failure after the reset (token revocation, session cleanup) does not undo or fail it', async () => {
-    cognito.enabled.mockReturnValue(true);
-    pool.globalSignOut.mockRejectedValue(new pool.CognitoAdminError('failed'));
-    db.deleteSessionsForUser.mockRejectedValue(new Error('db down'));
-    db.setCognitoTotpEnrolledAt.mockRejectedValue(new Error('db down'));
-    await expect(resetAuthenticator(7)).resolves.toMatchObject({ userid: 7 });
+    cognito.enabled.mockReturnValue(false);
+    await expect(completePasskeyEnrolment(STAFF)).rejects.toMatchObject({ name: 'AccountSyncError' });
+    expect(pool.setPassword).not.toHaveBeenCalled();
   });
 });
 
@@ -672,18 +802,16 @@ describe('an account changed in the middle of a therapy session', () => {
     expect(lifecycle.serverEndSession).toHaveBeenCalledTimes(1);
   });
 
-  // Review of #147: an authenticator reset is not an account change. It ends
-  // the app sessions and closes the sockets exactly as it did before, and it
-  // must not end a therapy session in progress or show the "account changed"
-  // screen.
-  it('an authenticator reset ends app sessions and sockets only: no therapy session ended, no notice', async () => {
+  // Review of #147: a reset is not an account change. It ends the app
+  // sessions and closes the sockets, and it must not end a therapy session in
+  // progress or show the "account changed" screen.
+  it('a passkey reset ends app sessions and sockets only: no therapy session ended, no notice', async () => {
     cognito.enabled.mockReturnValue(true);
     db.getUserById.mockResolvedValue({ userid: 7, username: 'dr_one', role: 'therapist' });
-    pool.setTotpEnabled.mockResolvedValue(undefined);
-    pool.globalSignOut.mockResolvedValue(undefined);
+    db.updateUser.mockResolvedValue({ userid: 7, username: 'dr_one', role: 'therapist' });
     db.activeSessionIdsForUser.mockResolvedValue(['sess_a']);
     const fake = fakeIo();
-    await withIo(fake.io, () => resetAuthenticator(7));
+    await withIo(fake.io, () => updateAccount(7, { password: 'a one-time passphrase' }));
     expect(db.deleteSessionsForUser).toHaveBeenCalledExactlyOnceWith(7);
     expect(fake.inRoom).toHaveBeenCalledWith('user:7');
     expect(fake.disconnectSockets).toHaveBeenCalledExactlyOnceWith(true);
@@ -780,12 +908,12 @@ describe('the provider is told about a role only when it changed', () => {
 describe('a pool user re-created under the same username (review C7)', () => {
   beforeEach(() => cognito.enabled.mockReturnValue(true));
 
-  it('a password reset relinks the row to the new subject and forgets the old enrolment', async () => {
+  it('a password reset relinks the row to the new subject and forgets the old passkey setup', async () => {
     pool.getUserSub.mockResolvedValue('sub-new');
     db.getUserByUsernameForCognito.mockResolvedValue({ ...ROW, cognito_sub: 'sub-old' });
     await updateAccount(7, { password: 'another passphrase' });
     expect(db.replaceCognitoSub).toHaveBeenCalledWith(7, 'sub-new');
-    expect(db.setCognitoTotpEnrolledAt).toHaveBeenCalledWith(7, null);
+    expect(db.setCognitoPasskeyEnrolledAt).toHaveBeenCalledWith(7, null);
   });
 
   it('leaves a row alone when the subject matches, or the pool reports none', async () => {

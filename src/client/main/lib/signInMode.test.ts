@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { afterLogout, planSignIn, COGNITO_START, SQUAWK_START } from './signInMode';
+import { afterLogout, cognitoRetryUrl, planSignIn, COGNITO_RESTART, COGNITO_START, SQUAWK_START } from './signInMode';
 
 const base = { cognitoEnabled: false, squawkEnabled: false, loginChallenge: null, callbackError: null };
 
@@ -20,10 +20,18 @@ describe('planSignIn', () => {
     });
   });
 
-  it('stays on the page while a staff sign-in is held for authenticator setup', () => {
+  it('stays on the page while a staff sign-in is held for passkey setup', () => {
     expect(planSignIn({ ...base, cognitoEnabled: true, enrolling: true })).toEqual({ mode: 'cognito', redirect: null });
     // The flag means nothing without Cognito.
     expect(planSignIn({ ...base, squawkEnabled: true, enrolling: true }).redirect).toBe(SQUAWK_START);
+  });
+
+  it('stays on the page to say the passkey was saved', () => {
+    expect(planSignIn({ ...base, cognitoEnabled: true, passkeyReady: true })).toEqual({
+      mode: 'cognito',
+      redirect: null,
+    });
+    expect(planSignIn({ ...base, squawkEnabled: true, passkeyReady: true }).redirect).toBe(SQUAWK_START);
   });
 
   it('prefers Cognito when both providers are configured', () => {
@@ -42,6 +50,19 @@ describe('planSignIn', () => {
       mode: 'squawk',
       redirect: null,
     });
+  });
+});
+
+describe('cognitoRetryUrl', () => {
+  it('starts afresh (hosted sign-out first) when the person must sign in a different way', () => {
+    expect(cognitoRetryUrl('passkey_required')).toBe(COGNITO_RESTART);
+    expect(cognitoRetryUrl('passkey_setup_needed')).toBe(COGNITO_RESTART);
+  });
+
+  it('goes straight back to the sign-in page for every other refusal, or none', () => {
+    for (const code of ['no_role', 'server_error', 'setup_expired', 'state_mismatch', '', null]) {
+      expect(cognitoRetryUrl(code)).toBe(COGNITO_START);
+    }
   });
 });
 

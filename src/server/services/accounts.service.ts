@@ -16,6 +16,7 @@
 // users.squawk_user_id. Pool accounts are found by username: a pool user and
 // its row share one, and the row's cognito_sub is only filled in at creation
 // or on the first sign-in.
+import { randomBytes } from 'node:crypto';
 import {
   createUser,
   updateUser,
@@ -25,7 +26,8 @@ import {
   getSquawkUserId,
   setCognitoSub,
   replaceCognitoSub,
-  setCognitoTotpEnrolledAt,
+  getCognitoPasskeyEnrolledAt,
+  setCognitoPasskeyEnrolledAt,
   getUserByUsernameForCognito,
   deleteSessionsForUser,
   activeSessionIdsForUser,
@@ -54,7 +56,7 @@ export class AccountSyncError extends Error {
     public readonly cause?: unknown,
     /** Set when the provider refused the password itself (the person can fix
      *  that by choosing another); routes answer 400 instead of 502. */
-    public readonly code?: 'password_rejected' | 'not_staff',
+    public readonly code?: 'password_rejected',
   ) {
     super(message);
     this.name = 'AccountSyncError';
@@ -129,13 +131,13 @@ const endingForAccountChange = new Set<string>();
 
 /** End the app sessions an account holds. A session keeps the role it was
  *  given at sign-in for up to a day, so an account that was deleted, changed
- *  role or had its authenticator reset must not keep one.
+ *  role or had its passkey reset must not keep one.
  *
  *  `accountChange` is given for a real role change or a deletion, and only
  *  then: the browser is told why before its sockets close, and a therapy
  *  session the account was in the middle of is ended cleanly afterwards
  *  (`liveSessionIds`: the open therapy sessions when they had to be read
- *  earlier, for a deletion). An authenticator reset gives none: it ends the
+ *  earlier, for a deletion). A passkey reset gives none: it ends the
  *  app sessions and closes the sockets, and nothing else.
  *
  *  The order matters. Access goes first: app sessions, then the notice, then
@@ -265,12 +267,55 @@ export interface AccountUpdates {
   role?: string;
 }
 
+/** Under Cognito, does setting a password for an account with this role reset
+ *  its passkey? Staff sign in with a passkey and have no password anyone
+ *  knows, so a password set for one is the reset: the person signs in once
+ *  with it and sets up a new passkey (cognitoAuth.routes.ts). */
+export function passwordSetResetsPasskey(role: string | undefined | null): boolean {
+  return provider() === 'cognito' && requiresSecondFactor(role);
+}
+
+/** A pool password nobody knows: 64 random characters, plus one of each
+ *  character class in case a pool's policy is ever tightened. Never logged,
+ *  never stored. */
+function unknowablePassword(): string {
+  return `${randomBytes(48).toString('base64url')}aA1!`;
+}
+
+/** Finish a staff member's passkey setup (the hosted page has saved at least
+ *  one passkey for the account: the caller checked). The pool password is
+ *  replaced with a random value, so from here the passkey is the only way in,
+ *  and only then is the setup recorded: if the record fails the account is
+ *  refused, never left with a recorded passkey and a password someone knows.
+ *  The local hash is left alone: nothing reads it under Cognito, and it is
+ *  what a rollback to the legacy login falls back to. */
+export async function completePasskeyEnrolment(user: Pick<UserRow, 'userid' | 'username'>): Promise<void> {
+  if (provider() !== 'cognito') {
+    throw new AccountSyncError('Passkeys are not managed by the sign-in service in this deployment');
+  }
+  await cognitoAdmin.setPassword(user.username, unknowablePassword());
+  await setCognitoPasskeyEnrolledAt(user.userid, new Date());
+  // Ends the hosted page's tokens from the password sign-in, and any other
+  // held sign-in for this account. Setup is complete either way.
+  await cognitoAdmin
+    .globalSignOut(user.username)
+    .catch((err: unknown) =>
+      log.error({ err, userid: user.userid }, 'could not revoke the pool tokens after a passkey setup'),
+    );
+}
+
 /** Update the local row, then mirror password and role changes to the pool.
  *  A pool user's username can never change, so a rename is refused while the
  *  pool is the provider. An account the pool does not have (one that existed
  *  before the pool and was never moved, a demo or seeded account) cannot be
  *  mirrored: that is surfaced, not hidden, because the password just set will
- *  not sign anyone in. */
+ *  not sign anyone in.
+ *
+ *  A password set is also the passkey reset. It clears the recorded passkey
+ *  setup BEFORE the pool is given the password (whatever the role: the two
+ *  can then never both be true, a password someone knows and a recorded
+ *  passkey), and for a staff account it then revokes the pool tokens and ends
+ *  the app sessions, as the old authenticator reset did. */
 async function updateInPool(userid: number | string, updates: AccountUpdates): Promise<UserRow> {
   const current = await getUserById(userid);
   if (current && updates.username !== undefined && updates.username !== current.username) {
@@ -281,20 +326,36 @@ async function updateInPool(userid: number | string, updates: AccountUpdates): P
   if (roleChanged(current, updates)) await endSessions(updated.userid, 'role change', { reason: 'role_changed' });
   if (updates.password === undefined && updates.role === undefined) return updated;
   const username = current?.username ?? updated.username;
+  let result = updated;
   try {
+    // The account predates the pool. A new password is all a pool user needs,
+    // so this is how such an account moves: it is created there now, with the
+    // role the row holds after this update.
+    let moved = false;
     if (updates.password !== undefined) {
+      const enrolledAt = await getCognitoPasskeyEnrolledAt(updated.userid);
+      await setCognitoPasskeyEnrolledAt(updated.userid, null);
       try {
         await cognitoAdmin.setPassword(username, updates.password);
       } catch (err) {
+        if (isPoolError(err, 'password_rejected') && enrolledAt) {
+          // The pool said no, so its password is what it was: the passkey
+          // still stands. (Any other failure may have set the password, and
+          // the record stays cleared.)
+          await setCognitoPasskeyEnrolledAt(updated.userid, enrolledAt).catch((e: unknown) =>
+            log.error({ err: e, userid }, 'could not restore the passkey setup time after a refused password'),
+          );
+        }
         if (!isPoolError(err, 'user_not_found')) throw err;
-        // The account predates the pool. A new password is all a pool user
-        // needs, so this is how such an account moves: create it there now,
-        // with the role the row holds after this update.
-        return await moveIntoPool(updated, username, updates.password);
+        result = await moveIntoPool(updated, username, updates.password);
+        moved = true;
       }
-      await relinkIfPoolUserChanged(updated.userid, username);
+      if (!moved) await relinkIfPoolUserChanged(updated.userid, username);
     }
-    if (roleChanged(current, updates)) await cognitoAdmin.setRole(username, updates.role!);
+    if (!moved && roleChanged(current, updates)) await cognitoAdmin.setRole(username, updates.role!);
+    if (updates.password !== undefined && requiresSecondFactor(updated.role)) {
+      await afterPasskeyReset(updated, roleChanged(current, updates));
+    }
   } catch (err) {
     log.error({ err, userid }, 'Cognito account update failed; the local change stands');
     if (isPoolError(err, 'password_rejected')) {
@@ -305,7 +366,7 @@ async function updateInPool(userid: number | string, updates: AccountUpdates): P
     }
     throw new AccountSyncError('Sign-in service rejected the change', err);
   }
-  return updated;
+  return result;
 }
 
 /** A pool user that was deleted and made again under the same username has a
@@ -317,8 +378,6 @@ async function relinkIfPoolUserChanged(userid: number | string, username: string
     const [sub, row] = await Promise.all([cognitoAdmin.getUserSub(username), getUserByUsernameForCognito(username)]);
     if (sub && row && row.cognito_sub !== sub) {
       await replaceCognitoSub(userid, sub);
-      // A re-made pool user has no authenticator; any recorded enrolment is stale.
-      await setCognitoTotpEnrolledAt(userid, null);
       log.info({ userid }, 'local row relinked to a re-created pool user');
     }
   } catch (err) {
@@ -335,10 +394,8 @@ async function moveIntoPool(user: UserRow, username: string, password: string): 
   log.info({ userid: user.userid, role: user.role }, 'account created in the Cognito pool on a password change');
   if (!sub) return user;
   try {
-    // Any subject the row held is of a pool user that no longer exists, and
-    // so is any authenticator enrolment recorded for it.
+    // Any subject the row held is of a pool user that no longer exists.
     await replaceCognitoSub(user.userid, sub);
-    await setCognitoTotpEnrolledAt(user.userid, null);
   } catch (err) {
     log.warn({ err, userid: user.userid }, 'could not record the pool subject of a moved account');
     return user;
@@ -346,41 +403,19 @@ async function moveIntoPool(user: UserRow, username: string, password: string): 
   return { ...user, cognito_sub: sub };
 }
 
-/** Staff reset of a lost authenticator app (ai-therapist-396): switch the
- *  code challenge off for the account in the pool. The next sign-in then finds
- *  a staff account without one and makes the person enrol again before the
- *  app lets them in (cognitoAuth.routes.ts). Only meaningful under Cognito. */
-export async function resetAuthenticator(userid: number | string): Promise<UserRow> {
-  const user = await getUserById(userid);
-  if (!user) throw new Error('User not found');
-  if (provider() !== 'cognito') {
-    throw new AccountSyncError('Authenticator apps are not managed by the sign-in service in this deployment');
-  }
-  if (!requiresSecondFactor(user.role)) {
-    throw new AccountSyncError('Only staff accounts sign in with an authenticator app', undefined, 'not_staff');
-  }
-  try {
-    await cognitoAdmin.setTotpEnabled(user.username, false);
-  } catch (err) {
-    log.error({ err, userid }, 'Cognito authenticator reset failed');
-    if (isPoolError(err, 'user_not_found')) {
-      throw new AccountSyncError(NOT_IN_POOL_MESSAGE, err);
-    }
-    throw new AccountSyncError('Sign-in service rejected the change', err);
-  }
-  // The reset is done. What follows closes what the old authenticator opened;
-  // a failure here is logged, not surfaced as "reset failed".
-  await setCognitoTotpEnrolledAt(user.userid, null).catch((err: unknown) =>
-    log.error({ err, userid }, 'could not clear the authenticator enrolment time'),
-  );
+/** What follows a password set for a staff account (the passkey reset): the
+ *  old passkey's owner must not keep a pool token or an app session. The
+ *  password is set by now; a failure here is logged, not surfaced as "the
+ *  change failed". App sessions and sockets only: a reset is not an account
+ *  change, and must not end a therapy session or show the "account changed"
+ *  screen (a role change in the same save has already ended them). */
+async function afterPasskeyReset(user: UserRow, sessionsAlreadyEnded: boolean): Promise<void> {
   await cognitoAdmin
     .globalSignOut(user.username)
-    .catch((err: unknown) => log.warn({ err, userid }, 'could not revoke the pool tokens of a reset account'));
-  // App sessions and sockets only, as before #147: a reset is not an account
-  // change, and must not end a therapy session or show the "account changed"
-  // screen.
-  await endSessions(user.userid, 'authenticator reset');
-  return user;
+    .catch((err: unknown) =>
+      log.warn({ err, userid: user.userid }, 'could not revoke the pool tokens of a reset account'),
+    );
+  if (!sessionsAlreadyEnded) await endSessions(user.userid, 'passkey reset');
 }
 
 /** Update the local row, then mirror password and role changes to the

@@ -114,8 +114,8 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
     mfaStatus: '', // '', 'enabled', 'disabled'
   });
   const [showFilters, setShowFilters] = useState(false);
-  // With Cognito signing people in, authenticator apps live in the pool: this
-  // screen can reset one, and the app's own MFA flag means nothing.
+  // With Cognito signing people in, staff use a passkey: setting a password
+  // for one here resets it, and the app's own MFA flag means nothing.
   const [cognitoMode, setCognitoMode] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   // The account audit trail (who changed which account), loaded when opened.
@@ -229,6 +229,12 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
 
     try {
       await postJson(`/api/users/${userid}`, updates, { method: 'PUT', fallback: 'Failed to update user' });
+      const roleAfter = updates.role ?? current?.role ?? '';
+      setNotice(
+        cognitoMode && updates.password && STAFF_ROLES.has(roleAfter)
+          ? `Passkey reset for ${current?.username ?? 'this account'}. They sign in once with the new password and set up a new passkey.`
+          : null,
+      );
 
       setEditingUser(null);
       await fetchUsers();
@@ -259,26 +265,6 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
     try {
       await postJson(`/api/users/${userid}/provision-email`, {}, { fallback: 'Failed to provision email address' });
       await fetchUsers();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const resetAuthenticator = async (userid: number, username: string) => {
-    if (
-      !confirm(`Reset the authenticator app for "${username}"? They will set up a new one the next time they sign in.`)
-    ) {
-      return;
-    }
-    setNotice(null);
-    try {
-      await postJson(
-        `/api/users/${userid}/reset-authenticator`,
-        {},
-        { fallback: 'Failed to reset the authenticator app' },
-      );
-      setError(null);
-      setNotice(`Authenticator app reset for ${username}. They set up a new one at their next sign-in.`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -413,7 +399,9 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
 
             <div>
               <label htmlFor="edit-password" className="block text-sm font-medium text-gray-700 mb-1">
-                New Password (leave blank to keep current)
+                {cognitoMode && STAFF_ROLES.has(editData.role)
+                  ? 'New password (resets the passkey; leave blank to keep it)'
+                  : 'New Password (leave blank to keep current)'}
               </label>
               <div className="flex gap-2">
                 <input
@@ -438,6 +426,19 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
                   Generate
                 </button>
               </div>
+              {cognitoMode && STAFF_ROLES.has(editData.role) && (
+                <p className="mt-1 text-xs text-gray-500">
+                  Staff sign in with a passkey and have no password. Setting one here signs this account out and removes
+                  its passkey at the next sign-in: the person signs in once with this password and sets up a new
+                  passkey.
+                </p>
+              )}
+              {cognitoMode && STAFF_ROLES.has(user.role) && !STAFF_ROLES.has(editData.role) && (
+                <p className="mt-1 text-xs text-gray-500">
+                  This account keeps signing in with its passkey. It has no password: set one here if the person needs
+                  it.
+                </p>
+              )}
             </div>
 
             {formError && (
@@ -978,11 +979,11 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
                   {cognitoMode ? (
                     STAFF_ROLES.has(user.role) ? (
                       <button
-                        onClick={() => resetAuthenticator(user.userid, user.username)}
+                        onClick={() => setEditingUser(user)}
                         className="text-royal hover:underline text-xs font-medium"
-                        aria-label={`Reset the authenticator app for ${user.username}`}
+                        aria-label={`Reset the passkey for ${user.username}: set a new password`}
                       >
-                        Reset authenticator app
+                        Reset passkey
                       </button>
                     ) : (
                       <span className="text-gray-400 text-xs">Not required</span>

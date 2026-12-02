@@ -41,7 +41,7 @@ import {
 import { registerAccount, removeAccount } from '../services/accounts.service.js';
 
 /** With Cognito signing people in, a staff account gets an app session only
- *  from a verified sign-in that used an authenticator code
+ *  from a verified sign-in that used a passkey
  *  (cognitoAuth.routes.ts). A join route that stamped the session itself
  *  would hand out a staff session on a password alone, so for those roles it
  *  creates the account and sends the person to sign in. */
@@ -162,7 +162,7 @@ function registrationPage(opts: RegistrationPageOptions): string {
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         // Staff accounts on a Cognito deployment are created here but sign in
-        // (and set up their authenticator app) on the sign-in page.
+        // (and set up their passkey) on the sign-in page.
         location.href = data.signInRequired ? '/login' : ${JSON.stringify(opts.redirectTo)};
         return;
       }

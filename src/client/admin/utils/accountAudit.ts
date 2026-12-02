@@ -20,6 +20,8 @@ const LABELS: Record<string, string> = {
   username_changed: 'Username changed',
   email_changed: 'Email changed',
   authenticator_reset: 'Authenticator app reset',
+  passkey_enrolled: 'Passkey set up',
+  passkey_reset: 'Passkey reset',
 };
 
 export function auditActionLabel(action: string): string {
@@ -57,7 +59,10 @@ export function auditDetailText(row: Pick<AccountAuditRow, 'action' | 'detail'>)
     case 'email_changed':
       return d.provisioned === true ? 'study address provisioned' : d.set === true ? 'address set' : 'address cleared';
     case 'authenticator_reset':
+    case 'passkey_enrolled':
       return text(d.role) ?? '';
+    case 'passkey_reset':
+      return [text(d.role), d.self === true ? 'by the account holder' : null].filter(Boolean).join(', ');
     default:
       return '';
   }

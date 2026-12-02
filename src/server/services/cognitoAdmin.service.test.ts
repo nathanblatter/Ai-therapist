@@ -1,6 +1,6 @@
 // Pool admin client (ai-therapist-396) over a mocked SDK client: no network,
 // no pool. These pin the calls the module makes and how it reads AWS's
-// refusals; whether a real pool answers the same way is still unproven.
+// refusals.
 import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 
 vi.mock('./cognito.service.js', () => ({
@@ -246,79 +246,69 @@ describe('deleteUser and getUserSub', () => {
   });
 });
 
-describe('authenticator-app codes', () => {
-  it('getTotpEnabled reads the software-token setting of the pool user', async () => {
-    handlers.AdminGetUser = () => ({
-      UserMFASettingList: ['SOFTWARE_TOKEN_MFA'],
-      PreferredMfaSetting: 'SOFTWARE_TOKEN_MFA',
-    });
-    await expect(admin.getTotpEnabled('dr_one')).resolves.toBe(true);
-    expect(calls[0]).toEqual({ name: 'AdminGetUser', input: { UserPoolId: POOL, Username: 'dr_one' } });
+describe('passkeys', () => {
+  it('listPasskeys sends the access token and returns the credential ids, following pages', async () => {
+    let page = 0;
+    handlers.ListWebAuthnCredentials = () =>
+      page++ === 0
+        ? { Credentials: [{ CredentialId: 'cred-1', FriendlyCredentialName: 'Laptop' }], NextToken: 'more' }
+        : { Credentials: [{ CredentialId: 'cred-2' }, {}] };
+    await expect(admin.listPasskeys('ACCESS-1')).resolves.toEqual(['cred-1', 'cred-2']);
+    expect(calls).toEqual([
+      { name: 'ListWebAuthnCredentials', input: { AccessToken: 'ACCESS-1', NextToken: undefined } },
+      { name: 'ListWebAuthnCredentials', input: { AccessToken: 'ACCESS-1', NextToken: 'more' } },
+    ]);
   });
 
-  it('getTotpEnabled is false with no settings, or with another factor only', async () => {
-    await expect(admin.getTotpEnabled('dr_one')).resolves.toBe(false);
-    handlers.AdminGetUser = () => ({ UserMFASettingList: ['SMS_MFA'] });
-    await expect(admin.getTotpEnabled('dr_one')).resolves.toBe(false);
+  it('listPasskeys is empty for an account with none', async () => {
+    await expect(admin.listPasskeys('ACCESS-1')).resolves.toEqual([]);
+    handlers.ListWebAuthnCredentials = () => ({ Credentials: [] });
+    await expect(admin.listPasskeys('ACCESS-1')).resolves.toEqual([]);
   });
 
-  it('getTotpEnabled throws for a user the pool does not have (the caller refuses the sign-in)', async () => {
-    handlers.AdminGetUser = () => {
-      throw awsError('UserNotFoundException');
-    };
-    await expect(admin.getTotpEnabled('ghost')).rejects.toMatchObject({ code: 'user_not_found' });
-  });
-
-  it('beginTotpEnrolment sends the access token and returns the secret', async () => {
-    handlers.AssociateSoftwareToken = () => ({ SecretCode: 'JBSWY3DPEHPK3PXP' });
-    await expect(admin.beginTotpEnrolment('ACCESS-1')).resolves.toEqual({ secret: 'JBSWY3DPEHPK3PXP' });
-    expect(calls[0]).toEqual({ name: 'AssociateSoftwareToken', input: { AccessToken: 'ACCESS-1' } });
-  });
-
-  it('beginTotpEnrolment fails without a secret, and keeps AWS text out of the error', async () => {
-    await expect(admin.beginTotpEnrolment('ACCESS-1')).rejects.toMatchObject({ code: 'failed' });
-    handlers.AssociateSoftwareToken = () => {
+  it('listPasskeys throws when the pool refuses, and keeps AWS text (and the token) out of the error', async () => {
+    handlers.ListWebAuthnCredentials = () => {
       throw awsError('NotAuthorizedException', 'Invalid Access Token: ACCESS-1');
     };
-    const err: unknown = await admin.beginTotpEnrolment('ACCESS-1').catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(Error);
+    const err: unknown = await admin.listPasskeys('ACCESS-1').catch((e: unknown) => e);
+    expect(err).toMatchObject({ awsName: 'NotAuthorizedException' });
     expect((err as Error).message).not.toContain('ACCESS-1');
   });
 
-  it('verifyTotpEnrolment is true on SUCCESS and sends the code with the access token', async () => {
-    handlers.VerifySoftwareToken = () => ({ Status: 'SUCCESS' });
-    await expect(admin.verifyTotpEnrolment('ACCESS-1', '123456')).resolves.toBe(true);
-    expect(calls[0].input).toMatchObject({ AccessToken: 'ACCESS-1', UserCode: '123456' });
+  it('deletePasskeys deletes every passkey with the same access token and says how many', async () => {
+    handlers.ListWebAuthnCredentials = () => ({
+      Credentials: [{ CredentialId: 'cred-1' }, { CredentialId: 'cred-2' }],
+    });
+    await expect(admin.deletePasskeys('ACCESS-1')).resolves.toBe(2);
+    expect(calls.slice(1)).toEqual([
+      { name: 'DeleteWebAuthnCredential', input: { AccessToken: 'ACCESS-1', CredentialId: 'cred-1' } },
+      { name: 'DeleteWebAuthnCredential', input: { AccessToken: 'ACCESS-1', CredentialId: 'cred-2' } },
+    ]);
   });
 
-  it.each(['CodeMismatchException', 'EnableSoftwareTokenMFAException'])(
-    'verifyTotpEnrolment is false on %s (a wrong code)',
-    async (name) => {
-      handlers.VerifySoftwareToken = () => {
-        throw awsError(name);
-      };
-      await expect(admin.verifyTotpEnrolment('ACCESS-1', '000000')).resolves.toBe(false);
-    },
-  );
+  it('deletePasskeys makes no delete call for an account with none', async () => {
+    await expect(admin.deletePasskeys('ACCESS-1')).resolves.toBe(0);
+    expect(names()).toEqual(['ListWebAuthnCredentials']);
+  });
 
-  it('verifyTotpEnrolment is false on any status but SUCCESS, and throws on other failures', async () => {
-    handlers.VerifySoftwareToken = () => ({ Status: 'ERROR' });
-    await expect(admin.verifyTotpEnrolment('ACCESS-1', '123456')).resolves.toBe(false);
-    handlers.VerifySoftwareToken = () => {
+  it('deletePasskeys passes over a passkey that is already gone, and stops on any other failure', async () => {
+    handlers.ListWebAuthnCredentials = () => ({
+      Credentials: [{ CredentialId: 'cred-1' }, { CredentialId: 'cred-2' }],
+    });
+    handlers.DeleteWebAuthnCredential = (input) => {
+      if (input.CredentialId === 'cred-1') throw awsError('ResourceNotFoundException');
+      return {};
+    };
+    await expect(admin.deletePasskeys('ACCESS-1')).resolves.toBe(2);
+    handlers.DeleteWebAuthnCredential = () => {
       throw awsError('NotAuthorizedException');
     };
-    await expect(admin.verifyTotpEnrolment('ACCESS-1', '123456')).rejects.toMatchObject({
-      awsName: 'NotAuthorizedException',
-    });
+    await expect(admin.deletePasskeys('ACCESS-1')).rejects.toMatchObject({ awsName: 'NotAuthorizedException' });
   });
 
-  it('setTotpEnabled switches the challenge on as the preferred factor, and off', async () => {
-    await admin.setTotpEnabled('dr_one', true);
-    await admin.setTotpEnabled('dr_one', false);
-    expect(calls.map((c) => c.input)).toEqual([
-      { UserPoolId: POOL, Username: 'dr_one', SoftwareTokenMfaSettings: { Enabled: true, PreferredMfa: true } },
-      { UserPoolId: POOL, Username: 'dr_one', SoftwareTokenMfaSettings: { Enabled: false, PreferredMfa: false } },
-    ]);
+  it('globalSignOut revokes the pool tokens of the user', async () => {
+    await admin.globalSignOut('dr_one');
+    expect(calls).toEqual([{ name: 'AdminUserGlobalSignOut', input: { UserPoolId: POOL, Username: 'dr_one' } }]);
   });
 });
 

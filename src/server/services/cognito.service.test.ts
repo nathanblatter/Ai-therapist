@@ -137,6 +137,50 @@ describe('verifyIdToken', () => {
   });
 });
 
+describe('how the person signed in (amr), read from the verified ID token', () => {
+  const verified = async (amr: unknown) => {
+    const claims = await cognito.verifyIdToken(mint(amr === undefined ? good : { ...good, amr }), NONCE, now);
+    expect(claims).not.toBeNull();
+    return claims!;
+  };
+
+  it.each([
+    ['a passkey on a phone or computer', ['swk']],
+    ['a hardware security key', ['hwk']],
+    ['a passkey listed with something else', ['user', 'swk']],
+  ])('%s is a passkey sign-in', async (_label, amr) => {
+    const claims = await verified(amr);
+    expect(claims.amr).toEqual(amr);
+    expect(cognito.usedPasskey(claims)).toBe(true);
+  });
+
+  it.each([
+    ['a password', ['pwd']],
+    ['a password and a code', ['pwd', 'mfa', 'otp']],
+    ['an empty list', []],
+    ['no amr claim', undefined],
+    ['a string, not a list', 'swk'],
+    ['an object', { swk: true }],
+    ['null', null],
+    ['a list with no strings', [1, { v: 'swk' }, ['swk']]],
+    ['a near miss', ['SWK', 'swk ', 'passkey']],
+  ])('%s is a password sign-in (fails closed for staff)', async (_label, amr) => {
+    const claims = await verified(amr);
+    expect(Array.isArray(claims.amr)).toBe(true);
+    expect(cognito.usedPasskey(claims)).toBe(false);
+  });
+
+  it('a token that fails verification yields no claims at all, whatever its amr says', async () => {
+    const forged = mint({ ...good, amr: ['swk'] }, 'k1', 'RS256', other.privateKey);
+    expect(await cognito.verifyIdToken(forged, NONCE, now)).toBeNull();
+  });
+
+  it('usedPasskey is false for claims that never went through the verifier', () => {
+    expect(cognito.usedPasskey({})).toBe(false);
+    expect(cognito.usedPasskey({ amr: 'swk' as unknown as string[] })).toBe(false);
+  });
+});
+
 describe('roleFromGroups', () => {
   it('reads the one app role group', () => {
     expect(cognito.roleFromGroups(['therapist'])).toBe('therapist');
@@ -175,6 +219,15 @@ describe('hosted page URLs', () => {
     expect(url.pathname).toBe('/logout');
     expect(url.searchParams.get('client_id')).toBe('client123');
     expect(url.searchParams.get('logout_uri')).toBe('https://app.test/login');
+  });
+
+  it("builds the add-a-passkey URL back to the app's done route, with no state", () => {
+    const url = new URL(cognito.passkeyAddUrl());
+    expect(url.origin + url.pathname).toBe('https://study-test.auth.us-west-1.amazoncognito.com/passkeys/add');
+    expect([...url.searchParams.keys()].sort()).toEqual(['client_id', 'redirect_uri']);
+    expect(url.searchParams.get('client_id')).toBe('client123');
+    expect(url.searchParams.get('redirect_uri')).toBe('https://app.test/api/auth/cognito/passkey/done');
+    expect(cognito.passkeyDoneUri()).toBe('https://app.test/api/auth/cognito/passkey/done');
   });
 });
 

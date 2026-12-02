@@ -3,16 +3,18 @@
 //   GET /api/auth/cognito/config     {enabled}
 //   GET /api/auth/cognito/start      302 → the pool's hosted sign-in page (PKCE, state, nonce)
 //   GET /api/auth/cognito/callback   ?code&state → exchange, verify, establish the session
+//   GET /api/auth/cognito/restart    302 → the hosted page's sign-out, which comes back to /login
 //
-// Staff must sign in with an authenticator-app code (ai-therapist-396). The
-// pool cannot require one for some roles only, and its hosted page does not
-// offer to set one up while it is optional, so this app does both: a staff
-// sign-in whose pool account has no authenticator gets no app session, only a
-// short-lived enrolment state, and these finish it:
+// Staff sign in with a passkey (decided 2026-12-02). A staff account gets an
+// app session only from a sign-in whose verified ID token says a passkey was
+// used (`amr` has `swk` or `hwk`) AND whose passkey was set up through this
+// app. A password alone never opens a staff session: a staff password sign-in
+// gets a short-lived setup state instead, and these finish it:
 //
-//   GET  /api/auth/cognito/totp/status   {pending, username?}
-//   POST /api/auth/cognito/totp/begin    {secret, qrCode}
-//   POST /api/auth/cognito/totp/verify   {code} → switches the challenge on, establishes the session
+//   GET  /api/auth/cognito/passkey/status   {pending, username?}
+//   POST /api/auth/cognito/passkey/begin    deletes the account's old passkeys → {redirect}: the hosted "add a passkey" page
+//   GET  /api/auth/cognito/passkey/done     the hosted page comes back here; if the pool now holds a passkey the
+//                                           password is replaced with a random value and the person signs in with the passkey
 //
 // Sign-out stays POST /api/auth/logout (auth.routes.ts), which with Cognito
 // configured also returns the hosted page's logout URL for the browser to visit.
@@ -24,18 +26,18 @@ import { Router, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  getCognitoTotpEnrolledAt,
+  getCognitoPasskeyEnrolledAt,
   getUserByCognitoSub,
   getUserById,
   getUserByUsernameForCognito,
+  insertAccountAudit,
   setCognitoSub,
-  setCognitoTotpEnrolledAt,
   syncRoleFromCognito,
   type UserRow,
 } from '../../db/index.js';
 import * as cognito from '../../services/cognito.service.js';
 import * as cognitoAdmin from '../../services/cognitoAdmin.service.js';
-import { generateQRCode } from '../../services/mfa.service.js';
+import { completePasskeyEnrolment } from '../../services/accounts.service.js';
 import { clearEmailIfIneligible } from '../../services/researcherEmail.service.js';
 import { requiresSecondFactor } from '../../../shared/roles.js';
 import { createLogger } from '../../utils/logger.js';
@@ -44,11 +46,15 @@ const log = createLogger('cognitoAuth');
 
 const LOGIN_PAGE = '/login';
 const STATE_TTL_MS = 10 * 60 * 1000;
-/** How long a staff member has to finish enrolling an authenticator app. Well
- *  inside the access token's 60 minutes. */
+/** How long a staff member has to finish setting up a passkey. Well inside
+ *  the access token's 60 minutes. */
 const ENROL_TTL_MS = 15 * 60 * 1000;
-const ENROL_MAX_ATTEMPTS = 8;
-const ENROL_PAGE = `${LOGIN_PAGE}?enrol=totp`;
+const ENROL_PAGE = `${LOGIN_PAGE}?enrol=passkey`;
+/** The hosted page saved no passkey (the person chose "Not now", or it failed). */
+const ENROL_PAGE_NONE = `${ENROL_PAGE}&setup=none`;
+/** A passkey may be saved, but the setup could not be finished. */
+const ENROL_PAGE_FAILED = `${ENROL_PAGE}&setup=failed`;
+const READY_PAGE = `${LOGIN_PAGE}?passkey=ready`;
 
 function destinationFor(role?: string): string {
   return role === 'therapist' || role === 'caseworker' || role === 'researcher' ? '/admin' : '/';
@@ -99,8 +105,8 @@ export async function resolveLocalUser(claims: cognito.CognitoClaims): Promise<R
   }
   if (!user) return { error: 'no_account' };
   // The pool username is this account's address for every later pool call
-  // (the authenticator check, enrolment, a reset). A row found by its subject
-  // whose username no longer matches would be checked against another pool
+  // (the password replaced at passkey setup, a reset). A row found by its
+  // subject whose username no longer matches would address another pool
   // user, or none: refuse it.
   if (username && username !== user.username) {
     log.warn({ userid: user.userid }, 'pool username differs from the linked local username');
@@ -114,6 +120,34 @@ export async function resolveLocalUser(claims: cognito.CognitoClaims): Promise<R
     user = { ...user, role };
   }
   return { user };
+}
+
+/** What the callback does with a verified sign-in, once the account and its
+ *  role are known. Pure, so every branch is tested by name.
+ *
+ *   session        establish the app session
+ *   hold           staff, password, no passkey set up through this app yet:
+ *                  no session, hold the sign-in for passkey setup
+ *   passkey_required      staff, password, passkey already set up: refused.
+ *                  After setup nobody knows the password, so this is someone
+ *                  who set one outside the app (the AWS console).
+ *   passkey_setup_needed  staff, passkey, but no setup recorded by this app
+ *                  (the account was reset and this is the old passkey, the
+ *                  setup never came back to the app, or the passkey was added
+ *                  to the pool by another route): refused. Only a password
+ *                  sign-in starts a setup, and the setup deletes old passkeys.
+ *
+ *  Participants and demo accounts get a session however they signed in. */
+export type SignInDecision = 'session' | 'hold' | 'passkey_required' | 'passkey_setup_needed';
+
+export function decideSignIn(input: {
+  role: string;
+  usedPasskey: boolean;
+  passkeyEnrolledAt: Date | null;
+}): SignInDecision {
+  if (!requiresSecondFactor(input.role)) return 'session';
+  if (input.usedPasskey) return input.passkeyEnrolledAt ? 'session' : 'passkey_setup_needed';
+  return input.passkeyEnrolledAt ? 'passkey_required' : 'hold';
 }
 
 /** Establish the app session for a user, the same way the legacy login does:
@@ -140,7 +174,7 @@ function establishSession(req: Request, user: UserRow): Promise<void> {
   });
 }
 
-/** Replace whatever the browser session held with the enrolment state alone.
+/** Replace whatever the browser session held with the setup state alone.
  *  Nothing that marks a signed-in session (userId, userRole) is set. */
 function establishEnrolment(req: Request, user: UserRow, accessToken: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -151,7 +185,6 @@ function establishEnrolment(req: Request, user: UserRow, accessToken: string): P
         username: user.username,
         accessToken,
         startedAt: Date.now(),
-        attempts: 0,
       };
       // The row holds an access token: let the store drop it when the hold
       // ends, not a day later.
@@ -161,48 +194,50 @@ function establishEnrolment(req: Request, user: UserRow, accessToken: string): P
   });
 }
 
-function pendingEnrolment(req: Request): NonNullable<Request['session']['cognitoEnrol']> | null {
+type Hold = NonNullable<Request['session']['cognitoEnrol']>;
+
+function pendingEnrolment(req: Request): Hold | null {
   const e = req.session.cognitoEnrol;
   if (!e) return null;
-  if (Date.now() - e.startedAt > ENROL_TTL_MS || e.attempts >= ENROL_MAX_ATTEMPTS) {
+  if (Date.now() - e.startedAt > ENROL_TTL_MS) {
     delete req.session.cognitoEnrol;
     return null;
   }
   return e;
 }
 
-/** Did the person authenticate at the hosted page after `enrolledAt`? A token
- *  with no usable auth_time is treated as "no": the rule fails closed. */
-export function authenticatedAfter(authTime: unknown, enrolledAt: Date): boolean {
-  return typeof authTime === 'number' && Number.isFinite(authTime) && authTime * 1000 > enrolledAt.getTime();
-}
-
-/** A hold is for an account with no authenticator. If the account has one by
- *  now (the real owner enrolled from another browser), the hold is over: it
- *  must not be able to re-enrol or sign in. Throws if the pool cannot be asked. */
-async function holdStillValid(req: Request, pending: { username: string; userId: number }): Promise<boolean> {
-  if (!(await cognitoAdmin.getTotpEnabled(pending.username))) return true;
-  log.warn({ userid: pending.userId }, 'held sign-in dropped: the account enrolled an authenticator elsewhere');
+/** A hold is for a staff account with no passkey set up through this app. If
+ *  the account has one by now (the owner finished from another browser), was
+ *  removed, renamed or is no longer staff, the hold is over: it must not be
+ *  able to delete the owner's passkey or finish a setup. Returns the account,
+ *  or null when the hold was dropped. Throws if the database cannot be asked. */
+async function holdStillValid(req: Request, pending: Hold): Promise<UserRow | null> {
+  const user = await getUserById(pending.userId);
+  if (user && user.username === pending.username && requiresSecondFactor(user.role)) {
+    if (!(await getCognitoPasskeyEnrolledAt(user.userid))) return user;
+    log.warn({ userid: pending.userId }, 'held sign-in dropped: the account set up a passkey elsewhere');
+  }
   delete req.session.cognitoEnrol;
-  return false;
+  return null;
 }
 
-const ENROL_EXPIRED = { error: 'Sign in again to set up your authenticator app.', code: 'enrol_expired' };
-
-/** The label an authenticator app shows for the account. */
-function otpauthUrl(username: string, secret: string): string {
-  const issuer = 'AI Therapist';
-  const label = `${encodeURIComponent(issuer)}:${encodeURIComponent(username)}`;
-  return `otpauth://totp/${label}?secret=${encodeURIComponent(secret)}&issuer=${encodeURIComponent(issuer)}`;
+/** End a hold for good: a fresh, empty browser session. */
+function dropSession(req: Request): Promise<void> {
+  return new Promise((resolve, reject) => {
+    req.session.regenerate((err) => (err ? reject(err) : resolve()));
+  });
 }
+
+const ENROL_EXPIRED = { error: 'Sign in again to set up your passkey.', code: 'enrol_expired' };
 
 /** Sign-in starts and callbacks per address in 15 minutes. Generous: a
  *  campus or a clinic can sit behind one address, and every sign-in is one
  *  start and one callback. It bounds a script, not a classroom. Each start
  *  writes a session row, which is what an unbounded caller would fill. */
 export const SIGN_IN_LIMIT = 300;
-/** Enrolment calls per address in 15 minutes. A hold already allows only 8
- *  code attempts; this bounds how many holds one address can work through. */
+/** Passkey setup calls per address in 15 minutes: each reaches the pool. A
+ *  setup is one begin and one done; this bounds how many holds one address
+ *  can work through. */
 export const ENROL_LIMIT = 40;
 
 function limiter(limit: number, onLimit: (req: Request, res: Response) => void) {
@@ -225,9 +260,11 @@ export default function cognitoAuthRoutes(): Router {
   // counter would halve the room a campus behind one address has.
   const signInLimiter = limiter(SIGN_IN_LIMIT, (_req, res) => loginError(res, 'too_many_attempts'));
   const callbackLimiter = limiter(SIGN_IN_LIMIT, (_req, res) => loginError(res, 'too_many_attempts'));
+  const restartLimiter = limiter(SIGN_IN_LIMIT, (_req, res) => loginError(res, 'too_many_attempts'));
   const enrolLimiter = limiter(ENROL_LIMIT, (_req, res) =>
     res.status(429).json({ error: 'Too many attempts. Try again in a few minutes.', code: 'too_many_attempts' }),
   );
+  const enrolDoneLimiter = limiter(ENROL_LIMIT, (_req, res) => loginError(res, 'too_many_attempts'));
 
   router.get('/api/auth/cognito/config', (_req, res) => {
     res.json({ enabled: cognito.enabled() });
@@ -247,6 +284,14 @@ export default function cognitoAuthRoutes(): Router {
       }
       res.redirect(302, cognito.authorizeUrl({ state, challenge, nonce }));
     });
+  });
+
+  // Sign in afresh: end the hosted page's own session first. It comes back to
+  // /login, which starts a new sign-in. Without this a browser the hosted page
+  // still remembers is signed in again the same way without being asked, so
+  // someone told "use your passkey" would never be offered it.
+  router.get('/api/auth/cognito/restart', requireCognito, restartLimiter, (_req, res) => {
+    res.redirect(302, cognito.logoutUrl());
   });
 
   // Callback: exchange the code, verify the ID token, map to the local account.
@@ -296,51 +341,38 @@ export default function cognitoAuthRoutes(): Router {
       return loginError(res, resolved.error);
     }
     const { user } = resolved;
+    // How the person signed in comes from the verified ID token and nothing
+    // else. A token that does not say "passkey" is a password sign-in.
+    const usedPasskey = cognito.usedPasskey(claims);
+    let passkeyEnrolledAt: Date | null = null;
     if (requiresSecondFactor(user.role)) {
-      // The pool asks for a code at every sign-in once an authenticator is
-      // switched on for the account, so "switched on" means this sign-in used
-      // one. If the pool cannot be asked, the sign-in is refused: never let
-      // staff in on a password alone because a lookup failed.
-      let enrolled: boolean;
+      // If the setup record cannot be read, the sign-in is refused: staff are
+      // never let in because a lookup failed.
       try {
-        enrolled = await cognitoAdmin.getTotpEnabled(user.username);
+        passkeyEnrolledAt = await getCognitoPasskeyEnrolledAt(user.userid);
       } catch (err) {
-        log.error({ err, userid: user.userid }, 'could not read the authenticator state of a staff account');
+        log.error({ err, userid: user.userid }, 'could not read the passkey setup of a staff account');
         return loginError(res, 'server_error');
       }
-      if (!enrolled) {
-        if (!accessToken) {
-          log.error({ userid: user.userid }, 'staff sign-in without an authenticator returned no access token');
-          return loginError(res, 'server_error');
-        }
-        try {
-          await establishEnrolment(req, user, accessToken);
-        } catch (err) {
-          log.error({ err }, 'enrolment session establish failed');
-          return loginError(res, 'server_error');
-        }
-        log.info({ userid: user.userid, role: user.role }, 'staff sign-in held for authenticator enrolment');
-        return res.redirect(302, ENROL_PAGE);
-      }
-      // "Switched on now" is not "this sign-in was asked for a code": a
-      // sign-in completed at the hosted page before the account enrolled
-      // would pass. The token says when the person authenticated; if that is
-      // not after the enrolment this app recorded, end the hosted page's
-      // session so the next attempt authenticates afresh, with a code.
-      let enrolledAt: Date | null;
-      try {
-        enrolledAt = await getCognitoTotpEnrolledAt(user.userid);
-      } catch (err) {
-        log.error({ err, userid: user.userid }, 'could not read the authenticator enrolment time');
+    }
+    const decision = decideSignIn({ role: user.role, usedPasskey, passkeyEnrolledAt });
+    if (decision === 'passkey_required' || decision === 'passkey_setup_needed') {
+      log.warn({ userid: user.userid, role: user.role, usedPasskey }, `staff sign-in refused: ${decision}`);
+      return loginError(res, decision);
+    }
+    if (decision === 'hold') {
+      if (!accessToken) {
+        log.error({ userid: user.userid }, 'staff password sign-in returned no access token');
         return loginError(res, 'server_error');
       }
-      if (enrolledAt && !authenticatedAfter(claims.auth_time, enrolledAt)) {
-        log.warn(
-          { userid: user.userid, authTime: claims.auth_time ?? null },
-          'staff sign-in predates the authenticator enrolment; sending it back to authenticate again',
-        );
-        return res.redirect(302, cognito.logoutUrl());
+      try {
+        await establishEnrolment(req, user, accessToken);
+      } catch (err) {
+        log.error({ err }, 'passkey setup session establish failed');
+        return loginError(res, 'server_error');
       }
+      log.info({ userid: user.userid, role: user.role }, 'staff password sign-in held for passkey setup');
+      return res.redirect(302, ENROL_PAGE);
     }
     try {
       await establishSession(req, user);
@@ -348,68 +380,81 @@ export default function cognitoAuthRoutes(): Router {
       log.error({ err }, 'session establish failed');
       return loginError(res, 'server_error');
     }
-    log.info({ userid: user.userid, role: user.role }, 'signed in via Cognito');
+    log.info({ userid: user.userid, role: user.role, usedPasskey }, 'signed in via Cognito');
     res.redirect(302, destinationFor(user.role));
   });
 
-  // ── Authenticator enrolment for staff ─────────────────────────────────────
+  // ── Passkey setup for staff ───────────────────────────────────────────────
 
-  router.get('/api/auth/cognito/totp/status', requireCognito, (req, res) => {
+  router.get('/api/auth/cognito/passkey/status', requireCognito, (req, res) => {
     const pending = pendingEnrolment(req);
     res.json(pending ? { pending: true, username: pending.username } : { pending: false });
   });
 
-  router.post('/api/auth/cognito/totp/begin', requireCognito, enrolLimiter, async (req, res) => {
+  // The "Continue" button. Deletes every passkey the account already has (this
+  // is what makes a reset real: the old device's passkey stops working before
+  // a new one is added), then names the hosted page that adds one. JSON, so
+  // the page navigates itself; the session cookie is SameSite=Lax, so another
+  // site cannot make this POST for a held sign-in.
+  router.post('/api/auth/cognito/passkey/begin', requireCognito, enrolLimiter, async (req, res) => {
     const pending = pendingEnrolment(req);
-    if (!pending)
-      return res.status(401).json({ error: 'Sign in again to set up your authenticator app.', code: 'enrol_expired' });
+    if (!pending) return res.status(401).json(ENROL_EXPIRED);
     try {
       if (!(await holdStillValid(req, pending))) return res.status(401).json(ENROL_EXPIRED);
-      const { secret } = await cognitoAdmin.beginTotpEnrolment(pending.accessToken);
-      const qrCode = await generateQRCode(otpauthUrl(pending.username, secret));
-      res.json({ secret, qrCode });
+      const removed = await cognitoAdmin.deletePasskeys(pending.accessToken);
+      if (removed > 0) log.warn({ userid: pending.userId, removed }, 'old passkeys deleted before a passkey setup');
+      res.json({ redirect: cognito.passkeyAddUrl() });
     } catch (err) {
-      log.error({ err, userid: pending.userId }, 'authenticator enrolment could not start');
+      log.error({ err, userid: pending.userId }, 'passkey setup could not start');
       res.status(502).json({ error: 'The sign-in service could not start the setup. Sign in again.' });
     }
   });
 
-  router.post('/api/auth/cognito/totp/verify', requireCognito, enrolLimiter, async (req, res) => {
+  // The hosted "add a passkey" page comes back here. What it says in the URL
+  // (`result=success`) is not trusted: the pool is asked whether the account
+  // now has a passkey.
+  router.get('/api/auth/cognito/passkey/done', requireCognito, enrolDoneLimiter, async (req, res) => {
     const pending = pendingEnrolment(req);
-    if (!pending)
-      return res.status(401).json({ error: 'Sign in again to set up your authenticator app.', code: 'enrol_expired' });
-    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
-    if (!/^\d{6}$/.test(code)) return res.status(400).json({ error: 'Enter the 6-digit code.' });
-    pending.attempts += 1;
+    if (!pending) return loginError(res, 'setup_expired');
+    let user: UserRow | null;
+    let passkeys: number;
     try {
-      if (!(await holdStillValid(req, pending))) return res.status(401).json(ENROL_EXPIRED);
-      if (!(await cognitoAdmin.verifyTotpEnrolment(pending.accessToken, code))) {
-        return res
-          .status(401)
-          .json({ error: 'That code did not match. Check the app and try again.', code: 'code_mismatch' });
-      }
-      await cognitoAdmin.setTotpEnabled(pending.username, true);
-      // From here a sign-in must have authenticated after this moment.
-      await setCognitoTotpEnrolledAt(pending.userId, new Date());
+      user = await holdStillValid(req, pending);
+      if (!user) return loginError(res, 'setup_expired');
+      passkeys = (await cognitoAdmin.listPasskeys(pending.accessToken)).length;
     } catch (err) {
-      log.error({ err, userid: pending.userId }, 'authenticator enrolment failed');
-      return res.status(502).json({ error: 'The sign-in service could not finish the setup. Sign in again.' });
+      log.error({ err, userid: pending.userId }, 'could not check for a passkey after the hosted page');
+      return res.redirect(302, ENROL_PAGE_FAILED);
     }
-    // The code just proved the second factor for this sign-in. Read the row
-    // again: the account may have been changed or removed in the meantime.
+    if (passkeys === 0) {
+      log.info({ userid: user.userid }, 'passkey setup came back without a passkey; the sign-in stays held');
+      return res.redirect(302, ENROL_PAGE_NONE);
+    }
     try {
-      const user = await getUserById(pending.userId);
-      if (!user || user.username !== pending.username || !requiresSecondFactor(user.role)) {
-        delete req.session.cognitoEnrol;
-        return res.status(401).json({ error: 'Sign in again.', code: 'enrol_expired' });
-      }
-      await establishSession(req, user);
-      log.info({ userid: user.userid, role: user.role }, 'authenticator enrolled; signed in via Cognito');
-      res.json({ success: true, redirect: destinationFor(user.role) });
+      await completePasskeyEnrolment(user);
     } catch (err) {
-      log.error({ err, userid: pending.userId }, 'session establish after enrolment failed');
-      res.status(500).json({ error: 'Setup finished, but sign-in did not. Sign in again.' });
+      // The hold stays: "Continue" starts the setup over.
+      log.error({ err, userid: user.userid }, 'passkey setup could not be finished');
+      return res.redirect(302, ENROL_PAGE_FAILED);
     }
+    // From here the account signs in with its passkey. A failure below leaves
+    // only a stale hold, which holdStillValid refuses.
+    try {
+      await dropSession(req);
+    } catch (err) {
+      log.error({ err, userid: user.userid }, 'could not clear the held sign-in after a passkey setup');
+    }
+    await insertAccountAudit({
+      action: 'passkey_enrolled',
+      targetUserId: user.userid,
+      targetUsername: user.username,
+      organizationId: user.organization_id ?? null,
+      actorUserId: user.userid,
+      actorUsername: user.username,
+      detail: { role: user.role, self: true },
+    });
+    log.info({ userid: user.userid, role: user.role }, 'passkey set up; the pool password was replaced');
+    res.redirect(302, READY_PAGE);
   });
 
   return router;

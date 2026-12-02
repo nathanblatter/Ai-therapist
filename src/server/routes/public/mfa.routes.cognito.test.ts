@@ -61,7 +61,7 @@ describe('with Cognito signing people in', () => {
     ['researcher', true],
     ['caseworker', true],
     ['participant', false],
-  ])('status for %s says the sign-in service holds the authenticator (required: %s)', async (role, required) => {
+  ])('status for %s says the sign-in service manages sign-in (passkey required: %s)', async (role, required) => {
     const res = await request(appAs(role)).get('/api/mfa/status');
     expect(res.status).toBe(200);
     expect(res.body.mfa).toEqual({ enabled: required, backupCodesRemaining: 0, managedBy: 'cognito' });

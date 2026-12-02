@@ -4,7 +4,12 @@ import { Router, type Request } from 'express';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { orgIdFor } from '../../middleware/org.js';
 import { passwordPolicyError } from '../../utils/passwordPolicy.js';
-import { registerAccount, updateAccount, removeAccount, resetAuthenticator } from '../../services/accounts.service.js';
+import {
+  registerAccount,
+  updateAccount,
+  removeAccount,
+  passwordSetResetsPasskey,
+} from '../../services/accounts.service.js';
 import {
   setAccountEmail,
   validateAccountEmail,
@@ -347,6 +352,21 @@ export default function usersRoutes(): Router {
           });
         }
         if (updates.password !== undefined) await audit(req, 'password_changed', target, { ...self, ...extra });
+        // Under Cognito a password set for a staff account is the passkey
+        // reset (accounts.service.ts): the person signs in once with it and
+        // sets up a new passkey. Recorded, and logged, as what it is.
+        if (updates.password !== undefined && passwordSetResetsPasskey(updates.role ?? before.role)) {
+          await audit(req, 'passkey_reset', target, { role: updates.role ?? before.role, ...self, ...extra });
+          log.warn(
+            {
+              userid: before.userid,
+              username: before.username,
+              by: requestingUserId,
+              byUsername: req.session.username,
+            },
+            'passkey reset: a password was set for a staff account',
+          );
+        }
       };
 
       let updatedUser = null;
@@ -439,42 +459,6 @@ export default function usersRoutes(): Router {
       }
       log.error({ err: error }, 'Error provisioning a study email address');
       res.status(500).json({ error: 'Failed to provision email address' });
-    }
-  });
-
-  // A staff member lost their authenticator app: switch the code challenge
-  // off in the sign-in service so their next sign-in enrols a new one
-  // (ai-therapist-396). Cognito deployments only.
-  router.post('/api/users/:userid/reset-authenticator', requireRole('researcher'), async (req, res) => {
-    // A reset opens an account to whoever knows its password until the owner
-    // enrols again, so this is not a request another site may make for a
-    // signed-in researcher: a cross-site form cannot send JSON.
-    if (!req.is('application/json')) {
-      return res.status(415).json({ error: 'Send this request as JSON' });
-    }
-    try {
-      // Same reach as the user list: accounts in the researcher's own organisation.
-      const target = await accountInReach(req, req.params.userid);
-      if (!target) {
-        return res.status(404).json({ error: 'User not found' });
-      }
-      const user = await resetAuthenticator(req.params.userid);
-      await audit(req, 'authenticator_reset', target, { role: target.role });
-      log.warn(
-        { userid: user.userid, username: user.username, by: req.session.userId, byUsername: req.session.username },
-        'authenticator app reset by a researcher',
-      );
-      res.json({ success: true, user: { userid: user.userid, username: user.username, role: user.role } });
-    } catch (error: unknown) {
-      if (error instanceof Error && error.message === 'User not found') {
-        return res.status(404).json({ error: 'User not found' });
-      }
-      if (error instanceof Error && error.name === 'AccountSyncError') {
-        const notStaff = (error as { code?: string }).code === 'not_staff';
-        return res.status(notStaff ? 400 : 502).json({ error: error.message });
-      }
-      log.error({ err: error }, 'Error resetting an authenticator app');
-      res.status(500).json({ error: 'Failed to reset the authenticator app' });
     }
   });
 

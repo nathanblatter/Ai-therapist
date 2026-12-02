@@ -11,6 +11,8 @@ describe('account audit wording', () => {
       'username_changed',
       'email_changed',
       'authenticator_reset',
+      'passkey_enrolled',
+      'passkey_reset',
     ]) {
       expect(auditActionLabel(a)).not.toBe(a);
     }
@@ -37,6 +39,13 @@ describe('account audit wording', () => {
       'study address provisioned',
     );
     expect(auditDetailText({ action: 'authenticator_reset', detail: { role: 'caseworker' } })).toBe('caseworker');
+    expect(auditDetailText({ action: 'passkey_enrolled', detail: { role: 'therapist', self: true } })).toBe(
+      'therapist',
+    );
+    expect(auditDetailText({ action: 'passkey_reset', detail: { role: 'researcher' } })).toBe('researcher');
+    expect(auditDetailText({ action: 'passkey_reset', detail: { role: 'researcher', self: true } })).toBe(
+      'researcher, by the account holder',
+    );
   });
 
   it('shows nothing for a detail it does not understand', () => {
