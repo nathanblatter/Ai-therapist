@@ -325,39 +325,64 @@ Squawk passkey card is already hidden when Squawk is not configured.
   study decision this code does not make: `UserVerification=required` is all
   the pool enforces.
 
-### Unverified until a run against a real pool (passkeys)
+### Passkeys end to end against a real pool (2026-12-02)
 
-The facts under "Checked against a real pool" were seen by hand. These follow
-from them or from AWS's documentation, and the app depends on them:
+Run the same day the code was written: the app from this branch on a local
+port, the stage pool with a temporary app client, a scratch database, and a
+headless browser with a virtual platform authenticator (user verification on).
+One run of each scenario, two for the first setup. A real phone or laptop
+authenticator has not been used yet.
 
-1. `scripts/cognito/enable-passkeys.sh` leaves every other pool and client
-   setting as it was (compare its before and after output, and the pool in the
-   console).
-2. The app client accepts the second callback URL and the hosted page returns
-   to `{APP_URL}/api/auth/cognito/passkey/done` with the app's session cookie
-   (a top-level navigation; the cookie is `SameSite=Lax`).
-3. `ListWebAuthnCredentials` and `DeleteWebAuthnCredential` work from the
-   server with the access token of a **password** sign-in made through the
-   authorization-code flow, including when that sign-in also asked for an
-   authenticator code.
-4. The held access token still works after `AdminSetUserPassword` and until
-   `AdminUserGlobalSignOut` (the app lists passkeys before both, so only a
-   retry after a half-finished setup depends on it).
-5. After `AdminUserGlobalSignOut`, a browser that still has the hosted page's
-   session cookie can no longer open `/passkeys/add` or be signed in silently.
-   If it can, see the third known limit; `/api/auth/cognito/restart` already
-   covers the silent sign-in.
-6. `{COGNITO_DOMAIN}/logout` followed by a new sign-in offers "Sign in with a
-   passkey" for the account that just added one.
-7. `hwk` for a hardware security key (documented, not seen).
-8. The random password (68 characters: 64 of base64url plus `aA1!`) is
-   accepted by the pool's policy.
-9. `AdminSetUserPassword`, `AdminUserGlobalSignOut` and the other calls in
-   `iam-app-policy.json` work with that policy alone (still open from the
-   account list below).
-10. `create-pool.sh` with the passkey settings (a new pool has not been
-    created since they were added) and `create-first-researcher.sh`, with and
-    without `--reset`.
+1. Confirmed: `scripts/cognito/enable-passkeys.sh` on both real pools. A
+   diff of the full pool, client and MFA descriptions before and after showed
+   only the sign-in policy, the WebAuthn configuration, `ExplicitAuthFlows`
+   and `CallbackURLs` changed; the client secret did not. The pool settings
+   the CLI has no parameter for (`AcrConfiguration`, `IssuerConfiguration`,
+   `KeyConfiguration`) were unchanged by the update.
+2. Confirmed: first staff sign-in with a password is held (no session,
+   `/admin/api/*` answers 401), the setup screen leads to the hosted add
+   page, and the hosted page returns to `/api/auth/cognito/passkey/done`
+   with the app's session cookie. The setup is recorded, one `passkey_enrolled`
+   audit row is written, and there is still no session.
+3. Confirmed: `ListWebAuthnCredentials` and `DeleteWebAuthnCredential` from
+   the server with the access token of a password sign-in. Not run: a
+   password sign-in that also asked for an authenticator code.
+4. Confirmed: the 68-character random password is accepted, and the starting
+   password is refused by the hosted page afterwards.
+5. Confirmed: "Sign in with your passkey" on the ready screen (through
+   `/api/auth/cognito/restart`) offers the passkey and opens a staff session.
+6. Confirmed, and it matters: after `AdminUserGlobalSignOut` the hosted page's
+   own session cookie still signs the browser in silently, as a **password**
+   sign-in. The callback refuses it (`passkey_required`), so rule 4 is doing
+   real work and is not only defence in depth. Opening `/login` directly
+   after a setup, without the button, shows that refusal; "Try signing in
+   again" recovers.
+7. Confirmed: a second browser that signed in with the starting password
+   first and waited cannot add a passkey once the owner has finished. Its app
+   hold is over (`enrol_expired`), and the hosted `/passkeys/add` sends it
+   straight back with `result=application_error`. It did not get a session.
+8. Confirmed: reset. A researcher sets a new password in User Management;
+   the setup record is cleared, the staff member's app session ends, their old
+   passkey is refused (`passkey_setup_needed`), and a sign-in with the new
+   password goes through setup again and ends in a passkey session. Audit
+   rows: `password_changed`, `passkey_reset`, `passkey_enrolled`.
+9. Confirmed: a participant signs in with a password and sees no setup.
+
+Still open:
+
+1. A real device authenticator, and `hwk` for a hardware security key
+   (documented, not seen).
+2. The held access token after `AdminSetUserPassword` and before
+   `AdminUserGlobalSignOut` (only a retry after a half-finished setup depends
+   on it).
+3. The calls in `iam-app-policy.json` with that policy alone. The runs above
+   used a key with full Cognito rights, and prod is planned to run on that
+   same key (decided 2026-12-02), so this only matters if a narrow key is
+   made later.
+4. `create-pool.sh` with the passkey settings (no pool has been created since
+   they were added) and `create-first-researcher.sh`, with and without
+   `--reset`.
+5. Anything on a deployed environment.
 
 ## Account changes
 
@@ -637,7 +662,7 @@ read what it would send, then the same without `DRY_RUN=1`.
    "Your passkey is saved" and a sign-in with the passkey that lands on
    `/admin`. Sign out, sign in again: the hosted page offers the passkey, and
    "Use password instead" with the old password fails.
-7. Work the "Unverified until a run against a real pool (passkeys)" list and
+7. Work the "Still open" list under "Passkeys end to end against a real pool" and
    what is still open in the account list, and record each result here.
 8. Move the other stage accounts: in User Management set a new password for
    each one that should keep working. Demo and sandbox-seeded accounts are
@@ -661,8 +686,8 @@ passkey rule, across the cutover:
 Prod has three accounts (one researcher, two participants) and runs the
 legacy login today. Each promotion to prod needs Nathan's go-ahead.
 
-1. (Nathan) Tell the two participants a new password is coming, and how they
-   will get it. They have no email on file.
+1. Nobody to warn: the two participant accounts on prod are Nathan's own
+   (`nathanblatter`) and `redteam_participant` (checked 2026-12-02).
 2. Take a manual RDS snapshot (`ai-therapist-pre-cognito-YYYYMMDD`), wait for
    `available`, and apply migrations 129 and 137 to `ai_therapist_prod`, plus
    132 first if it does not have it (137 widens 132's list of audit actions).

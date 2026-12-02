@@ -28,7 +28,7 @@
 # refuses to run outside the study account.
 #
 # Status: written 2026-12-02 from the settings confirmed by hand on a real
-# pool that day. The script itself has only run against a stand-in `aws`.
+# pool that day, then run against both real pools the same day.
 set -euo pipefail
 
 POOL_ID="${1:-}"
@@ -108,7 +108,19 @@ POOL_NOT_SETTINGS = {
     "UsernameAttributes", "AliasAttributes", "UsernameConfiguration", "EstimatedNumberOfUsers",
     "Domain", "CustomDomain", "Arn", "SmsConfigurationFailure", "EmailConfigurationFailure",
 }
-unknown = sorted(set(pool) - set(POOL_SENT_BACK) - POOL_NOT_SETTINGS)
+# Settings update-user-pool has no parameter for in this CLI (2.38). Checked on
+# a real pool 2026-12-02: an update that omits them leaves them as they were.
+# That was only observed for the values a new pool gets, so anything else stops
+# the script here.
+POOL_KEPT_BY_AWS = {
+    "AcrConfiguration": {f"Level{n}": {"AcrValue": f"urn:cognito:loa:{n}"} for n in (1, 2, 3, 4)},
+    "IssuerConfiguration": {"Type": "ORIGINAL"},
+    "KeyConfiguration": {"KeyType": "AWS_OWNED_KEY"},
+}
+changed = sorted(k for k, v in POOL_KEPT_BY_AWS.items() if k in pool and pool[k] != v)
+if changed:
+    sys.exit(f"refusing: the pool has non-default settings this script cannot send back: {', '.join(changed)}")
+unknown = sorted(set(pool) - set(POOL_SENT_BACK) - POOL_NOT_SETTINGS - set(POOL_KEPT_BY_AWS))
 if unknown:
     sys.exit(f"refusing: the pool has settings this script does not know how to keep: {', '.join(unknown)}")
 
