@@ -2,6 +2,7 @@
 import { Router } from 'express';
 import { getDatabasePoolStats, pingDatabase } from '../../db/health.queries.js';
 import { unhandledRejectionCount } from '../../utils/processPolicy.js';
+import { redactionHealthSnapshot } from '../../services/redactionHealth.service.js';
 
 export default function healthRoutes(): Router {
   const router = Router();
@@ -18,11 +19,27 @@ export default function healthRoutes(): Router {
   // healthcheck and the prod uptime monitor hit THIS route — the shallow /
   // and /health stay up when the DB is broken, which masked the 155 incident
   // (prod "healthy" for hours with all DB auth failing).
+  //
+  // Session redaction (ai-therapist-485) is reported in the body and turns
+  // `status` to 'degraded', but never changes the HTTP code: a 503 here makes
+  // the blue-green deploy roll back (deploy.yml, deploy-prod.yml wait for the
+  // container healthcheck, which tests the code) and pages the on-call through
+  // scripts/prod-uptime-check.sh. Redaction runs after a session, so its
+  // outage must not take the app down, block the deploy that fixes it, or
+  // page anyone by this route. Status, error class and since when only.
   router.get('/health/deep', async (_req, res) => {
     const db = await pingDatabase();
+    const r = redactionHealthSnapshot();
+    const redaction = {
+      status: r.status,
+      // No counts here: this route is public, and session volume is not its
+      // business. Counts are on the researcher-only Data Retention endpoint.
+      ...(r.status === 'degraded' ? { since: r.failingSince, error: r.lastError } : {}),
+    };
     res.status(db ? 200 : 503).json({
-      status: db ? 'ok' : 'degraded',
+      status: db && r.status === 'ok' ? 'ok' : 'degraded',
       db,
+      redaction,
       // Pool in-use/waiting counts and timeouts since start (ai-therapist-366).
       pool: getDatabasePoolStats(),
       unhandledRejections: unhandledRejectionCount(),

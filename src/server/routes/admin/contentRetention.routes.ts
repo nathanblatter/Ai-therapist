@@ -8,7 +8,8 @@ import {
   getWipeStats,
   getSchedulerStatus,
 } from '../../services/contentWipe.service.js';
-import { getContentWipeLog, getDataDeletionLog } from '../../db/index.js';
+import { getContentWipeLog, getDataDeletionLog, getRedactionBacklog } from '../../db/index.js';
+import { redactionHealthSnapshot } from '../../services/redactionHealth.service.js';
 import {
   getDataRetentionSettings,
   updateDataRetentionSettings,
@@ -29,7 +30,21 @@ export default function contentRetentionRoutes(): Router {
     try {
       const stats = await getWipeStats();
       const schedulerStatus = getSchedulerStatus();
-      res.json({ ...stats, scheduler: schedulerStatus });
+      // Redaction health (ai-therapist-485): whether the end-of-session job is
+      // failing in this process, and how many ended sessions still lack a
+      // redacted transcript. Best-effort: a failed count must not hide the
+      // rest of the page.
+      let backlog = null;
+      try {
+        backlog = await getRedactionBacklog();
+      } catch (err) {
+        log.error({ err }, 'Failed to count the redaction backlog');
+      }
+      res.json({
+        ...stats,
+        scheduler: schedulerStatus,
+        redaction_health: { job: redactionHealthSnapshot(), backlog },
+      });
     } catch (err) {
       log.error({ err }, 'Failed to fetch content retention stats');
       res.status(500).json({ error: 'Failed to fetch content retention stats' });

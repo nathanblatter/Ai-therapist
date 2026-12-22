@@ -353,6 +353,20 @@ settings with defaults (`.env.example`, "Pool bounds"); 0 disables a timeout.
   through `releaseOnEnd` (`src/server/config/dbHeldClient.ts`) for this.
 - `GET /health/deep` reports the pool's size, in-use and waiting counts and the
   timeouts counted since start.
+- It also reports session redaction (ai-therapist-485): `redaction.status` is
+  `degraded`, with the error class (kind, HTTP status, provider code) and
+  since when (no counts: the route is public), once the end-of-session redaction
+  job has failed for 2 distinct sessions with no success between them
+  (`src/server/services/redactionHealth.service.ts`). That turns the top-level
+  `status` to `degraded` but keeps HTTP 200 on purpose: a 503 rolls back the
+  deploy and pages through `scripts/prod-uptime-check.sh`. The same incident
+  writes one error log line and one `system:redaction-degraded` event (one
+  `system:redaction-restored` on the next success); nothing pages. The Data
+  Retention admin page (`GET /admin/api/content-retention`, `redaction_health`)
+  shows that reading plus a database count of ended sessions, older than 30
+  minutes, whose messages still lack redacted text, and since when
+  (`src/server/db/redactionBacklog.queries.ts`). Live check of that count:
+  `REDACTION_SQL_DATABASE_URL=... npx vitest run src/server/db/redactionBacklog.live.test.ts`.
 - `pg_stat_activity.application_name` is `ai-therapist/<script>@<host>`, so
   two app containers during a deploy, the harness child and a CLI can be told
   apart.
