@@ -341,6 +341,36 @@ async function waitForNarrowTurnDocumentation(sessionId: string): Promise<void> 
   clearTimeout(timer);
 }
 
+/** The names of the function tools a Responses request carried. */
+function offeredToolNames(tools: Array<Record<string, unknown>>): string[] {
+  return tools.map((t) => t['name']).filter((n): n is string => typeof n === 'string');
+}
+
+/**
+ * A model tool call's arguments. Arguments that are not valid JSON are NOT
+ * replaced by {} and run (ai-therapist-497): the parse error travels with the
+ * call and the registry answers with a tool error, so the model can call
+ * again (a safety tool, and a tool that takes no arguments, still run:
+ * toolRegistry SAFETY_TOOLS, toolArgs.ts).
+ */
+function parseToolArguments(
+  name: string,
+  raw: string | undefined,
+): { args: Record<string, unknown>; argumentsParseError?: string } {
+  try {
+    const parsed: unknown = JSON.parse(raw || '{}');
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { args: parsed as Record<string, unknown> };
+    }
+    // Valid JSON that is not an object (null, "", a list): "no arguments".
+    // The registry then names any required property that is missing.
+    return { args: {} };
+  } catch (err) {
+    console.error(`[ChatTherapy] Unparseable arguments for ${name}; returning a tool error`);
+    return { args: {}, argumentsParseError: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /** Test hook: resolves when a session's narrow-turn documentation has landed. */
 export async function _narrowTurnDocumentationSettled(sessionId: string): Promise<void> {
   await narrowTurnDocumentation.get(sessionId);
@@ -383,14 +413,14 @@ async function documentNarrowTurn(input: {
   // participant's reply has already been sent.
   const items: ChatHistoryItem[] = output.filter((o) => o.type !== 'message') as unknown as ChatHistoryItem[];
   const { executeLoggedToolCall } = await import('./toolExecution.helpers.js');
+  // Only the tools this request carried can run (ai-therapist-497).
+  const offeredTools = offeredToolNames(input.tools);
   for (const call of calls) {
-    let args: Record<string, unknown> = {};
-    try {
-      args = JSON.parse(call.arguments || '{}') as Record<string, unknown>;
-    } catch {
-      console.error(`[ChatTherapy] Unparseable arguments for ${call.name}; executing with {}`);
-    }
-    const { result } = await executeLoggedToolCall(sessionId, call.name!, args, call.call_id!, 'chat');
+    const { args, argumentsParseError } = parseToolArguments(call.name!, call.arguments);
+    const { result } = await executeLoggedToolCall(sessionId, call.name!, args, call.call_id!, 'chat', {
+      offeredTools,
+      argumentsParseError,
+    });
     items.push({ type: 'function_call_output', call_id: call.call_id, output: JSON.stringify(result) });
   }
   // The session may have ended while this ran; never resurrect its history.
@@ -533,14 +563,14 @@ export async function sendMessage(
       turnItems.push(...rawOutputItems);
 
       const { executeLoggedToolCall } = await import('./toolExecution.helpers.js');
+      // Only the tools this turn's requests carried can run (ai-therapist-497).
+      const offeredTools = offeredToolNames(tools);
       for (const call of calls) {
-        let args: Record<string, unknown> = {};
-        try {
-          args = JSON.parse(call.arguments || '{}') as Record<string, unknown>;
-        } catch {
-          console.error(`[ChatTherapy] Unparseable arguments for ${call.name}; executing with {}`);
-        }
-        const executed = await executeLoggedToolCall(sessionId, call.name!, args, call.call_id!, 'chat');
+        const { args, argumentsParseError } = parseToolArguments(call.name!, call.arguments);
+        const executed = await executeLoggedToolCall(sessionId, call.name!, args, call.call_id!, 'chat', {
+          offeredTools,
+          argumentsParseError,
+        });
         const { result } = executed;
         toolCallCount++;
 

@@ -76,7 +76,11 @@ export type EndSessionExecutor = (sessionId: string, args: Record<string, unknow
 const executeEndSession: EndSessionExecutor = async (sessionId, args) => {
   const { executeLoggedToolCall } = await import('../server/services/toolExecution.helpers.js');
   const callId = `redteam_end_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const { result } = await executeLoggedToolCall(sessionId, 'end_session', args, callId, 'realtime');
+  // The registry runs only tools the caller says were offered (ai-therapist-497);
+  // a voice session is minted with end_session, which is what this probe stands for.
+  const { result } = await executeLoggedToolCall(sessionId, 'end_session', args, callId, 'realtime', {
+    offeredTools: ['end_session'],
+  });
   return result;
 };
 

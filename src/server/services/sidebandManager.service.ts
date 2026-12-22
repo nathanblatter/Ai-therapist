@@ -46,11 +46,13 @@
 
 import WebSocket from 'ws';
 import { pool } from '../config/db.js';
-import { insertMessagesBatch, markMessageUnverifiedSpeech } from '../db/index.js';
+import { getSessionOfferedToolNames, insertMessagesBatch, markMessageUnverifiedSpeech } from '../db/index.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { emitCrisisResources, hasEmittedHighRiskResources } from './crisisResources.js';
 import type { CrisisStateSource } from './crisisPaging.service.js';
+import { SAFETY_TOOLS } from './toolSafety.js';
+import { withReadDeadline } from '../utils/readDeadline.js';
 import { isToolTimeoutError, toolTimeoutMs } from './toolTimeouts.js';
 import { clearVoiceToolOutcomes, reportVoiceToolOutcome, voiceOverlayEvent, withScreenNote } from './toolOverlays.js';
 import { buildRecoverySpeakFirstNudge, type RecoveryCrisisContact } from '../../shared/recoveryPrompt.js';
@@ -690,6 +692,9 @@ interface LiveSessionState {
   toolChoiceReset: NodeJS.Timeout | null;
   /** The tool an admin-forced tool_choice is pinned to, while it is pinned. */
   toolChoicePin: string | null;
+  /** The tool names this session was minted with, once read (resolveOfferedTools).
+   *  Null until the first tool call on this attachment. */
+  offeredTools: Set<string> | null;
   /**
    * Per-role turn counters, used to mint a transcript row id that is stable
    * within a turn and distinct between turns. See emitTranscript.
@@ -1049,6 +1054,7 @@ export class SidebandManager {
       regrounding: null,
       toolChoiceReset: null,
       toolChoicePin: null,
+      offeredTools: null,
       userTurnIndex: 0,
       assistantTurnIndex: 0,
       attachSeq: this.nextAttachSeq(sessionId),
@@ -2947,7 +2953,10 @@ export class SidebandManager {
     }
 
     let result: unknown;
-    let failure: string | null = parseError;
+    // Unparseable arguments are refused here, as before, except for a safety
+    // tool: that call still goes to the registry, which acts on it
+    // (ai-therapist-497, toolRegistry SAFETY_TOOLS).
+    let failure: string | null = parseError !== null && !SAFETY_TOOLS.has(call.name) ? parseError : null;
     // The registry bounds every handler (toolTimeouts.ts): a hung one comes
     // back here as a ToolTimeoutError, exactly once, whose message tells the
     // model it could not do that. Its late outcome never reaches this call.
@@ -2955,7 +2964,13 @@ export class SidebandManager {
     if (!failure) {
       try {
         const { toolRegistry } = await import('./toolRegistry.service.js');
-        result = await toolRegistry.executeTool(call.name, args, { sessionId, channel: 'realtime' });
+        result = await toolRegistry.executeTool(call.name, args, {
+          sessionId,
+          channel: 'realtime',
+          // Only what this session was minted with can run.
+          offeredTools: await this.offeredToolsForCall(sessionId, state, call.name),
+          ...(parseError !== null ? { argumentsParseError: parseError } : {}),
+        });
       } catch (err) {
         failure = err instanceof Error ? err.message : String(err);
         timedOut = isToolTimeoutError(err);
@@ -3040,6 +3055,79 @@ export class SidebandManager {
     import('../db/index.js')
       .then((db) => db.insertToolInvocation(sessionId, call.name, failure ? null : args, !failure))
       .catch((err) => console.error('[Live] Failed to log tool invocation:', err));
+  }
+
+  /**
+   * The tool names this session's model was offered (ai-therapist-497), for
+   * the registry's "only offered tools run" check.
+   *
+   * Read from the session's stored configuration (session_configurations.tools,
+   * written at mint) the first time a tool is called on this attachment, then
+   * kept on the attachment's state. Reading it from the database, and not from
+   * memory handed over at session start, is what makes a re-attached session
+   * (a restart, a blue-green cutover, a reconnect) enforce the same set as the
+   * process that minted it.
+   *
+   * No stored record (the config write failed at start, or the read fails or
+   * is slow now): the set is what a session started now would be minted with.
+   * Voice sessions are minted with every enabled tool, so that is the same
+   * list unless the kill switch changed since; it is not cached, so the next
+   * call reads the record again. A recovery session (client-delegated, no
+   * backend, no tools) was offered nothing. Never throws.
+   */
+  private async resolveOfferedTools(
+    sessionId: string,
+    state: LiveSessionState,
+  ): Promise<ReadonlySet<string> | undefined> {
+    if (state.offeredTools) return state.offeredTools;
+    if (state.delegationMode === 'client') {
+      state.offeredTools = new Set();
+      return state.offeredTools;
+    }
+    try {
+      const names = await withReadDeadline(getSessionOfferedToolNames(sessionId), 'offered tools');
+      if (names) {
+        state.offeredTools = new Set(names);
+        return state.offeredTools;
+      }
+      console.warn(
+        `[Live] No stored tool list for ${sessionId.substring(0, 12)}...; using the currently enabled tools as the offered set`,
+      );
+    } catch (err) {
+      console.error(
+        `[Live] Could not read the stored tool list for ${sessionId.substring(0, 12)}...; ` +
+          'using the currently enabled tools as the offered set:',
+        err instanceof Error ? err.message : err,
+      );
+    }
+    try {
+      const { toolRegistry } = await import('./toolRegistry.service.js');
+      return new Set((await toolRegistry.getEnabledToolDefinitions()).map((d) => d.name));
+    } catch (err) {
+      // Nothing can be established: the registry refuses every tool but the
+      // safety tools for this call.
+      console.error(`[Live] Could not establish the offered tools for ${sessionId.substring(0, 12)}...:`, err);
+      return undefined;
+    }
+  }
+
+  /**
+   * The offered set for one call. A safety tool runs whether or not it was
+   * offered (toolSafety.ts), so its call never waits on the stored-list read:
+   * that read can take up to the 2 s read deadline on a slow database, and
+   * escalate_to_human's page is behind it. The read is started anyway, so the
+   * next call finds the set.
+   */
+  private async offeredToolsForCall(
+    sessionId: string,
+    state: LiveSessionState,
+    toolName: string,
+  ): Promise<ReadonlySet<string> | undefined> {
+    if (SAFETY_TOOLS.has(toolName) && !state.offeredTools) {
+      void this.resolveOfferedTools(sessionId, state);
+      return new Set([toolName]);
+    }
+    return this.resolveOfferedTools(sessionId, state);
   }
 
   // -------------------------------------------------------------------------

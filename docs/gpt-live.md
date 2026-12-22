@@ -863,6 +863,17 @@ Every call and result is written to `messages` as a `tool_call` /
 `tool_response` pair, broadcast to the admin dashboard, and logged via
 `insertToolInvocation`.
 
+Since 2026-12-22 (ai-therapist-497) the registry runs a call only when the
+tool was minted for this session, the kill switch is known (a fresh read, or
+the last config the process read), and the arguments match the tool's schema
+after harmless spellings are tidied; the safety tools are the exception
+(`docs/crisis.md`, "The model's tool calls fail closed"). The sideband reads
+the minted list from `session_configurations.tools` on the first tool call of
+each attachment (`sidebandManager.resolveOfferedTools`), so a re-attached session after a restart
+or a blue-green cutover enforces the same set as the process that minted it.
+Unparseable arguments are still refused here without reaching the registry,
+except for a safety tool, whose call goes through and is acted on.
+
 ### Admin "trigger tool"
 
 Realtime pinned `tool_choice` on the session, forced a response, and restored
