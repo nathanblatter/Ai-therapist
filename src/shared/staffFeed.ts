@@ -141,6 +141,11 @@ export const STAFF_ALERT_RETRACTED_LINE =
 export const CARD_NOT_SHOWN_LINE =
   'CRISIS CARD NOT CONFIRMED ON SCREEN: the participant may not have seen the crisis numbers (988, text line, 911). ' +
   'Consider reaching the participant another way.';
+/** The same for a browser that cannot confirm (reason `cannot_confirm`):
+ *  nothing says the card was missed, only that nothing can say it was seen. */
+export const CARD_CANNOT_BE_CONFIRMED_LINE =
+  'CRISIS CARD CANNOT BE CONFIRMED ON SCREEN: whether the participant saw the crisis numbers (988, text line, 911) is not known. ' +
+  'Consider reaching the participant another way.';
 
 // ---- the operational line of a safety-critical event --------------------------
 //
@@ -206,7 +211,13 @@ export const OUTPUT_GUARD_OUTCOME_LINES: Readonly<Record<string, string>> = {
     'Output content guard: assistant output could NOT be screened (the moderation check failed) and was not withheld. Review the session.',
 };
 
+/** 'session:crisis-output-guard' marked `unscreenedCrisisReply`: a reply on a
+ *  crisis turn whose screen failed and which was shown all the same. */
+export const OUTPUT_GUARD_UNSCREENED_CRISIS_REPLY_LINE =
+  'UNSCREENED CRISIS REPLY. Output content guard: an assistant reply on a crisis turn could NOT be screened (the moderation check failed) and WAS shown to the participant. Review the session.';
+
 function outputGuardLine(p: Record<string, unknown>): string {
+  if (p.unscreenedCrisisReply === true) return OUTPUT_GUARD_UNSCREENED_CRISIS_REPLY_LINE;
   const outcome = code(p.outcome);
   const line =
     (outcome && OUTPUT_GUARD_OUTCOME_LINES[outcome]) ||
@@ -245,7 +256,8 @@ export function staffFeedOperationalLine(event: string, payload: unknown): strin
       if (p.status === 'shown_after_alert') return CARD_SHOWN_AFTER_ALERT_MESSAGE;
       if (p.status === 'not_shown') {
         const why = code(p.reason);
-        return CARD_NOT_SHOWN_LINE + (why ? ` (${why})` : '');
+        const line = why === 'cannot_confirm' ? CARD_CANNOT_BE_CONFIRMED_LINE : CARD_NOT_SHOWN_LINE;
+        return line + (why ? ` (${why})` : '');
       }
       return `Crisis card status: ${code(p.status) ?? 'not stated'}. Review the session.`;
     }

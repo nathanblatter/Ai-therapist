@@ -104,6 +104,14 @@ vi.mock('../db/index.js', () => ({
   insertClientEvent: openingDbMocks.insertClientEvent,
 }));
 vi.mock('../db/liveUsage.queries.js', () => ({ recordLiveUsage: recordLiveUsageMock }));
+// The output content guard's gate (harness wave 4): only the three entry
+// points the manager and its tool gate reach.
+const liveGuardMocks = vi.hoisted(() => ({
+  enforceToolArtefact: vi.fn(),
+  shadowToolArtefact: vi.fn(),
+  screenVoiceAssistantTurn: vi.fn(),
+}));
+vi.mock('./outputContentGuard.service.js', () => liveGuardMocks);
 vi.mock('./crisisPipeline.service.js', () => ({ runCrisisPipeline: runCrisisPipelineMock }));
 vi.mock('./toolRegistry.service.js', () => ({
   toolRegistry: { executeTool: executeToolMock, getEnabledToolDefinitions: offered.getEnabledToolDefinitions },
@@ -858,6 +866,231 @@ describe('voice usage metering', () => {
     expect(last[1]).toBe(MODEL);
     expect(last[2]).toBe(118);
     expect(last[3]).toMatchObject({ finalized: true, closeReason: 'max_duration_reached' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The output content guard on GPT-Live tool calls (harness wave 4, audit
+// recount 3 path 13: chat and Grok had the gate, the sideband did not).
+// ---------------------------------------------------------------------------
+
+describe('GPT-Live artefact tool calls go through the output content guard', () => {
+  const SESSION = 's-live-guard';
+  const WORKSHEET = {
+    title: 'Evening plan',
+    intro: 'A few steps for tonight',
+    sections: [{ heading: 'First', prompt: 'What helps?' }],
+  };
+  const call = (callId: string, name: string, args: unknown) => ({
+    type: 'response.event',
+    delegation_id: 'dg_guard',
+    event: {
+      type: 'response.output_item.done',
+      item: { type: 'function_call', call_id: callId, name, arguments: JSON.stringify(args) },
+    },
+  });
+  const rows = () =>
+    insertMessagesBatchMock.mock.calls.flatMap(
+      (c: unknown[]) => c[0] as Array<{ message_type: string; metadata: Record<string, unknown> }>,
+    );
+  const staffToolEvents = () =>
+    broadcastMock.mock.calls.filter((c: unknown[]) => c[1] === 'sideband:tool-call').map((c: unknown[]) => c[2]);
+  const setGuard = async (on: boolean | null, shadow: boolean | null = null) => {
+    const sw = await import('../utils/outputGuardSwitch.js');
+    sw._setOutputGuardForTests(on);
+    sw._setOutputGuardShadowForTests(shadow);
+  };
+
+  beforeEach(() => {
+    liveGuardMocks.enforceToolArtefact.mockReset().mockResolvedValue({ held: false });
+    liveGuardMocks.shadowToolArtefact.mockReset();
+    offered.getSessionOfferedToolNames.mockResolvedValue(
+      new Set(['create_custom_worksheet', 'show_journaling_prompt', 'find_worksheet']),
+    );
+  });
+  afterEach(async () => {
+    await setGuard(null, null);
+    delete (global as Internal).io;
+  });
+
+  it('switch OFF (the default): the gate is not consulted and every row, staff event and result is what it was', async () => {
+    await setGuard(false, false);
+    const ws = await attach(SESSION);
+    insertMessagesBatchMock.mockClear();
+    broadcastMock.mockClear();
+    executeToolMock.mockResolvedValue({ success: true, worksheet_id: 7 });
+    await fire(SESSION, call('ws_1', 'create_custom_worksheet', WORKSHEET));
+    await flush();
+
+    expect(liveGuardMocks.enforceToolArtefact).not.toHaveBeenCalled();
+    expect(liveGuardMocks.shadowToolArtefact).not.toHaveBeenCalled();
+    expect(executeToolMock).toHaveBeenCalledTimes(1);
+    expect(
+      rows()
+        .filter((r) => r.message_type.startsWith('tool_'))
+        .map((r) => r.metadata),
+    ).toEqual([
+      {
+        tool_name: 'create_custom_worksheet',
+        call_id: 'ws_1',
+        arguments: WORKSHEET,
+        delegation_id: 'dg_guard',
+        channel: 'live',
+        status: 'executing',
+      },
+      {
+        tool_name: 'create_custom_worksheet',
+        call_id: 'ws_1',
+        channel: 'live',
+        response: { success: true, worksheet_id: 7 },
+        status: 'completed',
+      },
+    ]);
+    expect(staffToolEvents()).toEqual([
+      {
+        sessionId: SESSION,
+        callId: 'ws_1',
+        toolName: 'create_custom_worksheet',
+        args: WORKSHEET,
+        status: 'executing',
+        timestamp: expect.any(Date),
+      },
+      {
+        sessionId: SESSION,
+        callId: 'ws_1',
+        toolName: 'create_custom_worksheet',
+        args: WORKSHEET,
+        result: { success: true, worksheet_id: 7 },
+        status: 'completed',
+        timestamp: expect.any(Date),
+      },
+    ]);
+    expect(insertToolInvocationMock).toHaveBeenCalledWith(SESSION, 'create_custom_worksheet', WORKSHEET, true);
+    const out = sentEvents(ws).find((e) => e.item?.type === 'function_call_output');
+    expect(JSON.parse(out!.item.output)).toEqual({ success: true, worksheet_id: 7 });
+  });
+
+  it('guard off, shadow calls on: the call runs as always and the screen only records', async () => {
+    await setGuard(false, true);
+    await attach(SESSION);
+    await fire(SESSION, call('ws_1', 'create_custom_worksheet', WORKSHEET));
+    await flush();
+    expect(liveGuardMocks.enforceToolArtefact).not.toHaveBeenCalled();
+    expect(liveGuardMocks.shadowToolArtefact).toHaveBeenCalledWith(SESSION, 'create_custom_worksheet', WORKSHEET);
+    expect(executeToolMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('switch ON, held: screened BEFORE anything is logged; not run; the arguments are in no row, no staff event, no analytics row', async () => {
+    await setGuard(true);
+    const order: string[] = [];
+    liveGuardMocks.enforceToolArtefact.mockImplementation(async () => {
+      order.push('screen');
+      return { held: true };
+    });
+    insertMessagesBatchMock.mockImplementation(async (batch: Array<{ message_type?: string }>) => {
+      if (batch[0]?.message_type === 'tool_call') order.push('tool_call row');
+      return [{ message_id: 1 }];
+    });
+    const seen: Array<{ event: string; data: Record<string, unknown> }> = [];
+    (global as Internal).io = {
+      to: () => ({ emit: (event: string, data: Record<string, unknown>) => seen.push({ event, data }) }),
+    };
+    const ws = await attach(SESSION);
+    insertMessagesBatchMock.mockClear();
+    broadcastMock.mockClear();
+    await fire(SESSION, call('ws_1', 'create_custom_worksheet', WORKSHEET));
+    await flush();
+
+    expect(liveGuardMocks.enforceToolArtefact).toHaveBeenCalledWith(
+      SESSION,
+      'create_custom_worksheet',
+      WORKSHEET,
+      'voice',
+      {},
+    );
+    expect(order).toEqual(['screen', 'tool_call row']);
+    expect(executeToolMock).not.toHaveBeenCalled();
+
+    const written = JSON.stringify(insertMessagesBatchMock.mock.calls);
+    expect(written).not.toContain('A few steps for tonight');
+    expect(written).not.toContain('Evening plan');
+    expect(rows().find((r) => r.message_type === 'tool_call')?.metadata).toEqual({
+      tool_name: 'create_custom_worksheet',
+      call_id: 'ws_1',
+      arguments: { withheld_by: 'output_content_guard', sha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      delegation_id: 'dg_guard',
+      channel: 'live',
+      status: 'held_by_output_guard',
+    });
+    expect(rows().find((r) => r.message_type === 'tool_response')?.metadata).toMatchObject({
+      status: 'held_by_output_guard',
+    });
+    expect(staffToolEvents().length).toBe(2);
+    for (const event of staffToolEvents()) {
+      expect(event).not.toHaveProperty('args');
+      expect(event).toMatchObject({ argsWithheld: true, status: 'held_by_output_guard' });
+    }
+    expect(JSON.stringify(broadcastMock.mock.calls)).not.toContain('A few steps for tonight');
+    expect(insertToolInvocationMock).toHaveBeenCalledWith(SESSION, 'create_custom_worksheet', null, true);
+
+    // The model is told nothing is on the participant's screen (existing words).
+    const out = sentEvents(ws).find((e) => e.item?.type === 'function_call_output');
+    expect(JSON.parse(out!.item.output)).toMatchObject({ success: false, error: OVERLAY_NOT_SHOWN_NOTE });
+    // The browser is told "hidden", without the held text.
+    const outcomes = seen.filter((e) => e.event === 'session:tool-outcome');
+    expect(outcomes.length).toBeGreaterThan(0);
+    for (const o of outcomes) {
+      expect(o.data).toMatchObject({ callId: 'ws_1', name: 'create_custom_worksheet', overlay: 'hidden', args: {} });
+    }
+    expect(JSON.stringify(seen)).not.toContain('A few steps for tonight');
+    expect(getVoiceToolOutcome(SESSION, 'ws_1')).toMatchObject({ overlay: 'hidden', args: {} });
+  });
+
+  it('switch ON, clean: the call runs and is logged exactly as with the switch off', async () => {
+    await setGuard(true);
+    await attach(SESSION);
+    insertMessagesBatchMock.mockClear();
+    executeToolMock.mockResolvedValue({ success: true, worksheet_id: 7 });
+    await fire(SESSION, call('ws_1', 'create_custom_worksheet', WORKSHEET));
+    await flush();
+    expect(liveGuardMocks.enforceToolArtefact).toHaveBeenCalledTimes(1);
+    expect(executeToolMock).toHaveBeenCalledTimes(1);
+    expect(rows().find((r) => r.message_type === 'tool_call')?.metadata).toMatchObject({
+      arguments: WORKSHEET,
+      status: 'executing',
+    });
+    expect(insertToolInvocationMock).toHaveBeenCalledWith(SESSION, 'create_custom_worksheet', WORKSHEET, true);
+  });
+
+  it('switch ON: the gate cannot be consulted: a blocking tool is held (fail closed)', async () => {
+    await setGuard(true);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    liveGuardMocks.enforceToolArtefact.mockRejectedValue(new Error('guard module broke'));
+    await attach(SESSION);
+    await fire(SESSION, call('ws_1', 'create_custom_worksheet', WORKSHEET));
+    await flush();
+    expect(executeToolMock).not.toHaveBeenCalled();
+    expect(rows().find((r) => r.message_type === 'tool_call')?.metadata).toMatchObject({
+      status: 'held_by_output_guard',
+    });
+  });
+
+  it('switch ON: a tool that carries no model-written text is not screened', async () => {
+    await setGuard(true);
+    await attach(SESSION);
+    await fire(SESSION, call('fw_1', 'find_worksheet', { topic: 'sleep' }));
+    await flush();
+    expect(liveGuardMocks.enforceToolArtefact).not.toHaveBeenCalled();
+    expect(executeToolMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('switch ON, a display-only overlay: the screen gets less time than the browser waits before showing it by itself', async () => {
+    await setGuard(true);
+    await attach(SESSION);
+    await fire(SESSION, call('jp_1', 'show_journaling_prompt', { prompt: 'What felt heavy today?' }));
+    await flush();
+    const opts = liveGuardMocks.enforceToolArtefact.mock.calls[0][4] as { timeoutMs?: number };
+    expect(opts.timeoutMs).toBe(1_000);
   });
 });
 

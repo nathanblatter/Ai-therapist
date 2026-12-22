@@ -7,6 +7,7 @@ import {
   createEndCauseTracker,
   endRequestBody,
   fetchSessionEnding,
+  placeholderEnding,
   reportEndScreen,
   resolveEnding,
   screenShown,
@@ -230,5 +231,130 @@ describe('reportEndScreen', () => {
     const unused = vi.fn();
     await reportEndScreen(null, 'legacy', unused);
     expect(unused).not.toHaveBeenCalled();
+  });
+});
+
+// Harness wave 4, package X4 (audit recount 3, path 8). The server's answer
+// can carry a recorded reason and NO safety path: it could not read the
+// session's risk, and its category is then only the mechanical cause's. A
+// browser that saw the server's high-risk signal used to take that category
+// on its word and show a calm screen with no crisis lines.
+describe('the server could not say whether the session was at high risk (safetyPath null)', () => {
+  const unreadable = (over: Partial<SessionEndingView> = {}) =>
+    view({ safetyPath: null, facts: { teamAlerted: 'unknown', saved: 'unknown' }, ...over });
+
+  it('a browser that saw the crisis puts the ending on the safety path, keeping the server\u2019s reason and facts', () => {
+    expect(resolveEnding(unreadable(), 'participant_ended', true)).toEqual({
+      category: 'handed_to_person',
+      reason: 'participant_ended',
+      facts: { teamAlerted: 'unknown', saved: 'unknown' },
+      decidedBy: 'browser',
+    });
+    expect(
+      resolveEnding(unreadable({ category: 'paused_our_side', reason: 'vendor_cut_content' }), null, true).category,
+    ).toBe('handed_to_person');
+    expect(resolveEnding(unreadable({ category: 'unknown', reason: 'abandoned' }), null, true).category).toBe(
+      'handed_to_person',
+    );
+  });
+
+  it('a browser that saw no crisis shows what the server said, as before', () => {
+    expect(resolveEnding(unreadable(), 'participant_ended', false)).toEqual({
+      category: 'finished',
+      reason: 'participant_ended',
+      facts: { teamAlerted: 'unknown', saved: 'unknown' },
+      decidedBy: 'server',
+    });
+  });
+
+  it('the server DID say: its answer stands either way, whatever the browser saw', () => {
+    expect(resolveEnding(view({ safetyPath: false }), 'participant_ended', true)).toMatchObject({
+      category: 'finished',
+      decidedBy: 'server',
+    });
+    expect(
+      resolveEnding(view({ safetyPath: true, category: 'handed_to_person' }), 'participant_ended', false),
+    ).toMatchObject({ category: 'handed_to_person', decidedBy: 'server' });
+  });
+
+  it('never OFF the safety path, and never onto it for a continuation or a session that never started', () => {
+    expect(
+      resolveEnding(unreadable({ category: 'handed_to_person', reason: 'crisis_wind_down' }), null, false).category,
+    ).toBe('handed_to_person');
+    expect(resolveEnding(unreadable({ reason: 'continued_in_voice' }), null, true)).toMatchObject({
+      category: 'finished',
+      decidedBy: 'server',
+    });
+    expect(
+      resolveEnding(unreadable({ category: 'paused_our_side', reason: 'start_failed' }), null, true).category,
+    ).toBe('paused_our_side');
+  });
+
+  it('a server restart has the paused screen, and the safety one in a crisis', () => {
+    expect(
+      resolveEnding(view({ category: 'paused_our_side', reason: 'server_restarted' }), 'connection_lost', false),
+    ).toMatchObject({ category: 'paused_our_side', reason: 'server_restarted', decidedBy: 'server' });
+    expect(
+      resolveEnding(unreadable({ category: 'paused_our_side', reason: 'server_restarted' }), null, true).category,
+    ).toBe('handed_to_person');
+  });
+});
+
+describe('the placeholder header (while the ending is fetched, and when it never arrives)', () => {
+  it('with no crisis seen it is what it always was: nothing known, the plain "ended"', () => {
+    expect(placeholderEnding(false)).toEqual(resolveEnding(null, null, false));
+    expect(placeholderEnding(false)).toEqual({
+      category: 'unknown',
+      reason: 'unspecified',
+      facts: { teamAlerted: 'unknown', saved: 'unknown' },
+      decidedBy: 'browser',
+    });
+  });
+
+  it('with the crisis seen in this session it is the safety screen, claiming nothing about alerts or saving', () => {
+    expect(placeholderEnding(true)).toEqual({
+      category: 'handed_to_person',
+      reason: 'unspecified',
+      facts: { teamAlerted: 'unknown', saved: 'unknown' },
+      decidedBy: 'browser',
+    });
+    expect(screenShown({ honestEndings: true, ending: placeholderEnding(true), signedOut: false })).toBe(
+      'honest_safety',
+    );
+  });
+});
+
+describe('honest_endings OFF: nothing the participant sees depends on any of this', () => {
+  it('the screen is the legacy one for every ending these changes can produce', () => {
+    const endings = [
+      resolveEnding(view({ safetyPath: null }), 'participant_ended', true),
+      resolveEnding(view({ safetyPath: null }), 'participant_ended', false),
+      resolveEnding(view({ category: 'paused_our_side', reason: 'server_restarted' }), null, false),
+      placeholderEnding(true),
+      placeholderEnding(false),
+      null,
+    ];
+    for (const ending of endings) {
+      expect(screenShown({ honestEndings: false, ending, signedOut: false })).toBe('legacy');
+    }
+  });
+});
+
+describe('endRequestBody: telling the server the browser saw the crisis', () => {
+  it('without a crisis the body is byte for byte what it was', () => {
+    expect(endRequestBody('participant_ended', { sessionId: 's1' }, false)).toBe(
+      endRequestBody('participant_ended', { sessionId: 's1' }),
+    );
+    expect(endRequestBody('participant_ended', {}, false)).toBe('{"cause":"participant_ended"}');
+    expect(endRequestBody(null, {}, false)).toBe('{}');
+  });
+
+  it('with one, `crisisActive: true` is added and nothing else changes', () => {
+    expect(JSON.parse(endRequestBody('connection_lost', { sessionId: 's1' }, true))).toEqual({
+      sessionId: 's1',
+      cause: 'connection_lost',
+      crisisActive: true,
+    });
+    expect(JSON.parse(endRequestBody(null, {}, true))).toEqual({ crisisActive: true });
   });
 });

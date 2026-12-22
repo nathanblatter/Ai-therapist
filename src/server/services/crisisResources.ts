@@ -46,6 +46,7 @@ import { VOICE_MEDIUM_RESOURCES_EVENT } from '../../shared/crisisCardEvents.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
+import { noteHighRiskSeen } from '../utils/highRiskSeen.js';
 import { newEmitKey, registerCardEmit } from './crisisCardDelivery.service.js';
 
 export type CrisisResourceReason =
@@ -183,6 +184,10 @@ export function emitCrisisResources(sessionId: string, payload: CrisisResourcePa
     // cut is not one. Bookkeeping only: it must never cost the card below.
     if (kind !== 'vendor') {
       try {
+        // Our own HIGH flag, remembered past the end of the session for the
+        // ending record (utils/highRiskSeen.ts): read only when the database
+        // cannot say whether the session was at high risk.
+        if (kind === 'high') noteHighRiskSeen(sessionId, 'server_memory', now);
         noteCrisisRaised(sessionId, now);
       } catch (err) {
         console.error('[CrisisResources] could not record the crisis signal:', err);

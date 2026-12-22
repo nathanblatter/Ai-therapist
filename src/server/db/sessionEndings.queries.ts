@@ -40,7 +40,23 @@ export interface UpsertSessionEndingInput {
   source: 'server' | 'client';
   safetyPath: boolean | null;
   detail: Record<string, unknown>;
+  /**
+   * A retry composed from evidence that COULD be read, when the first attempt
+   * could not read it: who reported the ending. If that first attempt landed
+   * after all, this row takes its place (see upsertSessionEnding).
+   */
+  replacesUnreadableFrom?: 'server' | 'client';
 }
+
+/** The detail keys of a row a background retry created. */
+export const RECORDED_LATE_KEYS = [
+  'recorded_late',
+  'recorded_late_by_ms',
+  'recorded_late_first_attempt',
+  'recorded_late_attempts',
+] as const;
+
+export type StoredSessionEnding = SessionEndingRow & { inserted: boolean };
 
 /**
  * Record how a session ended. The first record stands, with one exception: a
@@ -48,22 +64,59 @@ export interface UpsertSessionEndingInput {
  * merged either way (the keys already stored win), so a later, lower-priority
  * report still leaves its trace, for example the cause the browser gave for a
  * session the server had already ended.
+ *
+ * `inserted` says whether THIS call created the row. The `recorded_late` keys
+ * a background retry carries (sessionEnding.service) are kept only on a row
+ * it created: a row that was already there was written by somebody else, or by
+ * the first attempt landing after its caller stopped waiting, and is not a
+ * late record. Decided inside the statement, so no write can land in between.
+ *
+ * `replacesUnreadableFrom`: the same report, composed again from readable
+ * evidence, meets its own first attempt that had been composed blind (same
+ * reporter, same reported cause, risk unreadable). Then reason, category,
+ * safety path and detail move together to the new reading, instead of the
+ * new detail landing beside the old reason. A first attempt that was on the
+ * safety path because this process or the browser knew of a crisis stays on
+ * it, with its category. No other row is ever replaced this way.
  */
-export async function upsertSessionEnding(input: UpsertSessionEndingInput): Promise<SessionEndingRow | null> {
-  const result = await pool.query<SessionEndingRow>(
+export async function upsertSessionEnding(input: UpsertSessionEndingInput): Promise<StoredSessionEnding | null> {
+  const retakes = `($8::text IS NOT NULL
+         AND session_endings.source = $8::text
+         AND (session_endings.detail -> $9::text) IS NOT DISTINCT FROM (EXCLUDED.detail -> $9::text)
+         AND (session_endings.safety_path IS NULL OR session_endings.detail ? 'risk_state_unreadable_at_end'))`;
+  const serverOverBrowser = `(session_endings.source = 'client' AND EXCLUDED.source = 'server')`;
+  const result = await pool.query<StoredSessionEnding>(
     `INSERT INTO session_endings (session_id, category, reason, source, safety_path, detail)
      VALUES ($1, $2, $3, $4, $5, $6::jsonb)
      ON CONFLICT (session_id) DO UPDATE SET
-       category = CASE WHEN session_endings.source = 'client' AND EXCLUDED.source = 'server'
+       category = CASE WHEN ${retakes} AND session_endings.safety_path IS TRUE THEN session_endings.category
+                       WHEN ${retakes} OR ${serverOverBrowser}
                        THEN EXCLUDED.category ELSE session_endings.category END,
-       reason = CASE WHEN session_endings.source = 'client' AND EXCLUDED.source = 'server'
+       reason = CASE WHEN ${retakes} OR ${serverOverBrowser}
                      THEN EXCLUDED.reason ELSE session_endings.reason END,
        safety_path = COALESCE(session_endings.safety_path, EXCLUDED.safety_path),
-       detail = EXCLUDED.detail || session_endings.detail,
-       source = CASE WHEN session_endings.source = 'client' AND EXCLUDED.source = 'server'
+       detail = CASE WHEN ${retakes}
+                     THEN (session_endings.detail - $10::text[]
+                             - CASE WHEN EXCLUDED.safety_path IS TRUE THEN $11::text[] ELSE '{}'::text[] END)
+                          || (EXCLUDED.detail - $7::text[])
+                     ELSE (EXCLUDED.detail - $7::text[]) || session_endings.detail END,
+       source = CASE WHEN ${serverOverBrowser}
                      THEN 'server' ELSE session_endings.source END
-     RETURNING *`,
-    [input.sessionId, input.category, input.reason, input.source, input.safetyPath, JSON.stringify(input.detail)],
+     RETURNING *, (xmax = 0) AS inserted`,
+    [
+      input.sessionId,
+      input.category,
+      input.reason,
+      input.source,
+      input.safetyPath,
+      JSON.stringify(input.detail),
+      [...RECORDED_LATE_KEYS],
+      input.replacesUnreadableFrom ?? null,
+      input.replacesUnreadableFrom === 'client' ? 'client_cause' : 'server_reason',
+      // What the blind attempt wrote as unknown; the new reading says it or leaves it out.
+      ['ladder', 'safety_steers_never_injected'],
+      ['safety_path_from', 'risk_state_unreadable_at_end'],
+    ],
   );
   return result.rows[0] ?? null;
 }
@@ -114,6 +167,16 @@ export interface EndingEvidence {
   conversationMessages: number;
   /** Vendor-termination events recorded against the session. */
   vendorEvents: string[];
+  /** When the session row was created. Null: not readable as a time. */
+  createdAt: Date | null;
+  /** The newest stored message of any kind; null when there is none. */
+  lastMessageAt: Date | null;
+}
+
+function asDate(value: unknown): Date | null {
+  if (value === null || value === undefined) return null;
+  const d = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(d.getTime()) ? null : d;
 }
 
 /** What the server already holds about a session that bears on how it ended.
@@ -129,8 +192,12 @@ export async function getEndingEvidence(sessionId: string): Promise<EndingEviden
     own_flag: boolean | null;
     conversation_messages: string | number;
     vendor_events: string[] | null;
+    created_at: Date | string | null;
+    last_message_at: Date | string | null;
   }>(
     `SELECT ts.status, ts.ended_by, ts.session_type, ts.crisis_flagged, ts.crisis_severity,
+            ts.created_at,
+            (SELECT max(m.created_at) FROM messages m WHERE m.session_id = ts.session_id) AS last_message_at,
             EXISTS (SELECT 1 FROM crisis_events ce
                      WHERE ce.session_id = ts.session_id
                        AND ce.event_type = 'flagged'
@@ -162,6 +229,8 @@ export async function getEndingEvidence(sessionId: string): Promise<EndingEviden
     flagIsRecoveryStampOnly: row.recovery_stamp === true && row.own_flag !== true,
     conversationMessages: Number(row.conversation_messages) || 0,
     vendorEvents: row.vendor_events ?? [],
+    createdAt: asDate(row.created_at),
+    lastMessageAt: asDate(row.last_message_at),
   };
 }
 
@@ -213,6 +282,10 @@ export interface EndingScreenCountRow {
   reason: string;
   screen: string | null;
   continued: boolean;
+  /** The abandon sweep ended the session and the server then named the cause
+   *  (sessionEnding.service classifyEnding): `reason` is no longer
+   *  `abandoned`, and there was still nobody at the screen. */
+  swept: boolean;
   sessions: number;
 }
 
@@ -229,6 +302,7 @@ export async function getEndingScreenCounts(since: Date, until: Date): Promise<E
     reason: string;
     screen: string | null;
     continued: boolean;
+    swept: boolean;
     sessions: string | number;
   }>(
     `SELECT se.category, se.reason, se.screen,
@@ -237,13 +311,14 @@ export async function getEndingScreenCounts(since: Date, until: Date): Promise<E
                WHERE ia.action_details->>'event' IN ('voice_cut_text_handoff', 'voice_resumed_from_text')
                  AND ia.action_details->>'from' = se.session_id
             ) AS continued,
+            COALESCE(se.detail->>'reported_reason' = 'abandoned', FALSE) AS swept,
             count(*) AS sessions
        FROM session_endings se
        JOIN therapy_sessions ts ON ts.session_id = se.session_id
       WHERE se.recorded_at >= $1 AND se.recorded_at < $2
         AND ts.is_demo IS NOT TRUE
-      GROUP BY 1, 2, 3, 4
-      ORDER BY 1, 2, 3, 4`,
+      GROUP BY 1, 2, 3, 4, 5
+      ORDER BY 1, 2, 3, 4, 5`,
     [since, until],
   );
   return result.rows.map((r) => ({ ...r, sessions: Number(r.sessions) || 0 }));

@@ -16,7 +16,11 @@
 //                          it and stop
 //   the "not shown" verdict  a HIGH card unconfirmed after
 //                          CARD_NOT_SHOWN_AFTER_MS: an integrity event and a
-//                          staff alert
+//                          staff alert (also when the only browser in the
+//                          room cannot confirm: 'cannot_confirm')
+//   the below-high verdict  a MEDIUM or vendor-stop card unconfirmed after
+//                          the same time: a verdict on its row for the trace,
+//                          no alert (settleBelowHigh)
 //
 // WHO MAY SAY "NOT SHOWN". Only a process that can see who is connected: a
 // real server instance (socket.io Postgres adapter on) that has just read the
@@ -78,6 +82,7 @@ import {
   CARD_STAFF_EVENT,
   cardNotShownMessage,
   cardRank,
+  cardUnconfirmedReason,
   isCardNotShownAlertReason,
   isCardSurface,
   isEmitId,
@@ -539,6 +544,9 @@ export function registerCardEmit(input: {
     addCard(card);
     // The "not shown" clock, for a high card, on a process that may say so.
     if (card.rank === 3 && !harnessProcess()) armNotShown(card, CARD_NOT_SHOWN_AFTER_MS);
+    // A medium or vendor-stop card gets a verdict on its row at the same
+    // time, and nothing else: no alert, no integrity event (settleBelowHigh).
+    else if (card.rank < 3 && !harnessProcess()) armBelowHigh(card, CARD_NOT_SHOWN_AFTER_MS);
     arm(input.sessionId);
     startSweep();
   } catch (err) {
@@ -570,6 +578,77 @@ function armNotShown(card: Card, delayMs: number): void {
     });
   }, delayMs);
   if (typeof card.notShownTimer.unref === 'function') card.notShownTimer.unref();
+}
+
+/** The same clock for a card below high (see settleBelowHigh). */
+function armBelowHigh(card: Card, delayMs: number): void {
+  if (card.notShownTimer) clearTimeout(card.notShownTimer);
+  card.notShownTimer = setTimeout(() => {
+    card.notShownTimer = null;
+    void settleBelowHigh(card).then((outcome) => {
+      const still = cards.get(card.emitKey);
+      if (outcome !== 'retry' || still !== card || card.shown) return;
+      if (Date.now() - card.emittedAt > CARD_PENDING_WINDOW_MS) return;
+      armBelowHigh(card, NOT_SHOWN_RECHECK_MS);
+    });
+  }, delayMs);
+  if (typeof card.notShownTimer.unref === 'function') card.notShownTimer.unref();
+}
+
+/**
+ * A MEDIUM or vendor-stop card has gone CARD_NOT_SHOWN_AFTER_MS without a
+ * confirmation (harness wave 4, audit recount 3 path 14: such a card used to
+ * leave no trace of that at all). It gets a VERDICT on its row
+ * (not_shown_at, not_shown_reason: one of CARD_BELOW_HIGH_VERDICTS), which
+ * the session trace and the crisis panel read, and one log line.
+ *
+ * NO staff alert and NO integrity event: the existing rule raises "not
+ * shown" for a HIGH card only, and nothing here changes that rule. The card
+ * keeps being re-sent exactly as before, and a later confirmation is recorded
+ * as before (shown_at follows not_shown_at).
+ *
+ * Only the process that emitted the card runs this clock: there is no sweep
+ * for cards below high, so a restart inside the 20 seconds leaves the row
+ * without a verdict ("Sent, not confirmed shown: the browser has not
+ * confirmed it"), which is still not "shown". Who is connected must be known
+ * first, as for a high card; unreadable for CARD_ROOM_UNREADABLE_AFTER_MS is
+ * its own verdict. Never in a pager-blanked harness process. Never throws.
+ */
+async function settleBelowHigh(card: Card): Promise<'done' | 'retry'> {
+  if (disabled() || harnessProcess()) return 'done';
+  try {
+    if (card.shown || cards.get(card.emitKey) !== card) return 'done';
+    const ageMs = Date.now() - card.emittedAt;
+    const room = await participantSockets(card.sessionId);
+    if (card.shown) return 'done'; // confirmed while the room was read
+    if (room === null && ageMs < CARD_ROOM_UNREADABLE_AFTER_MS) return 'retry';
+    const reason = cardUnconfirmedReason(room, false);
+    log.warn(
+      `crisis card (below high) for ${short(card.sessionId)} unconfirmed after ${Math.round(ageMs / 1000)} s ` +
+        `(${reason}); recorded on the card, no staff alert below high`,
+    );
+    if (Date.now() < recordMissingUntil) return 'done';
+    try {
+      const { recordCardUnconfirmedBelowHigh } = await queries();
+      const written = await bounded(
+        recordCardUnconfirmedBelowHigh(card.emitKey, reason),
+        CARD_DB_TIMEOUT_MS,
+        'the verdict of an unconfirmed card below high',
+      );
+      if (written === null) logRecordMissing();
+    } catch (err) {
+      noteSafetyWriteLost('crisis_card_shown');
+      console.error(
+        `[CrisisCardDelivery] the verdict (${reason}) of the unconfirmed crisis card of ${short(card.sessionId)} is ` +
+          'NOT RECORDED; the trace will say only that the card was not confirmed.',
+        err,
+      );
+    }
+    return 'done';
+  } catch (err) {
+    log.error({ err }, `the check of an unconfirmed card below high failed for ${short(card.sessionId)}`);
+    return 'retry';
+  }
 }
 
 // ---- joins ----------------------------------------------------------------------
@@ -958,11 +1037,14 @@ async function harnessOrDemoFromSessionRow(sessionId: string): Promise<boolean |
  *     instances). While it cannot be read no verdict is written, until the
  *     card is CARD_ROOM_UNREADABLE_AFTER_MS old: then 'room_unreadable'.
  *   - A participant browser is in the room and none of them can confirm (a
- *     page loaded before this change): 'legacy_client', no alert (that
- *     browser shows the card exactly as it always did).
+ *     page loaded before display confirmation): 'cannot_confirm'. That
+ *     browser shows the card exactly as it always did, but nothing can say
+ *     it did, so staff get the "cannot be confirmed" notice, once (harness
+ *     wave 4; before, this verdict was written and nobody was told).
  *   - Otherwise 'not_acknowledged' (a browser that can confirm is connected)
- *     or 'participant_unreachable' (none is): a `card_not_shown` integrity
- *     event, once, and the staff alert (CARD_STAFF_EVENT). The row is marked
+ *     or 'participant_unreachable' (none is).
+ *   - Each of those: a `card_not_shown` integrity event, once, and the staff
+ *     alert (CARD_STAFF_EVENT). The row is marked
  *     alerted only when the alert was sent; if it was not, the verdict's
  *     lease runs out and the sweep (any instance) or this card's own clock
  *     takes it again.
@@ -993,14 +1075,7 @@ export async function settleNotShown(input: {
       );
       return 'retry';
     }
-    const reason =
-      room === null
-        ? 'room_unreadable'
-        : room.participants > 0 && room.capable === 0
-          ? 'legacy_client'
-          : room.capable > 0
-            ? 'not_acknowledged'
-            : 'participant_unreachable';
+    const reason = cardUnconfirmedReason(room, true);
     const raisedHere = notShownRaised.has(emitKey);
     let written: string = reason;
     let first = !raisedHere;

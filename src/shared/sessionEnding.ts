@@ -68,6 +68,11 @@ export const END_REASONS = [
   'start_failed',
   /** Any other server-side failure that ended the session. */
   'server_error',
+  /** A server restart or deploy: the server process that held the session
+   *  went away and the session did not come back on the one that replaced it
+   *  (see restartEvidence in services/sessionEnding.service.ts for exactly
+   *  what the server must hold to say so). */
+  'server_restarted',
   // ---- unknown ----
   /** The server swept the session up after a disconnect or long inactivity;
    *  it cannot tell a closed laptop from a dead network. */
@@ -135,6 +140,7 @@ const BASE_CATEGORY: Record<EndReason, EndCategory> = {
   voice_service_failed: 'paused_our_side',
   start_failed: 'paused_our_side',
   server_error: 'paused_our_side',
+  server_restarted: 'paused_our_side',
   abandoned: 'unknown',
   unspecified: 'unknown',
   not_recorded: 'unknown',
@@ -157,6 +163,15 @@ export function endingCategory(reason: EndReason, safetyPath: boolean): EndCateg
   if (safetyPath && !SAFETY_PATH_EXEMPT.has(reason)) return 'handed_to_person';
   return BASE_CATEGORY[reason];
 }
+
+/**
+ * What the sideband gap watch puts in the cause of an unmonitored ending that
+ * had waited for a restarted server to re-attach
+ * (services/sidebandGapWatch.service.ts enforceWaitingGaps: "... (not back
+ * after a server restart)"). The ending service reads it to name the ending
+ * `server_restarted`; a source-scan test holds the two files to this phrase.
+ */
+export const SIDEBAND_CAUSE_RESTART_MARKER = 'after a server restart';
 
 /** The reason a server-side end is stored as, from the `reason` string the
  *  server's own end paths already pass around. Unrecognised: `server_error`,
@@ -307,6 +322,14 @@ const LEGACY_SPECIFIC: ReadonlySet<EndReason> = new Set([
 ]);
 /** Reasons with nobody at the screen to read a message. */
 const NOBODY_PRESENT: ReadonlySet<EndReason> = new Set(['page_closed', 'abandoned']);
+/** What the server may rename a swept (`abandoned`) session to. The reason
+ *  alone does not say nobody was there: a vendor cut with the participant
+ *  still at the screen has the same one. Only together with `swept`. */
+const SWEPT_RENAMED_TO: ReadonlySet<EndReason> = new Set([
+  'server_restarted',
+  'vendor_cut_content',
+  'vendor_cut_expired',
+]);
 
 /**
  * Did this session end on a generic message (the PRD's measure: "no session
@@ -324,9 +347,15 @@ export function endedOnGenericMessage(input: {
   reason: EndReason;
   screen: EndScreen | null;
   continued: boolean;
+  /** The abandon sweep ended it (detail.reported_reason is `abandoned`),
+   *  whatever the server then named as the cause. */
+  swept?: boolean;
 }): 'yes' | 'no' | 'unknown' {
   if (input.continued || input.reason === 'continued_in_voice') return 'no';
-  if (input.screen === null) return NOBODY_PRESENT.has(input.reason) ? 'no' : 'unknown';
+  if (input.screen === null) {
+    const nobody = NOBODY_PRESENT.has(input.reason) || (input.swept === true && SWEPT_RENAMED_TO.has(input.reason));
+    return nobody ? 'no' : 'unknown';
+  }
   if (input.screen !== 'legacy') return 'no';
   if (input.category === 'handed_to_person') return 'yes';
   return LEGACY_SPECIFIC.has(input.reason) ? 'no' : 'yes';

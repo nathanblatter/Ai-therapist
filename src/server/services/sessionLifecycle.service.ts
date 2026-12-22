@@ -113,7 +113,14 @@ async function getIdleDurationMs(sessionId: string, createdAt: Date): Promise<nu
  */
 export async function serverEndSession(
   sessionId: string,
-  opts: { endedBy: string; reason: string; message?: string },
+  opts: {
+    endedBy: string;
+    reason: string;
+    message?: string;
+    /** For the ending record only (never sent to the participant): the
+     *  specific cause of a lost monitoring connection, as code composed it. */
+    sidebandCause?: string;
+  },
 ): Promise<boolean> {
   const session = await getSession(sessionId);
   if (!session || session.status !== 'active') return false;
@@ -123,7 +130,12 @@ export async function serverEndSession(
   // now and not waited for here: closing the voice connection below must not
   // be held up by a record. Bounded and never throws; awaited before the
   // socket notice, so a browser that asks what happened is answered from it.
-  const endingRecorded = recordEnding(sessionId, opts.reason, opts.endedBy);
+  const endingRecorded = recordEnding(
+    sessionId,
+    opts.reason,
+    opts.endedBy,
+    opts.sidebandCause ? { sidebandCause: opts.sidebandCause } : {},
+  );
 
   import('../utils/modelEndAuthorization.js')
     .then((m) => {
@@ -196,10 +208,15 @@ async function dropChatTranscript(sessionId: string, where: string): Promise<voi
 }
 
 /** Record how a server-side end happened (services/sessionEnding.service). Never throws. */
-async function recordEnding(sessionId: string, reason: string, endedBy: string): Promise<void> {
+async function recordEnding(
+  sessionId: string,
+  reason: string,
+  endedBy: string,
+  known: { seenByThisProcess?: boolean; sidebandCause?: string } = {},
+): Promise<void> {
   try {
     const { recordServerEnding } = await import('./sessionEnding.service.js');
-    await recordServerEnding(sessionId, reason, { endedBy });
+    await recordServerEnding(sessionId, reason, { endedBy, ...known });
   } catch (err) {
     log.error({ err }, `could not record how session ${sessionId} ended`);
   }
@@ -207,8 +224,13 @@ async function recordEnding(sessionId: string, reason: string, endedBy: string):
 
 /** End the session, finalize its recording, and trigger redaction — mirrors the /end route. */
 async function finalizeAbandonedSession(sessionId: string): Promise<void> {
+  // Whether THIS process ever saw a sign of life from the session (a join, an
+  // audio chunk): what lets the ending record tell a session that did not
+  // come back after a server restart from one that was simply left
+  // (sessionEnding.service restartEvidence). Read before anything is awaited.
+  const seenByThisProcess = lastActivity.has(sessionId);
   await updateSessionStatus(sessionId, 'ended', 'system');
-  const endingRecorded = recordEnding(sessionId, 'abandoned', 'system');
+  const endingRecorded = recordEnding(sessionId, 'abandoned', 'system', { seenByThisProcess });
 
   try {
     const { sidebandManager } = await import('./sidebandManager.service.js');

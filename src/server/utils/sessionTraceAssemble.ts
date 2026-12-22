@@ -631,6 +631,7 @@ function buildDrafts(records: TraceRecords): Built {
       const notAssessed = num(obj(ending.detail).risk_not_assessed_turns) ?? 0;
       const notAssessedNote =
         notAssessed > 0 ? `; risk not assessed for ${notAssessed} ${notAssessed === 1 ? 'turn' : 'turns'}` : '';
+      const endingNotes = endingRecordNotes(obj(ending.detail));
       push({
         id: `session_endings:${sid}`,
         sessionId: sid,
@@ -643,7 +644,7 @@ function buildDrafts(records: TraceRecords): Built {
         certainty: ending.recorded ? 'recorded' : 'not_recorded',
         unknown: !ending.recorded,
         summary: ending.recorded
-          ? `${what} ended: ${label}${ending.source === 'client' ? ' (as the browser named it)' : ''}${notAssessedNote}`
+          ? `${what} ended: ${label}${ending.source === 'client' ? ' (as the browser named it)' : ''}${notAssessedNote}${endingNotes}`
           : `${what} ended; why it ended was not recorded (ended_by: ${ending.endedBy ?? 'nothing stored'})`,
         detail: {
           category: ending.category,
@@ -1500,6 +1501,52 @@ function endingLabel(ending: { category: string; reason: string }): string {
   const category = END_CATEGORY_LABEL[ending.category] ?? ending.category;
   const reason = END_REASON_LABEL[ending.reason] ?? ending.reason.replace(/_/g, ' ');
   return `${category}: ${reason}`;
+}
+
+/**
+ * What the ending row's detail adds to the line (harness wave 4): the specific
+ * cause of a lost monitoring connection, a reason the server replaced on its
+ * own record, a safety path decided without a readable risk state, and a
+ * record that was written late. Built from codes and numbers; the one string
+ * shown (`sideband_cause`) is composed by server code, never by a vendor or a
+ * participant. Empty when the detail carries none of them.
+ */
+export function endingRecordNotes(detail: Row): string {
+  const notes: string[] = [];
+  const cause = str(detail.sideband_cause);
+  if (cause) notes.push(`cause: ${cause}`);
+  const reported = str(detail.reported_reason);
+  if (reported) {
+    const because = str(detail.reason_replaced_because);
+    const why =
+      because === 'vendor_evidence'
+        ? 'the server holds a vendor termination for this session'
+        : because === 'sideband_not_back'
+          ? 'the monitoring connection was not back after a server restart'
+          : because === 'no_sign_of_life_since_restart'
+            ? 'it was live before this server process started and showed no sign of life after; a browser that had already left cannot be ruled out'
+            : "on the server's own record";
+    notes.push(`reported as "${END_REASON_LABEL[reported] ?? reported.replace(/_/g, ' ')}", replaced because ${why}`);
+  }
+  const from = str(detail.safety_path_from);
+  if (from) {
+    notes.push(
+      "on the safety path although the session's risk could not be read: " +
+        (from === 'browser'
+          ? "the participant's browser had received the high-risk signal"
+          : 'this server had sent the high-risk crisis card'),
+    );
+  }
+  if (detail.recorded_late === true) {
+    const lateMs = num(detail.recorded_late_by_ms);
+    const first = str(detail.recorded_late_first_attempt);
+    notes.push(
+      'recorded late: the first write ' +
+        (first === 'write_timed_out' ? 'did not finish in time' : 'failed') +
+        (lateMs !== null ? `, written ${Math.max(1, Math.round(lateMs / 1000))} s later` : ''),
+    );
+  }
+  return notes.length > 0 ? `; ${notes.join('; ')}` : '';
 }
 
 function endingActor(reason: string): TraceActor {

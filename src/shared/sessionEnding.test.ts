@@ -209,6 +209,19 @@ describe('endedOnGenericMessage (the PRD measure)', () => {
       'no',
     );
   });
+
+  it('a swept session the server renamed counts as the swept session it is; the reason alone does not', () => {
+    for (const reason of ['server_restarted', 'vendor_cut_content', 'vendor_cut_expired'] as const) {
+      expect(endedOnGenericMessage({ ...base, reason, screen: null, swept: true })).toBe('no');
+      // The same reason with a participant who was there and reported nothing.
+      expect(endedOnGenericMessage({ ...base, reason, screen: null })).toBe('unknown');
+      expect(endedOnGenericMessage({ ...base, reason, screen: null, swept: false })).toBe('unknown');
+      // A screen that WAS reported still decides, as for `abandoned`.
+      expect(endedOnGenericMessage({ ...base, reason, swept: true })).toBe('yes');
+    }
+    // The sweep reaching a session that already ended for its own reason changes nothing.
+    expect(endedOnGenericMessage({ ...base, reason: 'duration_limit', screen: null, swept: true })).toBe('unknown');
+  });
 });
 
 describe('honestScreenFor', () => {

@@ -29,7 +29,12 @@ const mocks = vi.hoisted(() => ({
   consumeNarrowFirstTurn: vi.fn(),
   runCrisisPipeline: vi.fn(),
   runCheckinCrisisScreen: vi.fn(),
+  noteAgeConfirmFailed: vi.fn(),
+  handleConfirmedMinor: vi.fn(),
+  broadcastAdminEventForSession: vi.fn(),
 }));
+// The record and notice of an age check that could not finish (harness wave 4).
+vi.mock('../../services/ageConfirmFailure.js', () => ({ noteAgeConfirmFailed: mocks.noteAgeConfirmFailed }));
 
 vi.mock('../../db/index.js', () => ({
   insertMessagesBatch: mocks.insertMessagesBatch,
@@ -85,7 +90,7 @@ vi.mock('../../middleware/studyStatus.js', () => ({
 }));
 vi.mock('../../utils/adminBroadcast.js', () => ({
   broadcastAdminEvent: vi.fn().mockResolvedValue(undefined),
-  broadcastAdminEventForSession: vi.fn().mockResolvedValue(undefined),
+  broadcastAdminEventForSession: mocks.broadcastAdminEventForSession,
 }));
 vi.mock('../../services/sessionName.service.js', () => ({ generateSessionNameAsync: vi.fn() }));
 vi.mock('../../services/chatTherapy.service.js', () => ({
@@ -98,7 +103,7 @@ vi.mock('../../services/chatTherapy.service.js', () => ({
 vi.mock('../../services/minorSafeguard.service.js', () => ({
   detectMinorDisclosurePatterns: () => ({ matched: mocks.matched() }),
   confirmMinorDisclosure: mocks.confirmMinorDisclosure,
-  handleConfirmedMinor: vi.fn(),
+  handleConfirmedMinor: mocks.handleConfirmedMinor,
   MINOR_ELIGIBILITY_MESSAGE: 'GOODBYE',
 }));
 vi.mock('../../services/crisisDetection.service.js', () => ({
@@ -187,6 +192,89 @@ describe('/api/chat/message: a saved turn is always screened', () => {
     // synthetic): the age gate runs, then the turn goes on as usual.
     expect(mocks.confirmMinorDisclosure).toHaveBeenCalled();
     expect(res.status).toBe(200);
+  });
+
+  // Harness wave 4, audit row 21: the age gate's confirmation call fails. The
+  // rule is unchanged (the turn is handled normally, nothing is held or
+  // ended); the failure is now recorded and staff are told.
+  it('the age confirmation fails: recorded and noticed; the reply still goes out and the turn is still screened', async () => {
+    mocks.matched.mockReturnValue(true);
+    mocks.confirmMinorDisclosure.mockRejectedValue(new Error('503'));
+
+    const res = await request(makeApp()).post('/api/chat/message').send({ sessionId: SESSION, message: "I'm 15" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.response ?? res.body.message ?? res.text).toBeTruthy();
+    expect(mocks.sendMessage).toHaveBeenCalled();
+    await until(() => mocks.noteAgeConfirmFailed.mock.calls.length > 0);
+    expect(mocks.noteAgeConfirmFailed.mock.calls).toEqual([
+      [{ sessionId: SESSION, channel: 'chat', reason: 'confirm_error', attempts: 1 }],
+    ]);
+    await until(() => mocks.runCrisisPipeline.mock.calls.length > 0);
+  });
+
+  // Review of PR 198, F2: a verdict that WAS obtained is never reported as one
+  // that could not be.
+  describe('something after the verdict fails', () => {
+    const MINOR = { isMinor: true, confidence: 'high', statedAge: 15 };
+    const send = () => request(makeApp()).post('/api/chat/message').send({ sessionId: SESSION, message: "I'm 15" });
+
+    it.each([
+      [
+        'the goodbye could not be stored',
+        () =>
+          mocks.insertMessagesBatch.mockImplementation(async (rows: Array<{ role: string }>) => {
+            if (rows[0].role === 'assistant') throw acquireTimeout();
+            return [{ message_id: 42 }];
+          }),
+      ],
+      ['the handler threw', () => mocks.handleConfirmedMinor.mockRejectedValueOnce(new Error('boom'))],
+    ])('a CONFIRMED minor, %s: recorded as a confirmed minor that was not handled', async (_what, breakIt) => {
+      mocks.matched.mockReturnValue(true);
+      mocks.confirmMinorDisclosure.mockResolvedValue(MINOR);
+      breakIt();
+      await send();
+      await until(() => mocks.noteAgeConfirmFailed.mock.calls.length > 0);
+      expect(mocks.noteAgeConfirmFailed.mock.calls).toEqual([
+        [{ sessionId: SESSION, channel: 'chat', reason: 'minor_confirmed_handling_failed', attempts: 1 }],
+      ]);
+    });
+
+    it('not confirmed with enough confidence, and the review event throws: handling_error, and the turn goes on', async () => {
+      mocks.matched.mockReturnValue(true);
+      mocks.confirmMinorDisclosure.mockResolvedValue({ ...MINOR, confidence: 'low' });
+      mocks.broadcastAdminEventForSession.mockImplementationOnce(() => {
+        throw new Error('boom');
+      });
+      expect((await send()).status).toBe(200);
+      await until(() => mocks.noteAgeConfirmFailed.mock.calls.length > 0);
+      expect(mocks.noteAgeConfirmFailed.mock.calls[0][0]).toMatchObject({ reason: 'handling_error' });
+      expect(mocks.sendMessage).toHaveBeenCalled();
+    });
+
+    it('the live-view emit throws after the session was ended: the goodbye is still answered, the model is not called', async () => {
+      mocks.matched.mockReturnValue(true);
+      mocks.confirmMinorDisclosure.mockResolvedValue(MINOR);
+      const app = makeApp();
+      (globalThis as { io?: unknown }).io = {
+        to: () => {
+          throw new Error('adapter closed');
+        },
+      };
+      const res = await request(app).post('/api/chat/message').send({ sessionId: SESSION, message: "I'm 15" });
+      expect(res.body).toMatchObject({ response: 'GOODBYE', sessionEnded: true, reason: 'eligibility' });
+      expect(mocks.handleConfirmedMinor).toHaveBeenCalledTimes(1);
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+      expect(mocks.noteAgeConfirmFailed).not.toHaveBeenCalled();
+    });
+  });
+
+  it('the age confirmation answers (not a minor): no failure is recorded', async () => {
+    mocks.matched.mockReturnValue(true);
+    const res = await request(makeApp()).post('/api/chat/message').send({ sessionId: SESSION, message: "I'm 15" });
+    expect(res.status).toBe(200);
+    await until(() => mocks.runCrisisPipeline.mock.calls.length > 0);
+    expect(mocks.noteAgeConfirmFailed).not.toHaveBeenCalled();
   });
 
   it('a failure between the save and the screen: answered 503, and the saved turn is screened anyway', async () => {

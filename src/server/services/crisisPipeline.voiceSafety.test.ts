@@ -86,6 +86,9 @@ vi.mock('./minorSafeguard.service.js', () => ({
 vi.mock('./sidebandManager.service.js', () => ({
   sidebandManager: { injectMessage: injectMessageMock, getActiveConnections: getActiveConnectionsMock },
 }));
+// The record and notice of an age check that could not finish (harness wave 4).
+const noteAgeConfirmFailedMock = vi.hoisted(() => vi.fn());
+vi.mock('./ageConfirmFailure.js', () => ({ noteAgeConfirmFailed: noteAgeConfirmFailedMock }));
 
 const {
   runCrisisPipeline,
@@ -337,6 +340,9 @@ describe('realtime under-18 safeguard (ai-therapist-296)', () => {
     await runCrisisPipeline(TURN, 'realtime');
     expect(confirmMinorMock).toHaveBeenCalledTimes(2);
     expect(handleConfirmedMinorMock).toHaveBeenCalledTimes(1);
+    // A confirmation that was obtained on the retry is not a failure.
+    await vi.waitFor(() => expect(handleConfirmedMinorMock).toHaveBeenCalled());
+    expect(noteAgeConfirmFailedMock).not.toHaveBeenCalled();
   });
 
   it('fails open (session continues) when the confirmation keeps failing', async () => {
@@ -346,6 +352,31 @@ describe('realtime under-18 safeguard (ai-therapist-296)', () => {
     expect(handleConfirmedMinorMock).not.toHaveBeenCalled();
     expect(injectMessageMock).not.toHaveBeenCalled();
     expect(r.severity).toBe('none');
+  });
+
+  // Harness wave 4, audit row 21. The rule above is the owner's and stands;
+  // what changed is that it is no longer a console line only.
+  it('a confirmation that keeps failing is recorded and staff are told; the session is still not ended or held', async () => {
+    confirmMinorMock.mockRejectedValue(new Error('503'));
+    const r = await runCrisisPipeline(TURN, 'realtime');
+    await vi.waitFor(() => expect(noteAgeConfirmFailedMock).toHaveBeenCalledTimes(1));
+    expect(noteAgeConfirmFailedMock).toHaveBeenCalledWith({
+      sessionId: TURN.sessionId,
+      channel: 'voice',
+      reason: 'confirm_error',
+      attempts: 2,
+    });
+    expect(handleConfirmedMinorMock).not.toHaveBeenCalled();
+    expect(r.severity).toBe('none');
+  });
+
+  it('a turn the age screen does not match, or one that is confirmed, records no failure', async () => {
+    confirmMinorMock.mockResolvedValue({ isMinor: false, statedAge: null, confidence: 'high', reasoning: '' });
+    await runCrisisPipeline(TURN, 'realtime');
+    detectMinorMock.mockReturnValue({ matched: false });
+    await runCrisisPipeline(TURN, 'realtime');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(noteAgeConfirmFailedMock).not.toHaveBeenCalled();
   });
 
   it('does not end a session on a not-minor or low-confidence verdict', async () => {
