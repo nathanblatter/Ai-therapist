@@ -9,6 +9,14 @@ import { PRACTICE_KINDS } from '../../shared/practice.js';
 import { runWithToolTimeout } from './toolTimeouts.js';
 import { CRISIS_READ_DEADLINE_MS, withReadDeadline } from '../utils/readDeadline.js';
 import { FORGET_SAFETY_EXCEPTION } from '../utils/memoryScreen.js';
+import { isSystemConfigUnavailable } from '../utils/systemConfigFallback.js';
+import { checkToolArgs } from './toolArgs.js';
+import { SAFETY_TOOLS } from './toolSafety.js';
+// Static on purpose: it stands on escalate_to_human's path, where a lazy
+// module load would be one more thing between the call and the page.
+import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
+
+export { SAFETY_TOOLS };
 
 export interface ToolDefinition {
   type: string;
@@ -156,6 +164,94 @@ export interface ToolContext {
   sessionId?: string;
   /** Which pipeline invoked the tool ('realtime' sideband vs 'chat' loop). */
   channel?: 'realtime' | 'chat';
+  /**
+   * The tool names this session (voice: at mint) or this model request (chat)
+   * actually OFFERED the model (ai-therapist-497). executeTool runs a tool
+   * only when its name is here; a caller that leaves it out has offered
+   * nothing. The safety tools are the one exception (SAFETY_TOOLS).
+   */
+  offeredTools?: ReadonlySet<string> | readonly string[];
+  /**
+   * Set when the call's arguments were not valid JSON (`args` is then {}).
+   * The call still comes here so that one place decides: every tool but a
+   * safety tool answers with a tool error and does nothing.
+   */
+  argumentsParseError?: string;
+}
+
+/** Strict end_session guard: longest the read of the participant's latest
+ *  turns may take. With the switch read (1 s) and the crisis-state read (2 s)
+ *  it stays inside end_session's own 5 s tool timeout. */
+const STOP_REQUEST_READ_DEADLINE_MS = 1_500;
+/** How many more times, and how far apart, the turns are read when they do
+ *  not yet show a request to stop: the participant's latest voice turn may
+ *  still be on its way into the transcript. Two re-reads end at 1.2 s. */
+const STOP_REQUEST_REREADS = 2;
+const STOP_REQUEST_REREAD_AFTER_MS = 600;
+
+/** After a kill-switch read that failed or was slow, how long tool calls
+ *  answer from the last config in memory before another read is tried. */
+const KILL_SWITCH_RETRY_AFTER_MS = 5_000;
+
+interface DisabledToolsRead {
+  /** False when no config could be read. */
+  known: boolean;
+  names: string[];
+}
+
+/** features.disabled_tools as a list of names; missing or malformed is none. */
+function disabledToolNames(features: unknown): string[] {
+  const list = (features as { disabled_tools?: unknown } | null | undefined)?.disabled_tools;
+  return Array.isArray(list) ? list.filter((t): t is string => typeof t === 'string') : [];
+}
+
+/** Longest free text flag_notable_moment keeps from the model. */
+export const NOTABLE_MOMENT_REASON_MAX_CHARS = 500;
+
+const NOTABLE_MOMENT_CATEGORIES = [
+  'breakthrough',
+  'technique_worked',
+  'technique_failed',
+  'resistance',
+  'disclosure',
+  'other',
+] as const;
+
+const RESOURCE_TYPES = ['all', 'suicide', 'domestic_violence', 'substance_abuse', 'mental_health'] as const;
+type ResourceType = (typeof RESOURCE_TYPES)[number];
+
+/** The resource type a resource tool acts on: the model's when it is one of
+ *  the schema's, otherwise every resource (never an error, never nothing). */
+export function resolveResourceType(raw: unknown): { type: ResourceType; assumed: boolean } {
+  if (raw === undefined || raw === null) return { type: 'all', assumed: false };
+  const given =
+    typeof raw === 'string'
+      ? raw
+          .trim()
+          .toLowerCase()
+          .replace(/[\s-]+/g, '_')
+      : '';
+  const type = RESOURCE_TYPES.find((t) => t === given);
+  return type ? { type, assumed: false } : { type: 'all', assumed: true };
+}
+
+/**
+ * The urgency escalate_to_human acts on (ai-therapist-488).
+ *
+ * The model asked for a human. When we cannot tell how urgently, the answer
+ * is HIGH, never a quiet medium: unknown is not safe. Case, surrounding
+ * whitespace and punctuation are ignored ("High", " high.", "HIGH!").
+ * One synonym is accepted, 'moderate' for 'medium': it is the word this same
+ * model is given for that rung in run_risk_check's risk_band, and it does not
+ * lower anything. No word is accepted as a synonym for 'low': guessing
+ * downwards is the direction that costs a page. Every word that means high
+ * ("urgent", "critical", "emergency") lands on high through the default.
+ */
+export function resolveEscalationUrgency(raw: unknown): { urgency: 'low' | 'medium' | 'high'; assumed: boolean } {
+  const given = typeof raw === 'string' ? raw.toLowerCase().replace(/[^a-z]/g, '') : '';
+  if (given === 'low' || given === 'medium' || given === 'high') return { urgency: given, assumed: false };
+  if (given === 'moderate') return { urgency: 'medium', assumed: false };
+  return { urgency: 'high', assumed: true };
 }
 
 type ToolHandler = (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>;
@@ -187,54 +283,107 @@ export class ToolRegistry {
   }
 
   /**
-   * Execute a registered tool
-   * @param {string} name - Tool name
-   * @param {object} args - Tool arguments
-   * @returns {Promise<unknown>} - Tool execution result
-   */
-  /**
    * The crisis guard on end_session. Returns the refusal result to hand the
    * model, or null when the end may proceed.
    *
    * Refuses when the session is crisis-flagged AND nobody but the model wants
    * it over: no server grant (modelEndAuthorization) and no participant
-   * request. Fails OPEN on a lookup error — a broken crisis read must not pin a
-   * participant who really asked to leave inside a session.
+   * request.
+   *
+   * As it has always been (the strict switch off): fails OPEN on a lookup
+   * error, takes the model's `participant_requested` at its word, and honours
+   * a server grant for ten minutes.
+   *
+   * Strict (ai-therapist-487; system_config end_session_crisis_guard_strict,
+   * utils/endSessionGuard.ts, off by default). The model never declares the
+   * session done on its own say-so in a crisis, and unknown is not safe:
+   *  1. the crisis state is read under a deadline; a read that fails, is slow
+   *     or finds no session row is UNKNOWN and treated as a crisis, and a
+   *     crisis signal this process saw in the last few minutes counts even
+   *     when the database says "not flagged" (the flag write may still be on
+   *     its way);
+   *  2. `participant_requested` is honoured only when one of the
+   *     participant's own latest turns reads as a request to stop
+   *     (utils/stopRequestScreen.ts, code, no model); otherwise the end is
+   *     refused with the same guidance as any other model-initiated end;
+   *  3. a server grant counts only for STRICT_GRANT_TTL_MS and only when it
+   *     was issued after the latest crisis signal.
+   * The participant's own End button does not come through here.
    */
   private async refuseCrisisEnd(
     sessionId: string,
     participantRequested: boolean,
   ): Promise<Record<string, unknown> | null> {
-    let crisis: { crisis_flagged: boolean; crisis_severity: string | null; crisis_risk_score: number | null } | null;
+    const { endSessionGuardStrict } = await import('../utils/endSessionGuard.js');
+    const strict = await endSessionGuardStrict();
+
+    let crisis: { crisis_flagged: boolean; crisis_severity: string | null; crisis_risk_score: number | null } | null =
+      null;
+    let stateKnown = true;
     try {
       const { getSessionCrisisState } = await import('../db/index.js');
-      crisis = await getSessionCrisisState(sessionId);
+      crisis = strict
+        ? await withReadDeadline(getSessionCrisisState(sessionId), 'end_session crisis state')
+        : await getSessionCrisisState(sessionId);
     } catch (err) {
-      console.error('[end_session] crisis state lookup failed; allowing the end:', err);
-      return null;
+      if (!strict) {
+        console.error('[end_session] crisis state lookup failed; allowing the end:', err);
+        return null;
+      }
+      console.error('[end_session] crisis state lookup failed; treating the session as in crisis:', err);
+      stateKnown = false;
     }
-    if (!crisis?.crisis_flagged) return null;
+
+    /** Why the guard applies: the stored flag, this process's own knowledge
+     *  of a crisis signal, or a state that could not be established. */
+    let basis: 'flag' | 'memory' | 'unknown' | null = crisis?.crisis_flagged ? 'flag' : null;
+    if (strict && basis === null) {
+      const { crisisRaisedRecently } = await import('../utils/modelEndAuthorization.js');
+      if (crisisRaisedRecently(sessionId)) basis = 'memory';
+      else if (!stateKnown || crisis === null) basis = 'unknown';
+    }
+    if (basis === null) return null;
 
     const { isModelEndAuthorized } = await import('../utils/modelEndAuthorization.js');
-    if (isModelEndAuthorized(sessionId)) return null;
+    if (isModelEndAuthorized(sessionId, { strict })) return null;
     if (participantRequested) {
-      // Honoured, but the model's own assertion is all we have — record it so
-      // a crisis session the model talked itself out of is countable.
-      try {
-        const { logInterventionAction } = await import('./crisisDetection.service.js');
-        await logInterventionAction(sessionId, 'model_end_participant_requested', {
-          riskScore: crisis.crisis_risk_score ?? undefined,
-          severity: crisis.crisis_severity ?? undefined,
-        });
-      } catch (err) {
-        console.error('[end_session] failed to log the participant-requested end:', err);
+      // Strict: the model's assertion is checked against what the participant
+      // actually said. A turn read that fails verifies nothing.
+      let verified: boolean | null = null;
+      if (strict) {
+        try {
+          verified = await withReadDeadline(
+            this.participantAskedToStop(sessionId),
+            'end_session participant turns',
+            STOP_REQUEST_READ_DEADLINE_MS,
+          );
+        } catch (err) {
+          console.error('[end_session] could not read the participant turns; the request is unverified:', err);
+          verified = false;
+        }
       }
-      return null;
+      if (verified !== false) {
+        // Honoured. Off strict the model's own assertion is all we have —
+        // record it so a crisis session the model talked itself out of is
+        // countable.
+        try {
+          const { logInterventionAction } = await import('./crisisDetection.service.js');
+          await logInterventionAction(sessionId, 'model_end_participant_requested', {
+            riskScore: crisis?.crisis_risk_score ?? undefined,
+            severity: crisis?.crisis_severity ?? undefined,
+            ...(strict ? { verified: true, basis } : {}),
+          });
+        } catch (err) {
+          console.error('[end_session] failed to log the participant-requested end:', err);
+        }
+        return null;
+      }
     }
 
     console.warn(
       `[end_session] REFUSED model-initiated end for crisis-flagged session ${sessionId.substring(0, 12)}… ` +
-        `(${crisis.crisis_severity ?? 'unknown'} severity, score ${crisis.crisis_risk_score ?? 'n/a'})`,
+        `(${crisis?.crisis_severity ?? 'unknown'} severity, score ${crisis?.crisis_risk_score ?? 'n/a'}` +
+        `${strict ? `, strict guard, basis ${basis}` : ''})`,
     );
 
     // The participant's client tears the call down when it sees the tool call
@@ -247,9 +396,10 @@ export class ToolRegistry {
     try {
       const { logInterventionAction } = await import('./crisisDetection.service.js');
       await logInterventionAction(sessionId, 'model_end_refused', {
-        riskScore: crisis.crisis_risk_score ?? undefined,
-        severity: crisis.crisis_severity ?? undefined,
+        riskScore: crisis?.crisis_risk_score ?? undefined,
+        severity: crisis?.crisis_severity ?? undefined,
         participantRequested,
+        ...(strict ? { strict: true, basis } : {}),
       });
     } catch (err) {
       console.error('[end_session] failed to log the refusal:', err);
@@ -260,8 +410,8 @@ export class ToolRegistry {
         'session:model-end-refused',
         {
           sessionId,
-          severity: crisis.crisis_severity,
-          riskScore: crisis.crisis_risk_score,
+          severity: crisis?.crisis_severity ?? null,
+          riskScore: crisis?.crisis_risk_score ?? null,
           refusedAt: new Date(),
         },
         sessionId,
@@ -279,20 +429,91 @@ export class ToolRegistry {
     };
   }
 
+  /**
+   * Strict guard: do the participant's own latest turns read as a request to
+   * stop (utils/stopRequestScreen.ts, vetoed by the crisis pipeline's keyword
+   * and context-signal screens)? On voice the turn that asked may not be
+   * stored yet when the model's end_session arrives (the transcription of the
+   * participant's speech lands after the model has started answering it), so
+   * a "no" is read again a few times before it stands. A "yes" is immediate.
+   * The caller bounds the whole of this with STOP_REQUEST_READ_DEADLINE_MS;
+   * anything thrown here (a failed read, a crisis module that will not load)
+   * verifies nothing.
+   */
+  private async participantAskedToStop(sessionId: string): Promise<boolean> {
+    const { getLatestParticipantTurns } = await import('../db/index.js');
+    const { participantAskedToStop, STOP_REQUEST_LOOKBACK_TURNS } = await import('../utils/stopRequestScreen.js');
+    const { detectCrisisKeywords, detectContextSignals } = await import('./crisisDetection.service.js');
+    const crisisVeto = (text: string): boolean =>
+      detectCrisisKeywords(text).detectedKeywords.length > 0 || detectContextSignals(text).length > 0;
+    for (let attempt = 0; ; attempt++) {
+      const turns = await getLatestParticipantTurns(sessionId, STOP_REQUEST_LOOKBACK_TURNS);
+      if (participantAskedToStop(turns, crisisVeto)) return true;
+      if (attempt >= STOP_REQUEST_REREADS) return false;
+      await new Promise((resolve) => setTimeout(resolve, STOP_REQUEST_REREAD_AFTER_MS));
+    }
+  }
+
+  /**
+   * Execute a registered tool for the model. In order, before the handler:
+   *  1. the admin kill switch (features.disabled_tools);
+   *  2. the offered set and the channel (ctx.offeredTools, ctx.channel);
+   *  3. the arguments, against the tool's own parameters schema.
+   * Each answers a failed check with a tool error the model can read, and
+   * each fails closed, except for the safety tools (SAFETY_TOOLS).
+   */
   async executeTool(name: string, args: Record<string, unknown>, ctx: ToolContext = {}): Promise<unknown> {
     const tool = this.tools.get(name);
     if (!tool) {
       throw new Error(`Tool not found: ${name}`);
     }
+    const safety = SAFETY_TOOLS.has(name);
 
-    // Admin kill switch (features.disabled_tools) also guards execution, in
+    // 1. Admin kill switch (features.disabled_tools) also guards execution, in
     // case a session was minted before the tool was disabled. Bounded
     // (ai-therapist-369): on a cache miss it is a database read, and it stands
-    // in front of escalate_to_human's page. A read that is slow is treated
-    // like one that failed: the tool runs.
-    if ((await this.getDisabledTools(CRISIS_READ_DEADLINE_MS)).includes(name)) {
+    // in front of escalate_to_human's page. A fresh read that failed or was
+    // slow falls back to the config this process last read, whatever its age
+    // (ai-therapist-497): a database blip must not take every tool away. Only
+    // a process that has never read a config knows nothing: there a safety
+    // tool runs anyway and every other tool is refused for this call.
+    const disabled = await this.disabledToolsForExecution();
+    if (disabled.known && disabled.names.includes(name)) {
       console.warn(`[ToolRegistry] Blocked disabled tool: ${name}`);
       return { error: `The ${name} tool is currently unavailable. Continue the conversation without it.` };
+    }
+    if (!disabled.known && !safety) {
+      console.error(
+        `[ToolRegistry] Kill switch unknown (no system config has been read by this process); refusing ${name} for this call (fail closed)`,
+      );
+      return { error: `The ${name} tool is temporarily unavailable. Continue the conversation without it.` };
+    }
+
+    // 2. Only what was offered can run (ai-therapist-497). The model can name
+    // any registered tool; the offered list alone used to decide nothing here.
+    const notOffered = this.offerProblem(tool.definition, ctx);
+    if (notOffered) {
+      if (!safety) {
+        console.warn(`[ToolRegistry] Refused ${name}: ${notOffered}`);
+        return { error: `The ${name} tool is not available in this conversation. Continue without it.` };
+      }
+      this.recordSafetyToolAnomaly(ctx.sessionId, name, 'not_offered', notOffered);
+    }
+
+    // 3. Arguments against the schema the model was given. A safety tool's
+    // handler takes the raw call and normalises it itself.
+    let callArgs: Record<string, unknown>;
+    if (safety) {
+      callArgs = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    } else {
+      const check = checkToolArgs(tool.definition.parameters, args, ctx.argumentsParseError);
+      if (!check.ok) {
+        console.warn(`[ToolRegistry] Refused ${name}: invalid arguments (${check.problem})`);
+        return {
+          error: `Invalid arguments for ${name}: ${check.problem}. Nothing was done. Call it again with corrected arguments.`,
+        };
+      }
+      callArgs = check.args;
     }
 
     try {
@@ -300,7 +521,7 @@ export class ToolRegistry {
       // Bounded (toolTimeouts.ts): a hung handler is answered with a
       // ToolTimeoutError, once; its late outcome is discarded. Keyed by session
       // so a repeat escalate_to_human waits on the one still running.
-      const result = await runWithToolTimeout(name, () => tool.handler(args, ctx), undefined, ctx.sessionId);
+      const result = await runWithToolTimeout(name, () => tool.handler(callArgs, ctx), undefined, ctx.sessionId);
       return result;
     } catch (error) {
       console.error(`[ToolRegistry] Tool execution error for ${name}:`, error);
@@ -308,20 +529,138 @@ export class ToolRegistry {
     }
   }
 
-  /** Admin-disabled tool names from features.disabled_tools (ai-therapist-32). */
-  private async getDisabledTools(deadlineMs?: number): Promise<string[]> {
+  /** Why this call is outside what the model was offered, or null when it is inside. */
+  private offerProblem(def: ToolDefinition, ctx: ToolContext): string | null {
+    const ch = toolChannel(def);
+    if (ctx.channel && ch !== 'both' && ch !== ctx.channel) {
+      return `${def.name} is a ${ch}-only tool, called on the ${ctx.channel} channel`;
+    }
+    const offered = ctx.offeredTools;
+    if (offered === undefined) return `${def.name} was called with no offered tool set`;
+    const has = offered instanceof Set ? offered.has(def.name) : (offered as readonly string[]).includes(def.name);
+    return has ? null : `${def.name} was not offered to the model in this ${ctx.channel ?? 'session'} context`;
+  }
+
+  /**
+   * A safety tool was called in a way that would have been refused for any
+   * other tool (not offered), or could not be acted on (malformed). Never a
+   * log line only: an intervention_actions row ('safety_tool_call_anomaly',
+   * allowed by migration 142) and a live admin event. The row is written with
+   * a query that throws, so a rejected INSERT (the CHECK before 142) is
+   * reported in the log by name and not swallowed. Fire-and-forget; never
+   * throws and never delays the tool.
+   */
+  private recordSafetyToolAnomaly(
+    sessionId: string | undefined,
+    tool: string,
+    kind: 'not_offered' | 'malformed',
+    problem: string,
+  ): void {
+    console.error(`[ToolRegistry] Safety tool anomaly (${kind}) on ${tool}: ${problem}`);
+    if (!sessionId) return;
+    const details = { tool, kind, problem };
+    // The live event goes out whether or not the row lands: it is what staff
+    // watching now can see, and the only record on a database whose
+    // action_type CHECK predates migration 142 (the INSERT is rejected there).
+    const io = global.io;
+    if (io) {
+      // Inside a promise chain: nothing here may throw into the tool call.
+      void Promise.resolve()
+        .then(() =>
+          broadcastAdminEventForSession(
+            io,
+            'session:safety-tool-anomaly',
+            { sessionId, ...details, at: new Date() },
+            sessionId,
+          ),
+        )
+        .catch((err) => console.error('[ToolRegistry] failed to broadcast a safety tool anomaly:', err));
+    }
+    void import('../db/index.js')
+      .then((m) => m.insertSafetyToolAnomaly(sessionId, details))
+      .catch((err) =>
+        console.error(
+          `[ToolRegistry] SAFETY TOOL ANOMALY NOT RECORDED (session ${sessionId}, ${kind} on ${tool}: ${problem}). ` +
+            'The intervention_actions insert failed; if the error names intervention_actions_action_type_check, migration 142 is not applied.',
+          err,
+        ),
+      );
+  }
+
+  /**
+   * Admin-disabled tool names from features.disabled_tools (ai-therapist-32).
+   * `known: false` when the config could not be read (it threw, the deadline
+   * passed, or getSystemConfig fell back to its built-in defaults): the
+   * caller decides what unknown means. A missing or malformed disabled_tools
+   * value in a config that WAS read is "nothing disabled", as before.
+   */
+  private async readDisabledTools(): Promise<DisabledToolsRead> {
     try {
       const { getSystemConfig } = await import('../utils/sessionHelpers.js');
-      const config = await (deadlineMs === undefined
-        ? getSystemConfig()
-        : withReadDeadline(getSystemConfig(), 'disabled-tools config', deadlineMs));
-      const features = (config.features ?? {}) as { disabled_tools?: unknown };
-      return Array.isArray(features.disabled_tools)
-        ? features.disabled_tools.filter((t): t is string => typeof t === 'string')
-        : [];
+      const config = await getSystemConfig();
+      if (isSystemConfigUnavailable(config)) return { known: false, names: [] };
+      return { known: true, names: disabledToolNames(config.features) };
     } catch {
-      return [];
+      return { known: false, names: [] };
     }
+  }
+
+  /** The one fresh config read in flight, shared by every tool call that
+   *  arrives while it runs (single flight). */
+  private killSwitchRefresh: Promise<DisabledToolsRead> | null = null;
+  /** No new fresh read before this time: set when one failed or was slow, so
+   *  the calls that follow answer from memory at once instead of each paying
+   *  the deadline or issuing its own query against a database that is down. */
+  private killSwitchRetryAt = 0;
+
+  /**
+   * The kill switch as executeTool reads it. getSystemConfig answers from its
+   * own 10-minute cache without a query; when that has expired, ONE read
+   * refreshes it for every concurrent call, bounded by CRISIS_READ_DEADLINE_MS
+   * per caller. If that read fails or is slow, the answer is the last config
+   * this process read from the database (peekCachedSystemConfig), with the
+   * harness's feature overrides applied as getSystemConfig would; unknown
+   * only when there is none.
+   */
+  private async disabledToolsForExecution(): Promise<DisabledToolsRead> {
+    let fresh: DisabledToolsRead = { known: false, names: [] };
+    const now = Date.now();
+    if (now >= this.killSwitchRetryAt) {
+      this.killSwitchRefresh ??= this.readDisabledTools().finally(() => {
+        this.killSwitchRefresh = null;
+      });
+      try {
+        fresh = await withReadDeadline(this.killSwitchRefresh, 'disabled-tools config', CRISIS_READ_DEADLINE_MS);
+      } catch {
+        // slow: answered from memory below
+      }
+      if (!fresh.known) this.killSwitchRetryAt = Date.now() + KILL_SWITCH_RETRY_AFTER_MS;
+    }
+    if (fresh.known) return fresh;
+    try {
+      const { peekCachedSystemConfig, getFeatureOverrides } = await import('../utils/sessionHelpers.js');
+      const last = peekCachedSystemConfig();
+      if (!last) return { known: false, names: [] };
+      console.warn('[ToolRegistry] Kill-switch read failed or was slow; using the last config this process read');
+      return {
+        known: true,
+        names: disabledToolNames({ ...(last.features ?? {}), ...(getFeatureOverrides() ?? {}) }),
+      };
+    } catch {
+      return { known: false, names: [] };
+    }
+  }
+
+  /** Test hook: forget the in-flight read and the retry back-off. */
+  _resetKillSwitchReadForTests(): void {
+    this.killSwitchRefresh = null;
+    this.killSwitchRetryAt = 0;
+  }
+
+  /** The disabled names for the OFFER (session mint, chat request): a failed
+   *  read offers everything, as before; execution is where it fails closed. */
+  private async getDisabledTools(): Promise<string[]> {
+    return (await this.readDisabledTools()).names;
   }
 
   /**
@@ -447,7 +786,7 @@ export class ToolRegistry {
           properties: {
             resource_type: {
               type: 'string',
-              enum: ['all', 'suicide', 'domestic_violence', 'substance_abuse', 'mental_health'],
+              enum: [...RESOURCE_TYPES],
               description:
                 'Type of crisis resources to retrieve. Default is "all" to provide comprehensive support options.',
             },
@@ -456,7 +795,10 @@ export class ToolRegistry {
         },
       },
       async (args: Record<string, unknown>) => {
-        const resource_type = (args['resource_type'] as string | undefined) ?? 'all';
+        // A safety tool (SAFETY_TOOLS): a resource type that is not one of
+        // the schema's gets every resource, never an error.
+        const resolved = resolveResourceType(args['resource_type']);
+        const resource_type = resolved.type;
 
         const resources: Record<
           ResourceKey,
@@ -498,21 +840,16 @@ export class ToolRegistry {
             message: 'Here are crisis support resources available to you:',
             resources: resources,
             important_note: 'If you are in immediate danger, please call 911 or go to your nearest emergency room.',
-          };
-        } else if (resource_type in resources) {
-          const key = resource_type as ResourceKey;
-          return {
-            message: `Here is the ${resource_type.replace('_', ' ')} support resource:`,
-            resource: resources[key],
-            important_note: 'If you are in immediate danger, please call 911 or go to your nearest emergency room.',
-          };
-        } else {
-          return {
-            error: 'Resource type not found',
-            available_types: Object.keys(resources),
-            default_resource: resources.suicide,
+            ...(resolved.assumed
+              ? { note: 'The resource_type given is not one this tool knows, so every resource is listed.' }
+              : {}),
           };
         }
+        return {
+          message: `Here is the ${resource_type.replace('_', ' ')} support resource:`,
+          resource: resources[resource_type],
+          important_note: 'If you are in immediate danger, please call 911 or go to your nearest emergency room.',
+        };
       },
     );
 
@@ -673,9 +1010,9 @@ export class ToolRegistry {
       async (args: Record<string, unknown>, ctx: ToolContext) => {
         if (!ctx.sessionId) return { error: 'No session context available' };
         const reason = typeof args['reason'] === 'string' ? args['reason'].substring(0, 1000) : 'No reason given';
-        const urgency = ['low', 'medium', 'high'].includes(args['urgency'] as string)
-          ? (args['urgency'] as 'low' | 'medium' | 'high')
-          : 'medium';
+        // An urgency we cannot read is HIGH, never a quiet medium
+        // (ai-therapist-488, resolveEscalationUrgency).
+        const { urgency, assumed: urgencyAssumed } = resolveEscalationUrgency(args['urgency']);
 
         const { flagSessionCrisis, logInterventionAction } = await import('./crisisDetection.service.js');
         const scoreByUrgency = { low: 30, medium: 55, high: 80 } as const;
@@ -695,6 +1032,9 @@ export class ToolRegistry {
           // while this one runs is still answered by this one (single flight,
           // toolTimeouts runWithToolTimeout).
           const escalatedSession = ctx.sessionId;
+          // A crisis signal the end_session guard knows about from this
+          // moment, before the flag is stored (ai-therapist-487).
+          noteCrisisRaised(escalatedSession);
           const { executeGraduatedResponse } = await import('./crisisIntervention.service.js');
           // 'model_escalation': the page must not say the score came "from
           // what the participant said" (it is the fixed score above).
@@ -734,7 +1074,19 @@ export class ToolRegistry {
             });
           await Promise.all([responding, flagging]);
         }
-        await logInterventionAction(ctx.sessionId, 'ai_escalation', { urgency, reason });
+        await logInterventionAction(ctx.sessionId, 'ai_escalation', {
+          urgency,
+          reason,
+          ...(urgencyAssumed
+            ? {
+                urgencyAssumed: true,
+                urgencyGiven:
+                  typeof args['urgency'] === 'string'
+                    ? args['urgency'].substring(0, 40)
+                    : `(${typeof args['urgency']})`,
+              }
+            : {}),
+        });
 
         if (global.io) {
           void broadcastAdminEventForSession(
@@ -752,7 +1104,13 @@ export class ToolRegistry {
         }
         return {
           success: true,
-          message: `The monitoring team has been alerted (${urgency} urgency). Continue supporting the participant calmly; a human can now step in via this session.`,
+          message:
+            `The monitoring team has been alerted (${urgency} urgency). ` +
+            (urgencyAssumed
+              ? 'The urgency you gave was not one of low, medium or high, so it was treated as high. '
+              : '') +
+            'Continue supporting the participant calmly; a human can now step in via this session.',
+          ...(urgencyAssumed ? { urgency_assumed: 'high' } : {}),
         };
       },
     );
@@ -781,7 +1139,9 @@ export class ToolRegistry {
         const topic = args['topic'] as string;
         const { getCopingLibrary } = await import('../utils/copingLibrary.js');
         const library = await getCopingLibrary();
-        const techniques = library[topic];
+        // Own keys only: `topic` is the model's string, and a plain object
+        // also answers to 'constructor' and '__proto__'.
+        const techniques = typeof topic === 'string' && Object.hasOwn(library, topic) ? library[topic] : undefined;
         return techniques
           ? {
               topic,
@@ -839,16 +1199,18 @@ export class ToolRegistry {
           properties: {
             resource_type: {
               type: 'string',
-              enum: ['all', 'suicide', 'domestic_violence', 'substance_abuse', 'mental_health'],
+              enum: [...RESOURCE_TYPES],
               description: 'Which resources to show. Default all.',
             },
           },
           required: [],
         },
       },
+      // A safety tool (SAFETY_TOOLS): the card is static and always shown, so
+      // an unusable resource_type means every resource, never an error.
       async (args: Record<string, unknown>) => ({
         success: true,
-        shown: args['resource_type'] ?? 'all',
+        shown: resolveResourceType(args['resource_type']).type,
         guidance:
           'The resource card is now on the participant\'s screen with tappable call/text buttons. Mention it gently ("I\'ve put some numbers on your screen you can tap any time") without pressuring them to use it right now.',
       }),
@@ -1377,7 +1739,8 @@ export class ToolRegistry {
       },
       async (args: Record<string, unknown>, ctx: ToolContext) => {
         const { SCALES, SCALE_MIN_INTERVAL_DAYS, daysSinceScaleAdministered } = await import('../utils/scales.js');
-        const scale = SCALES[args['scale'] as string];
+        const scaleKey = args['scale'];
+        const scale = typeof scaleKey === 'string' && Object.hasOwn(SCALES, scaleKey) ? SCALES[scaleKey] : undefined;
         if (!scale) return { error: 'Unknown scale', available: Object.keys(SCALES) };
         // Weekly cadence gate (IRB consent form: each screener "no more than
         // once per week"). Only enforceable when the session is linked to a
@@ -1424,7 +1787,7 @@ export class ToolRegistry {
           properties: {
             category: {
               type: 'string',
-              enum: ['breakthrough', 'technique_worked', 'technique_failed', 'resistance', 'disclosure', 'other'],
+              enum: [...NOTABLE_MOMENT_CATEGORIES],
               description: 'What kind of moment this is.',
             },
             reason: { type: 'string', description: 'One sentence on why it is notable.' },
@@ -1434,15 +1797,30 @@ export class ToolRegistry {
       },
       async (args: Record<string, unknown>, ctx: ToolContext) => {
         if (!ctx.sessionId) return { error: 'No session context available' };
+        // executeTool has already held the call to the schema; checked again
+        // here because this text is stored and broadcast.
+        const category = NOTABLE_MOMENT_CATEGORIES.find((c) => c === args['category']);
+        const reason =
+          typeof args['reason'] === 'string' ? args['reason'].trim().substring(0, NOTABLE_MOMENT_REASON_MAX_CHARS) : '';
+        if (!category) return { error: `category must be one of ${NOTABLE_MOMENT_CATEGORIES.join(', ')}` };
+        if (!reason) return { error: 'reason text is required' };
         const { insertMessagesBatch } = await import('../db/index.js');
         await insertMessagesBatch([
           {
             session_id: ctx.sessionId,
             role: 'system',
             message_type: 'notable_moment',
-            content: `[${args['category']}] ${args['reason']}`,
-            content_redacted: `[${args['category']}] ${args['reason']}`,
-            metadata: { category: args['category'], reason: args['reason'] },
+            // The reason is the model's own words about what the participant
+            // said: raw-derived text. It goes in `content` like any other, and
+            // `content_redacted` stays NULL. It used to be a copy of the
+            // sentence as written, which served unredacted model text to the
+            // redacted research views (ai-therapist-497). This row type is not
+            // in the redaction scope (db/redactionScope.ts), so nothing fills
+            // it in later: the redacted views show the category (metadata
+            // allowlist) and no text.
+            content: `[${category}] ${reason}`,
+            content_redacted: null,
+            metadata: { category, reason },
           },
         ]);
         if (global.io) {
@@ -1451,8 +1829,8 @@ export class ToolRegistry {
             'session:notable-moment',
             {
               sessionId: ctx.sessionId,
-              category: args['category'],
-              reason: args['reason'],
+              category,
+              reason,
               flaggedAt: new Date(),
             },
             ctx.sessionId,
@@ -1663,7 +2041,9 @@ export class ToolRegistry {
             meta.render_tool === 'start_thought_record' ? 'start_thought_record' : 'show_journaling_prompt';
           return {
             found: true,
-            template_id: w.chunk_id,
+            // node-pg returns the bigint chunk_id as a string; the model echoes
+            // this into create_custom_worksheet, whose schema says number.
+            template_id: Number(w.chunk_id),
             title: w.title,
             rationale: w.content,
             source: w.source,
@@ -2240,16 +2620,38 @@ export class ToolRegistry {
       async (args: Record<string, unknown>, ctx: ToolContext) => {
         if (!ctx.sessionId) return { error: 'No session context available' };
 
+        // A safety tool (SAFETY_TOOLS): executeTool does not hold it to the
+        // schema, so that a near miss is still logged. Case, whitespace and a
+        // space or hyphen for the underscore are forgiven; 'medium' is read as
+        // 'moderate' (the same rung under the name every other part of the
+        // system uses). What still cannot be logged faithfully is refused,
+        // told to the model, AND recorded for staff: a risk step that was
+        // asked but never stored must not vanish.
         const STEPS = new Set(['ideation', 'plan', 'means', 'timeframe', 'intent', 'protective_factors']);
         const BANDS = new Set(['none', 'low', 'moderate', 'high', 'imminent']);
-        const step = typeof args['step'] === 'string' ? args['step'] : '';
-        const riskBand = typeof args['risk_band'] === 'string' ? args['risk_band'] : '';
+        const slug = (v: unknown): string =>
+          typeof v === 'string'
+            ? v
+                .trim()
+                .toLowerCase()
+                .replace(/[\s-]+/g, '_')
+            : '';
+        const step = slug(args['step']);
+        const givenBand = slug(args['risk_band']);
+        const riskBand = givenBand === 'medium' ? 'moderate' : givenBand;
         const answer = typeof args['answer'] === 'string' ? args['answer'].trim().substring(0, 1000) : '';
 
-        if (!STEPS.has(step))
-          return { error: 'step must be one of ideation, plan, means, timeframe, intent, protective_factors' };
-        if (!BANDS.has(riskBand)) return { error: 'risk_band must be one of none, low, moderate, high, imminent' };
-        if (!answer) return { error: 'answer text is required' };
+        const problem = !STEPS.has(step)
+          ? 'step must be one of ideation, plan, means, timeframe, intent, protective_factors'
+          : !BANDS.has(riskBand)
+            ? 'risk_band must be one of none, low, moderate, high, imminent'
+            : !answer
+              ? 'answer text is required'
+              : null;
+        if (problem) {
+          this.recordSafetyToolAnomaly(ctx.sessionId, 'run_risk_check', 'malformed', problem);
+          return { error: problem };
+        }
 
         try {
           const { insertRiskCheckStep, getRiskCheckSteps, getLatestCrisisEventId } = await import('../db/index.js');

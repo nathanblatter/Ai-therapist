@@ -387,6 +387,26 @@ export async function getSessionConfig(sessionId: string): Promise<SessionConfig
   return result.rows[0] || null;
 }
 
+/**
+ * The tool names a voice session was minted with (session_configurations.tools,
+ * written by the start route): the durable record of what the model was
+ * offered, which a restarted or blue-green process rebuilds its offered set
+ * from (ai-therapist-497). Null when there is no stored record to read (no
+ * row, or a tools value that is not a list): the caller decides what that
+ * means. An empty list is a real answer ("nothing was offered").
+ */
+export async function getSessionOfferedToolNames(sessionId: string): Promise<string[] | null> {
+  const result = await pool.query<{ tools: unknown }>(
+    'SELECT tools FROM session_configurations WHERE session_id = $1',
+    [sessionId],
+  );
+  const tools = result.rows[0]?.tools;
+  if (!Array.isArray(tools)) return null;
+  return tools
+    .map((t) => (t && typeof t === 'object' ? (t as { name?: unknown }).name : undefined))
+    .filter((n): n is string => typeof n === 'string' && n.length > 0);
+}
+
 /** Status / owner / type / owner org for a session, or null if it doesn't exist. */
 export async function getSessionAccessInfo(sessionId: string): Promise<SessionAccessInfo | null> {
   const result = await pool.query<SessionAccessInfo>(

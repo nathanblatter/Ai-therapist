@@ -1,6 +1,7 @@
 import { DEFAULT_VENDOR_CEILING_MINUTES } from '../../shared/systemConfig.js';
 import { pool } from '../config/db.js';
 import { fetchSystemConfigRows } from '../db/index.js';
+import { markSystemConfigUnavailable } from './systemConfigFallback.js';
 import { getStartOfTodaySLC } from './timezoneHelpers.js';
 import { createLogger } from './logger.js';
 import { crisisTextLinePhrase } from '../../shared/openingPrompt.js';
@@ -276,10 +277,12 @@ async function loadSystemConfig(): Promise<{ config: SystemConfig; readable: boo
     return { config, readable: true };
   } catch (err) {
     log.error({ err }, 'Failed to fetch system config');
-    // Return defaults if database fails
+    // Return defaults if database fails. Marked, so a caller of
+    // getSystemConfig for which "could not read" must not mean "nothing
+    // configured" can tell (the tool kill switch, toolRegistry).
     return {
       readable: false,
-      config: {
+      config: markSystemConfigUnavailable<SystemConfig>({
         crisis_contact: {
           hotline: '988 Suicide & Crisis Lifeline',
           phone: '988',
@@ -293,7 +296,7 @@ async function loadSystemConfig(): Promise<{ config: SystemConfig; readable: boo
           vendor_ceiling_minutes: DEFAULT_VENDOR_CEILING_MINUTES,
           enabled: true,
         },
-      },
+      }),
     };
   }
 }

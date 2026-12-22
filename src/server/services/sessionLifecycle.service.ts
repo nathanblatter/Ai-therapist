@@ -126,7 +126,10 @@ export async function serverEndSession(
   const endingRecorded = recordEnding(sessionId, opts.reason, opts.endedBy);
 
   import('../utils/modelEndAuthorization.js')
-    .then((m) => m.clearModelEndAuthorization(sessionId))
+    .then((m) => {
+      m.clearModelEndAuthorization(sessionId);
+      m.clearCrisisRaised(sessionId);
+    })
     .catch(() => undefined);
   import('../utils/sessionAutoTerminate.js').then((m) => m.cancelAutoTermination(sessionId)).catch(() => undefined);
 

@@ -248,6 +248,8 @@ describe('chat tool calling (ai-therapist-118)', () => {
       { resource_type: 'suicide' },
       'call_1',
       'chat',
+      // The names this turn's request carried (ai-therapist-497).
+      { offeredTools: ['show_resource_card'], argumentsParseError: undefined },
     );
     expect(executeLoggedToolCallMock).toHaveBeenNthCalledWith(
       2,
@@ -256,6 +258,8 @@ describe('chat tool calling (ai-therapist-118)', () => {
       { fact: 'has a dog' },
       'call_2',
       'chat',
+      // Not offered this turn: the registry refuses it (toolRegistry tests).
+      { offeredTools: ['show_resource_card'], argumentsParseError: undefined },
     );
 
     // Only client-renderable tools ride back to the browser.
@@ -380,7 +384,8 @@ describe('chat tool calling (ai-therapist-118)', () => {
     endChatSession(sid);
   });
 
-  it('executes a tool with empty args when the arguments string is unparseable', async () => {
+  // ai-therapist-497. This used to pin "executes a tool with empty args".
+  it('passes unparseable arguments on as a parse error, never as a call with empty args', async () => {
     const sid = 'chat_badargs';
     initializeChatSession(sid, 'SYSTEM');
     createMock
@@ -392,7 +397,47 @@ describe('chat tool calling (ai-therapist-118)', () => {
 
     const { text } = await sendMessage(sid, 'hi');
     expect(text).toBe('done');
-    expect(executeLoggedToolCallMock).toHaveBeenCalledWith(sid, 'show_resource_card', {}, 'call_x', 'chat');
+    expect(executeLoggedToolCallMock).toHaveBeenCalledWith(sid, 'show_resource_card', {}, 'call_x', 'chat', {
+      offeredTools: ['show_resource_card'],
+      argumentsParseError: expect.stringMatching(/JSON/i),
+    });
+    endChatSession(sid);
+  });
+
+  it('treats arguments that parse to something other than an object as no arguments (the registry names what is missing)', async () => {
+    const sid = 'chat_badargs_2';
+    initializeChatSession(sid, 'SYSTEM');
+    createMock
+      .mockResolvedValueOnce({
+        output_text: '',
+        output: [{ type: 'function_call', call_id: 'call_y', name: 'show_resource_card', arguments: '"all"' }],
+      })
+      .mockResolvedValueOnce({ output_text: 'done', output: [] });
+
+    await sendMessage(sid, 'hi');
+    expect(executeLoggedToolCallMock).toHaveBeenCalledWith(sid, 'show_resource_card', {}, 'call_y', 'chat', {
+      offeredTools: ['show_resource_card'],
+      argumentsParseError: undefined,
+    });
+    endChatSession(sid);
+  });
+
+  it('offers nothing when the tool list could not be loaded, so nothing can run', async () => {
+    const sid = 'chat_notools';
+    initializeChatSession(sid, 'SYSTEM');
+    getEnabledToolDefinitionsMock.mockRejectedValue(new Error('registry down'));
+    createMock
+      .mockResolvedValueOnce({
+        output_text: '',
+        output: [{ type: 'function_call', call_id: 'call_z', name: 'end_session', arguments: '{}' }],
+      })
+      .mockResolvedValueOnce({ output_text: 'done', output: [] });
+
+    await sendMessage(sid, 'hi');
+    expect(executeLoggedToolCallMock).toHaveBeenCalledWith(sid, 'end_session', {}, 'call_z', 'chat', {
+      offeredTools: [],
+      argumentsParseError: undefined,
+    });
     endChatSession(sid);
   });
 

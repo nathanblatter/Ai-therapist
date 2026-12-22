@@ -75,6 +75,21 @@ describe('emitCrisisResources', () => {
     expect(hasEmittedHighRiskResources('live_1')).toBe(false);
   });
 
+  // ai-therapist-487: the end_session guard's in-memory crisis knowledge.
+  it('records our own verdict as a crisis signal for the end_session guard, a vendor action not', async () => {
+    const { crisisRaisedRecently, _resetModelEndStateForTests } = await import('../utils/modelEndAuthorization.js');
+    _resetModelEndStateForTests();
+    emitCrisisResources('guard_v', { reason: 'vendor_cut' }, 1_000);
+    expect(crisisRaisedRecently('guard_v', 1_000)).toBe(false);
+    emitCrisisResources('guard_m', { reason: 'medium_risk', severity: 'medium' }, 1_000);
+    expect(crisisRaisedRecently('guard_m', 1_000)).toBe(true);
+    emitCrisisResources('guard_h', { reason: 'high_risk', severity: 'high' }, 1_000);
+    // Deduplicated emits still count: the signal is the verdict, not the card.
+    emitCrisisResources('guard_h', { reason: 'high_risk', severity: 'high' }, 2_000);
+    expect(crisisRaisedRecently('guard_h', 2_000)).toBe(true);
+    _resetModelEndStateForTests();
+  });
+
   it('returns false, without throwing, when there is no socket server', () => {
     delete (global as unknown as { io?: unknown }).io;
     expect(emitCrisisResources('live_1', { reason: 'high_risk', severity: 'high' })).toBe(false);

@@ -115,6 +115,11 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
   { key: 'live_backend_reasoning_effort', what: 'reasoning effort sent to the delegated backend' },
   { key: 'system_prompts', field: 'active_modality', what: 'therapeutic modality preset applied to new sessions' },
   { key: 'vendor_cut_screening_floor', field: 'enabled', what: 'screening floor on a vendor-cut voice turn' },
+  {
+    key: 'end_session_crisis_guard_strict',
+    field: 'enabled',
+    what: 'strict crisis guard on a model-initiated end_session',
+  },
   { key: 'opening_contract', field: 'enabled', what: '"How this works" screen before a first session (P1)' },
   { key: 'perception_indicator', field: 'enabled', what: 'constant indicator of what the assistant perceives (P2)' },
   { key: 'honest_endings', field: 'enabled', what: 'end-of-session screens worded from what the server confirms (P3)' },
