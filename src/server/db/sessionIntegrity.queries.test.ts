@@ -255,6 +255,23 @@ describe('insertRiskScoreRow', () => {
     expect(queryMock.mock.calls[0]).toEqual([RISK_HISTORY_INSERT_SQL, [...legacy, 'unscored_error']]);
   });
 
+  it('says WHICH row it wrote (the owed response is closed by that id), and null when the database does not', async () => {
+    expect(RISK_HISTORY_INSERT_SQL).toContain('RETURNING history_id');
+    expect(RISK_HISTORY_LEGACY_INSERT_SQL).toContain('RETURNING history_id');
+    queryMock.mockResolvedValueOnce({ rows: [{ history_id: '4711' }] });
+    expect(await insertRiskScoreRow(legacy, 'scored')).toBe(4711);
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    expect(await insertRiskScoreRow(legacy, 'scored')).toBeNull();
+    queryMock.mockResolvedValueOnce(undefined);
+    expect(await insertRiskScoreRow(legacy, 'scored')).toBeNull();
+    // The old way says so too.
+    queryMock.mockImplementation(async (sql: unknown) => {
+      if (sql === RISK_HISTORY_INSERT_SQL) throw missingColumn();
+      return { rows: [{ history_id: 12 }] };
+    });
+    expect(await insertRiskScoreRow(legacy, 'scored')).toBe(12);
+  });
+
   it('no column yet: the row is written the old way, loudly, and later turns skip the failing attempt', async () => {
     queryMock.mockImplementation(async (sql: unknown) => {
       if (sql === RISK_HISTORY_INSERT_SQL) throw missingColumn();

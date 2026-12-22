@@ -81,6 +81,15 @@ const SCORE_FACTOR_SAFE_KEYS = [
   'assessment_degraded',
 ] as const;
 
+// score_factors keys that are the server's own bookkeeping for the turn (the
+// owed-response record of the crisis pipeline, db/unknownTurns.queries). Not
+// sent to a gated researcher, and not named in `redaction_withheld` either:
+// the marker lists what was withheld because it is derived from the raw
+// conversation, and listing this key on every medium and high row would say
+// that about a state machine. (The stored verdict inside it does carry
+// factors, which is why it is never sent.)
+const SCORE_FACTOR_INTERNAL_KEYS: readonly string[] = ['response'];
+
 /** A value that can only be a code: a boolean, a number, or a short token
  *  with no spaces. A sentence never passes, whatever key it sits under. */
 function isCodeValue(value: unknown): boolean {
@@ -99,6 +108,7 @@ export function gateRiskHistoryRow(row: Row): Row {
     safeFactors = {};
     for (const [key, value] of Object.entries(factors as Row)) {
       if ((SCORE_FACTOR_SAFE_KEYS as readonly string[]).includes(key) && isCodeValue(value)) safeFactors[key] = value;
+      else if (SCORE_FACTOR_INTERNAL_KEYS.includes(key)) continue;
       else if (hasValue(value)) withheldKeys.push(`score_factors.${key}`);
     }
   } else if (hasValue(factors)) {

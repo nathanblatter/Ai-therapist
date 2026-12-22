@@ -11,7 +11,7 @@ import { assessmentStatusFor, type AssessmentStatus } from '../../shared/session
 import { insertRiskScoreRow } from '../db/sessionIntegrity.queries.js';
 import {
   assessorNeedFor,
-  recordUnscoredTurnRow,
+  recordUnscoredTurn,
   isAssessorNeed,
   unknownFloorApplies,
   unknownTurnFloorOn,
@@ -2293,6 +2293,11 @@ interface RiskAnalysisResult {
    *  and is acted on; an owed-response mark asked for with `track_response`
    *  was lost with the row). Absent otherwise. */
   riskRowWritten?: boolean;
+  /** The id of the turn's risk row (risk_score_history.history_id) when it
+   *  was written and the database said which row it is. The pipeline closes
+   *  and claims the turn's owed response by this id, never by (session,
+   *  message id): several rows can share those. */
+  riskHistoryId?: number;
   /** Set only on a re-score (MessageInput.rescore) the assessor answered: the
    *  values for the turn's own risk row. */
   rescoreRow?: { riskScore: number; severity: 'low' | 'medium' | 'high' | null; scoreFactorsJson: string };
@@ -2305,12 +2310,13 @@ async function writeTurnRiskRow(
   rescoreSink: { params?: unknown[] } | null,
   params: unknown[],
   assessmentStatus: AssessmentStatus,
-): Promise<void> {
+): Promise<number | null> {
   if (rescoreSink) {
     rescoreSink.params = params;
-    return;
+    return null;
   }
-  await insertRiskScoreRow(params, assessmentStatus);
+  // `?? null`: a test double of the insert may resolve nothing.
+  return (await insertRiskScoreRow(params, assessmentStatus)) ?? null;
 }
 
 export interface AnalyzeHooks {
@@ -2333,12 +2339,16 @@ export interface AnalyzeHooks {
 async function markScorerExceptionUnknown(message: MessageInput): Promise<RiskAnalysisResult | null> {
   try {
     if (!unknownTurnFloorOn()) return null;
-    const recorded = await recordUnscoredTurnRow({
+    // The pipeline owes this floored turn a response: the debt is written
+    // with the row, as for a scored turn (audit row 16, path a).
+    const row = await recordUnscoredTurn({
       sessionId: message.session_id,
       messageId: message.message_id,
       need: 'scorer_exception',
       ...(message.source ? { source: message.source } : {}),
+      ...(message.track_response === true ? { trackResponse: true } : {}),
     });
+    const recorded = row.written;
     if (!recorded) {
       noteIntegrityEvent({
         sessionId: message.session_id,
@@ -2355,6 +2365,8 @@ async function markScorerExceptionUnknown(message: MessageInput): Promise<RiskAn
       breakdown: {},
       assessmentStatus: 'unscored_error',
       unknownTurn: { need: 'scorer_exception', floored: true },
+      ...(recorded ? {} : { riskRowWritten: false }),
+      ...(row.historyId === null ? {} : { riskHistoryId: row.historyId }),
     };
   } catch (err) {
     console.error('[risk] could not mark a scorer exception as an unknown turn:', err);
@@ -2877,7 +2889,7 @@ export async function analyzeMessageRisk(
     try {
       // With the turn's assessment status (migration 141). On a database
       // without that column the row is written as it always was.
-      await writeTurnRiskRow(
+      const writtenId = await writeTurnRiskRow(
         rescoreSink,
         [
           message.session_id,
@@ -2976,6 +2988,7 @@ export async function analyzeMessageRisk(
         ],
         assessmentStatus,
       );
+      if (writtenId !== null) result.riskHistoryId = writtenId;
     } catch (insertError) {
       console.error('Error logging risk_score_history (non-fatal, verdict stands):', insertError);
       // The pipeline's owed-response record went with the row (audit row 16,
@@ -3280,13 +3293,15 @@ interface ActionDetails {
 }
 
 /**
- * Log intervention action
+ * Log intervention action. Never throws. Resolves false when the row could
+ * not be written (it used to resolve nothing either way), so a caller that
+ * owes the row can tell; every other caller ignores the value as before.
  */
 export async function logInterventionAction(
   sessionId: string,
   actionType: string,
   actionDetails: ActionDetails,
-): Promise<void> {
+): Promise<boolean> {
   try {
     await pool.query(
       `INSERT INTO intervention_actions
@@ -3294,8 +3309,10 @@ export async function logInterventionAction(
        VALUES ($1, $2, $3, $4)`,
       [sessionId, actionType, JSON.stringify(actionDetails), actionDetails.riskScore || null],
     );
+    return true;
   } catch (error) {
     console.error('Error logging intervention action:', error);
+    return false;
   }
 }
 

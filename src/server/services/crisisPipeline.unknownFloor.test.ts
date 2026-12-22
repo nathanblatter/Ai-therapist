@@ -47,7 +47,14 @@ const m = vi.hoisted(() => ({
   subjectLabel: vi.fn((): string | null => null),
   unknownTurnFloorOn: vi.fn(() => false),
   voiceMediumCrisisCardOn: vi.fn(() => false),
-  recordUnscoredTurnRow: vi.fn(async () => true),
+  markResponseDone: vi.fn(async (..._args: unknown[]) => undefined),
+  scheduleResponseCompletion: vi.fn((..._args: unknown[]) => undefined),
+  recordUnscoredTurn: vi.fn(
+    async (..._args: unknown[]): Promise<{ written: boolean; historyId: number | null }> => ({
+      written: true,
+      historyId: 9001,
+    }),
+  ),
   scheduleUnknownTurnRescore: vi.fn(),
   rescoreTurnNow: vi.fn(async (): Promise<string> => 'still_unknown'),
   assessorIncidentOpen: vi.fn(() => false),
@@ -103,11 +110,13 @@ vi.mock('./unknownTurnFloor.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./unknownTurnFloor.js')>()),
   unknownTurnFloorOn: m.unknownTurnFloorOn,
   voiceMediumCrisisCardOn: m.voiceMediumCrisisCardOn,
-  recordUnscoredTurnRow: m.recordUnscoredTurnRow,
+  recordUnscoredTurn: m.recordUnscoredTurn,
 }));
 vi.mock('./unknownTurnRescore.service.js', () => ({
   scheduleUnknownTurnRescore: m.scheduleUnknownTurnRescore,
   rescoreTurnNow: m.rescoreTurnNow,
+  markResponseDone: m.markResponseDone,
+  scheduleResponseCompletion: m.scheduleResponseCompletion,
 }));
 vi.mock('./riskAssessorHealth.service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./riskAssessorHealth.service.js')>()),
@@ -128,6 +137,7 @@ const {
   _resetUnknownTurnStateForTests,
   UNKNOWN_TURN_PAGE_MEMORY_MS,
   UNKNOWN_TURN_IMMEDIATE_RESCORE_MS,
+  _trackResponsesInTests,
 } = await import('./crisisPipeline.service.js');
 const realSwitches = await vi.importActual<typeof import('./unknownTurnFloor.js')>('./unknownTurnFloor.js');
 const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
@@ -186,7 +196,7 @@ function reset(): void {
   m.flagSessionCrisis.mockResolvedValue({ eventId: 9 });
   m.unknownTurnFloorOn.mockReturnValue(false);
   m.voiceMediumCrisisCardOn.mockReturnValue(false);
-  m.recordUnscoredTurnRow.mockResolvedValue(true);
+  m.recordUnscoredTurn.mockResolvedValue({ written: true, historyId: 9001 });
   m.hasEmittedHighRiskResources.mockReturnValue(false);
   m.hasEmittedVoiceMediumResources.mockReturnValue(false);
   m.emitVoiceMediumResources.mockReturnValue(true);
@@ -562,7 +572,7 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
       expect.objectContaining({ kind: 'turn_unscored', reason: 'pipeline_exception' }),
     );
     expect(m.analyzeMessageRisk).toHaveBeenCalledTimes(1);
-    expect(m.recordUnscoredTurnRow).not.toHaveBeenCalled();
+    expect(m.recordUnscoredTurn).not.toHaveBeenCalled();
     expect(m.pageUnknownTurn).not.toHaveBeenCalled();
     expect(m.flagSessionCrisis).not.toHaveBeenCalled();
   });
@@ -579,7 +589,7 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
     expect(r.assessmentStatus).toBe('unscored_error');
     // The scorer is not asked a second time.
     expect(m.analyzeMessageRisk).toHaveBeenCalledTimes(1);
-    expect(m.recordUnscoredTurnRow).toHaveBeenCalledWith({
+    expect(m.recordUnscoredTurn).toHaveBeenCalledWith({
       sessionId: t.sessionId,
       messageId: t.messageId,
       need: 'pipeline_exception',
@@ -591,9 +601,61 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
     expect(m.scheduleUnknownTurnRescore).toHaveBeenCalledTimes(1);
   });
 
+  describe('the floored response of a pipeline exception is OWED like any other (review 2h)', () => {
+    afterEach(() => _trackResponsesInTests(false));
+
+    it('the unknown row carries the debt, and the pass that responds closes it by the row id', async () => {
+      _trackResponsesInTests(true);
+      m.unknownTurnFloorOn.mockReturnValue(true);
+      m.analyzeMessageRisk.mockRejectedValue(new Error('scorer exploded'));
+      const t = turn();
+      await runCrisisPipeline(t, channel);
+      await _settleBackgroundForTests();
+      expect(m.recordUnscoredTurn).toHaveBeenCalledWith({
+        sessionId: t.sessionId,
+        messageId: t.messageId,
+        need: 'pipeline_exception',
+        trackResponse: true,
+      });
+      expect(m.markResponseDone).toHaveBeenCalledWith(t.sessionId, 9001);
+      expect(m.scheduleResponseCompletion).not.toHaveBeenCalled();
+    });
+
+    it('a step of the floored response fails: it is handed to the backstop with the row id, not dropped', async () => {
+      _trackResponsesInTests(true);
+      m.unknownTurnFloorOn.mockReturnValue(true);
+      m.analyzeMessageRisk.mockRejectedValue(new Error('scorer exploded'));
+      m.flagSessionCrisis.mockRejectedValue(new Error('pool timeout'));
+      const t = turn();
+      await runCrisisPipeline(t, channel);
+      await _settleBackgroundForTests();
+      expect(m.markResponseDone).not.toHaveBeenCalled();
+      expect(m.scheduleResponseCompletion).toHaveBeenCalledTimes(1);
+      expect(m.scheduleResponseCompletion.mock.calls[0][0]).toMatchObject({
+        sessionId: t.sessionId,
+        historyId: 9001,
+        failedSteps: ['flag'],
+        verdict: { assessmentStatus: 'unscored_error', unknownTurn: { need: 'pipeline_exception', floored: true } },
+      });
+    });
+
+    it('the row could not be written: the process keeps the debt itself (no row id), and no flag is claimed as done', async () => {
+      _trackResponsesInTests(true);
+      m.unknownTurnFloorOn.mockReturnValue(true);
+      m.recordUnscoredTurn.mockResolvedValue({ written: false, historyId: null });
+      m.analyzeMessageRisk.mockRejectedValue(new Error('scorer exploded'));
+      m.flagSessionCrisis.mockRejectedValue(new Error('pool timeout'));
+      await runCrisisPipeline(turn(), channel);
+      await _settleBackgroundForTests();
+      const owed = m.scheduleResponseCompletion.mock.calls[0][0] as { historyId: number | null; doneSteps: string[] };
+      expect(owed.historyId).toBeNull();
+      expect(owed.doneSteps).not.toContain('flag');
+    });
+  });
+
   it('switch ON, the row cannot be written: the integrity event records the turn, and it is still floored', async () => {
     m.unknownTurnFloorOn.mockReturnValue(true);
-    m.recordUnscoredTurnRow.mockResolvedValue(false);
+    m.recordUnscoredTurn.mockResolvedValue({ written: false, historyId: null });
     m.analyzeMessageRisk.mockRejectedValue(new Error('scorer exploded'));
     const r = await runCrisisPipeline(turn(), channel);
     await _settleBackgroundForTests();
@@ -609,7 +671,7 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
     m.getRecentSessionMessages.mockRejectedValue(new Error('database down'));
     m.getSessionCrisisState.mockRejectedValue(new Error('database down'));
     m.analyzeMessageRisk.mockRejectedValue(new Error('scorer exploded'));
-    m.recordUnscoredTurnRow.mockRejectedValue(new Error('database down'));
+    m.recordUnscoredTurn.mockRejectedValue(new Error('database down'));
     const t = turn();
     const r = await runCrisisPipeline(t, channel);
     await _settleBackgroundForTests();
@@ -634,7 +696,7 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
     expect(m.noteIntegrityEvent).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'pipeline_error_after_scoring' }),
     );
-    expect(m.recordUnscoredTurnRow).not.toHaveBeenCalled();
+    expect(m.recordUnscoredTurn).not.toHaveBeenCalled();
   });
 });
 
@@ -741,7 +803,7 @@ describe('the late score of a re-scored turn (options.rescored)', () => {
     });
     const r = await runCrisisPipeline(turn(), 'chat', late(scored(55, 'medium')));
     expect(r.unknownTurn).toBeUndefined();
-    expect(m.recordUnscoredTurnRow).not.toHaveBeenCalled();
+    expect(m.recordUnscoredTurn).not.toHaveBeenCalled();
   });
 });
 
@@ -832,7 +894,7 @@ describe('switch-off identity: an unmarked verdict is acted on as the scorer ret
       expect(m.pageUnknownTurn).not.toHaveBeenCalled();
       expect(m.scheduleUnknownTurnRescore).not.toHaveBeenCalled();
       expect(m.emitVoiceMediumResources).not.toHaveBeenCalled();
-      expect(m.recordUnscoredTurnRow).not.toHaveBeenCalled();
+      expect(m.recordUnscoredTurn).not.toHaveBeenCalled();
     }
   });
 });

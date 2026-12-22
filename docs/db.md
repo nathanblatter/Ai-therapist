@@ -504,10 +504,25 @@ Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
   ("Screening floor"). Code tolerates the table being absent (42P01): the write is dropped
   with one loud log line and the screening floor treats the cut as unrecognised.
 
-Two JSON marks on `risk_score_history.score_factors` need no migration:
-`response = { state: 'acting' | 'done' | 'abandoned', ... }` (the response owed to a turn
-scored medium or high) and `unknown_turn.review = { state: 'noting' | 'noted' }` (the staff
-record of a turn that was never assessed). Neither is read by scoring.
+JSON marks on `risk_score_history.score_factors` that need no migration:
+`response = { state: 'acting' | 'done' | 'withdrawn' | 'abandoning' | 'abandoned', ... }` (the
+response owed to a turn scored medium or high, or floored at medium; always claimed and
+closed by the row's own `history_id`; `withdrawn` carries a `reason`, `abandoning` is the
+claim under which the staff record of a given-up response is written),
+`unknown_turn.review = { state: 'noting' | 'noted' }` (the staff record of a turn that was
+never assessed), and on a re-scored turn whose response is owed (`unknown_turn.rescore =
+'acting'`): `actResumes`, `actEnd = { state: 'noting' | 'noted', reason }` (given up) and
+`actNotMade` (closed without responding). None is read by scoring, and the researcher
+redaction gate drops `response` without listing it as withheld. The inserts of
+`risk_score_history` now `RETURNING history_id`.
+
+Paging rows (`intervention_actions.action_details.paging`) gained keys, no migration:
+`turnMessageId` (the turn a risk page was asked for), `floorCutOnly` (a floor page counted
+against the cap on cut-only pages), `floorCapped` (a cut recorded without an individual page
+because of that cap) and `floorCapSummary` / `sessionsFloored` (the window's one summary
+page; its `level` is null so no participant's later page folds into it). `work_items` gets no
+new column: the never-assessed item is one per session (`source_table = 'therapy_sessions'`,
+`source_id = '<session id>:turns_never_assessed'`, `detail.turns`).
 
 Rollback: `152_crisis_pipeline_fail_closed_rollback.sql` drops the table (the stored cut
 evidence is lost) and removes the kind from the CHECK, unless `turn_never_assessed` rows

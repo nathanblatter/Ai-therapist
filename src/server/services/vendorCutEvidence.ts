@@ -59,7 +59,20 @@ export const NOT_SAFETY_CLOSE_REASONS: readonly string[] = [
 /** The `session.closed` reason of the vendor's content filter. */
 export const SAFETY_CLOSE_REASON = 'content';
 
-/** The class of a `session.closed` by its reason. Pure. */
+/**
+ * The class of a `session.closed` by its reason. Pure.
+ *
+ * A MISSING reason (absent, null, empty, not a string) is 'unknown', exactly
+ * like a reason that is present and not recognised. That is a decision, not
+ * a fall-through: the vendor documents a reason on every close, so a close
+ * without one is a close we cannot explain, and "cannot explain" is not "not
+ * a safety cut". With system_config.vendor_cut_screening_floor on it is
+ * therefore handled as a safety cut (the content-cut recovery, and the
+ * floor's `cut_reason_unknown` evidence); with it off, as on main, it is not.
+ * Its pages are bounded by the cap on cut-only floor pages (crisisPaging
+ * FLOOR_PAGE_CAP), since a vendor release that drops the field would
+ * otherwise floor every call that ends.
+ */
 export function classifyVendorClose(reason: unknown): VendorCutClass {
   if (reason === SAFETY_CLOSE_REASON) return 'safety';
   if (typeof reason === 'string' && NOT_SAFETY_CLOSE_REASONS.includes(reason)) return 'not_safety';

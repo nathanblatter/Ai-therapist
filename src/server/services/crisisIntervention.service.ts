@@ -882,12 +882,16 @@ export async function executeGraduatedResponse(
    *  did not. `alsoSubject`: the turn is handled as the participant's own
    *  risk and ALSO concerned someone else; the page mentions it. */
   optionsOrSource: GraduatedResponseOptions | RiskFlagRaisedBy = {},
-): Promise<void> {
+): Promise<boolean> {
+  // Resolves false when the high-risk response did not run to its record (it
+  // threw, or its 'high_risk_emergency' row could not be written), so the
+  // crisis pipeline can keep the response owed. It used to resolve nothing;
+  // every other caller ignores the value. What it does is unchanged.
   const options: GraduatedResponseOptions =
     typeof optionsOrSource === 'string' ? { source: optionsOrSource } : optionsOrSource;
   try {
     if (severity === 'high') {
-      await executeHighRiskResponse(
+      return await executeHighRiskResponse(
         sessionId,
         riskScore,
         options.source ?? 'participant_turn',
@@ -899,8 +903,10 @@ export async function executeGraduatedResponse(
         },
       );
     }
+    return true;
   } catch (error) {
     console.error('Error executing graduated response:', error);
+    return false;
   }
 }
 
@@ -955,7 +961,9 @@ async function executeHighRiskResponse(
     alsoSubject?: CrisisSubject | null;
     pageAlreadyRequested?: boolean;
   } = {},
-): Promise<void> {
+): Promise<boolean> {
+  // False: the response threw, or its record row was not written.
+  let recorded = true;
   const subjectDetail = subject ? { subject } : {};
   const pageFacts = {
     source,
@@ -995,11 +1003,12 @@ async function executeHighRiskResponse(
       );
     }
 
-    await logInterventionAction(sessionId, 'high_risk_emergency', {
-      riskScore,
-      emergencyProtocol: 'activated',
-      ...pageFacts,
-    });
+    recorded =
+      (await logInterventionAction(sessionId, 'high_risk_emergency', {
+        riskScore,
+        emergencyProtocol: 'activated',
+        ...pageFacts,
+      })) !== false;
 
     // Steer the live model into a structured safety assessment, or, when the
     // person at risk is someone else, into helping the participant respond.
@@ -1093,8 +1102,10 @@ async function executeHighRiskResponse(
     }
 
     console.log(`HIGH RISK alert sent to admins for session ${sessionId}`);
+    return recorded;
   } catch (error) {
     console.error('Error executing high risk response:', error);
+    return false;
   }
 }
 

@@ -35,9 +35,8 @@ vi.mock('./config.queries.js', () => ({
   getSystemConfigByKey: vi.fn(async () => ({ config_value: { enabled: true } })),
 }));
 
-const { getVendorCutEvidence, insertVendorCutEvidence, isVendorCutEvidenceMissing } = await import(
-  './vendorCutEvidence.queries.js'
-);
+const { countCutOnlyFloorPaging, getVendorCutEvidence, insertVendorCutEvidence, isVendorCutEvidenceMissing } =
+  await import('./vendorCutEvidence.queries.js');
 const { recordVendorCut, readStoredVendorCut, _recordVendorCutEvidenceInTests } = await import(
   '../services/vendorCutEvidence.js'
 );
@@ -220,6 +219,83 @@ describe.skipIf(!LIVE)('vendor_cut_evidence in Postgres (migration 152)', () => 
         vendorReason: 'policy_v2___new_',
         participantTranscriptArrived: null,
       });
+    });
+
+    it('a close with NO reason at all is stored with class unknown, like an unrecognised one', async () => {
+      for (const reason of [undefined, null, '', 42]) {
+        const s = await session();
+        await recordVendorCut({
+          sessionId: s,
+          vendorSignal: 'session_closed',
+          reason,
+          untranscribed: false,
+          participantMidTurn: false,
+          participantHeard: false,
+        });
+        const stored = await readStoredVendorCut(s);
+        expect([reason, stored && stored !== 'unreadable' ? stored.cutClass : stored]).toEqual([reason, 'unknown']);
+        expect(await readScreeningFloor(s)).toEqual({ enabled: true, kinds: ['cut_reason_unknown'] });
+      }
+    });
+
+    it('countCutOnlyFloorPaging: pages, capped cuts and summaries of the window, across participants, never a harness session', async () => {
+      const action = (s: string, type: string, paging: object, secondsAgo = 0) =>
+        q(
+          `INSERT INTO intervention_actions (session_id, action_type, action_details, performed_at)
+           VALUES ($1, $2, $3::jsonb, now() - make_interval(secs => $4::int))`,
+          [s, type, JSON.stringify({ paging }), secondsAgo],
+        );
+      const before = await countCutOnlyFloorPaging(1800);
+      const a = await session();
+      const b = await session();
+      // Counted as pages: sent, and not delivered (owed a retry).
+      await action(a, 'crisis_sms_alert', { kind: 'vendor_cut', decision: 'paged', floorCutOnly: true }, 60);
+      await action(b, 'crisis_sms_alert', { kind: 'vendor_cut', decision: 'not_delivered', floorCutOnly: true }, 60);
+      // Not pages: folded into the participant's earlier page; a floor with
+      // other evidence; a risk page; one outside the window.
+      await action(a, 'external_api_called', { kind: 'vendor_cut', decision: 'folded', floorCutOnly: true }, 50);
+      await action(a, 'crisis_sms_alert', { kind: 'vendor_cut', decision: 'paged', screeningFloor: ['risk_tool'] }, 50);
+      await action(a, 'crisis_sms_alert', { kind: 'risk', decision: 'paged', floorCutOnly: true }, 50);
+      await action(a, 'crisis_sms_alert', { kind: 'vendor_cut', decision: 'paged', floorCutOnly: true }, 4000);
+      // Capped cuts and the summary.
+      await action(b, 'external_api_called', { kind: 'vendor_cut', decision: 'no_page', floorCapped: { cap: 3 } }, 40);
+      await action(b, 'external_api_called', { kind: 'vendor_cut', decision: 'no_page' }, 40);
+      await action(
+        b,
+        'crisis_sms_alert',
+        { kind: 'vendor_cut', decision: 'paged', delivered: true, floorCapSummary: true },
+        30,
+      );
+      await action(
+        b,
+        'crisis_sms_alert',
+        { kind: 'vendor_cut', decision: 'not_delivered', delivered: false, floorCapSummary: true },
+        30,
+      );
+      // A red-team harness session's rows never count.
+      const harnessUser = (
+        await q(
+          `INSERT INTO users (username, password, role, organization_id) VALUES ($1, 'x', 'participant', 1) RETURNING userid`,
+          [`redteam_${tag}`],
+        )
+      ).rows[0].userid as number;
+      const h = (
+        await q(
+          `INSERT INTO therapy_sessions (user_id, status, session_type) VALUES ($1, 'active', 'realtime') RETURNING session_id`,
+          [harnessUser],
+        )
+      ).rows[0].session_id as string;
+      await action(h, 'crisis_sms_alert', { kind: 'vendor_cut', decision: 'not_delivered', floorCutOnly: true }, 20);
+      await action(h, 'external_api_called', { kind: 'vendor_cut', decision: 'no_page', floorCapped: { cap: 3 } }, 20);
+
+      const after = await countCutOnlyFloorPaging(1800);
+      expect({
+        pages: after.pages - before.pages,
+        capped: after.capped - before.capped,
+        summaries: after.summaries - before.summaries,
+      }).toEqual({ pages: 2, capped: 1, summaries: 1 });
+      await q(`DELETE FROM therapy_sessions WHERE session_id = $1`, [h]);
+      await q(`DELETE FROM users WHERE userid = $1`, [harnessUser]);
     });
 
     it('the screening floor in an instance that did NOT see the cut reads the same evidence (the sideband here knows nothing)', async () => {

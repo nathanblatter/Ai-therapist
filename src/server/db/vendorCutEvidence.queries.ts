@@ -10,6 +10,7 @@
 // tests that mock db/index.js with a partial factory keep working (the
 // arrangement of db/paging.queries and db/unknownTurns.queries).
 import { pool } from '../config/db.js';
+import { harnessSessionSql } from './paging.queries.js';
 
 const UNDEFINED_TABLE = '42P01';
 
@@ -126,5 +127,48 @@ export async function getVendorCutEvidence(sessionId: string, sameCutSeconds: nu
     participantTranscriptArrived: row.participant_transcript_arrived,
     participantMidTurn: row.participant_mid_turn,
     lastScreen: row.last_screen ?? null,
+  };
+}
+
+/** What the on-call has been sent, and what was held back, for vendor cuts
+ *  whose ONLY sign of risk is the cut itself (services/crisisPaging
+ *  "the cap on cut-only floor pages"). */
+export interface CutOnlyFloorPaging {
+  /** Individual pages for such cuts (sent, or owed a retry). */
+  pages: number;
+  /** Cuts recorded without an individual page because the cap was reached. */
+  capped: number;
+  /** Summary pages delivered. */
+  summaries: number;
+}
+
+/**
+ * Count them over the last `windowSeconds`, across every participant, from
+ * the paging rows themselves (no table of its own, no migration). Never a
+ * red-team harness session: its rows may sit in a database a live server
+ * shares, and a harness run must not use up the live on-call's cap. A sandbox
+ * session writes no such row. Throws on a failed read.
+ */
+export async function countCutOnlyFloorPaging(windowSeconds: number): Promise<CutOnlyFloorPaging> {
+  const result = await pool.query<{ pages: string | number; capped: string | number; summaries: string | number }>(
+    `SELECT count(*) FILTER (WHERE x.p->>'floorCutOnly' = 'true'
+                               AND x.p->>'decision' IN ('paged', 'not_delivered')) AS pages,
+            count(*) FILTER (WHERE x.p ? 'floorCapped') AS capped,
+            count(*) FILTER (WHERE x.p->>'floorCapSummary' = 'true'
+                               AND x.p->>'delivered' = 'true') AS summaries
+       FROM intervention_actions ia
+       LEFT JOIN therapy_sessions ts ON ts.session_id = ia.session_id
+      CROSS JOIN LATERAL (SELECT ia.action_details->'paging' AS p) x
+      WHERE ia.action_type IN ('crisis_sms_alert', 'external_api_called')
+        AND ia.performed_at > now() - make_interval(secs => $1::int)
+        AND x.p->>'kind' = 'vendor_cut'
+        AND NOT COALESCE(${harnessSessionSql('ts')}, false)`,
+    [windowSeconds],
+  );
+  const row = result.rows[0];
+  return {
+    pages: Number(row?.pages ?? 0) || 0,
+    capped: Number(row?.capped ?? 0) || 0,
+    summaries: Number(row?.summaries ?? 0) || 0,
   };
 }

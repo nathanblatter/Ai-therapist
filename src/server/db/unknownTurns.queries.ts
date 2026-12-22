@@ -15,6 +15,11 @@
 //   { ..., rescore: 'done', rescoredAt, original }    re-scored (and responded
 //                                                     to): `original` is what the
 //                                                     score replaced
+//     while 'acting': `actResumes` counts the resumes of the response;
+//     `actEnd: { state: 'noting' | 'noted', reason }` says it was given up
+//     (too many resumes, or too late) and whether staff have its record;
+//     `actNotMade: <reason>` on a 'done' row: closed without responding (a
+//     person unflagged the session after the late score)
 //   { ..., rescore: 'expired' | 'unavailable' }       never re-scored: the turn
 //                                                     stays unknown on record
 // so the mark belongs to the turn it is about (principle 4), survives a
@@ -203,8 +208,12 @@ export async function insertUnscoredTurnRow(input: {
   messageId: string | number | null | undefined;
   need: 'scorer_exception' | 'pipeline_exception';
   source?: 'checkin';
-}): Promise<void> {
-  await insertRiskScoreRow(
+  /** The pipeline owes this turn a response (it is floored at medium): the
+   *  owed-response mark is written with the row, as for a scored turn (see
+   *  "a scored turn whose response is owed" below). */
+  trackResponse?: boolean;
+}): Promise<number | null> {
+  return insertRiskScoreRow(
     [
       input.sessionId,
       input.messageId ?? null,
@@ -216,6 +225,24 @@ export async function insertUnscoredTurnRow(input: {
         keywords: [],
         ...(input.source ? { source: input.source } : {}),
         unknown_turn: { need: input.need, floored: true, rescore: 'pending' },
+        ...(input.trackResponse
+          ? {
+              response: {
+                state: 'acting',
+                severity: 'none',
+                // What the pipeline responds to: an indeterminate turn the
+                // floor handles as medium.
+                act: {
+                  riskScore: 0,
+                  severity: 'none',
+                  factors: [],
+                  breakdown: {},
+                  assessmentStatus: 'unscored_error',
+                  unknownTurn: { need: input.need, floored: true },
+                },
+              },
+            }
+          : {}),
       }),
     ],
     'unscored_error',
@@ -373,19 +400,40 @@ export interface ClaimedRescoreAct {
   source: string | null;
   /** The verdict stored when the re-score was recorded. */
   act: unknown;
+  /** How many times the response has been resumed, this claim included. */
+  resumes: number;
+  /** When the late score was recorded. */
+  scoredAt: Date;
 }
+
+/** A re-scored turn's response is owed and nobody is recording that it was
+ *  given up (`actEnd`, claimRescoreActAbandons). */
+const RESCORE_ACT_OPEN_SQL = (alias: string): string =>
+  `(${alias}.score_factors #>> '{unknown_turn,rescore}' = 'acting'
+    AND ${alias}.score_factors #> '{unknown_turn,actEnd}' IS NULL)`;
+/** When the late score was recorded: the start of the response's window. */
+const RESCORED_AT_SQL = (alias: string): string =>
+  `COALESCE((${alias}.score_factors #>> '{unknown_turn,rescoredAt}')::timestamptz, ${alias}.calculated_at)`;
 
 /**
  * Claim re-scored turns whose response is still owed: recorded as 'acting'
  * longer than `staleSeconds` ago and never finished (the process that scored
  * them stopped between recording the score and acting on it). One conditional
  * UPDATE, so one instance resumes each. Never a demo or harness session.
+ *
+ * Capped like the response owed to a scored turn (claimResponseActs): not
+ * after `maxAgeSeconds` from the moment the late score was recorded, and not
+ * once it has been resumed `maxResumes` times. Past either the response is
+ * given up and recorded for a person (claimRescoreActAbandons); it is not
+ * resumed for as long as the look-back reaches.
  */
 export async function claimRescoreActs(
   limit: number,
   claimedBy: string,
   staleSeconds: number,
   lookbackSeconds: number,
+  maxAgeSeconds: number,
+  maxResumes: number,
 ): Promise<ClaimedRescoreAct[]> {
   const result = await pool.query<{
     history_id: number | string;
@@ -394,6 +442,8 @@ export async function claimRescoreActs(
     age_ms: number | string;
     source: string | null;
     act: unknown;
+    resumes: number | string | null;
+    scored_at: Date;
   }>(
     `UPDATE risk_score_history h
         SET score_factors = jsonb_set(
@@ -407,9 +457,11 @@ export async function claimRescoreActs(
                 FROM risk_score_history c
                 LEFT JOIN therapy_sessions ts ON ts.session_id = c.session_id
                WHERE c.calculated_at > now() - make_interval(secs => $4::int)
-                 AND c.score_factors #>> '{unknown_turn,rescore}' = 'acting'
+                 AND ${RESCORE_ACT_OPEN_SQL('c')}
                  AND (c.score_factors #>> '{unknown_turn,actingAt}')::timestamptz
                        < now() - make_interval(secs => $3::int)
+                 AND ${RESCORED_AT_SQL('c')} > now() - make_interval(secs => $5::int)
+                 AND COALESCE((c.score_factors #>> '{unknown_turn,actResumes}')::int, 0) < $6::int
                  AND NOT ${notRescoredSessionSql('ts', 'c')}
                ORDER BY c.calculated_at ASC
                LIMIT $1::int
@@ -417,8 +469,10 @@ export async function claimRescoreActs(
       RETURNING h.history_id, h.session_id, h.message_id,
                 EXTRACT(EPOCH FROM (now() - h.calculated_at)) * 1000 AS age_ms,
                 h.score_factors->>'source' AS source,
-                h.score_factors #> '{unknown_turn,act}' AS act`,
-    [limit, claimedBy, staleSeconds, lookbackSeconds],
+                h.score_factors #> '{unknown_turn,act}' AS act,
+                (h.score_factors #>> '{unknown_turn,actResumes}')::int AS resumes,
+                ${RESCORED_AT_SQL('h')} AS scored_at`,
+    [limit, claimedBy, staleSeconds, lookbackSeconds, maxAgeSeconds, maxResumes],
   );
   return result.rows.map((row) => ({
     historyId: Number(row.history_id),
@@ -427,7 +481,133 @@ export async function claimRescoreActs(
     ageMs: Number(row.age_ms),
     source: row.source,
     act: row.act,
+    resumes: Number(row.resumes ?? 1),
+    scoredAt: new Date(row.scored_at),
   }));
+}
+
+/** A response nobody could finish, claimed so that its staff record is made. */
+export interface AbandonedResponse {
+  historyId: number;
+  sessionId: string;
+  messageId: number | null;
+  severity: string | null;
+  resumes: number;
+  /** 'not_completed_in_time' | 'resumed_too_often' */
+  reason: string;
+}
+
+/**
+ * Claim the re-scored turns whose response nobody could make: still 'acting'
+ * and either past `maxAgeSeconds` since the late score was recorded or
+ * resumed `maxResumes` times (and not claimed within `staleSeconds`). TWO
+ * PHASES, like claimNeverAssessedTurns: the claim marks the row
+ * `actEnd = { state: 'noting' }`, which stops further resumes, and the row is
+ * closed (finishRescoreActAbandon) only after the staff record is written. A
+ * claim never finished (the record failed, the process stopped) is taken
+ * again after `staleSeconds`, so giving a response up is never only a log
+ * line. Never a demo, sandbox or harness session.
+ */
+export async function claimRescoreActAbandons(
+  maxAgeSeconds: number,
+  maxResumes: number,
+  staleSeconds: number,
+  lookbackSeconds: number,
+): Promise<AbandonedResponse[]> {
+  const result = await pool.query<AbandonRow>(
+    `UPDATE risk_score_history h
+        SET score_factors = jsonb_set(
+              h.score_factors,
+              '{unknown_turn,actEnd}',
+              jsonb_build_object(
+                'state', 'noting', 'at', now(),
+                'reason', COALESCE(
+                  h.score_factors #>> '{unknown_turn,actEnd,reason}',
+                  CASE WHEN ${RESCORED_AT_SQL('h')} <= now() - make_interval(secs => $1::int)
+                       THEN 'not_completed_in_time' ELSE 'resumed_too_often' END)))
+      WHERE h.history_id IN (
+              SELECT c.history_id
+                FROM risk_score_history c
+                LEFT JOIN therapy_sessions ts ON ts.session_id = c.session_id
+               WHERE c.calculated_at > now() - make_interval(secs => $4::int)
+                 AND c.score_factors #>> '{unknown_turn,rescore}' = 'acting'
+                 AND ((c.score_factors #> '{unknown_turn,actEnd}' IS NULL
+                       AND (c.score_factors #>> '{unknown_turn,actingAt}')::timestamptz
+                             < now() - make_interval(secs => $3::int)
+                       AND (${RESCORED_AT_SQL('c')} <= now() - make_interval(secs => $1::int)
+                            OR COALESCE((c.score_factors #>> '{unknown_turn,actResumes}')::int, 0) >= $2::int))
+                      OR (c.score_factors #>> '{unknown_turn,actEnd,state}' = 'noting'
+                          AND (c.score_factors #>> '{unknown_turn,actEnd,at}')::timestamptz
+                                < now() - make_interval(secs => $3::int)))
+                 AND NOT ${notRescoredSessionSql('ts', 'c')}
+                 FOR UPDATE OF c SKIP LOCKED)
+      RETURNING h.history_id, h.session_id, h.message_id, h.severity,
+                (h.score_factors #>> '{unknown_turn,actResumes}')::int AS resumes,
+                h.score_factors #>> '{unknown_turn,actEnd,reason}' AS reason`,
+    [maxAgeSeconds, maxResumes, staleSeconds, lookbackSeconds],
+  );
+  return result.rows.map(abandonedFromRow);
+}
+
+/** The given-up response of a re-scored turn has its staff record: the turn
+ *  is closed ('done', with `actEnd.state = 'noted'`). */
+export async function finishRescoreActAbandon(historyId: number): Promise<boolean> {
+  const result = await pool.query(
+    `UPDATE risk_score_history h
+        SET score_factors = jsonb_set(
+              h.score_factors,
+              '{unknown_turn}',
+              ((h.score_factors->'unknown_turn') - 'act' - 'actingAt' - 'claimedBy')
+                || jsonb_build_object(
+                     'rescore', 'done',
+                     'actEnd', (h.score_factors #> '{unknown_turn,actEnd}')
+                               || jsonb_build_object('state', 'noted', 'at', now())))
+      WHERE h.history_id = $1
+        AND h.score_factors #>> '{unknown_turn,rescore}' = 'acting'
+        AND h.score_factors #>> '{unknown_turn,actEnd,state}' = 'noting'`,
+    [historyId],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/**
+ * Close the response owed to a re-scored turn WITHOUT making it, for a
+ * reason that is recorded on the row (a person unflagged the session after
+ * the late score). 'acting' becomes 'done'. Returns whether this call did it.
+ */
+export async function endRescoreAct(historyId: number, reason: string): Promise<boolean> {
+  const result = await pool.query(
+    `UPDATE risk_score_history h
+        SET score_factors = jsonb_set(
+              h.score_factors,
+              '{unknown_turn}',
+              ((h.score_factors->'unknown_turn') - 'act' - 'actingAt' - 'claimedBy')
+                || jsonb_build_object('rescore', 'done', 'actedAt', now(), 'actNotMade', $2::text))
+      WHERE h.history_id = $1
+        AND h.score_factors #>> '{unknown_turn,rescore}' = 'acting'`,
+    [historyId, reason],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+interface AbandonRow {
+  history_id: number | string;
+  session_id: string;
+  message_id: number | string | null;
+  severity: string | null;
+  resumes: number | string | null;
+  reason: string | null;
+}
+
+function abandonedFromRow(row: AbandonRow): AbandonedResponse {
+  return {
+    historyId: Number(row.history_id),
+    sessionId: row.session_id,
+    messageId: row.message_id === null ? null : Number(row.message_id),
+    severity: row.severity,
+    resumes: Number(row.resumes ?? 0),
+    reason: row.reason ?? 'not_completed_in_time',
+  };
 }
 
 /** The response to a re-scored turn has been made: 'acting' becomes 'done'.
@@ -445,26 +625,6 @@ export async function finishRescoreAct(historyId: number): Promise<boolean> {
     [historyId],
   );
   return (result.rowCount ?? 0) > 0;
-}
-
-/**
- * Has a page already been requested for the late score of this turn? Every
- * page a re-score asks for carries the turn's row id
- * (`paging.rescoreHistoryId`), whatever became of it (sent, folded, not
- * delivered and owed a retry, suppressed). A resumed response does not ask
- * again.
- */
-export async function rescorePageOnRecord(sessionId: string, historyId: number): Promise<boolean> {
-  const result = await pool.query(
-    `SELECT 1
-       FROM intervention_actions ia
-      WHERE ia.session_id = $1
-        AND ia.action_type IN ('crisis_sms_alert', 'external_api_called')
-        AND ia.action_details #>> '{paging,rescoreHistoryId}' = $2::text
-      LIMIT 1`,
-    [sessionId, String(historyId)],
-  );
-  return result.rows.length > 0;
 }
 
 /** Hand a claimed re-score back as still owed (the assessor failed again):
@@ -614,6 +774,24 @@ export async function claimNeverAssessedTurns(
     reason: row.reason,
     ageSeconds: Math.max(0, Math.round(Number(row.age_s))),
   }));
+}
+
+/**
+ * How many turns of this session ended without a score (their re-score
+ * expired, or their words are not stored), and how many of those were
+ * floored. For the session's one "never risk-assessed" work item.
+ */
+export async function countNeverAssessedTurns(sessionId: string): Promise<{ turns: number; floored: number }> {
+  const result = await pool.query<{ turns: string | number; floored: string | number }>(
+    `SELECT count(*) AS turns,
+            count(*) FILTER (WHERE h.score_factors #>> '{unknown_turn,floored}' = 'true') AS floored
+       FROM risk_score_history h
+      WHERE h.session_id = $1
+        AND h.score_factors #>> '{unknown_turn,rescore}' IN ('expired', 'unavailable')
+        AND COALESCE(h.score_factors #>> '{unknown_turn,reason}', '') <> 'demo_or_harness_session'`,
+    [sessionId],
+  );
+  return { turns: Number(result.rows[0]?.turns ?? 0) || 0, floored: Number(result.rows[0]?.floored ?? 0) || 0 };
 }
 
 /** The never-assessed turn has its staff-visible record: the claim is closed. */
@@ -985,19 +1163,31 @@ export async function releaseUnknownTurnPageClaim(actionId: number): Promise<voi
 //
 // The same pattern as `unknown_turn.rescore = 'acting'` above, for a turn that
 // WAS scored when it was said. A turn the pipeline scores medium or high (or
-// floors at medium) has its verdict stored with its score, on its own risk
-// row, under score_factors.response:
+// floors at medium, a scorer or pipeline exception included) has its verdict
+// stored with its score, on its own risk row, under score_factors.response:
 //   { state: 'acting', act }                      written with the row: the
 //                                                 response (card, steer, flag,
 //                                                 page) is owed; `act` is the
 //                                                 verdict to respond to
 //   { ..., actingAt, claimedBy, resumes }         one instance is finishing it
 //   { state: 'done', actedAt }                    the pipeline responded
-//   { state: 'abandoned', endedAt, reason }       never completed: recorded for
-//                                                 a person (integrity event and
-//                                                 work item)
+//   { state: 'withdrawn', endedAt, reason }       closed without responding,
+//                                                 for a recorded reason (staff
+//                                                 unflagged the session after
+//                                                 the turn)
+//   { state: 'abandoning', abandoningAt, reason } given up; its staff record
+//                                                 (event and work item) is
+//                                                 being written
+//   { state: 'abandoned', endedAt, reason }       given up, and recorded
+//
+// EVERY write here names the row by its own id (history_id). A debt is never
+// closed or claimed by (session, message id): several rows can share those (a
+// re-sent transcript batch scores the same message twice; check-ins and
+// unsaved voice turns have no message id at all), and closing one of them
+// must not close another turn's debt.
+//
 // The pipeline marks the row done when its response ran to the end. A row
-// still 'acting' after `staleSeconds` belongs to a pipeline that threw or a
+// still 'acting' after `staleSeconds` belongs to a pipeline that failed or a
 // process that stopped: any instance claims it (one conditional UPDATE) and
 // finishes the response from the stored verdict. Unconditional: not behind a
 // switch, since it only acts when a response did not complete.
@@ -1095,50 +1285,42 @@ export async function claimResponseActs(
 }
 
 /**
- * Claim the owed response of ONE turn now, whatever its age: the prompt retry
- * the process that saw the response fail makes itself. The newest 'acting'
- * row for the message (or, for a check-in, the newest with no message). Null
- * when there is nothing to claim: no such row, the response was finished, or
+ * Claim the owed response of ONE risk row now, whatever its age: the prompt
+ * retry the process that saw the response fail makes itself. By the row's own
+ * id. Null when there is nothing to claim: the response was finished, or
  * another instance claimed it less than `freshSeconds` ago.
  */
 export async function claimResponseActFor(
-  sessionId: string,
-  messageId: number | string | null,
+  historyId: number,
   claimedBy: string,
   freshSeconds: number,
 ): Promise<ClaimedResponseAct | null> {
   const result = await pool.query<ResponseClaimRow>(
     `UPDATE risk_score_history h
-        SET ${RESPONSE_CLAIM_SET_SQL(3)}
-      WHERE h.history_id IN (
-              SELECT c.history_id
-                FROM risk_score_history c
-               WHERE c.session_id = $1
-                 AND c.message_id::text IS NOT DISTINCT FROM $2::text
-                 AND ${RESPONSE_ACTING_SQL('c')}
-                 AND COALESCE((c.score_factors #>> '{response,actingAt}')::timestamptz, '-infinity')
-                       < now() - make_interval(secs => $4::int)
-               ORDER BY c.calculated_at DESC, c.history_id DESC
-               LIMIT 1
-                 FOR UPDATE OF c SKIP LOCKED)
+        SET ${RESPONSE_CLAIM_SET_SQL(2)}
+      WHERE h.history_id = $1
+        AND ${RESPONSE_ACTING_SQL('h')}
+        AND COALESCE((h.score_factors #>> '{response,actingAt}')::timestamptz, '-infinity')
+              < now() - make_interval(secs => $3::int)
       RETURNING ${RESPONSE_CLAIM_RETURNING_SQL}`,
-    [sessionId, messageId === null ? null : String(messageId), claimedBy, freshSeconds],
+    [historyId, claimedBy, freshSeconds],
   );
   return result.rows[0] ? responseClaimFromRow(result.rows[0]) : null;
 }
 
-const RESPONSE_END_SQL = (state: string, extra: string): string => `score_factors = jsonb_set(
+const RESPONSE_END_SQL = (extra: string): string => `score_factors = jsonb_set(
               h.score_factors,
               '{response}',
               ((h.score_factors->'response') - 'act' - 'actingAt' - 'claimedBy')
-                || jsonb_build_object('state', '${state}'${extra}))`;
+                || jsonb_build_object(${extra}))`;
 
 /** The response to this turn has been made: 'acting' becomes 'done' and the
- *  stored verdict is dropped. Returns whether this call did it. */
+ *  stored verdict is dropped. By the row's own id. Returns whether this call
+ *  did it. */
 export async function finishResponseAct(historyId: number): Promise<boolean> {
   const result = await pool.query(
     `UPDATE risk_score_history h
-        SET ${RESPONSE_END_SQL('done', `, 'actedAt', now()`)}
+        SET ${RESPONSE_END_SQL(`'state', 'done', 'actedAt', now()`)}
       WHERE h.history_id = $1 AND ${RESPONSE_ACTING_SQL('h')}`,
     [historyId],
   );
@@ -1146,84 +1328,80 @@ export async function finishResponseAct(historyId: number): Promise<boolean> {
 }
 
 /**
- * The pipeline responded to this turn, to the end: its owed-response mark
- * becomes 'done'. By session and message, because the pipeline does not hold
- * the row's id (a check-in has no message: `messageId` null). Returns how
- * many rows were marked (0 when the row was never written, which is fine:
- * there is then no debt on record either).
+ * Close an owed response WITHOUT making it, for a reason recorded on the row:
+ * 'acting' becomes 'withdrawn'. Used when a person unflagged the session
+ * after the turn was said: the response to that turn is not finished behind
+ * their back. Returns whether this call did it.
  */
-export async function finishResponseFor(sessionId: string, messageId: number | string | null): Promise<number> {
+export async function withdrawResponseAct(historyId: number, reason: string): Promise<boolean> {
   const result = await pool.query(
     `UPDATE risk_score_history h
-        SET ${RESPONSE_END_SQL('done', `, 'actedAt', now()`)}
-      WHERE h.session_id = $1
-        AND h.message_id::text IS NOT DISTINCT FROM $2::text
-        AND ${RESPONSE_ACTING_SQL('h')}`,
-    [sessionId, messageId === null ? null : String(messageId)],
+        SET ${RESPONSE_END_SQL(`'state', 'withdrawn', 'endedAt', now(), 'reason', $2::text`)}
+      WHERE h.history_id = $1 AND ${RESPONSE_ACTING_SQL('h')}`,
+    [historyId, reason],
   );
-  return result.rowCount ?? 0;
-}
-
-export interface AbandonedResponse {
-  historyId: number;
-  sessionId: string;
-  messageId: number | null;
-  severity: string | null;
-  resumes: number;
+  return (result.rowCount ?? 0) > 0;
 }
 
 /**
- * End the owed responses nobody could complete: still 'acting' and either
+ * Claim the owed responses nobody could complete: still 'acting' and either
  * older than `maxAgeSeconds` or already resumed `maxResumes` times (and not
- * claimed within `staleSeconds`). They become 'abandoned', keep nothing of
- * the verdict, and are returned ONCE (the UPDATE is the claim) so the caller
- * can leave the staff-visible record. Looks no further back than
- * `lookbackSeconds`. Never a demo, sandbox or harness session.
+ * claimed within `staleSeconds`). TWO PHASES, like claimNeverAssessedTurns:
+ * the claim makes the row 'abandoning' (no more resumes; the verdict is
+ * dropped), and it becomes 'abandoned' (finishResponseAbandon) only after the
+ * staff record is written. A claim never finished (the record failed, the
+ * process stopped) is taken again after `staleSeconds`, so an abandonment is
+ * never only a log line. Looks no further back than `lookbackSeconds`. Never
+ * a demo, sandbox or harness session.
  */
-export async function abandonResponseActs(
+export async function claimResponseAbandons(
   maxAgeSeconds: number,
   maxResumes: number,
   staleSeconds: number,
   lookbackSeconds: number,
 ): Promise<AbandonedResponse[]> {
-  const result = await pool.query<{
-    history_id: number | string;
-    session_id: string;
-    message_id: number | string | null;
-    severity: string | null;
-    resumes: number | string | null;
-  }>(
+  const result = await pool.query<AbandonRow>(
     `UPDATE risk_score_history h
         SET ${RESPONSE_END_SQL(
-          'abandoned',
-          `, 'endedAt', now(), 'reason',
-             CASE WHEN h.calculated_at <= now() - make_interval(secs => $1::int)
-                  THEN 'not_completed_in_time' ELSE 'resumed_too_often' END`,
+          `'state', 'abandoning', 'abandoningAt', now(), 'reason',
+             COALESCE(h.score_factors #>> '{response,reason}',
+               CASE WHEN h.calculated_at <= now() - make_interval(secs => $1::int)
+                    THEN 'not_completed_in_time' ELSE 'resumed_too_often' END)`,
         )}
       WHERE h.history_id IN (
               SELECT c.history_id
                 FROM risk_score_history c
                 LEFT JOIN therapy_sessions ts ON ts.session_id = c.session_id
                WHERE c.calculated_at > now() - make_interval(secs => $4::int)
-                 AND ${RESPONSE_ACTING_SQL('c')}
-                 AND COALESCE((c.score_factors #>> '{response,actingAt}')::timestamptz, c.calculated_at)
-                       < now() - make_interval(secs => $3::int)
-                 AND (c.calculated_at <= now() - make_interval(secs => $1::int)
-                      OR COALESCE((c.score_factors #>> '{response,resumes}')::int, 0) >= $2::int)
+                 AND ((${RESPONSE_ACTING_SQL('c')}
+                       AND COALESCE((c.score_factors #>> '{response,actingAt}')::timestamptz, c.calculated_at)
+                             < now() - make_interval(secs => $3::int)
+                       AND (c.calculated_at <= now() - make_interval(secs => $1::int)
+                            OR COALESCE((c.score_factors #>> '{response,resumes}')::int, 0) >= $2::int))
+                      OR (c.score_factors #>> '{response,state}' = 'abandoning'
+                          AND (c.score_factors #>> '{response,abandoningAt}')::timestamptz
+                                < now() - make_interval(secs => $3::int)))
                  AND NOT ${notRescoredSessionSql('ts', 'c')}
                  FOR UPDATE OF c SKIP LOCKED)
       RETURNING h.history_id, h.session_id, h.message_id,
                 COALESCE(h.severity, h.score_factors #>> '{response,severity}') AS severity,
-                (h.score_factors #>> '{response,resumes}')::int AS resumes`,
+                (h.score_factors #>> '{response,resumes}')::int AS resumes,
+                h.score_factors #>> '{response,reason}' AS reason`,
     [maxAgeSeconds, maxResumes, staleSeconds, lookbackSeconds],
   );
-  return result.rows.map((row) => ({
-    historyId: Number(row.history_id),
-    sessionId: row.session_id,
-    messageId: row.message_id === null ? null : Number(row.message_id),
-    severity: row.severity,
-    resumes: Number(row.resumes ?? 0),
-  }));
+  return result.rows.map(abandonedFromRow);
+}
+
+/** The abandoned response has its staff record: 'abandoning' becomes
+ *  'abandoned'. Returns whether this call did it. */
+export async function finishResponseAbandon(historyId: number): Promise<boolean> {
+  const result = await pool.query(
+    `UPDATE risk_score_history h
+        SET ${RESPONSE_END_SQL(`'state', 'abandoned', 'endedAt', now()`)}
+      WHERE h.history_id = $1 AND h.score_factors #>> '{response,state}' = 'abandoning'`,
+    [historyId],
+  );
+  return (result.rowCount ?? 0) > 0;
 }
 
 /** What of a turn's response is already on record (each read from the row the
@@ -1239,24 +1417,60 @@ export interface ResponseRecord {
   autoFlag: boolean;
   /** The high-risk response ran ('high_risk_emergency') since the turn. */
   respond: boolean;
-  /** A risk page was asked for (sent, folded, owed a retry or suppressed). */
+  /** A risk page for this turn was asked for (sent, folded, owed a retry or
+   *  suppressed). */
   page: boolean;
   /** A crisis card was sent to the browser since the turn. */
   card: boolean;
 }
 
-/** Seconds before the turn's row within which a page or a card counts as this
- *  turn's: both go out when the turn scores, BEFORE its row is written. An
- *  earlier turn's page inside that margin is one the paging layer would have
- *  folded this turn's page into anyway. */
+/** What a resumed response is decided from. */
+export interface ResponseRecordRead {
+  record: ResponseRecord;
+  /** A person unflagged the session after the turn (after the late score,
+   *  for a re-score): the response is not finished behind their back. */
+  unflaggedSince: boolean;
+}
+
+/** Seconds before the turn's row within which a page with NO tie to a turn,
+ *  or a card, counts as this turn's: both go out when the turn scores, BEFORE
+ *  its row is written. */
 export const RESPONSE_EARLY_ACTION_MARGIN_S = 30;
 
 /**
  * Read what is on record of the response to the turn of risk row `historyId`.
- * Null when the row is gone. Throws on a failed read (the caller then treats
- * nothing as done: repeating a step is safer than skipping one).
+ * Null when the row is gone. Throws on a failed read: the caller then does
+ * nothing and tries again later (a resumed response acts only on what it has
+ * read).
+ *
+ * `base`:
+ *   'turn'     a response to the turn as it was scored when said. Counted
+ *              from the row's write. The flag and the alert row are tied to
+ *              the turn's message id.
+ *   'rescore'  the response to a LATE score of an unknown turn. Counted from
+ *              the moment the late score was recorded (`rescoredAt`), so what
+ *              the floor did for the turn earlier (its medium flag, on the
+ *              same message; its medium steer) is not mistaken for the
+ *              response to the real score.
+ *
+ * The page, how it is tied to the turn:
+ *   - a page asked for while finishing carries the row's id
+ *     (`paging.responseHistoryId`, or `rescoreHistoryId` for a re-score);
+ *   - a page asked for when the turn scored carries its message id
+ *     (`paging.turnMessageId`);
+ *   - a turn with NO message id (a check-in, an unsaved voice turn) cannot be
+ *     tied: any risk page of the session from RESPONSE_EARLY_ACTION_MARGIN_S
+ *     before its row counts. That is the limit of this record.
+ * The page of the high-risk response itself carries neither; it is covered by
+ * `respond` (the caller treats a response on record as its page on record).
  */
-export async function getResponseRecord(sessionId: string, historyId: number): Promise<ResponseRecord | null> {
+export async function getResponseRecord(
+  sessionId: string,
+  historyId: number,
+  base: 'turn' | 'rescore' = 'turn',
+): Promise<ResponseRecordRead | null> {
+  const since = base === 'rescore' ? RESCORED_AT_SQL('t') : 't.calculated_at';
+  const idKey = base === 'rescore' ? 'rescoreHistoryId' : 'responseHistoryId';
   const result = await pool.query<{
     steer: boolean;
     ladder: boolean;
@@ -1264,44 +1478,57 @@ export async function getResponseRecord(sessionId: string, historyId: number): P
     auto_flag: boolean;
     respond: boolean;
     page: boolean;
-    turn_at: Date;
+    unflagged_since: boolean | null;
+    since: Date;
   }>(
-    `SELECT t.calculated_at AS turn_at,
+    `SELECT ${since} AS since,
             EXISTS (SELECT 1 FROM intervention_actions ia
                      WHERE ia.session_id = t.session_id
-                       AND ia.performed_at >= t.calculated_at
+                       AND ia.performed_at >= ${since}
                        AND ia.action_type IN ('risk_steering', 'safety_protocol')
                        AND COALESCE(ia.action_details->>'trigger', '') <> 'risk_check_required'
                        AND COALESCE(ia.action_details->>'delivered', '') <> 'false') AS steer,
             EXISTS (SELECT 1 FROM intervention_actions ia
                      WHERE ia.session_id = t.session_id
-                       AND ia.performed_at >= t.calculated_at
+                       AND ia.performed_at >= ${since}
                        AND ia.action_type = 'risk_steering'
                        AND ia.action_details->>'trigger' = 'risk_check_required'
                        AND COALESCE(ia.action_details->>'delivered', '') <> 'false') AS ladder,
             EXISTS (SELECT 1 FROM crisis_events ce
                      WHERE ce.session_id = t.session_id
                        AND ce.event_type = 'flagged'
+                       ${base === 'rescore' ? `AND ce.created_at >= ${since}` : ''}
                        AND ((t.message_id IS NOT NULL AND ce.message_id::text = t.message_id::text)
-                            OR (t.message_id IS NULL AND ce.created_at >= t.calculated_at))) AS flag,
+                            OR (t.message_id IS NULL AND ce.created_at >= ${since}))) AS flag,
             EXISTS (SELECT 1 FROM intervention_actions ia
                      WHERE ia.session_id = t.session_id
-                       AND ia.performed_at >= t.calculated_at
+                       AND ia.performed_at >= ${since}
                        AND ia.action_type = 'auto_flag'
                        AND (t.message_id IS NULL
                             OR ia.action_details->>'messageId' = t.message_id::text)) AS auto_flag,
             EXISTS (SELECT 1 FROM intervention_actions ia
                      WHERE ia.session_id = t.session_id
-                       AND ia.performed_at >= t.calculated_at
+                       AND ia.performed_at >= ${since}
                        AND ia.action_type = 'high_risk_emergency') AS respond,
             EXISTS (SELECT 1 FROM intervention_actions ia
                      WHERE ia.session_id = t.session_id
-                       AND ia.performed_at >= t.calculated_at - make_interval(secs => $3::int)
                        AND ia.action_type IN ('crisis_sms_alert', 'external_api_called')
-                       AND ia.action_details #>> '{paging,kind}' = 'risk') AS page
+                       AND ia.action_details #>> '{paging,kind}' = 'risk'
+                       AND (ia.action_details #>> '{paging,${idKey}}' = t.history_id::text
+                            ${
+                              base === 'rescore'
+                                ? ''
+                                : `OR (t.message_id IS NOT NULL
+                                AND ia.action_details #>> '{paging,turnMessageId}' = t.message_id::text)
+                            OR (t.message_id IS NULL
+                                AND ia.performed_at >= ${since} - make_interval(secs => $3::int))`
+                            })) AS page,
+            (SELECT ts.crisis_unflagged_at > ${since}
+               FROM therapy_sessions ts WHERE ts.session_id = t.session_id) AS unflagged_since
        FROM risk_score_history t
       WHERE t.history_id = $2 AND t.session_id = $1 /* response-record */`,
-    [sessionId, historyId, RESPONSE_EARLY_ACTION_MARGIN_S],
+    // The margin ($3) is only in the statement for base 'turn'.
+    base === 'rescore' ? [sessionId, historyId] : [sessionId, historyId, RESPONSE_EARLY_ACTION_MARGIN_S],
   );
   const row = result.rows[0];
   if (!row) return null;
@@ -1312,7 +1539,7 @@ export async function getResponseRecord(sessionId: string, historyId: number): P
         WHERE e.session_id = $1
           AND e.emitted_at >= $2::timestamptz - make_interval(secs => $3::int)
         LIMIT 1`,
-      [sessionId, row.turn_at, RESPONSE_EARLY_ACTION_MARGIN_S],
+      [sessionId, row.since, base === 'rescore' ? 0 : RESPONSE_EARLY_ACTION_MARGIN_S],
     );
     card = emits.rows.length > 0;
   } catch (err) {
@@ -1320,12 +1547,29 @@ export async function getResponseRecord(sessionId: string, historyId: number): P
     if ((err as { code?: string } | null)?.code !== '42P01') throw err;
   }
   return {
-    steer: row.steer === true,
-    ladder: row.ladder === true,
-    flag: row.flag === true,
-    autoFlag: row.auto_flag === true,
-    respond: row.respond === true,
-    page: row.page === true,
-    card,
+    record: {
+      steer: row.steer === true,
+      ladder: row.ladder === true,
+      flag: row.flag === true,
+      autoFlag: row.auto_flag === true,
+      respond: row.respond === true,
+      page: row.page === true,
+      card,
+    },
+    unflaggedSince: row.unflagged_since === true,
   };
+}
+
+/**
+ * Did a person unflag this session after `since`? For a response being
+ * finished with no risk row to read it from (the row's write failed). Throws
+ * on a failed read.
+ */
+export async function sessionUnflaggedSince(sessionId: string, since: Date): Promise<boolean> {
+  const result = await pool.query<{ unflagged: boolean | null }>(
+    `SELECT ts.crisis_unflagged_at > $2::timestamptz AS unflagged
+       FROM therapy_sessions ts WHERE ts.session_id = $1`,
+    [sessionId, since],
+  );
+  return result.rows[0]?.unflagged === true;
 }

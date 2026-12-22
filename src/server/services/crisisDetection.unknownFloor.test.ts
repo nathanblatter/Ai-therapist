@@ -328,6 +328,42 @@ describe('switch ON: the scorer itself throws', () => {
     expect(integrityKinds()).toEqual([]);
   });
 
+  it("asked by the pipeline (track_response): the floored turn's response is owed on that row, like a scored turn's", async () => {
+    await settle(
+      analyzeMessageRisk(
+        { content: 'yes', session_id: 'sess-floor-throws-3', message_id: 79, track_response: true },
+        THROWING_HISTORY,
+      ),
+    );
+    const factors = JSON.parse(riskInserts()[0][1][4] as string);
+    expect(factors.unknown_turn).toEqual({ need: 'scorer_exception', floored: true, rescore: 'pending' });
+    // The verdict the backstop finishes the response from.
+    expect(factors.response).toEqual({
+      state: 'acting',
+      severity: 'none',
+      act: {
+        riskScore: 0,
+        severity: 'none',
+        factors: [],
+        breakdown: {},
+        assessmentStatus: 'unscored_error',
+        unknownTurn: { need: 'scorer_exception', floored: true },
+      },
+    });
+  });
+
+  it('the pipeline is told when the row could not be written (there is then no stored debt to claim)', async () => {
+    db.failRiskInsert = true;
+    const r = await settle(
+      analyzeMessageRisk(
+        { content: 'yes', session_id: 'sess-floor-throws-4', message_id: 80, track_response: true },
+        THROWING_HISTORY,
+      ),
+    );
+    expect(r.riskRowWritten).toBe(false);
+    expect(r.riskHistoryId).toBeUndefined();
+  });
+
   it('when that row cannot be written, the integrity event records the turn and it is still floored', async () => {
     db.failRiskInsert = true;
     const r = await settle(

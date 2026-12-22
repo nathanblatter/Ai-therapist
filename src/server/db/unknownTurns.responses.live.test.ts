@@ -37,20 +37,28 @@ vi.mock('../config/db.js', () => ({
 }));
 
 const {
-  abandonResponseActs,
   claimNeverAssessedTurns,
+  claimRescoreActAbandons,
+  claimRescoreActs,
+  claimResponseAbandons,
   claimResponseActFor,
   claimResponseActs,
   claimUnknownTurnRescores,
+  countNeverAssessedTurns,
   countTurnsNotAssessed,
+  endRescoreAct,
   expireUnknownTurnRescores,
   finishNeverAssessedNote,
+  finishRescoreActAbandon,
+  finishResponseAbandon,
   finishResponseAct,
-  finishResponseFor,
   getLastParticipantTurnScoring,
   getResponseRecord,
   hasFlooredUnknownTurn,
+  insertUnscoredTurnRow,
   sessionHasFlooredUnknownTurn,
+  sessionUnflaggedSince,
+  withdrawResponseAct,
 } = await import('./unknownTurns.queries.js');
 const { insertRiskScoreRow, insertIntegrityEvent } = await import('./sessionIntegrity.queries.js');
 
@@ -103,7 +111,8 @@ async function owedRow(
   messageId: number | null,
   opts: { ageSeconds?: number; response?: object } = {},
 ): Promise<number> {
-  await insertRiskScoreRow(
+  // The insert says which row it wrote: that id is what the debt is closed by.
+  const written = await insertRiskScoreRow(
     [
       sessionId,
       messageId,
@@ -116,8 +125,43 @@ async function owedRow(
     ],
     'scored',
   );
-  return newestRow(sessionId, opts.ageSeconds);
+  const newest = await newestRow(sessionId, opts.ageSeconds);
+  expect(written).toBe(newest);
+  return newest;
 }
+
+/** A row whose late score (re-score) is recorded and whose response is owed. */
+async function rescoredRow(
+  sessionId: string,
+  messageId: number | null,
+  opts: { ageSeconds?: number; rescoredSecondsAgo?: number; actingSecondsAgo?: number; mark?: object } = {},
+): Promise<number> {
+  const ago = (seconds: number): string => new Date(Date.now() - seconds * 1000).toISOString();
+  await insertRiskScoreRow(
+    [
+      sessionId,
+      messageId,
+      60,
+      'medium',
+      JSON.stringify({
+        method: 'llm_assessed',
+        unknown_turn: {
+          need: 'safety_question',
+          floored: true,
+          rescore: 'acting',
+          rescoredAt: ago(opts.rescoredSecondsAgo ?? 600),
+          actingAt: ago(opts.actingSecondsAgo ?? 600),
+          act: { ...VERDICT, riskScore: 60, severity: 'medium' },
+          ...opts.mark,
+        },
+      }),
+    ],
+    'scored',
+  );
+  return newestRow(sessionId, opts.ageSeconds ?? 900);
+}
+
+const NOTHING = { steer: false, ladder: false, flag: false, autoFlag: false, respond: false, page: false, card: false };
 
 /** A risk row as the scorer writes one for an unknown turn. */
 async function unknownRow(
@@ -253,31 +297,83 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
       ).not.toContain(id);
     });
 
-    it('finishResponseFor (the pipeline finished): by session and message, a check-in by null message', async () => {
+    it('a debt is closed by its OWN row id: other rows of the same session and message keep theirs', async () => {
       const s = await session();
       const m = await msg(s, 'user', 'x', 5);
-      const turn = await owedRow(s, m);
+      // The same message scored twice (a re-sent transcript batch), and two
+      // turns with no message id (a check-in and an unsaved voice turn).
+      const first = await owedRow(s, m);
+      const duplicate = await owedRow(s, m);
       const checkin = await owedRow(s, null);
-      expect(await finishResponseFor(s, m)).toBe(1);
-      expect((await factors(turn)).response.state).toBe('done');
+      const unsaved = await owedRow(s, null);
+      expect(new Set([first, duplicate, checkin, unsaved]).size).toBe(4);
+
+      expect(await finishResponseAct(duplicate)).toBe(true);
+      expect((await factors(first)).response.state).toBe('acting');
       expect((await factors(checkin)).response.state).toBe('acting');
-      expect(await finishResponseFor(s, null)).toBe(1);
-      expect((await factors(checkin)).response.state).toBe('done');
-      // Nothing owed: nothing marked.
-      expect(await finishResponseFor(s, m)).toBe(0);
+      expect((await factors(unsaved)).response.state).toBe('acting');
+
+      // A later no-id turn finishing does not close the earlier one's debt.
+      expect(await finishResponseAct(unsaved)).toBe(true);
+      expect((await factors(checkin)).response.state).toBe('acting');
+      expect((await factors(first)).response.state).toBe('acting');
+      await settleAll();
     });
 
-    it('claimResponseActFor (the prompt retry): at once whatever its age, but not while another instance holds it', async () => {
+    it('claimResponseActFor (the prompt retry): that row only, at once whatever its age, not while another instance holds it', async () => {
       const s = await session();
       const m = await msg(s, 'user', 'x', 2);
       const id = await owedRow(s, m);
-      const first = await claimResponseActFor(s, m, 'inst-A', 60);
-      expect(first).toMatchObject({ historyId: id, act: VERDICT, resumes: 1 });
-      expect(await claimResponseActFor(s, m, 'inst-B', 60)).toBeNull();
-      // Another message of the session has nothing to claim.
-      expect(await claimResponseActFor(s, m + 1_000_000, 'inst-A', 60)).toBeNull();
+      const duplicate = await owedRow(s, m);
+      const first = await claimResponseActFor(id, 'inst-A', 60);
+      expect(first).toMatchObject({ historyId: id, sessionId: s, messageId: m, act: VERDICT, resumes: 1 });
+      expect(await claimResponseActFor(id, 'inst-B', 60)).toBeNull();
+      // The newer row of the same message was not what was claimed.
+      expect((await factors(duplicate)).response).not.toHaveProperty('claimedBy');
+      expect(await claimResponseActFor(2_000_000_000, 'inst-A', 60)).toBeNull();
       await finishResponseAct(id);
-      expect(await claimResponseActFor(s, m, 'inst-A', 0)).toBeNull();
+      expect(await claimResponseActFor(id, 'inst-A', 0)).toBeNull();
+      // The other row's debt is still there, and is its own to claim.
+      expect(await claimResponseActFor(duplicate, 'inst-A', 60)).toMatchObject({ historyId: duplicate });
+      await settleAll();
+    });
+
+    it('withdrawResponseAct closes a debt without making it, with the reason on the row', async () => {
+      const s = await session();
+      const id = await owedRow(s, await msg(s, 'user', 'x', 300), { ageSeconds: 300 });
+      expect(await withdrawResponseAct(id, 'staff_unflagged_after_turn')).toBe(true);
+      expect(await withdrawResponseAct(id, 'staff_unflagged_after_turn')).toBe(false);
+      const response = (await factors(id)).response;
+      expect(response).toMatchObject({ state: 'withdrawn', reason: 'staff_unflagged_after_turn' });
+      expect(response).not.toHaveProperty('act');
+      expect(
+        (await claimResponseActs(50, 'inst-A', STALE, TWO_HOURS, MAX_RESUMES)).map((c) => c.historyId),
+      ).not.toContain(id);
+      expect((await claimResponseAbandons(1, 0, 1, DAY)).map((a) => a.historyId)).not.toContain(id);
+    });
+
+    it('an unscored (floored) turn row carries the debt when asked, and says which row it is', async () => {
+      const s = await session();
+      const m = await msg(s, 'user', 'x', 5);
+      const tracked = await insertUnscoredTurnRow({
+        sessionId: s,
+        messageId: m,
+        need: 'scorer_exception',
+        trackResponse: true,
+      });
+      const untracked = await insertUnscoredTurnRow({ sessionId: s, messageId: m, need: 'pipeline_exception' });
+      expect(typeof tracked).toBe('number');
+      const marked = await factors(tracked!);
+      expect(marked.response).toMatchObject({ state: 'acting' });
+      expect(marked.response.act).toMatchObject({
+        assessmentStatus: 'unscored_error',
+        unknownTurn: { need: 'scorer_exception', floored: true },
+      });
+      expect(marked.unknown_turn).toMatchObject({ rescore: 'pending', floored: true });
+      expect(await factors(untracked!)).not.toHaveProperty('response');
+      // Claimable like any owed response.
+      expect(await claimResponseActFor(tracked!, 'inst-A', 60)).toMatchObject({ historyId: tracked });
+      await settleAll();
     });
 
     it('never a demo account, a sandbox/demo session or a harness session', async () => {
@@ -289,12 +385,12 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
       ];
       const claimed = (await claimResponseActs(50, 'inst-A', STALE, TWO_HOURS, MAX_RESUMES)).map((c) => c.historyId);
       for (const id of ids) expect(claimed).not.toContain(id);
-      const abandoned = (await abandonResponseActs(1, 0, 1, DAY)).map((a) => a.historyId);
+      const abandoned = (await claimResponseAbandons(1, 0, 1, DAY)).map((a) => a.historyId);
       for (const id of ids) expect(abandoned).not.toContain(id);
       await settleAll();
     });
 
-    it('past the window, or resumed too often: abandoned ONCE, returned for the staff record, verdict dropped', async () => {
+    it('past the window, or resumed too often: given up in TWO phases, so the staff record is never skipped', async () => {
       const s = await session();
       const old = await owedRow(s, await msg(s, 'user', 'a', 8000), { ageSeconds: 8000 });
       const stuck = await owedRow(s, await msg(s, 'user', 'b', 900), {
@@ -308,20 +404,133 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
       expect(claimed).not.toContain(old);
       expect(claimed).not.toContain(stuck);
       const [a, b] = await Promise.all([
-        abandonResponseActs(TWO_HOURS, MAX_RESUMES, STALE, DAY),
-        abandonResponseActs(TWO_HOURS, MAX_RESUMES, STALE, DAY),
+        claimResponseAbandons(TWO_HOURS, MAX_RESUMES, STALE, DAY),
+        claimResponseAbandons(TWO_HOURS, MAX_RESUMES, STALE, DAY),
       ]);
       const mine = [...a, ...b].filter((r) => r.sessionId === s);
       expect(mine.map((r) => r.historyId).sort()).toEqual([old, stuck].sort());
-      expect(mine.find((r) => r.historyId === old)).toMatchObject({ severity: 'high', resumes: 0 });
-      expect((await factors(old)).response).toMatchObject({ state: 'abandoned', reason: 'not_completed_in_time' });
-      expect((await factors(stuck)).response).toMatchObject({ state: 'abandoned', reason: 'resumed_too_often' });
+      expect(mine.find((r) => r.historyId === old)).toMatchObject({
+        severity: 'high',
+        resumes: 0,
+        reason: 'not_completed_in_time',
+      });
+      expect(mine.find((r) => r.historyId === stuck)).toMatchObject({ reason: 'resumed_too_often' });
+      // Phase one: claimed, not closed. No more resumes; the verdict is gone.
+      expect((await factors(old)).response).toMatchObject({ state: 'abandoning', reason: 'not_completed_in_time' });
+      expect((await factors(stuck)).response).toMatchObject({ state: 'abandoning', reason: 'resumed_too_often' });
       expect((await factors(old)).response).not.toHaveProperty('act');
-      // Once.
-      expect((await abandonResponseActs(TWO_HOURS, MAX_RESUMES, STALE, DAY)).filter((r) => r.sessionId === s)).toEqual(
-        [],
+      expect(
+        (await claimResponseActs(50, 'inst-A', STALE, TWO_HOURS, MAX_RESUMES)).map((c) => c.historyId),
+      ).not.toContain(old);
+      // A fresh claim is somebody's: not taken again yet.
+      expect(
+        (await claimResponseAbandons(TWO_HOURS, MAX_RESUMES, STALE, DAY)).filter((r) => r.sessionId === s),
+      ).toEqual([]);
+
+      // The staff record of `old` was written: closed, once.
+      expect(await finishResponseAbandon(old)).toBe(true);
+      expect(await finishResponseAbandon(old)).toBe(false);
+      expect((await factors(old)).response).toMatchObject({ state: 'abandoned', reason: 'not_completed_in_time' });
+
+      // The record of `stuck` was NOT written (it failed, or the process
+      // stopped): once the claim is stale it is taken again, same reason.
+      await q(
+        `UPDATE risk_score_history
+            SET score_factors = jsonb_set(score_factors, '{response,abandoningAt}', to_jsonb(now() - interval '10 minutes'))
+          WHERE history_id = $1`,
+        [stuck],
       );
+      const again = (await claimResponseAbandons(TWO_HOURS, MAX_RESUMES, STALE, DAY)).filter((r) => r.sessionId === s);
+      expect(again.map((r) => r.historyId)).toEqual([stuck]);
+      expect(again[0]).toMatchObject({ reason: 'resumed_too_often', severity: 'high' });
+      expect(await finishResponseAbandon(stuck)).toBe(true);
+      expect(
+        (await claimResponseAbandons(TWO_HOURS, MAX_RESUMES, STALE, DAY)).filter((r) => r.sessionId === s),
+      ).toEqual([]);
       await settleAll();
+    });
+
+    describe('the response owed to a LATE score (a re-scored turn) is capped the same way', () => {
+      it('resumed while inside the window and under the cap; the claim says when the score was recorded', async () => {
+        const s = await session();
+        const id = await rescoredRow(s, await msg(s, 'user', 'x', 900));
+        const claims = await claimRescoreActs(50, 'inst-A', STALE, DAY, TWO_HOURS, MAX_RESUMES);
+        const mine = claims.find((c) => c.historyId === id);
+        expect(mine).toMatchObject({ sessionId: s, resumes: 1 });
+        expect(Date.now() - mine!.scoredAt.getTime()).toBeGreaterThan(590_000);
+        expect(Date.now() - mine!.scoredAt.getTime()).toBeLessThan(700_000);
+        await settleAll();
+      });
+
+      it('NOT resumed after 5 resumes, or 2 hours after the late score, however far the look-back reaches', async () => {
+        const s = await session();
+        const tooOften = await rescoredRow(s, await msg(s, 'user', 'a', 900), { mark: { actResumes: MAX_RESUMES } });
+        const tooOld = await rescoredRow(s, await msg(s, 'user', 'b', 9000), {
+          ageSeconds: 9000,
+          rescoredSecondsAgo: 8000,
+        });
+        // An old TURN whose score is recent is still inside the window.
+        const oldTurnFreshScore = await rescoredRow(s, await msg(s, 'user', 'c', 9000), {
+          ageSeconds: 9000,
+          rescoredSecondsAgo: 600,
+        });
+        const claimed = (await claimRescoreActs(50, 'inst-A', STALE, DAY, TWO_HOURS, MAX_RESUMES)).map(
+          (c) => c.historyId,
+        );
+        expect(claimed).toContain(oldTurnFreshScore);
+        expect(claimed).not.toContain(tooOften);
+        expect(claimed).not.toContain(tooOld);
+
+        const [a, b] = await Promise.all([
+          claimRescoreActAbandons(TWO_HOURS, MAX_RESUMES, STALE, DAY),
+          claimRescoreActAbandons(TWO_HOURS, MAX_RESUMES, STALE, DAY),
+        ]);
+        const mine = [...a, ...b].filter((r) => r.sessionId === s);
+        expect(mine.map((r) => r.historyId).sort()).toEqual([tooOften, tooOld].sort());
+        expect(mine.find((r) => r.historyId === tooOften)).toMatchObject({
+          reason: 'resumed_too_often',
+          severity: 'medium',
+          resumes: MAX_RESUMES,
+        });
+        expect(mine.find((r) => r.historyId === tooOld)).toMatchObject({ reason: 'not_completed_in_time' });
+        // Phase one: still 'acting' on the row, but nobody resumes it.
+        expect((await factors(tooOften)).unknown_turn).toMatchObject({
+          rescore: 'acting',
+          actEnd: { state: 'noting', reason: 'resumed_too_often' },
+        });
+        expect((await claimRescoreActs(50, 'inst-A', 0, DAY, DAY, 1000)).map((c) => c.historyId)).not.toContain(
+          tooOften,
+        );
+        // Recorded: closed once.
+        expect(await finishRescoreActAbandon(tooOften)).toBe(true);
+        expect(await finishRescoreActAbandon(tooOften)).toBe(false);
+        const closed = (await factors(tooOften)).unknown_turn;
+        expect(closed).toMatchObject({ rescore: 'done', actEnd: { state: 'noted', reason: 'resumed_too_often' } });
+        expect(closed).not.toHaveProperty('act');
+        // Not recorded: taken again once the claim is stale.
+        await q(
+          `UPDATE risk_score_history
+              SET score_factors = jsonb_set(score_factors, '{unknown_turn,actEnd,at}', to_jsonb(now() - interval '10 minutes'))
+            WHERE history_id = $1`,
+          [tooOld],
+        );
+        const again = (await claimRescoreActAbandons(TWO_HOURS, MAX_RESUMES, STALE, DAY)).filter(
+          (r) => r.sessionId === s,
+        );
+        expect(again.map((r) => r.historyId)).toEqual([tooOld]);
+        expect(again[0]).toMatchObject({ reason: 'not_completed_in_time' });
+        await settleAll();
+      });
+
+      it('endRescoreAct closes it without a response, with the reason on the row', async () => {
+        const s = await session();
+        const id = await rescoredRow(s, await msg(s, 'user', 'x', 900));
+        expect(await endRescoreAct(id, 'staff_unflagged_after_turn')).toBe(true);
+        expect(await endRescoreAct(id, 'staff_unflagged_after_turn')).toBe(false);
+        const mark = (await factors(id)).unknown_turn;
+        expect(mark).toMatchObject({ rescore: 'done', actNotMade: 'staff_unflagged_after_turn' });
+        expect(mark).not.toHaveProperty('act');
+      });
     });
 
     describe('getResponseRecord: what of the response is already on record', () => {
@@ -335,15 +544,7 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
       it('nothing on record: every step is owed; an unknown row is null', async () => {
         const s = await session();
         const id = await owedRow(s, await msg(s, 'user', 'x', 300), { ageSeconds: 300 });
-        expect(await getResponseRecord(s, id)).toEqual({
-          steer: false,
-          ladder: false,
-          flag: false,
-          autoFlag: false,
-          respond: false,
-          page: false,
-          card: false,
-        });
+        expect(await getResponseRecord(s, id)).toEqual({ record: NOTHING, unflaggedSince: false });
         expect(await getResponseRecord(s, 2_000_000_000)).toBeNull();
         await settleAll();
       });
@@ -365,37 +566,40 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
         // A steer that was not delivered is not a steer; a vendor-cut page is not this turn's page.
         await action(s, 'risk_steering', { severity: 'high', delivered: false }, 100);
         await action(s, 'crisis_sms_alert', { paging: { kind: 'vendor_cut', decision: 'paged' } }, 100);
+        // A risk page for ANOTHER turn of the session, sent moments before
+        // this turn's row, is not this turn's page: the turn has a message id
+        // and the page names a different one (or none).
+        await action(s, 'crisis_sms_alert', { paging: { kind: 'risk', decision: 'paged', turnMessageId: m - 1 } }, 310);
+        await action(s, 'crisis_sms_alert', { paging: { kind: 'risk', decision: 'paged' } }, 310);
         const none = await getResponseRecord(s, id);
-        expect(none).toEqual({
-          steer: false,
-          ladder: false,
-          flag: false,
-          autoFlag: false,
-          respond: false,
-          page: false,
-          card: false,
-        });
+        expect(none?.record).toEqual(NOTHING);
 
         await action(s, 'safety_protocol', { severity: 'high' }, 200);
-        expect(await getResponseRecord(s, id)).toMatchObject({ steer: true, ladder: false });
+        expect((await getResponseRecord(s, id))?.record).toMatchObject({ steer: true, ladder: false });
         await action(s, 'risk_steering', { trigger: 'risk_check_required', delivered: true }, 200);
-        expect(await getResponseRecord(s, id)).toMatchObject({ steer: true, ladder: true });
+        expect((await getResponseRecord(s, id))?.record).toMatchObject({ steer: true, ladder: true });
         await q(
           `INSERT INTO crisis_events (session_id, event_type, severity, risk_score, triggered_by, trigger_method, message_id)
            VALUES ($1, 'flagged', 'high', 85, 'system', 'auto', $2)`,
           [s, m],
         );
-        expect(await getResponseRecord(s, id)).toMatchObject({ flag: true, autoFlag: false });
+        expect((await getResponseRecord(s, id))?.record).toMatchObject({ flag: true, autoFlag: false });
         await action(s, 'auto_flag', { messageId: m, severity: 'high' }, 200);
         await action(s, 'high_risk_emergency', {}, 200);
         // The page and the card go out when the turn scores, just BEFORE its row is written.
-        await action(s, 'crisis_sms_alert', { paging: { kind: 'risk', decision: 'folded' } }, 305);
+        // It is tied to the turn by the turn's message id.
+        await action(
+          s,
+          'crisis_sms_alert',
+          { paging: { kind: 'risk', decision: 'folded', turnMessageId: String(m) } },
+          305,
+        );
         await q(
           `INSERT INTO crisis_resource_emits (session_id, reason, severity, emitted_at)
            VALUES ($1, 'risk_score', 'high', now() - interval '305 seconds')`,
           [s],
         );
-        expect(await getResponseRecord(s, id)).toEqual({
+        expect((await getResponseRecord(s, id))?.record).toEqual({
           steer: true,
           ladder: true,
           flag: true,
@@ -404,6 +608,105 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
           page: true,
           card: true,
         });
+        await settleAll();
+      });
+
+      it('the page of a turn: by its message id, by the row id of a late page, and for a turn with NO id by time', async () => {
+        const s = await session();
+        const m = await msg(s, 'user', 'x', 300);
+        const withId = await owedRow(s, m, { ageSeconds: 300 });
+        const noId = await owedRow(s, null, { ageSeconds: 300 });
+        // A page asked for while finishing the response names the row.
+        await action(s, 'crisis_sms_alert', { paging: { kind: 'risk', responseHistoryId: withId } }, 10);
+        expect((await getResponseRecord(s, withId))?.record.page).toBe(true);
+        // It names another row: not the page of the no-id turn, and too late
+        // to be the page sent when that turn scored... but a no-id turn
+        // cannot be told apart from the session's other pages after its row:
+        // the stated limit of this record.
+        expect((await getResponseRecord(s, noId))?.record.page).toBe(true);
+
+        const other = await session();
+        const lonely = await owedRow(other, null, { ageSeconds: 300 });
+        expect((await getResponseRecord(other, lonely))?.record.page).toBe(false);
+        // Before the 30 s margin: an earlier turn's.
+        await action(other, 'crisis_sms_alert', { paging: { kind: 'risk' } }, 400);
+        expect((await getResponseRecord(other, lonely))?.record.page).toBe(false);
+        await action(other, 'crisis_sms_alert', { paging: { kind: 'risk' } }, 320);
+        expect((await getResponseRecord(other, lonely))?.record.page).toBe(true);
+        await settleAll();
+      });
+
+      it('says when a person unflagged the session AFTER the turn, whether or not the flag is on record', async () => {
+        const s = await session();
+        const m = await msg(s, 'user', 'x', 300);
+        const id = await owedRow(s, m, { ageSeconds: 300 });
+        expect((await getResponseRecord(s, id))?.unflaggedSince).toBe(false);
+        // Unflagged BEFORE the turn: an older matter; the turn's response stands.
+        await q(
+          `UPDATE therapy_sessions SET crisis_unflagged_at = now() - interval '600 seconds' WHERE session_id = $1`,
+          [s],
+        );
+        expect((await getResponseRecord(s, id))?.unflaggedSince).toBe(false);
+        expect(await sessionUnflaggedSince(s, new Date(Date.now() - 300_000))).toBe(false);
+        // Unflagged AFTER the turn, with no flag event for it on record.
+        await q(
+          `UPDATE therapy_sessions SET crisis_unflagged_at = now() - interval '60 seconds' WHERE session_id = $1`,
+          [s],
+        );
+        const read = await getResponseRecord(s, id);
+        expect(read).toMatchObject({ unflaggedSince: true, record: { flag: false } });
+        expect(await sessionUnflaggedSince(s, new Date(Date.now() - 300_000))).toBe(true);
+        // And with the flag on record.
+        await q(
+          `INSERT INTO crisis_events (session_id, event_type, severity, risk_score, triggered_by, trigger_method, message_id)
+           VALUES ($1, 'flagged', 'high', 85, 'system', 'auto', $2)`,
+          [s, m],
+        );
+        expect(await getResponseRecord(s, id)).toMatchObject({ unflaggedSince: true, record: { flag: true } });
+        await settleAll();
+      });
+
+      it("base 'rescore': counted from the late score, so the floor's earlier flag and steer are not its response", async () => {
+        const s = await session();
+        const m = await msg(s, 'user', 'x', 900);
+        const id = await rescoredRow(s, m, { ageSeconds: 900, rescoredSecondsAgo: 300 });
+        // What the floor did when the turn was said (before the late score).
+        await action(s, 'risk_steering', { severity: 'medium' }, 880);
+        await action(s, 'auto_flag', { messageId: m, severity: 'medium' }, 880);
+        await q(
+          `INSERT INTO crisis_events (session_id, event_type, severity, risk_score, triggered_by, trigger_method, message_id, created_at)
+           VALUES ($1, 'flagged', 'medium', 50, 'system', 'auto', $2, now() - interval '880 seconds')`,
+          [s, m],
+        );
+        await action(s, 'crisis_sms_alert', { paging: { kind: 'risk', turnMessageId: String(m) } }, 880);
+        expect(await getResponseRecord(s, id, 'rescore')).toEqual({ record: NOTHING, unflaggedSince: false });
+        // The same record read for the turn itself does see them.
+        expect((await getResponseRecord(s, id, 'turn'))?.record).toMatchObject({ steer: true, flag: true, page: true });
+        // The response to the late score.
+        await q(
+          `INSERT INTO crisis_events (session_id, event_type, severity, risk_score, triggered_by, trigger_method, message_id, created_at)
+           VALUES ($1, 'flagged', 'high', 85, 'system', 'auto', $2, now() - interval '200 seconds')`,
+          [s, m],
+        );
+        await action(s, 'auto_flag', { messageId: m, severity: 'high' }, 200);
+        await action(s, 'crisis_sms_alert', { paging: { kind: 'risk', rescoreHistoryId: id } }, 200);
+        expect((await getResponseRecord(s, id, 'rescore'))?.record).toMatchObject({
+          flag: true,
+          autoFlag: true,
+          page: true,
+          steer: false,
+        });
+        // Unflagged after the turn but BEFORE the late score: not "since".
+        await q(
+          `UPDATE therapy_sessions SET crisis_unflagged_at = now() - interval '600 seconds' WHERE session_id = $1`,
+          [s],
+        );
+        expect((await getResponseRecord(s, id, 'rescore'))?.unflaggedSince).toBe(false);
+        await q(
+          `UPDATE therapy_sessions SET crisis_unflagged_at = now() - interval '100 seconds' WHERE session_id = $1`,
+          [s],
+        );
+        expect((await getResponseRecord(s, id, 'rescore'))?.unflaggedSince).toBe(true);
         await settleAll();
       });
 
@@ -417,7 +720,7 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
            VALUES ($1, 'flagged', 'medium', 55, 'system', 'auto', $2)`,
           [s, other],
         );
-        expect((await getResponseRecord(s, id))!.flag).toBe(false);
+        expect((await getResponseRecord(s, id))!.record.flag).toBe(false);
         await settleAll();
       });
     });
@@ -534,6 +837,102 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
         (await claimNeverAssessedTurns(50, STALE, DAY)).filter((t) => t.sessionId === s).map((t) => t.historyId),
       ).toEqual([unavailable]);
       await settleAll();
+    });
+
+    it('countNeverAssessedTurns: how many of ONE session, for its single work item', async () => {
+      const s = await session();
+      const other = await session();
+      await unknownRow(s, null, { ageSeconds: 8000, mark: { rescore: 'expired' } });
+      await unknownRow(s, null, { ageSeconds: 8000, floored: false, need: 'sweep_only', mark: { rescore: 'expired' } });
+      await unknownRow(s, null, { ageSeconds: 8000, mark: { rescore: 'unavailable', reason: 'content_not_stored' } });
+      // Not counted: still owed, re-scored, or ended as a demo/harness turn.
+      await unknownRow(s, null, { ageSeconds: 60 });
+      await unknownRow(s, null, { ageSeconds: 8000, mark: { rescore: 'done' } });
+      await unknownRow(s, null, {
+        ageSeconds: 8000,
+        mark: { rescore: 'unavailable', reason: 'demo_or_harness_session' },
+      });
+      await unknownRow(other, null, { ageSeconds: 8000, mark: { rescore: 'expired' } });
+      expect(await countNeverAssessedTurns(s)).toEqual({ turns: 3, floored: 2 });
+      expect(await countNeverAssessedTurns(other)).toEqual({ turns: 1, floored: 1 });
+      await settleAll();
+    });
+
+    describe('the work item writes the staff records lean on', () => {
+      const base = (sourceId: string) => ({
+        orgId: 1,
+        clientId: userId,
+        itemType: 'crisis_flag' as const,
+        severity: 'urgent' as const,
+        title: 'first',
+        detail: { turns: 1 },
+        sourceTable: 'therapy_sessions',
+        sourceId,
+      });
+
+      it('refreshOpenWorkItem rewrites an OPEN item in place (one item per session, updated not duplicated)', async () => {
+        const { insertWorkItem, refreshOpenWorkItem, workItemExists } = await import('./workQueue.queries.js');
+        const key = `${tag}_s1:turns_never_assessed`;
+        expect(await workItemExists('crisis_flag', 'therapy_sessions', key)).toBe(false);
+        const created = await insertWorkItem({ ...base(key), reopen: true });
+        expect(created).not.toBeNull();
+        // Open already: no second item, no re-notify.
+        expect(await insertWorkItem({ ...base(key), title: 'second', reopen: true })).toBeNull();
+        const refreshed = await refreshOpenWorkItem({
+          itemType: 'crisis_flag',
+          sourceTable: 'therapy_sessions',
+          sourceId: key,
+          title: 'Review needed: 4 participant turns in this session were never risk-assessed',
+          detail: { turns: 4 },
+        });
+        expect(refreshed).toMatchObject({ item_id: created!.item_id, status: 'open', detail: { turns: 4 } });
+        expect(refreshed!.title).toContain('4 participant turns');
+        expect((await q(`SELECT count(*)::int AS n FROM work_items WHERE source_id = $1`, [key])).rows[0].n).toBe(1);
+        expect(await workItemExists('crisis_flag', 'therapy_sessions', key)).toBe(true);
+        // Closed by a person: not rewritten behind their back; a new turn reopens it.
+        await q(`UPDATE work_items SET status = 'resolved', resolved_at = now() WHERE item_id = $1`, [
+          created!.item_id,
+        ]);
+        expect(
+          await refreshOpenWorkItem({
+            itemType: 'crisis_flag',
+            sourceTable: 'therapy_sessions',
+            sourceId: key,
+            title: 'x',
+          }),
+        ).toBeNull();
+        expect(await insertWorkItem({ ...base(key), title: 'reopened', reopen: true })).toMatchObject({
+          item_id: created!.item_id,
+          status: 'open',
+        });
+        await q(`DELETE FROM work_items WHERE source_id = $1`, [key]);
+      });
+
+      it('reopenIfClosedBefore: an item a person closed AFTER the turn stays closed; one closed before it reopens', async () => {
+        const { insertWorkItem } = await import('./workQueue.queries.js');
+        const key = `${tag}_s2:high`;
+        const created = await insertWorkItem({ ...base(key), reopen: true });
+        await q(
+          `UPDATE work_items SET status = 'resolved', resolved_at = now() - interval '60 seconds' WHERE item_id = $1`,
+          [created!.item_id],
+        );
+        // The turn was said 5 minutes ago; staff resolved the item 1 minute ago.
+        const turnAt = new Date(Date.now() - 300_000);
+        expect(await insertWorkItem({ ...base(key), reopen: true, reopenIfClosedBefore: turnAt })).toBeNull();
+        expect((await q(`SELECT status FROM work_items WHERE item_id = $1`, [created!.item_id])).rows[0].status).toBe(
+          'resolved',
+        );
+        // A turn said after the item was closed is a new matter: reopened.
+        expect(
+          await insertWorkItem({ ...base(key), reopen: true, reopenIfClosedBefore: new Date(Date.now() - 5_000) }),
+        ).toMatchObject({ item_id: created!.item_id, status: 'open' });
+        // No existing item: created as usual.
+        const fresh = `${tag}_s3:high`;
+        expect(await insertWorkItem({ ...base(fresh), reopen: true, reopenIfClosedBefore: turnAt })).toMatchObject({
+          status: 'open',
+        });
+        await q(`DELETE FROM work_items WHERE source_id = ANY($1::text[])`, [[key, fresh]]);
+      });
     });
 
     it('never a demo or harness session, and never a turn ended as one', async () => {

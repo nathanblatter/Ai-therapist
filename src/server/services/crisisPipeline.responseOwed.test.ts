@@ -8,6 +8,10 @@
 //      handed to the backstop when a step failed;
 //   3. finishing it (`completing`) does nothing twice: what is on record for
 //      the turn is not repeated.
+// "A step failed" is tested with the failures the real functions make:
+// flagSessionCrisis throws; logInterventionAction and executeGraduatedResponse
+// swallow their errors and answer false. What the pipeline cannot tell (a
+// voice steer that was not delivered) is tested as NOT keeping the debt.
 // Every collaborator is mocked (the harness of crisisPipeline.unknowns.test.ts).
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
@@ -89,6 +93,8 @@ const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js')
 const { clearCrisisResourceState } = await import('./crisisResources.js');
 
 let seq = 0;
+/** The id the scorer reports for the turn's risk row. */
+const HID = 7777;
 const turn = () => ({ sessionId: `owed_${++seq}`, messageId: 900 + seq, content: 'yes' });
 const verdict = (riskScore: number, severity: string, extra: Record<string, unknown> = {}) => ({
   riskScore,
@@ -97,6 +103,8 @@ const verdict = (riskScore: number, severity: string, extra: Record<string, unkn
   breakdown: {},
   assessmentStatus: 'scored' as const,
   sessionFlaggedHigh: false,
+  // The scorer says which risk row it wrote: the debt is settled by that id.
+  riskHistoryId: HID,
   ...extra,
 });
 const NOTHING = { steer: false, ladder: false, flag: false, autoFlag: false, respond: false, page: false, card: false };
@@ -153,7 +161,28 @@ describe('nothing is broken: the turn is exactly what it was, and its debt is cl
     expect(m.analyzeMessageRisk.mock.calls[0][0]).toMatchObject({ track_response: true });
     // ...and the response is marked done, not handed to the backstop.
     expect(m.markResponseDone).toHaveBeenCalledTimes(1);
-    expect(m.markResponseDone).toHaveBeenCalledWith(t.sessionId, t.messageId);
+    // By the risk row's own id, never by (session, message id).
+    expect(m.markResponseDone).toHaveBeenCalledWith(t.sessionId, HID);
+    expect(m.scheduleResponseCompletion).not.toHaveBeenCalled();
+    // The page asked for when the turn scored says which turn it is for.
+    if (severity === 'high') {
+      expect(m.pageHighRisk.mock.calls[0][2]).toMatchObject({ turnMessageId: String(t.messageId) });
+    }
+  });
+
+  it('a turn with NO message id (a check-in, an unsaved voice turn) is settled by its row id too', async () => {
+    m.analyzeMessageRisk.mockResolvedValue(verdict(55, 'medium'));
+    const t = { ...turn(), messageId: null };
+    await runCrisisPipeline(t, 'realtime');
+    await _settleBackgroundForTests();
+    expect(m.markResponseDone).toHaveBeenCalledWith(t.sessionId, HID);
+  });
+
+  it('the scorer did not say which row it wrote: nothing is marked by guesswork', async () => {
+    m.analyzeMessageRisk.mockResolvedValue(verdict(55, 'medium', { riskHistoryId: undefined }));
+    await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(m.markResponseDone).not.toHaveBeenCalled();
     expect(m.scheduleResponseCompletion).not.toHaveBeenCalled();
   });
 
@@ -206,9 +235,60 @@ describe('one step throws after the score: the others still run, and the respons
       messageId: t.messageId,
       channel: 'realtime',
       failedSteps: ['steer'],
-      hasRow: true,
+      historyId: HID,
       verdict: { riskScore: 85, severity: 'high' },
     });
+    // What this pass did carry out (read only when the turn has no row).
+    const done = m.scheduleResponseCompletion.mock.calls[0][0].doneSteps as string[];
+    // (The high card is not listed: it goes out with the verdict and this
+    // process's own once-per-session memory keeps it from going out twice.)
+    expect([...done].sort()).toEqual(['auto_flag', 'flag', 'ladder', 'page', 'respond'].sort());
+  });
+
+  it("the 'auto_flag' row is NOT written (the real failure: the logger swallows it and answers false): owed", async () => {
+    m.analyzeMessageRisk.mockResolvedValue(verdict(55, 'medium'));
+    m.logInterventionAction.mockImplementation(async (_s: string, type: string) => type !== 'auto_flag');
+    const r = await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(r.responseIncomplete).toEqual(['auto_flag']);
+    expect(r.flagged).toBe(true);
+    expect(m.executeGraduatedResponse).toHaveBeenCalledTimes(1);
+    expect(m.markResponseDone).not.toHaveBeenCalled();
+    expect(m.scheduleResponseCompletion).toHaveBeenCalledTimes(1);
+    expect(m.scheduleResponseCompletion.mock.calls[0][0].doneSteps).not.toContain('auto_flag');
+  });
+
+  it('the high-risk response did not complete (the real failure: it swallows and answers false): owed', async () => {
+    m.analyzeMessageRisk.mockResolvedValue(verdict(85, 'high'));
+    m.executeGraduatedResponse.mockResolvedValue(false);
+    const r = await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(r.responseIncomplete).toEqual(['respond']);
+    expect(m.markResponseDone).not.toHaveBeenCalled();
+    expect(m.scheduleResponseCompletion.mock.calls[0][0].doneSteps).not.toContain('respond');
+  });
+
+  it('NOT closed, and said so: a voice steer that was not delivered (false) does not keep the response owed', async () => {
+    // maybeSteerSession answers false for a cooldown and a held steer as
+    // well as for a failed send, so false cannot be read as "failed".
+    m.analyzeMessageRisk.mockResolvedValue(verdict(55, 'medium'));
+    m.maybeSteerSession.mockResolvedValue(false);
+    const r = await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(r.responseIncomplete).toBeUndefined();
+    expect(m.markResponseDone).toHaveBeenCalledTimes(1);
+  });
+
+  it('NOT closed, and said so: a work item that could not be filed does not keep the response owed', async () => {
+    m.analyzeMessageRisk.mockResolvedValue(verdict(55, 'medium'));
+    m.enqueueWorkItem.mockResolvedValue(null);
+    const r = await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(m.enqueueWorkItem).toHaveBeenCalledTimes(1);
+    // A first pass reopens a closed item, as always.
+    expect(m.enqueueWorkItem.mock.calls[0][0]).toMatchObject({ reopen: true });
+    expect(m.enqueueWorkItem.mock.calls[0][0]).not.toHaveProperty('reopenIfClosedBefore');
+    expect(r.responseIncomplete).toBeUndefined();
   });
 
   it('chat, the steer log throws: the guidance is still returned, and the flag still happens', async () => {
@@ -264,20 +344,45 @@ describe('one step throws after the score: the others still run, and the respons
   });
 
   it('the risk row could not be written: the backstop is told there is no stored debt', async () => {
-    m.analyzeMessageRisk.mockResolvedValue(verdict(85, 'high', { riskRowWritten: false }));
+    m.analyzeMessageRisk.mockResolvedValue(verdict(85, 'high', { riskRowWritten: false, riskHistoryId: undefined }));
     m.maybeSteerSession.mockRejectedValue(new Error('x'));
     await runCrisisPipeline(turn(), 'realtime');
     await _settleBackgroundForTests();
-    expect(m.scheduleResponseCompletion.mock.calls[0][0]).toMatchObject({ hasRow: false });
+    const owed = m.scheduleResponseCompletion.mock.calls[0][0];
+    expect(owed).toMatchObject({ historyId: null, failedSteps: ['steer'] });
+    // The flag counts as done because THIS pass wrote it, not because it did
+    // not fail.
+    expect(owed.doneSteps).toContain('flag');
+    expect(owed.doneSteps).not.toContain('steer');
+    expect(m.markResponseDone).not.toHaveBeenCalled();
+  });
+
+  it('no row, and the turn did not flag (the session is already flagged higher): the flag is NOT reported as done', async () => {
+    m.getSessionCrisisState.mockResolvedValue({ crisis_flagged: true, crisis_severity: 'high', crisis_risk_score: 90 });
+    m.analyzeMessageRisk.mockResolvedValue(verdict(55, 'medium', { riskRowWritten: false, riskHistoryId: undefined }));
+    m.maybeRequireRiskCheck.mockRejectedValue(new Error('x'));
+    await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(m.flagSessionCrisis).not.toHaveBeenCalled();
+    const owed = m.scheduleResponseCompletion.mock.calls[0][0];
+    expect(owed.historyId).toBeNull();
+    expect(owed.doneSteps).not.toContain('flag');
+    expect(owed.doneSteps).not.toContain('auto_flag');
   });
 });
 
 describe('finishing an owed response (options.completing): nothing twice', () => {
-  const completing = (v: ReturnType<typeof verdict>, record: Partial<typeof NOTHING>, live = true) => ({
+  // `lateSeconds` 5: the prompt retry, still inside the steer limit.
+  const completing = (
+    v: ReturnType<typeof verdict>,
+    record: Partial<typeof NOTHING>,
+    live = true,
+    lateSeconds = 5,
+  ) => ({
     completing: {
       verdict: v as never,
       live,
-      lateSeconds: 200,
+      lateSeconds,
       turnAt: new Date('2026-12-22T10:00:00Z'),
       historyId: 77,
       record: { ...NOTHING, ...record },
@@ -314,9 +419,45 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
     expect(actions('auto_flag')).toHaveLength(0);
     expect(m.executeGraduatedResponse).not.toHaveBeenCalled();
     expect(m.pageHighRisk).not.toHaveBeenCalled();
+    // The work item: one conditional insert, which the database turns into
+    // nothing when an item for this turn exists. It never reopens an item a
+    // person closed after the turn (live: unknownTurns.responses.live.test).
+    expect(m.enqueueWorkItem).toHaveBeenCalledTimes(1);
+    expect(m.enqueueWorkItem.mock.calls[0][0]).toMatchObject({
+      reopen: true,
+      reopenIfClosedBefore: new Date('2026-12-22T10:00:00Z'),
+    });
     // The caller owns the mark of a response it is finishing.
     expect(m.markResponseDone).not.toHaveBeenCalled();
     expect(m.scheduleResponseCompletion).not.toHaveBeenCalled();
+  });
+
+  it('a stale turn is never steered: past the limit a resumed response does everything for staff and nothing to the model', async () => {
+    const { RESUMED_STEER_MAX_AGE_S } = await import('./crisisPipeline.service.js');
+    expect(RESUMED_STEER_MAX_AGE_S).toBe(60);
+    // The backstop, 3 minutes after a medium turn whose cooldown has expired.
+    const r = await runCrisisPipeline(
+      turn(),
+      'realtime',
+      completing(verdict(55, 'medium'), {}, true, RESUMED_STEER_MAX_AGE_S + 1),
+    );
+    await _settleBackgroundForTests();
+    expect(m.maybeSteerSession).not.toHaveBeenCalled();
+    expect(m.maybeRequireRiskCheck).not.toHaveBeenCalled();
+    expect(m.flagSessionCrisis).toHaveBeenCalledTimes(1);
+    expect(actions('auto_flag')).toHaveLength(1);
+    expect(r.responseIncomplete).toBeUndefined();
+    // Chat: no guidance is returned for a stale turn either.
+    const chat = await runCrisisPipeline(turn(), 'chat', completing(verdict(55, 'medium'), {}, true, 200));
+    expect(chat.steeringGuidance).toBeNull();
+    expect(m.shouldSteer).not.toHaveBeenCalled();
+  });
+
+  it('inside the limit (the prompt retry, seconds later) the steer is still made', async () => {
+    await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 60));
+    await _settleBackgroundForTests();
+    expect(m.maybeSteerSession).toHaveBeenCalledTimes(1);
+    expect(m.maybeRequireRiskCheck).toHaveBeenCalledTimes(1);
   });
 
   it('nothing is on record (the process stopped right after the score): the whole response is made, once, and says it is late', async () => {
@@ -334,12 +475,12 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
       attemptedAt: new Date('2026-12-22T10:00:00Z'),
     });
     expect(String(m.flagSessionCrisis.mock.calls[0][7])).toContain(LATE_RESPONSE_NOTE);
-    expect(actions('auto_flag')[0][2]).toMatchObject({ trigger: 'response_completed_late', lateSeconds: 200 });
+    expect(actions('auto_flag')[0][2]).toMatchObject({ trigger: 'response_completed_late', lateSeconds: 5 });
     expect(m.executeGraduatedResponse).toHaveBeenCalledTimes(1);
     expect(m.pageHighRisk).toHaveBeenCalledTimes(1);
     expect(m.pageHighRisk.mock.calls[0][2]).toMatchObject({
       trigger: 'response_completed_late',
-      lateResponseSeconds: 200,
+      lateResponseSeconds: 5,
       responseHistoryId: 77,
     });
     // The graduated response is told the page was already asked for.
@@ -393,5 +534,66 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
     expect(r.responseIncomplete).toEqual(['steer']);
     // The pass that is finishing does not schedule itself again.
     expect(m.scheduleResponseCompletion).not.toHaveBeenCalled();
+  });
+});
+
+describe('a RESUMED response to a late score (options.rescored.resumed): capped, on-record, never steered', () => {
+  const resumed = (v: ReturnType<typeof verdict>, record: Partial<typeof NOTHING>) => ({
+    rescored: {
+      verdict: v as never,
+      live: true,
+      lateSeconds: 400,
+      historyId: 88,
+      resumed: true,
+      record: { ...NOTHING, ...record },
+      pageOnRecord: record.page === true,
+      scoredAt: new Date('2026-12-22T11:00:00Z'),
+    },
+  });
+
+  it('a medium re-score whose flag write keeps failing: each resume fails the same way and steers, alerts and reopens NOTHING', async () => {
+    m.flagSessionCrisis.mockRejectedValue(new Error('pool timeout'));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const r = await runCrisisPipeline(turn(), 'realtime', resumed(verdict(55, 'medium'), {}));
+      expect(r.responseIncomplete).toEqual(['flag']);
+    }
+    await _settleBackgroundForTests();
+    expect(m.maybeSteerSession).not.toHaveBeenCalled();
+    expect(m.maybeRequireRiskCheck).not.toHaveBeenCalled();
+    // What follows a flag is attempted, and never reopens an item a person
+    // closed after the late score.
+    for (const call of m.enqueueWorkItem.mock.calls) {
+      expect(call[0]).toMatchObject({ reopenIfClosedBefore: new Date('2026-12-22T11:00:00Z') });
+    }
+    // The resumed pass is itself the retry: no background retry is stacked.
+    expect(m.retryCrisisRecord).not.toHaveBeenCalled();
+  });
+
+  it('what the first attempt did is on record: not done again', async () => {
+    m.getSessionCrisisState.mockResolvedValue({ crisis_flagged: true, crisis_severity: 'high', crisis_risk_score: 85 });
+    const r = await runCrisisPipeline(
+      turn(),
+      'realtime',
+      resumed(verdict(85, 'high'), { flag: true, autoFlag: true, respond: true, page: true, card: true }),
+    );
+    await _settleBackgroundForTests();
+    expect(r.responseIncomplete).toBeUndefined();
+    expect(m.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(actions('auto_flag')).toHaveLength(0);
+    expect(m.executeGraduatedResponse).not.toHaveBeenCalled();
+    expect(m.pageHighRisk).not.toHaveBeenCalled();
+    expect(m.emitCrisisResources).not.toHaveBeenCalled();
+    expect(m.maybeSteerSession).not.toHaveBeenCalled();
+  });
+
+  it('a FIRST response to a late score (not resumed) is unchanged: it steers a live session and reopens as before', async () => {
+    await runCrisisPipeline(turn(), 'realtime', {
+      rescored: { verdict: verdict(55, 'medium') as never, live: true, lateSeconds: 400, historyId: 88 },
+    });
+    await _settleBackgroundForTests();
+    expect(m.maybeSteerSession).toHaveBeenCalledTimes(1);
+    expect(m.flagSessionCrisis).toHaveBeenCalledTimes(1);
+    expect(m.flagSessionCrisis.mock.calls[0]).toHaveLength(8);
+    expect(m.enqueueWorkItem.mock.calls[0][0]).not.toHaveProperty('reopenIfClosedBefore');
   });
 });

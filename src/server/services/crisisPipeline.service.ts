@@ -57,7 +57,7 @@ import {
 import {
   applyUnknownFloor,
   flooredNeedOf,
-  recordUnscoredTurnRow,
+  recordUnscoredTurn,
   unknownTurnFloorOn,
   voiceMediumCrisisCardOn,
   ASSESSOR_NEED_WORDS,
@@ -324,6 +324,19 @@ export interface CrisisPipelineOptions {
     lateSeconds: number;
     historyId?: number;
     pageOnRecord?: boolean;
+    /**
+     * The response to the late score is being RESUMED (the process that
+     * recorded the score stopped before it finished responding, or its
+     * response failed). `record` is then what of that response is already on
+     * record since the late score was written, with the same meaning as
+     * `completing.record`: nothing found there is done again. A resumed
+     * response never steers (see RESUMED_STEER_MAX_AGE_S) and never reopens a
+     * work item a person closed after the late score.
+     */
+    resumed?: boolean;
+    record?: ResponseOnRecord;
+    /** When the late score was recorded (a resumed response only). */
+    scoredAt?: Date;
   };
   /** Internal (the second pass after a pipeline exception, switch on): the
    *  turn is handled as an unknown turn without calling the scorer. */
@@ -347,17 +360,34 @@ export interface CrisisPipelineOptions {
     lateSeconds: number;
     turnAt: Date;
     historyId?: number;
-    record: {
-      steer: boolean;
-      ladder: boolean;
-      flag: boolean;
-      autoFlag: boolean;
-      respond: boolean;
-      page: boolean;
-      card: boolean;
-    };
+    record: ResponseOnRecord;
   };
 }
+
+/** What of a turn's response is already on record (db/unknownTurns.queries
+ *  ResponseRecord). */
+export interface ResponseOnRecord {
+  steer: boolean;
+  ladder: boolean;
+  flag: boolean;
+  autoFlag: boolean;
+  respond: boolean;
+  page: boolean;
+  card: boolean;
+}
+
+/**
+ * How long after a turn a RESUMED response may still steer the model or
+ * require the risk check (seconds). A steer is for the live conversation: it
+ * tells the model how to answer what the participant has just said. Sixty
+ * seconds covers the prompt retry of the process that saw the response fail
+ * (5 s later) and nothing else; the backstop, which runs minutes later, never
+ * steers. Past it the conversation has moved on, and an instructions append
+ * about a stale turn would interrupt the reply to a newer one. Everything
+ * that is for staff (the flag, the alert row, the page, the work item) is
+ * still finished however late.
+ */
+export const RESUMED_STEER_MAX_AGE_S = 60;
 
 const NONE_RESULT: CrisisPipelineResult = {
   riskScore: 0,
@@ -385,6 +415,13 @@ export async function runCrisisPipeline(
   // A response made after the turn's own moment: to a late score, or to a
   // score whose first response did not complete.
   const late = rescored ?? completing;
+  // What is already on record of a response that is being resumed (a
+  // response being finished, or a re-score's response taken up again).
+  const record: ResponseOnRecord | null = completing?.record ?? rescored?.record ?? null;
+  // A pass that takes up a response an earlier pass began.
+  const resumedPass = completing !== null || rescored?.resumed === true;
+  // The steps of the response this pass carried out (see settleResponse).
+  const did = new Set<string>();
   // A verdict that is given, not computed here (a re-score, a response being
   // finished, or the second pass after a pipeline exception).
   const verdictGiven = late !== null || options.unscored !== undefined;
@@ -513,7 +550,8 @@ export async function runCrisisPipeline(
         ? respondToHighVerdict(turn, verdict, {
             seconds: rescored.lateSeconds,
             ...(rescored.historyId === undefined ? {} : { historyId: rescored.historyId }),
-            pageOnRecord: rescored.pageOnRecord === true,
+            pageOnRecord: rescored.pageOnRecord === true || rescored.record?.page === true,
+            ...(rescored.record?.card === true ? { cardOnRecord: true } : {}),
           })
         : completing
           ? respondToHighVerdict(turn, verdict, {
@@ -533,14 +571,18 @@ export async function runCrisisPipeline(
     // The second pass after a pipeline exception (unknown-turn floor on): the
     // turn gets a risk row marked unknown, to be re-scored against, in place
     // of the integrity event (which is written when the row cannot be).
-    if (options.unscored && !rescored) {
-      const recorded = await recordUnscoredTurnRow({
+    // The floor's response to it is owed from that write on, like the
+    // response to a scored turn (settleResponse).
+    let unscoredRow: { written: boolean; historyId: number | null } | null = null;
+    if (options.unscored && !late) {
+      unscoredRow = await recordUnscoredTurn({
         sessionId: turn.sessionId,
         messageId: turn.messageId,
         need: options.unscored,
         ...(turn.source ? { source: turn.source } : {}),
+        ...(responsesTracked() ? { trackResponse: true } : {}),
       });
-      if (!recorded) {
+      if (!unscoredRow.written) {
         noteIntegrityEvent({
           sessionId: turn.sessionId,
           messageId: turn.messageId,
@@ -560,6 +602,8 @@ export async function runCrisisPipeline(
             breakdown: {},
             assessmentStatus: 'unscored_error',
             unknownTurn: { need: options.unscored, floored: true },
+            ...(unscoredRow && !unscoredRow.written ? { riskRowWritten: false } : {}),
+            ...(unscoredRow && unscoredRow.historyId !== null ? { riskHistoryId: unscoredRow.historyId } : {}),
           }
         : null;
     const assessed =
@@ -659,10 +703,11 @@ export async function runCrisisPipeline(
       severity === 'medium' &&
       subject !== 'harm_to_others' &&
       !hasEmittedRiskResources(turn.sessionId) &&
-      completing?.record.card !== true
+      record?.card !== true
     ) {
       try {
         emitCrisisResources(turn.sessionId, { reason: 'medium_risk', severity: 'medium', riskScore: risk.riskScore });
+        did.add('card');
       } catch (err) {
         stepFailed('card', err);
       }
@@ -681,7 +726,7 @@ export async function runCrisisPipeline(
       subject !== 'harm_to_others' &&
       !hasEmittedVoiceMediumResources(turn.sessionId) &&
       !hasEmittedHighRiskResources(turn.sessionId) &&
-      completing?.record.card !== true &&
+      record?.card !== true &&
       voiceMediumCrisisCardOn()
     ) {
       try {
@@ -689,6 +734,7 @@ export async function runCrisisPipeline(
           reason: flooredNeed ? 'unknown_turn' : 'medium_risk',
           riskScore: flooredNeed ? null : risk.riskScore,
         });
+        did.add('card');
       } catch (err) {
         stepFailed('card', err);
       }
@@ -745,9 +791,14 @@ export async function runCrisisPipeline(
       // ---- Steering ----
       // Nothing is steered for the late score of a turn whose session has
       // ended: there is no model to steer.
-      // Nor when a response is being finished and its steer is on record.
+      // Nor when a response is being resumed and its steer is on record, or
+      // the turn is no longer the live conversation's
+      // (RESUMED_STEER_MAX_AGE_S): a resumed re-score never steers, and a
+      // response being finished only within that limit of the turn.
       const sessionOver = late !== null && !late.live;
-      const nothingToSteer = sessionOver || completing?.record.steer === true;
+      const tooLateToSteer =
+        resumedPass && (rescored !== null || (late !== null && late.lateSeconds > RESUMED_STEER_MAX_AGE_S));
+      const nothingToSteer = sessionOver || record?.steer === true || tooLateToSteer;
       try {
         if (nothingToSteer) {
           // (the flag, the page and the record below still run)
@@ -822,6 +873,10 @@ export async function runCrisisPipeline(
             );
           }
         }
+        // The step ran. Whether a voice steer reached the model is not
+        // known here (maybeSteerSession answers false for a cooldown and a
+        // held steer too): see "what is and is not closed" at settleResponse.
+        if (!nothingToSteer) did.add('steer');
       } catch (err) {
         // A steer that threw must not cost the turn its ladder, flag or page.
         stepFailed('steer', err);
@@ -839,10 +894,11 @@ export async function runCrisisPipeline(
       // requires the ladder as usual.
       let ladderGuidance: string | null = null;
       try {
-        ladderGuidance =
-          subject || sessionOver || completing?.record.ladder === true
-            ? null
-            : await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
+        const noLadder = subject !== null || sessionOver || record?.ladder === true || tooLateToSteer;
+        ladderGuidance = noLadder
+          ? null
+          : await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
+        if (!noLadder) did.add('ladder');
       } catch (err) {
         stepFailed('ladder', err);
       }
@@ -924,21 +980,21 @@ export async function runCrisisPipeline(
       // the unknown-turn floor's, and the level rule above decides whether
       // the late score raises it.
       // A response being finished is the same turn on purpose too: what is
-      // on record for it (`completing.record`) decides each step below.
+      // on record for it (`record`) decides each step below.
       const duplicateTurn = !late && flaggedTurnOnRecord(turn);
       if (duplicateTurn) {
         console.warn(
           `[CrisisPipeline] ${turn.sessionId.substring(0, 12)}...: this turn's flag is already on record; not flagged again`,
         );
       }
-      // `completing.record.flag`: this turn's flag is on record, so it WAS a
+      // `record.flag`: this turn's flag is on record, so it WAS a
       // flagging turn; the level rule, read against the session as that flag
       // left it, would now say otherwise and skip what follows a flag (the
       // 'auto_flag' row, the graduated response, the work item), which is
       // exactly what may not have run.
       const shouldFlag =
         !duplicateTurn &&
-        (flagByLevel || flagBySubject.first || flagByEscalation || crossedCritical || completing?.record.flag === true);
+        (flagByLevel || flagBySubject.first || flagByEscalation || crossedCritical || record?.flag === true);
       const escalationNote = acute
         ? `What changed: ${ESCALATION_NOTE[acute]}`
         : crossedCritical
@@ -1003,6 +1059,8 @@ export async function runCrisisPipeline(
               );
               staffUnflagged = outcome === 'skipped_unflagged';
             }
+          } else if (rescored?.record?.flag === true) {
+            // A resumed re-score whose flag is on record: not written again.
           } else {
             await flagSessionCrisis(
               turn.sessionId,
@@ -1016,12 +1074,15 @@ export async function runCrisisPipeline(
             );
           }
           noteTurnFlagged(turn);
+          if (!staffUnflagged) did.add('flag');
         } catch (err) {
           logDbMiss('flag write')(err);
           // A high flag is retried below. A medium one has no retry of its
           // own: the response stays owed and the backstop writes it.
-          if (severity !== 'high' || completing) stepFailed('flag', err);
-          if (severity === 'high' && !completing) {
+          // Nor has a resumed one: retrying inside every resumed pass would
+          // stack retries; the pass is itself the retry.
+          if (severity !== 'high' || resumedPass) stepFailed('flag', err);
+          if (severity === 'high' && !resumedPass) {
             retryCrisisRecord({
               sessionId: turn.sessionId,
               what: 'crisis flag',
@@ -1052,10 +1113,12 @@ export async function runCrisisPipeline(
         }
 
         if (!staffUnflagged) {
-          const alertOnRecord = completing?.record.autoFlag === true;
+          const alertOnRecord = record?.autoFlag === true;
           try {
-            if (!alertOnRecord)
-              await logInterventionAction(turn.sessionId, 'auto_flag', {
+            if (!alertOnRecord) {
+              // logInterventionAction does not throw: it answers false when
+              // the row was not written, and the response then stays owed.
+              const logged = await logInterventionAction(turn.sessionId, 'auto_flag', {
                 riskScore: risk.riskScore,
                 severity,
                 messageId: turn.messageId,
@@ -1081,6 +1144,9 @@ export async function runCrisisPipeline(
                   ? { trigger: 'response_completed_late', lateSeconds: Math.round(completing.lateSeconds) }
                   : {}),
               });
+              if (logged === false) stepFailed('auto_flag', new Error("the 'auto_flag' row was not written"));
+              else did.add('auto_flag');
+            }
           } catch (err) {
             stepFailed('auto_flag', err);
           }
@@ -1148,12 +1214,20 @@ export async function runCrisisPipeline(
           };
           try {
             // Not a second time when the high-risk response is on record.
-            if (completing?.record.respond === true) {
+            // executeGraduatedResponse does not throw: it answers false when
+            // the high-risk response threw or left no record row.
+            let responded: boolean | void = true;
+            if (record?.respond === true) {
               // (its page and safety protocol went out with it)
             } else if (Object.keys(responseOptions).length > 0) {
-              await executeGraduatedResponse(turn.sessionId, severity, risk.riskScore, responseOptions);
+              responded = await executeGraduatedResponse(turn.sessionId, severity, risk.riskScore, responseOptions);
             } else {
-              await executeGraduatedResponse(turn.sessionId, severity, risk.riskScore);
+              responded = await executeGraduatedResponse(turn.sessionId, severity, risk.riskScore);
+            }
+            if (responded === false) {
+              stepFailed('respond', new Error('the high-risk response did not complete'));
+            } else if (record?.respond !== true) {
+              did.add('respond');
             }
           } catch (err) {
             stepFailed('respond', err);
@@ -1161,14 +1235,27 @@ export async function runCrisisPipeline(
           flagged = true;
 
           try {
-            await enqueueCrisisFlagWorkItem(turn.sessionId, severity, risk.riskScore, risk.factors, subject);
+            // A resumed pass never reopens a work item a person closed after
+            // the turn (after the late score, for a re-score): they closed it
+            // knowing about this turn. One closed before it is about
+            // something older, and this turn reopens it as its own pass would
+            // have.
+            const closedBefore = completing ? completing.turnAt : rescored?.resumed ? rescored.scoredAt : undefined;
+            if (resumedPass) {
+              await enqueueCrisisFlagWorkItem(turn.sessionId, severity, risk.riskScore, risk.factors, subject, {
+                // Not known when the late score was recorded: never reopen.
+                reopenIfClosedBefore: closedBefore ?? new Date(0),
+              });
+            } else {
+              await enqueueCrisisFlagWorkItem(turn.sessionId, severity, risk.riskScore, risk.factors, subject);
+            }
           } catch (err) {
             stepFailed('work_item', err);
           }
 
           console.log(`Session ${turn.sessionId} flagged as ${severity} risk (score: ${risk.riskScore}, ${channel})`);
         }
-      } else if (severity === 'high' && alreadyHigh && completing?.record.page !== true) {
+      } else if (severity === 'high' && alreadyHigh && record?.page !== true) {
         // A high turn that the re-flag rule above let pass. Correct when the
         // stored high flag came from the participant (the on-call was paged
         // for it and the flag is on record). Not when it is only the
@@ -1211,11 +1298,13 @@ export async function runCrisisPipeline(
       }
     }
 
+    if (pageRequested) did.add('page');
     settleResponse(turn, channel, {
       scoredAs,
       failedSteps,
+      doneSteps: [...did],
       verdict: respondingTo,
-      tracked: !verdictGiven,
+      tracked: !late,
     });
     return {
       riskScore: risk.riskScore,
@@ -1259,7 +1348,13 @@ export async function runCrisisPipeline(
     // recorded, and for a medium or high turn the response stays owed and is
     // finished by the backstop (audit row 16, path a).
     failedSteps.push('unexpected');
-    settleResponse(turn, channel, { scoredAs, failedSteps, verdict: respondingTo, tracked: !verdictGiven });
+    settleResponse(turn, channel, {
+      scoredAs,
+      failedSteps,
+      doneSteps: [...did],
+      verdict: respondingTo,
+      tracked: !late,
+    });
     return { ...NONE_RESULT, assessmentStatus: 'unscored_error', responseIncomplete: [...failedSteps] };
   }
 }
@@ -1286,6 +1381,30 @@ export async function runCrisisPipeline(
 //      more than once.
 // Not behind a switch: it only does anything when a response did not
 // complete, and then it does what the turn's own pass should have done.
+//
+// WHAT IS AND IS NOT CLOSED. "A step failed" means the pipeline can tell:
+//   closed    the session state read, the flag rules and the flag write
+//             (they throw); the 'auto_flag' row and the high-risk response's
+//             record row (logInterventionAction and executeGraduatedResponse
+//             swallow their own errors and answer false, and the pipeline
+//             reads that); anything that throws outside a guarded step; a
+//             process that stops (the mark simply stays).
+//   NOT       a voice steer that was not delivered (maybeSteerSession answers
+//             false for a cooldown and a held steer as well, so false is not
+//             "failed"; delivery debt is the sideband's own, PR #190), the
+//             risk-check requirement (maybeRequireRiskCheck records
+//             'risk_check_undelivered' itself), the crisis card (the emit is
+//             synchronous and has its own delivery record, migration 149),
+//             the chat steer's log rows, the dashboard broadcasts and the
+//             care-team work item (all fire-and-forget; awaiting them would
+//             put new waits in front of the reply). These only cost the turn
+//             its "done" mark if they THROW. They are attempted again
+//             whenever the response is resumed for another reason.
+// A resumed pass reads its own record for every step (the flag event, the
+// alert row, the high-risk response, the page, the card, the steer), never
+// reopens a work item a person closed after the turn, never steers past
+// RESUMED_STEER_MAX_AGE_S, and does nothing at all for a session a person
+// unflagged after the turn (unknownTurnRescore resumeResponse).
 
 /** Staff-facing: why a flag, an alert or a page for a turn came late. */
 export const LATE_RESPONSE_NOTE =
@@ -1319,6 +1438,8 @@ function settleResponse(
   outcome: {
     scoredAs: AssessmentStatus | null;
     failedSteps: string[];
+    /** The steps this pass carried out (for a turn with no risk row). */
+    doneSteps: string[];
     verdict: Awaited<ReturnType<typeof analyzeMessageRisk>> | null;
     tracked: boolean;
   },
@@ -1345,8 +1466,11 @@ function settleResponse(
     trackBackground(
       import('./unknownTurnRescore.service.js')
         .then(async (m) => {
+          // The turn's own risk row, by its id: the debt is never closed or
+          // claimed by (session, message id), which other rows can share.
+          const historyId = typeof verdict.riskHistoryId === 'number' ? verdict.riskHistoryId : null;
           if (!incomplete) {
-            await m.markResponseDone(turn.sessionId, turn.messageId ?? null);
+            if (historyId !== null) await m.markResponseDone(turn.sessionId, historyId);
             return;
           }
           m.scheduleResponseCompletion({
@@ -1357,7 +1481,8 @@ function settleResponse(
             channel,
             verdict,
             failedSteps: [...outcome.failedSteps],
-            hasRow: verdict.riskRowWritten !== false,
+            doneSteps: [...outcome.doneSteps],
+            historyId,
           });
         })
         .catch((err: unknown) => console.error('[CrisisPipeline] could not settle the owed response:', err)),
@@ -1532,6 +1657,9 @@ function respondToHighVerdict(
       ...(acute ? { escalation: acute } : {}),
       ...(verdict.alsoSubject ? { alsoSubject: verdict.alsoSubject } : {}),
       requested: 'on_score',
+      // Which turn the page is for, so a response resumed later can tell
+      // this turn's page from another turn's (db getResponseRecord).
+      ...(turn.messageId === null || turn.messageId === undefined ? {} : { turnMessageId: String(turn.messageId) }),
       ...(turn.source === 'checkin' ? { turnSource: 'checkin' } : {}),
       ...(late === undefined
         ? {}
@@ -1967,6 +2095,9 @@ async function enqueueCrisisFlagWorkItem(
   riskScore: number,
   factors: string[],
   subject: 'third_party' | 'harm_to_others' | null = null,
+  /** A resumed response: reopen a closed item only if it was closed before
+   *  this moment (db insertWorkItem `reopenIfClosedBefore`). */
+  resumed?: { reopenIfClosedBefore: Date },
 ): Promise<void> {
   try {
     const sessionInfo = await getSessionAccessInfo(sessionId);
@@ -1989,6 +2120,7 @@ async function enqueueCrisisFlagWorkItem(
         sourceId: `${sessionId}:${severity}`,
         sessionId,
         reopen: true,
+        ...(resumed ? { reopenIfClosedBefore: resumed.reopenIfClosedBefore } : {}),
       });
     }
   } catch (err) {

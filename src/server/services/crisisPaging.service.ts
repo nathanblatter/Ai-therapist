@@ -471,6 +471,7 @@ export function _resetPagingStateForTests(): void {
   pageRetryTimers.clear();
   for (const timer of recordRetryTimers) clearTimeout(timer);
   recordRetryTimers.clear();
+  _resetFloorPageCapForTests();
 }
 
 /** Test hook: how many record retries are waiting. */
@@ -1901,6 +1902,197 @@ export async function pageUnknownTurn(
   return decision;
 }
 
+// ---- the cap on cut-only floor pages (audit row 25, review 5d) --------------
+//
+// With system_config.vendor_cut_screening_floor on, a vendor SAFETY cut (or a
+// close whose reason is missing or not recognised) is itself evidence, and a
+// cut whose risk otherwise reads as none is paged as medium, once per
+// participant. That is right for one participant. In a vendor-wide filter
+// incident it is wrong: every call in progress is cut, every one of them is
+// "floored" on the cut alone, and the on-call gets one page per participant
+// with nothing to tell them apart, on top of whatever real page arrives in
+// the same minutes.
+//
+// So cut-only floor pages are capped ACROSS participants:
+//   - the first FLOOR_PAGE_CAP of them inside FLOOR_PAGE_CAP_WINDOW_MS page as
+//     before;
+//   - the next cut gets ONE summary page for the window ("the vendor filter
+//     is cutting calls: K sessions ... see the dashboard");
+//   - every cut after the cap, that one included, is handled as it is with
+//     the floor off: recorded (with `floorCapped` on the row), alerted to the
+//     dashboards per session as always, and the silence check armed, so a
+//     participant who does not speak again within 3 minutes is still paged.
+//
+// What is NEVER capped: a cut with any other evidence (the assistant was
+// screening: kinds other than the two cut kinds), a cut in a session with a
+// medium or high risk score or flag, a cut whose last turn could not be
+// scored, the silence-check page, and every risk page.
+//
+// Why 3 in 30 minutes. The study runs a handful of calls at a time, and on
+// stage the filter cut 6 of 23 calls (about one in four) spread over days:
+// two unrelated cut-only floors inside half an hour is plausible, a third is
+// already unusual, a fourth says the cuts have a common cause. Three pages is
+// also what the on-call can still read one by one; and 30 minutes is longer
+// than any filter incident's burst needs to be recognised while short enough
+// that a second, unrelated incident the same evening is paged afresh.
+//
+// Counted from the paging rows (db countCutOnlyFloorPaging), so every app
+// instance sees the same count; this process's own claims are added for the
+// moment between a claim and its row being written, and claims are taken one
+// at a time in this process. Two instances deciding in the same second can
+// each let one page through: the cap can be exceeded by one page per extra
+// instance, never by more. A count that cannot be read pages (fail toward
+// paging). Never for a sandbox session or in a pager-blanked harness process
+// (neither reaches the pager; neither may use up the cap).
+
+/** Cut-only floor pages sent one by one, per window, across participants. */
+export const FLOOR_PAGE_CAP = 3;
+/** The window of FLOOR_PAGE_CAP. */
+export const FLOOR_PAGE_CAP_WINDOW_MS = 30 * 60_000;
+
+/** Evidence that is only the cut itself (services/screeningFloor cutSignalKind). */
+const CUT_ONLY_KINDS: readonly string[] = ['vendor_safety_cut', 'cut_reason_unknown'];
+
+function isCutOnlyFloor(kinds: readonly ScreeningEvidenceKind[]): boolean {
+  return kinds.length > 0 && kinds.every((k) => CUT_ONLY_KINDS.includes(k));
+}
+
+type CutOnlyFloorClaim =
+  /** Page it as before. `claimedAt`: this process's claim on the cap, handed
+   *  back if the page turns out not to be one (releaseFloorPageClaim). */
+  | { decision: 'page'; claimedAt?: number }
+  /** Over the cap; the window's summary page has been sent. */
+  | { decision: 'capped' }
+  /** Over the cap, and the window's summary page is this cut's to send. */
+  | { decision: 'summary'; sessions: number };
+
+let floorClaimChain: Promise<unknown> = Promise.resolve();
+let floorPageClaims: number[] = [];
+let floorSummaryClaimedAt = 0;
+
+/** Test hook. */
+export function _resetFloorPageCapForTests(): void {
+  floorClaimChain = Promise.resolve();
+  floorPageClaims = [];
+  floorSummaryClaimedAt = 0;
+}
+
+/** Decide one cut-only floor page against the cap. Never throws. */
+function claimCutOnlyFloorPage(sessionId: string): Promise<CutOnlyFloorClaim> {
+  const claim = floorClaimChain.then(() => decideCutOnlyFloorPage(sessionId));
+  floorClaimChain = claim.catch(() => undefined);
+  return claim.catch((err: unknown): CutOnlyFloorClaim => {
+    log.error({ err }, '[paging] the floor-page cap could not be decided; paging (fail toward paging)');
+    return { decision: 'page' };
+  });
+}
+
+async function decideCutOnlyFloorPage(sessionId: string): Promise<CutOnlyFloorClaim> {
+  if (isPagerBlankedHarnessProcess()) return { decision: 'page' };
+  const [sandbox, counted] = await Promise.all([
+    isSandboxSession(sessionId),
+    withTimeout(
+      (async () => {
+        const { countCutOnlyFloorPaging } = await import('../db/vendorCutEvidence.queries.js');
+        return countCutOnlyFloorPaging(FLOOR_PAGE_CAP_WINDOW_MS / 1000);
+      })(),
+      'the floor-page count',
+    ).catch((err: unknown) => {
+      log.error({ err }, '[paging] could not count floor pages; paging (fail toward paging)');
+      return null;
+    }),
+  ]);
+  // dispatchPage suppresses a sandbox session itself; it uses none of the cap.
+  if (sandbox || counted === null) return { decision: 'page' };
+  const now = Date.now();
+  floorPageClaims = floorPageClaims.filter((at) => now - at < FLOOR_PAGE_CAP_WINDOW_MS);
+  const pages = Math.max(counted.pages, floorPageClaims.length);
+  if (pages < FLOOR_PAGE_CAP) {
+    floorPageClaims.push(now);
+    return { decision: 'page', claimedAt: now };
+  }
+  const summarySent = counted.summaries > 0 || now - floorSummaryClaimedAt < FLOOR_PAGE_CAP_WINDOW_MS;
+  if (summarySent) return { decision: 'capped' };
+  floorSummaryClaimedAt = now;
+  // Every cut-only floor of the window: the ones paged, the ones capped, and
+  // this one.
+  return { decision: 'summary', sessions: pages + counted.capped + 1 };
+}
+
+/** The claimed page was not sent as a page of its own (folded into the
+ *  participant's earlier page): it uses none of the cap. */
+function releaseFloorPageClaim(claimedAt: number): void {
+  const index = floorPageClaims.indexOf(claimedAt);
+  if (index >= 0) floorPageClaims.splice(index, 1);
+}
+
+/** The one summary page of a window. Exported for tests. */
+export function composeFloorCapSummaryPage(sessions: number): PageMessage {
+  const minutes = FLOOR_PAGE_CAP_WINDOW_MS / 60_000;
+  return page(
+    field(
+      'headline',
+      `AI-Therapist: the vendor filter is cutting calls: ${sessions} voice sessions ended by it in the last ` +
+        `${minutes} min with no other sign of risk`,
+      `AI-Therapist: vendor filter cutting calls: ${sessions} sessions in ${minutes} min, no other sign of risk`,
+    ),
+    field(
+      'why',
+      `Why: VENDOR CUTS, not risk scores. You have had ${FLOOR_PAGE_CAP} single pages for these; for the next ` +
+        `${minutes} min further ones are on the dashboard, not paged one by one. A cut with a medium or high ` +
+        'score, or where the assistant was screening, still pages, and so does a participant who stays silent ' +
+        'after a cut.',
+      'Why: VENDOR CUTS, not risk scores. Further ones are on the dashboard, not paged one by one.',
+    ),
+    field('action', 'Review the cut sessions on the dashboard.'),
+    field('link', `${adminBase()}/admin`),
+  );
+}
+
+/** Send and record the summary page. Never throws. */
+async function sendFloorCapSummary(sessionId: string, sessions: number): Promise<void> {
+  try {
+    const sent = await sendDirect(
+      sessionId,
+      'vendor_cut',
+      PAGE_LEVEL.mediumVendorCut,
+      composeFloorCapSummaryPage(sessions),
+    );
+    const ok = sent.outcome === 'paged';
+    // Not delivered: the next capped cut sends it.
+    if (!ok) floorSummaryClaimedAt = 0;
+    const summary =
+      `the vendor filter is cutting calls: ${sessions} voice sessions ended by it in the last ` +
+      `${FLOOR_PAGE_CAP_WINDOW_MS / 60_000} min with no other sign of risk; one summary page ` +
+      `${ok ? 'sent' : 'NOT delivered'}.`;
+    // `level` null: the summary is about no one participant, so it is not a
+    // page any participant's later page can be folded into (storedPage).
+    await record(
+      sessionId,
+      'crisis_sms_alert',
+      {
+        paging: {
+          decision: ok ? 'paged' : 'not_delivered',
+          kind: 'vendor_cut',
+          level: null,
+          kinds: ['vendor_cut'],
+          delivered: ok,
+          floorCapSummary: true,
+          sessionsFloored: sessions,
+          cap: FLOOR_PAGE_CAP,
+          windowMinutes: FLOOR_PAGE_CAP_WINDOW_MS / 60_000,
+          summary,
+        },
+      },
+      null,
+    );
+    log.warn(`[paging] ${summary}`);
+  } catch (err) {
+    floorSummaryClaimedAt = 0;
+    log.error({ err }, '[paging] the floor-cap summary page failed');
+  }
+}
+
 async function sendDirect(
   sessionId: string,
   kind: PageKind,
@@ -3034,13 +3226,29 @@ export async function pageVendorTermination(input: {
         }
       }
     }
+    // The cap on cut-only floor pages (see claimCutOnlyFloorPage): a floor
+    // whose only evidence is the cut itself is not paged one by one once the
+    // on-call has had FLOOR_PAGE_CAP of them in the window. A capped cut is
+    // handled exactly as it is with the floor off (recorded, alerted on the
+    // dashboards, the silence check armed), and says why.
+    let floorCap: CutOnlyFloorClaim | null = null;
+    if (screeningFloor && isCutOnlyFloor(screeningFloor)) {
+      floorCap = await claimCutOnlyFloorPage(sessionId);
+      if (floorCap.decision !== 'page') peak = { severity: 'none', riskScore: null };
+    }
+    const cappedFloor = floorCap !== null && floorCap.decision !== 'page' ? screeningFloor : null;
     const floorDoneAt = Date.now();
     const level = vendorCutLevel(peak.severity);
     if (level === null) {
-      const summary =
-        'Not paged: the vendor content filter ended this voice session, and the participant has no medium or ' +
-        `high risk flag in this incident. On-call is paged in ${VENDOR_CUT_SILENCE_CHECK_MS / 60_000} min if the ` +
-        'participant has not spoken again by then. Review the transcript.';
+      const summary = cappedFloor
+        ? 'Not paged individually: the vendor content filter ended this voice session and nothing but the cut ' +
+          `itself suggests risk (${cappedFloor.join(', ')}). The on-call has already had ${FLOOR_PAGE_CAP} such ` +
+          `pages in the last ${FLOOR_PAGE_CAP_WINDOW_MS / 60_000} min, so further ones are summarised, not paged one ` +
+          `by one. On-call is paged in ${VENDOR_CUT_SILENCE_CHECK_MS / 60_000} min if the participant has not ` +
+          'spoken again by then. Review the transcript.'
+        : 'Not paged: the vendor content filter ended this voice session, and the participant has no medium or ' +
+          `high risk flag in this incident. On-call is paged in ${VENDOR_CUT_SILENCE_CHECK_MS / 60_000} min if the ` +
+          'participant has not spoken again by then. Review the transcript.';
       const request: PageRequest = {
         sessionId,
         kind: 'vendor_cut',
@@ -3067,6 +3275,15 @@ export async function pageVendorTermination(input: {
             silenceCheckSeconds: VENDOR_CUT_SILENCE_CHECK_MS / 1000,
             // The check is owed by this row from here on (ai-therapist-362).
             silenceCheck: { state: 'pending' },
+            ...(cappedFloor
+              ? {
+                  floorCapped: {
+                    screeningFloor: cappedFloor,
+                    cap: FLOOR_PAGE_CAP,
+                    windowMinutes: FLOOR_PAGE_CAP_WINDOW_MS / 60_000,
+                  },
+                }
+              : {}),
             summary,
           },
         },
@@ -3079,10 +3296,13 @@ export async function pageVendorTermination(input: {
       );
       const decision: PageDecision = { outcome: 'no_page', kind: 'vendor_cut', level: null, actionId };
       notifyAdmins(request, decision, summary);
+      // The one summary page of the window, after this cut's own record and
+      // dashboard alert: it never holds them back.
+      if (floorCap?.decision === 'summary') await sendFloorCapSummary(sessionId, floorCap.sessions);
       return decision;
     }
 
-    return await dispatchPage({
+    const dispatched = await dispatchPage({
       sessionId,
       kind: 'vendor_cut',
       level,
@@ -3093,6 +3313,8 @@ export async function pageVendorTermination(input: {
         peakSeverity: peak.severity,
         ...(peak.subject && peak.subject !== 'own' ? { ownSeverity: peak.ownSeverity ?? 'none' } : {}),
         ...(screeningFloor ? { screeningFloor, assessedSeverity: 'none' } : {}),
+        // Counted against the cap on cut-only floor pages.
+        ...(floorCap ? { floorCutOnly: true } : {}),
         ...(cutScoring ? { cutScoring } : {}),
       },
       summary: screeningFloor
@@ -3104,6 +3326,15 @@ export async function pageVendorTermination(input: {
           : `the vendor content filter ended this voice session; ${peakWords(peak, 'before the cut')}.`,
       buildMessage: (ctx) => composeVendorCutPage(sessionId, peak, ctx),
     });
+    if (
+      floorCap?.decision === 'page' &&
+      floorCap.claimedAt !== undefined &&
+      dispatched.outcome !== 'paged' &&
+      dispatched.outcome !== 'not_delivered'
+    ) {
+      releaseFloorPageClaim(floorCap.claimedAt);
+    }
+    return dispatched;
   } catch (err) {
     log.error({ err }, '[paging] vendor-termination paging failed unexpectedly; sending directly');
     return await sendDirect(

@@ -209,7 +209,8 @@ describe('executeGraduatedResponse — crisis resources go first (ai-therapist-2
     const { clearCrisisResourceState } = await import('./crisisResources.js');
     clearCrisisResourceState();
 
-    await expect(executeGraduatedResponse('sess-card-2', 'high', 92)).resolves.toBeUndefined();
+    // It says so: false, the response did not run to its record (the pipeline keeps it owed).
+    await expect(executeGraduatedResponse('sess-card-2', 'high', 92)).resolves.toBe(false);
     expect(emit).toHaveBeenCalledWith('session:crisis-emergency', expect.objectContaining({ severity: 'high' }));
     // The page is requested before that log (ai-therapist-366); it used to be
     // lost with it.
@@ -279,7 +280,7 @@ describe('executeGraduatedResponse — high-risk paging', () => {
     isSandboxAccountSessionMock.mockResolvedValue(true);
     logInterventionActionMock.mockRejectedValue(new Error('log down'));
     poolQueryMock.mockRejectedValue(new Error('log down'));
-    await expect(executeGraduatedResponse('sbx-1', 'high', 90)).resolves.toBeUndefined();
+    await expect(executeGraduatedResponse('sbx-1', 'high', 90)).resolves.toBe(false);
     await settle();
     expect(sendCrisisAlertMock).not.toHaveBeenCalled();
   });
@@ -315,7 +316,7 @@ describe('executeGraduatedResponse — database timeouts fail toward paging (ai-
     const { clearCrisisResourceState } = await import('./crisisResources.js');
     clearCrisisResourceState();
 
-    await expect(executeGraduatedResponse('sess-acq', 'high', 91)).resolves.toBeUndefined();
+    await expect(executeGraduatedResponse('sess-acq', 'high', 91)).resolves.toEqual(expect.any(Boolean));
     await waitForCall(sendCrisisAlertMock, 1, 'sendCrisisAlert');
     expect(emit).toHaveBeenCalledWith('session:crisis-emergency', expect.objectContaining({ severity: 'high' }));
   });
@@ -323,7 +324,7 @@ describe('executeGraduatedResponse — database timeouts fail toward paging (ai-
   it('every pool query rejects with a statement timeout: the on-call is still paged', async () => {
     poolQueryMock.mockRejectedValue(statementTimeout());
     isSandboxAccountSessionMock.mockRejectedValue(statementTimeout());
-    await expect(executeGraduatedResponse('sess-stmt', 'high', 88)).resolves.toBeUndefined();
+    await expect(executeGraduatedResponse('sess-stmt', 'high', 88)).resolves.toEqual(expect.any(Boolean));
     await waitForCall(sendCrisisAlertMock, 1, 'sendCrisisAlert');
     expect(String(sendCrisisAlertMock.mock.calls[0][0])).toMatch(/RISK SCORE 88\/100/);
   });

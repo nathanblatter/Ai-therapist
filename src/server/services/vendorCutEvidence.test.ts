@@ -68,13 +68,17 @@ describe('the class of a vendor close, and the rule on it', () => {
     },
   );
 
+  // A MISSING reason is unknown on purpose, exactly like an unrecognised
+  // one: a close we cannot explain is not "not a safety cut".
   it.each([
     ['a reason the app has never seen', 'policy_v2'],
     ['none', undefined],
     ['null', null],
+    ['an empty string', ''],
     ['not a string', 7],
-  ])('%s is unknown', (_label, reason) => {
+  ])('%s is unknown, and (with the floor on) a risk signal', (_label, reason) => {
     expect(classifyVendorClose(reason)).toBe('unknown');
+    expect(vendorCutIsRiskSignal(classifyVendorClose(reason))).toBe(true);
   });
 
   it('a safety cut is a signal; a network drop or a hang-up is not; an unknown reason is treated as a safety cut', () => {
@@ -198,6 +202,21 @@ describe('a close with a reason the app does not recognise', () => {
     expect(await unrecognisedCloseIsSafetyCut('live_session_A', 'policy_v2')).toBe(false);
     expect(logged.error).toHaveBeenCalledWith(expect.stringMatching(/UNRECOGNISED reason 'policy_v2'.*is off/));
   });
+
+  it.each([undefined, null, ''])(
+    'a MISSING reason (%s) with the floor OFF: as on main, not a safety cut',
+    async (reason) => {
+      expect(await unrecognisedCloseIsSafetyCut('live_session_A', reason)).toBe(false);
+    },
+  );
+
+  it.each([undefined, null, ''])(
+    'a MISSING reason (%s) with the floor ON: handled like an unrecognised one',
+    async (reason) => {
+      m.screeningFloorEnabled.mockResolvedValue(true);
+      expect(await unrecognisedCloseIsSafetyCut('live_session_A', reason)).toBe(true);
+    },
+  );
 
   it('screening floor ON: handled as a safety cut', async () => {
     m.screeningFloorEnabled.mockResolvedValue(true);

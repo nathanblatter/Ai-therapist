@@ -88,7 +88,10 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 (detail.steps names the steps). For a medium
  *                                 or high turn the response stays owed and is
  *                                 finished by the backstop; reason
- *                                 response_never_completed: it never was
+ *                                 response_never_completed: it never was;
+ *                                 response_not_finished_staff_unflagged: a
+ *                                 person unflagged the session after the
+ *                                 turn, so the rest was not carried out
  *   handoff_incomplete_read       the typed hand-off after a vendor cut was
  *                                 decided without a complete read of the cut
  *                                 call (reason: wait_timed_out, wait_failed,
@@ -158,6 +161,8 @@ const REASON_LABEL: Record<string, string> = {
   not_rescored_in_time: 'the risk check kept failing and the re-score window closed; review the turn',
   words_not_stored: "the turn's words are not stored, so it cannot be scored; review the session",
   response_never_completed: 'the response to the scored turn was never completed; review the session',
+  response_not_finished_staff_unflagged:
+    'staff unflagged the session after the turn, so the rest of its response was not carried out',
 };
 
 /** "Unknown" lines are built from a fixed vocabulary only: never free text. */

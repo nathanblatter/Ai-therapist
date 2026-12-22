@@ -1074,6 +1074,36 @@ So with the switch on **a content cut is never handed off or paged as "no risk"*
 `session.closed` whose reason is not recognised is, with the switch on, routed as the vendor's
 safety cut (the same hand-off and page as reason `content`); with the switch off it ends the
 call as it always did, and is logged loudly and stored as a cut of unknown class either way.
+
+**The cap on cut-only pages (2026-12-22, review of PR #188).** A floor whose only evidence is
+the cut itself (`screeningFloor` is exactly `['vendor_safety_cut']` or `['cut_reason_unknown']`)
+is right for one participant and wrong in a vendor-wide filter incident, when every call in
+progress is cut and each is floored on the cut alone. Such pages are capped **across
+participants**: the first **3 in any 30 minutes** (`FLOOR_PAGE_CAP`, `FLOOR_PAGE_CAP_WINDOW_MS`)
+page one by one as before; the next cut sends **one** summary page for the window ("the vendor
+filter is cutting calls: K voice sessions ended by it in the last 30 min with no other sign of
+risk ... Review the cut sessions on the dashboard."); and every cut over the cap, that one
+included, is handled exactly as with the switch off: the `no_page` record (with
+`paging.floorCapped`), the per-session dashboard alert, and the 3-minute silence check, so a
+participant who does not speak again is still paged. **Never capped:** a cut with any other
+evidence (the assistant was screening), a cut in a session with a medium or high score or
+flag, a cut whose last turn could not be scored, the silence-check page, every risk page.
+Why 3 / 30 min: the study runs a handful of calls at a time and the filter cut about one call
+in four on stage over days, so two unrelated cut-only floors inside half an hour is plausible
+and a fourth says the cuts share a cause; three single pages is also what an on-call can
+still read one by one. Counted from the paging rows (`countCutOnlyFloorPaging`), so every app
+instance sees the same count; two instances deciding in the same second can each let one page
+through (the cap can be exceeded by one per extra instance). A count that cannot be read
+pages. A sandbox session and a pager-blanked harness process use none of the cap, and a
+harness session's rows are never counted. The same participant cut twice is folded as always
+and uses none of it.
+
+**A `session.closed` with no reason at all** (absent, null, empty, not a string) is class
+`unknown`, exactly like a reason that is present and not recognised. That is a decision, not a
+fall-through: the vendor documents a reason on every close, so a close without one is a close
+the app cannot explain. With the switch on it gets the content-cut recovery and
+`cut_reason_unknown`; its pages fall under the cap above (a vendor release that dropped the
+field would otherwise floor every call that ends).
 Recording the evidence is unconditional and staff-side; everything it changes for the
 participant or the on-call is behind this switch.
 

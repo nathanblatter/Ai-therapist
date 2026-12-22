@@ -648,10 +648,30 @@ export async function recordUnscoredTurnRow(input: {
   need: 'scorer_exception' | 'pipeline_exception';
   source?: 'checkin';
 }): Promise<boolean> {
+  return (await recordUnscoredTurn(input)).written;
+}
+
+/**
+ * recordUnscoredTurnRow, also saying WHICH row was written (`historyId`, null
+ * when the write failed or the database did not say). `trackResponse`: the
+ * pipeline owes this floored turn a response, and the debt is written with
+ * the row (db/unknownTurns.queries "a scored turn whose response is owed"),
+ * so a response that fails is finished like any other. A row written later
+ * by the retry carries no debt: the process that could not write it keeps the
+ * debt itself (unknownTurnRescore completeResponseNow, the no-row path).
+ * Never throws.
+ */
+export async function recordUnscoredTurn(input: {
+  sessionId: string;
+  messageId: string | number | null | undefined;
+  need: 'scorer_exception' | 'pipeline_exception';
+  source?: 'checkin';
+  trackResponse?: boolean;
+}): Promise<{ written: boolean; historyId: number | null }> {
   try {
     const { insertUnscoredTurnRow } = await import('../db/unknownTurns.queries.js');
-    await insertUnscoredTurnRow(input);
-    return true;
+    const historyId = await insertUnscoredTurnRow(input);
+    return { written: true, historyId: typeof historyId === 'number' ? historyId : null };
   } catch (err) {
     // Audit row 16, path c: the turn is kept in this process so the hand-off
     // and the paging peak still read it as unknown, and the write is retried.
@@ -670,6 +690,6 @@ export async function recordUnscoredTurnRow(input: {
     } catch (keepErr) {
       log.error({ err: keepErr }, 'could not keep an unwritten unknown turn in memory');
     }
-    return false;
+    return { written: false, historyId: null };
   }
 }
