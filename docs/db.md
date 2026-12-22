@@ -490,6 +490,26 @@ the column; the recorded statuses and events are lost, nothing else).
 Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
 (`INTEGRITY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
 
+**Migration 160** (harness wave 4) adds three kinds to the `kind` CHECK, built from the live
+definition so it does not depend on which earlier kind migrations are applied:
+`ending_recorded_late`, `output_unscreened_crisis_reply`, `age_confirm_failed`
+(`docs/crisis.md`). None of them sets a flag in the view. Until it is applied, a write of
+one of these kinds is refused by the CHECK, logged and counted as a lost safety write; the
+staff notices that go with them are sent regardless. Rollback:
+`160_wave4_ending_and_output_integrity_kinds_rollback.sql` deletes the rows of those three
+kinds (they cannot be regenerated) and restores the CHECK without them.
+
+`session_endings` gains no column in wave 4. Its `reason` may now be `server_restarted`
+(the column has no CHECK), and `detail` may carry `safety_path_from`,
+`risk_state_unreadable_at_end`, `reported_reason`, `reason_replaced_because`,
+`sideband_cause` (composed by server code, at most 200 characters, never vendor or
+participant text), `spanned_server_restart`, `server_process_started_at`,
+`client_crisis_active` and, only on a row a background retry created, `recorded_late`,
+`recorded_late_by_ms`, `recorded_late_first_attempt`, `recorded_late_attempts`. A retry
+composed from readable evidence that meets its own first attempt, composed while the risk
+could not be read and landed after all, replaces reason, category, safety path and detail
+together; a row that was on the safety path stays on it.
+
 ## Owed safety steers and the sideband watch (migration 154, harness PRD rows 18 and 19)
 
 - **`owed_safety_steers`**: `owed_id` BIGSERIAL, `session_id` (FK, ON DELETE CASCADE),
@@ -547,7 +567,7 @@ it already allows, as migration 156 does). The `session_integrity_flags` view is
 and does not read it. `sideband_watch.closed_reason = 'state_unknown'` with `closed_at` NULL
 is the same fact on the watch row, and needs no migration.
 
-Additive and idempotent; needs 141 and 154. Until it is applied: one first page per incident
+Additive and idempotent; needs 141 and 154. Until it is applied: one delivered first page per incident
 in each process, no correction page, the backoff per process, the kind not written. Rollback:
 `159_unmonitored_end_state_rollback.sql` drops the columns, deletes the rows of that kind and
 takes it out of the CHECK. Tested by `src/server/db/unmonitoredEnd.queries.live.test.ts`
@@ -654,7 +674,10 @@ where not null; NULL on rows from before and on legacy join-replay rows), `shown
 `ack_source` (`<socket|http>:<surface>`, or `covered_by_later_card`), `send_count` (1 + the
 re-sends), `last_sent_at`, `last_sent_via` (`join`, `timer`, `sweep`), `not_shown_at`
 and `not_shown_reason` (the verdict: `not_acknowledged`, `participant_unreachable`,
-`room_unreadable`, `legacy_client`, `harness_or_demo`), `not_shown_alert_at` (the staff alert
+`room_unreadable`, `cannot_confirm`, `harness_or_demo`, and `legacy_client` on rows settled
+before harness wave 4, which owes no alert; for a card below high, which never
+alerts, `below_high_not_acknowledged`, `below_high_participant_unreachable`,
+`below_high_room_unreadable`, `below_high_legacy_client`), `not_shown_alert_at` (the staff alert
 was sent; the only column "staff were alerted" is read from), `not_shown_alert_try_at` (the
 30 s lease of the instance sending that alert) and `closed_unseen_at` (the participant
 closed the card while it was not on screen; not a confirmation). A partial index covers
@@ -677,6 +700,17 @@ row, and narrows the CHECK only when no `card_not_shown` event is stored. Verifi
 scratch database built by the bootstrap: applied, applied again, rolled back, applied again;
 SQL exercised by `src/server/db/crisisCardDelivery.queries.live.test.ts`
 (`CARD_DELIVERY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
+
+## User ids (migration 161)
+
+`users.userid` defaults to `random_user_id()`: an unused random number from 10,000,000 to
+99,999,999, so an id no longer says how many accounts exist or who joined first. Accounts
+created before the migration keep their sequential id. An id is not a secret; access is
+decided by role and ownership checks. Never order by `userid` to mean "oldest first": use
+`created_at`. The anonymized export numbers its `RID_` labels in sequential-id order and then
+by join date (`src/server/db/export.queries.ts`), so a new account does not renumber earlier
+ones. SQL exercised by `src/server/db/randomUserIds.live.test.ts`
+(`USER_IDS_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
 
 ## Audit tables and their read surfaces
 

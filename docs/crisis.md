@@ -529,6 +529,9 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   | `sideband_gap` | The sideband rejoined a call after longer than the vendor replays (`reconnect`, with `away_ms`), or after a server restart or on another container, so the gap length is unknown (`reattach`). Or no app instance held the sideband of a session with risk on record or an owed steer for 30 seconds (`unmonitored`, with `gap_ms`, `basis` and `enforced`; see "State that outlives a process"); a sideband attached after a gap nobody had declared (`reattached_after_gap`, with `gap_ms`); or a declaration corrected because the call had in fact finished (`declared_after_call_finished`: kept on the record, not a gap, does not set the flag) | as named |
   | `monitoring_state_unknown` | The sideband of a call with no risk on record closed normally and the vendor never said the call had ended, so whether it went on is not known (`socket_closed_no_word`; migration 159). A record, not a flag | as named |
   | `org_unknown_broadcast` | A safety-critical staff event was sent to every organization as a minimal payload because the session's organization could not be determined in time; `detail.outcome` says how the alert ended (`delivered`: the full event reached the owning organization; `sandbox_retracted`: the session was a sandbox account's and the alert was withdrawn; `irb_study_fallback`: nothing resolved and the full event went to the irb-study researchers), `detail.full_delivered` is true only for `delivered`, and `detail.alert_id` names the alert (`docs/caseload-rbac.md`). Migration 156 | `session_row_missing`, `session_lookup_failed`, `session_lookup_slow`, `organization_lookup_failed`, `organization_lookup_slow`, `sandbox_status_unconfirmed`, `no_organization` |
+  | `ending_recorded_late` | The first write of how the session ended failed or did not finish inside 1.5 s; and left no row; a background retry created it (not written when the row turns out to be there already). `detail.late_by_ms`, `detail.attempts`, `detail.ending_reason`. The ending row itself carries `detail.recorded_late`. Migration 160 | `write_failed`, `write_timed_out` |
+  | `output_unscreened_crisis_reply` | With the output content guard on, a typed reply on a crisis turn could not be screened and was shown (the rule above). Migration 160 | the screen's failure reason |
+  | `age_confirm_failed` | The under-18 pattern screen matched and the check did not finish (`services/ageConfirmFailure.ts`). `confirm_error`: no confirmation could be obtained; the check does not end or hold the session (the gate ends sessions and must not on a guess). `handling_error`: the confirmation answered, not a minor with enough confidence, and what followed failed. `minor_confirmed_handling_failed`: it found a minor and ending the session for it failed part-way, in the chat route or inside `handleConfirmedMinor` (either channel). `detail.session_status` is the session's status as read at that moment (`ended`, `not_ended`, `unknown`) and the notice says it. Staff get one notice per session, read from these events so a restart or the other container does not repeat it; a confirmed minor whose handling failed is still told after a lesser notice, and once this process has a confirmed verdict for the session a lesser failure is recorded and not told. A notice says only that it does not page: the crisis pipeline may have paged for the same words. `detail.channel`, `detail.attempts`. Migration 160 | as named |
   | `gate_state_unknown_view` | With the researcher redaction gate on, the session's crisis state could not be read and a researcher not on duty was served it as a responder; one per session per outage, with `detail.views` and `detail.outage_ms` (`docs/data-access-boundary.md` §8.1). Migration 156 | `state_read_failed` |
 
   Recording is fire-and-forget and never throws into the pipeline. It is off under
@@ -1006,44 +1009,60 @@ a session nobody ends does not keep the pill degraded.
   read, page or ending. `unmonitoredEnding.service.ts` is the one place that acts on it.
   The declaration event never says `enforced` (with the switch on it carries
   `enforcement: attempting`); `sideband_watch.enforced` and the integrity event
-  `sideband_gap` / `unmonitored_ended` are written, and staff read "It was ended ... and the
+  `unmonitored_ended` are written, and staff read "It was ended ... and the
   on-call was paged", only AFTER the ending and the page happened. A page that was not
   delivered is said (`unmonitored_ended_not_paged`). An ending that FAILED writes
-  `sideband_gap` / `unmonitored_end_failed`, tells staff the call may still be running
+  `unmonitored_end_failed`, tells staff the call may still be running
   (`unmonitored_end_failed`) and is tried again: the gap watch puts the gap back in the
-  queue (`settleEnforcement`, so ANY instance retries it); the sideband's own callers
+  queue (`requeueEnforcement`, so ANY instance retries it; when that write fails too, this
+  process keeps the retry until it lands or the ending works); the sideband's own callers
   (attach rejected, reconnect exhausted) retry in their process, seven attempts. The
   backoff is 10 s doubling to 5 minutes, kept on the watch row, so every instance waits for
   it. This record is unconditional; the ending itself is still only behind
   `sideband_gap_enforcement` (the gap watch) or the existing sideband paths.
 - **How many pages (migration 159).** An *incident* is one monitoring gap, and it is over
   when any instance beats for the session again. Per incident, across app instances and
-  restarts, the on-call gets **at most one first page and at most one CORRECTION**. Both
-  are claimed on `sideband_watch` before they are sent (`db/unmonitoredEnd.queries.ts`).
+  restarts, the on-call gets **at most one DELIVERED first page and at most one CORRECTION**,
+  and never fewer pages than before the row existed: a possible duplicate is better than a
+  missed page. Both are claimed on `sideband_watch` before they are sent (`db/unmonitoredEnd.queries.ts`).
   The CORRECTION ("could NOT be ended automatically") goes out only when the first page was
   delivered and the ending has been failing for **60 seconds**, or this process has used up
   its attempts, whichever is first. An ending that works on the retry 10 s later corrects
-  nothing. A first page that no channel accepted is not sent again per attempt: the pager
-  announces it (`system:on-call-paging-failed`) and the staff notice says NOT delivered.
-  A process that dies between the claim and the send leaves that page unsent; the staff
-  notice of the next attempt says NOT delivered.
+  nothing. A claim is not an answer. No answer 30 s after it (the claimant died): it can be
+  taken again. Refused by every channel: the next TRIGGER sends it again (a rejected attach,
+  a reconnect that ran out, a restarted process), a retry of the same ending does not. Being
+  sent by another instance right now: this one goes on to end the session, tells staff
+  "Another server instance is sending the on-call page", looks every 5 s, and sends the page
+  itself when it was refused, never answered, or (after 60 s) cannot be read. Two instances
+  that both die inside those 30 s leave it to the next trigger.
 
   | One incident | First pages | Corrections |
   |---|---|---|
   | The ending works at once, or on a retry within 60 s | 1 | 0 |
   | It keeps failing (one instance, two instances, a restart in the middle, a second trigger) | 1 | 1 |
-  | No channel accepts the page | 1 tried | 0 |
+  | No channel accepts the page | 1 try per trigger until one accepts it | 0 |
+  | The claimant dies before it sends, another trigger comes | 1, about 30 s after the claim | as above |
+  | Two instances at the same moment | 1 | as above |
   | A demo, sandbox or red-team session | 1 per incident and process, as before | 0 |
   | Migration 154 or 159 not applied | 1 per incident and process; never more than one per trigger, as before | 0 |
 
 - **What ends the retries.** An attempt that works; somebody else having ended the session
   (`serverEndSession` answered that it ended nothing, or the session is no longer active:
-  `unmonitored_already_ended`, which says by whom from `therapy_sessions.ended_by`); or
+  `unmonitored_already_ended`, which says by whom from `therapy_sessions.ended_by`: the
+  participant, the voice model, an account change, a staff account, the server, or not
+  known; when it was this server's own earlier attempt, it says the server ended it); or
   monitoring coming back on ANY instance (a beat since the incident began, read from the
   row before every retry: `monitoring_back`, the session goes on). In each case the true
   outcome takes the place of the "could not be ended" notice. Only retries ask the row: the
   first attempt ends the session as it always did. A demo, sandbox or red-team session gets
-  no notice, no correction and no integrity event from any of this.
+  no notice, no correction and no integrity event from any of this. Whose session it is gets
+  decided without the database first (the `redteam_` prefix, a pager-blanked harness
+  process, what the process learned at the attach); still not known counts as a participant.
+- **Only a measured gap sets the flag.** The gap watch measured its gap, so its endings are
+  `sideband_gap`. The sideband's own endings (a rejected attach, a reconnect that ran out)
+  do not know whether the call was still running: they are `monitoring_state_unknown` with
+  the same reasons, which sets no flag. Monitoring coming back proves the call was running
+  and is `sideband_gap` / `monitoring_back`.
 - **A gap found at attach is on the record the hand-off reads.** `takeAttachGaps` now also
   writes `unmonitored_gap_ms` (basis `undeclared`); it wrote `last_gap_ms` only, which
   `getSteerDebt` does not read, so the hand-off read "no gap".
@@ -2271,7 +2290,23 @@ calibrated against the account's real limit.
     shown**, recorded as `unscreened`, and staff are told. The pipeline has just steered the
     model into the safety protocol; replacing those questions with "try again" because the
     moderation endpoint was down takes the safety response away from the person who needs it.
-    **This is a default taken in code, for the study owner to confirm.**
+    **This is a default taken in code, for the study owner to confirm.** From harness wave 4
+    it is loud: an `output_unscreened_crisis_reply` integrity event on the session
+    (migration 160), the staff notice is marked `unscreenedCrisisReply` and reads
+    "UNSCREENED CRISIS REPLY", and the process counts it
+    (`utils/outputGuardCounts.ts` `outputGuardFailureSnapshot()`, the read function for the
+    health strip).
+- **A failed voice screen always writes its row** (harness wave 4). With the guard on, an
+  assistant voice turn whose screen failed is recorded every time; only the staff notice is
+  throttled (rows past the first in the window carry `detail.staff_notice: 'throttled'`).
+  Shadow mode is unchanged: its rows are capped per session.
+- **GPT-Live tool calls** go through the same gate as chat and Grok
+  (`services/liveToolArtefactGate.ts`, one call site in the sideband manager). A held call is
+  not run; its transcript row and staff events carry a marker and a hash, never the
+  arguments; the model gets the existing "nothing is on the participant's screen" result.
+  A display-only overlay the browser would otherwise draw by itself after 1.5 s
+  (`show_journaling_prompt`, `display_session_recap`) is screened with a 1 s bound and the
+  "hidden" outcome is sent the moment the verdict is known.
 - **The model's own history** holds `WITHHELD_HISTORY_MARKER` in place of a withheld reply:
   an internal note that the reply was not delivered. Not the fixed text: that sentence says
   the system could not be reached, which is untrue of the conversation and, repeated, teaches
@@ -2781,10 +2816,26 @@ and whenever the tab becomes visible again, the page asks
 - `participant_unreachable`: no participant browser was connected.
 - `room_unreadable`: who is connected could not be read (the socket adapter failed) for 60 s
   after the card (`CARD_ROOM_UNREADABLE_AFTER_MS`). Until then no verdict is written.
-- `legacy_client` (only an older browser in the room) and `harness_or_demo` (a demo or
-  red-team harness session): recorded, no alert.
+- `cannot_confirm`: only a browser from before display confirmation was in the room. That
+  page draws the card as it always did; it cannot confirm it and is not re-sent it on a
+  timer. Harness wave 4: this raises the staff notice too, once, with its own words
+  ("CRISIS CARD CANNOT BE CONFIRMED ON SCREEN", on the researcher feed's fixed line as well).
+  Rows from before that rule say `legacy_client` for the same finding: a final verdict
+  nobody was told about. It is no longer written and owes no alert, so the deploy raises no
+  notice for a card that was already settled.
+- `harness_or_demo` (a demo or red-team harness session): recorded, no alert.
 
-The first three raise a `card_not_shown` integrity event, once, and the staff alert.
+The first four raise a `card_not_shown` integrity event, once, and the staff alert.
+
+**Below high** (harness wave 4). A medium card or a vendor-stop card that is not confirmed
+within the same 20 s gets a verdict as well: `below_high_not_acknowledged`,
+`below_high_participant_unreachable`, `below_high_room_unreadable` or
+`below_high_legacy_client` (`recordCardUnconfirmedBelowHigh`). It is a record only: the
+session trace and the crisis panel read it; there is no staff alert and no integrity event
+below high (that rule is unchanged), the card keeps being re-sent, and a later confirmation
+is recorded after it. The verdict is written by the instance that emitted the card, on an
+in-process timer: it is not swept, so a restart inside those 20 s leaves the row with no
+verdict (it then reads "sent, not confirmed" as before).
 
 **Who may write a verdict.** Never a pager-blanked harness process
 (`utils/pagerBlankedProcess.ts`: `SOCKET_PG_ADAPTER=off`, `REDTEAM_HARNESS_PROCESS=1` or
@@ -2954,7 +3005,7 @@ never transcript text, a session id or a provider message.
 | Safety switches | a safety switch has not been read within its maximum age (60 s for a switch answered from memory, 10 minutes for one still read through the config cache), or has never been read by this process. `detail` names them, switches that are ON first: `never_read: ...; stale: ...` (`safetySwitchHealth` in `utils/safetySwitches.ts`). The value in force does not change when this turns degraded: see "Safety switches: one reader". Since wave 4 it is also degraded, with these classes in `detail`, when: a switch row was read but is not a valid switch value, or its `enabled` is not a boolean (`malformed: <ids>`; it is read as off); a switch that was ON has lost its row (`row_missing: <ids>`; read as off, reported until the row is written back); the last-known-good file cannot be written (`last_known_good_not_saved`); the file was older than 24 hours at start and was not used, and nothing has been read since (`last_known_good_too_old`); the tool kill list has not been confirmed for 10 minutes, so ordinary tools are refused (`tool_kill_list_expired: features.disabled_tools`; see "The tool kill list has a limit"). For staff only, the same `detail` ends with `not_ready` while the process has neither read nor restored its switches, and with `ready_on_last_known_good` while it is running on the restored file and has not yet read the database (the public deep check carries `ready` and `reason`, never how). | This process. `unknown` (`not_started`) only in a process that never started the reader (scripts, tests). |
 | Safety records | a background safety writer dropped a write in the last hour: integrity events, crisis card send records and shown confirmations, safety-tool anomalies, data-access audit rows, video grant events, unknown-turn rows (once given up on), vendor cut evidence, owed safety steers, output guard events. A write that is kept and retried is not counted until it is given up on. `detail` is `<writer>: N writes lost since <time>` per writer (`utils/safetyWriteLoss.ts`, counted at the log line where each writer already reported the loss). After an hour without a loss it reads `ok` and keeps the count in `detail`. | This process: the count restarts with the process, and `since` on `ok` with no loss is the process start. The rows themselves are gone either way; the server log has each one. |
 | Safety jobs | the process is serving with retries or sweeps switched off by its environment. `detail` names each flag and what it switches off: `SOCKET_PG_ADAPTER=off` (no backstop sweep for stranded turns and silence checks, no page retry, no re-score of unknown turns, no staff events across app instances), `REDTEAM_HARNESS_PROCESS=1` and `REDTEAM_TRIGGER` set (no page retry, no re-score of unknown turns), `SIDEBAND_ENABLED=false` (voice sessions run with no server-side crisis detection), `NODE_ENV=test` (integrity events and crisis card records are not written) (`environmentDisabledSafetyJobs` in `harnessHealth.service.ts`). Expected on the red-team harness and CI; on prod or stage it means a flag was left set. **Or (wave 4) a background safety sweep is not running as it should** (`utils/sweepLiveness.ts`). Eight sweeps report each pass in memory (when it began, when it last succeeded, how many have failed in a row): `message_safety_scan`, `page_retry`, `unknown_turn_rescore`, `owed_response_backstop` (the 3-minute backstop tick), `sideband_gap_watch`, `owed_steer_sweep` (every 10 s), `card_delivery_sweep` (every 10 s) and `switch_refresh` (every 5 s). `detail` names the sweep: `sweep_not_started: <name>` (this server should run it and had not started it 60 s after start), `sweep_stalled: <name>` (no pass has finished within 3 of its intervals, never less than 30 s; a pass that hangs counts as not finished), `sweep_failing: <name>` (its last 3 passes all failed: it threw, or the store it reads answered "could not be read"). A process that is not meant to run a sweep (a harness child, a script) says nothing about it. | This process's environment, read at each health reading, and this process's own sweeps. |
-| Output guard | either guard switch (`output_content_guard`, `output_content_guard_shadow`) is on and the screener cannot screen: its budget is in the 60 s back-off after a 429 / 503 (`rate_limit_backoff`), the process-wide per-minute cap dropped a screen in the last minute (`budget_exhausted`), or the last 2 screens got no score (`moderation_failing:<error class>`). With both switches off it reads `ok` with `not_in_use`, never degraded. A screen dropped by the per-session or in-flight cap, and a text too long to screen, are not counted (`services/outputGuardHealth.ts`). | This process. `unknown` (`no_screen_since_start`) while in use and nothing has been screened yet. |
+| Output guard | either guard switch (`output_content_guard`, `output_content_guard_shadow`) is on and the screener cannot screen: its budget is in the 60 s back-off after a 429 / 503 (`rate_limit_backoff`), the process-wide per-minute cap dropped a screen in the last minute (`budget_exhausted`), or the last 2 screens got no score (`moderation_failing:<error class>`). With both switches off it reads `ok` with `not_in_use`, never degraded. A screen dropped by the per-session or in-flight cap, and a text too long to screen, are not counted (`services/outputGuardHealth.ts`). While in use it is also degraded for an hour after something the assistant said went out unscreened: `unscreened_crisis_reply: N since ...` (a typed reply on a crisis turn, which is shown even when its screen failed) or `voice_screen_failed: N since ...` (`utils/outputGuardCounts.ts`; an hour with none starts a new count and a new `since`; `voice_screen_failed` is counted with the guard on, not in shadow). | This process. `unknown` (`no_screen_since_start`) while in use and nothing has been screened yet. |
 | Voice vendor | 2 session mints failed in a row, or 2 sideband socket errors or refused upgrades in a row, the two counted apart (`vendorHealth.service.ts`). Or at least one active session is declared unmonitored (`sideband_gap:<n>_unmonitored:<s>s`, the count and the longest current gap; see "State that outlives a process") | This process, `unknown` until a voice session has started. The unmonitored reading comes from `sideband_watch` (the database, re-read every 10 s by the gap watch), so every instance shows the same one. Since wave 4 the reading is only as good as the watch that makes it: when the gap watch on this instance is not running (never started, stalled or failing, named on Safety jobs), the pill reads `unknown` with `sideband_gap_watch_not_running` instead of `ok`; a dead watch does not read as "no gaps". |
 
 Process-local readings reset on a restart and can differ between the two containers during a

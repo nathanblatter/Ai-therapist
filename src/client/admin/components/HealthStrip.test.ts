@@ -215,6 +215,10 @@ describe('explain', () => {
     expect(at('degraded', 'rate_limit_backoff')).toMatch(
       /cannot screen what the assistant says.*\(rate_limit_backoff\)/,
     );
+    // Only something that already went out unscreened: no claim about the screener now.
+    const said = at('degraded', 'voice_screen_failed: 1 since 2026-12-22T10:00:00.000Z');
+    expect(said).toMatch(/^In the last hour the assistant said something .* could not screen, and it was not withheld/);
+    expect(said).not.toMatch(/cannot screen what/);
     expect(at('unknown', 'no_screen_since_start')).toMatch(/not yet known/);
     expect(at('ok', null)).toMatch(/are being screened/);
   });

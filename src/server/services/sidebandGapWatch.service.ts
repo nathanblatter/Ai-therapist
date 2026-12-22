@@ -290,6 +290,15 @@ async function endDeclaredGap(
   return false;
 }
 
+/** Did a server instance start within this gap? Not known: false. */
+async function restartedWithin(gapMs: number): Promise<boolean> {
+  try {
+    return (await instanceBootedWithin(Math.ceil(gapMs / 1000))) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Declared gaps whose ending was waiting for the restart grace: end the ones
  * whose grace is over and whose monitoring is still not back. Only with the
@@ -316,7 +325,13 @@ async function enforceWaitingGaps(sideband: Sideband): Promise<number> {
       );
       const settled = await endDeclaredGap(sideband, {
         sessionId,
-        reason: `no monitoring connection for ${gapSeconds} s (monitoring did not come back)`,
+        // The ending record reads "after a server restart" as the reason
+        // (shared/sessionEnding SIDEBAND_CAUSE_RESTART_MARKER). A gap may also
+        // be waiting because an earlier ending failed: say it only when a
+        // server instance did start within the gap.
+        reason: (await restartedWithin(pending.gap_ms))
+          ? `no monitoring connection for ${gapSeconds} s (not back after a server restart)`
+          : `no monitoring connection for ${gapSeconds} s (monitoring did not come back)`,
         what:
           `the monitoring connection to this live voice session has been down for ${gapSeconds} s and did not come back. ` +
           'Nothing said in the gap is transcribed or scored, and the model cannot be steered.',

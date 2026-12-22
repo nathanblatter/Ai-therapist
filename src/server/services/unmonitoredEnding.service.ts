@@ -237,8 +237,11 @@ export function _resetUnmonitoredEndingsForTests(): void {
   following.clear();
 }
 
-/** Pages another instance is sending, watched by this one. */
-const following = new Map<string, { done: Promise<'delivered' | 'not_delivered'>; stop: () => void }>();
+/** Pages another instance is sending, watched by this one: one per incident. */
+const following = new Map<
+  string,
+  { sessionId: string; done: Promise<'delivered' | 'not_delivered'>; stop: () => void }
+>();
 
 /** Send it, and put what became of it on the row. Never throws. */
 async function sendFirstPage(
@@ -271,7 +274,8 @@ async function sendFirstPage(
  * that died would have silenced the trigger that found it busy.
  */
 function followPage(sessionId: string, message: string, incident: string): Promise<'delivered' | 'not_delivered'> {
-  const running = following.get(sessionId);
+  const key = `${sessionId} ${incident}`;
+  const running = following.get(key);
   if (running) return running.done;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
@@ -290,19 +294,18 @@ function followPage(sessionId: string, message: string, incident: string): Promi
       }
     }
   })().finally(() => {
-    if (!stopped) following.delete(sessionId);
+    if (!stopped) following.delete(key);
   });
-  following.set(sessionId, {
+  following.set(key, {
+    sessionId,
     done,
     stop: () => {
       stopped = true;
       clearTimeout(timer);
     },
   });
-  void done.then((page) => {
-    const m = endings.get(sessionId);
-    if (m) Object.assign(m, { page, sentAt: Date.now() });
-  });
+  // Not put in this process's memory: the gap it is for may be over, and the
+  // next one is owed its own page. The row has the answer.
   return done;
 }
 
@@ -345,7 +348,11 @@ export async function pageUnmonitoredOnce(
     const mine =
       claim.claim === 'taken'
         ? m.sentAt !== null && (claim.seenAgoMs === null || Date.now() - m.sentAt < claim.seenAgoMs)
-        : true;
+        : // The row cannot say. A sideband that opened since then ended that gap.
+          m.sentAt === null ||
+          !(await bounded(() => sidebandOpenedWithin(sessionId, Date.now() - (m.sentAt ?? 0)), false));
+    // Another trigger began to send while that was read: its answer first.
+    if (claim.claim !== 'taken' && m.sending) continue;
     if (mine && (m.page === 'delivered' || (m.page === 'not_delivered' && retry && claim.claim !== 'sending'))) {
       const { page, sentAt } = m;
       if (participant) {
@@ -365,9 +372,11 @@ export async function pageUnmonitoredOnce(
       void followPage(sessionId, message, claim.incident);
       return 'in_progress';
     }
+    // From the START of the send: a heartbeat during it opens another gap.
+    const sentAt = Date.now();
     const send = sendFirstPage(sessionId, message, participant, claim.claim === 'taken' ? claim.incident : null).then(
       (page) => {
-        Object.assign(m, { page, sentAt: Date.now(), sending: null });
+        Object.assign(m, { page, sentAt, sending: null });
         return page;
       },
     );
@@ -471,7 +480,8 @@ export async function settleUnmonitoredEnd(input: {
     /** Say it now; and again once the page another instance is sending has an answer. */
     const say = (notice: (page: UnmonitoredEndOutcome['page']) => [HarnessStateStatus, string]): void => {
       emitHarnessStateNotice(sessionId, ...notice(page));
-      const followed = page === 'in_progress' ? following.get(sessionId) : undefined;
+      const followed =
+        page === 'in_progress' ? [...following.values()].filter((f) => f.sessionId === sessionId).at(-1) : undefined;
       if (followed) void followed.done.then((answer) => emitHarnessStateNotice(sessionId, ...notice(answer)));
     };
 

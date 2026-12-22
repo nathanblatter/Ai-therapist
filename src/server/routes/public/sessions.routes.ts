@@ -605,7 +605,8 @@ export default function sessionsRoutes(): Router {
       const noteEnding = async () => {
         try {
           const { recordClientEnding } = await import('../../services/sessionEnding.service.js');
-          await recordClientEnding(sessionId, (req.body as { cause?: unknown } | undefined)?.cause);
+          const body = req.body as { cause?: unknown; crisisActive?: unknown } | undefined;
+          await recordClientEnding(sessionId, body?.cause, body?.crisisActive);
         } catch (e) {
           log.error({ err: e }, 'could not record how the session ended');
         }

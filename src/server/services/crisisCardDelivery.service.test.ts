@@ -39,7 +39,7 @@ const db = vi.hoisted(() => ({
   nextId: 1,
 }));
 
-const ALERTING = ['not_acknowledged', 'participant_unreachable', 'room_unreadable'];
+const ALERTING = ['not_acknowledged', 'participant_unreachable', 'room_unreadable', 'cannot_confirm'];
 /** db/crisisCardDelivery.queries notShownOpenSql. */
 const verdictOpen = (r: FakeRow, leaseSeconds: number) =>
   r.shown_at === null &&
@@ -121,6 +121,17 @@ vi.mock('../db/crisisCardDelivery.queries.js', () => ({
       row.send_count += 1;
       row.last_sent_via = via;
       return true;
+    }),
+  ),
+  recordCardUnconfirmedBelowHigh: vi.fn(async (key: string, reason: string) =>
+    gate(() => {
+      const row = db.rows.find(
+        (r) => r.emit_key === key && r.severity !== 'high' && r.shown_at === null && r.not_shown_at === null,
+      );
+      if (!row) return false as const;
+      row.not_shown_at = new Date();
+      row.not_shown_reason = db.harness.has(row.session_id) ? 'harness_or_demo' : reason;
+      return row.not_shown_reason;
     }),
   ),
   claimCardNotShown: vi.fn(async (key: string, reason: string, leaseSeconds: number) =>
@@ -218,6 +229,7 @@ const {
   CARD_DELIVERY_CONFIG_EVENT,
   CARD_ROOM_UNREADABLE_AFTER_MS,
   CARD_STAFF_EVENT,
+  cardDeliveryStatus,
 } = await import('../../shared/crisisCardDelivery.js');
 const cardQueries = await import('../db/crisisCardDelivery.queries.js');
 const { isSafetyCriticalEvent } =
@@ -713,14 +725,34 @@ describe('a HIGH card nobody confirmed: card_not_shown and the staff alert', () 
     expect(alerts()[0].message).toContain("the participant's browser was connected and did not confirm the card");
   });
 
-  it('only a browser that cannot confirm is in the room: recorded, and no alert', async () => {
+  // Harness wave 4 (audit recount 3, path 14). Before: the verdict was
+  // written and nobody was told. Now staff get the "cannot be confirmed"
+  // notice, once.
+  it('only a browser that cannot confirm is in the room: recorded, and staff are told ONCE that it cannot be confirmed', async () => {
     high('live_1');
     roomSockets = [{ data: { participantSessions: ['live_1'], cardAck: false } }, { data: {} /* staff monitoring */ }];
     await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
     await settle();
-    expect(db.rows[0].not_shown_reason).toBe('legacy_client');
-    expect(alerts()).toEqual([]);
-    expect(noteIntegrityEvent).not.toHaveBeenCalled();
+    expect(db.rows[0].not_shown_reason).toBe('cannot_confirm');
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0]).toMatchObject({ status: 'not_shown', reason: 'cannot_confirm', sessionId: 'live_1' });
+    expect(alerts()[0].message).toBe(
+      'CRISIS CARD CANNOT BE CONFIRMED ON SCREEN: the crisis card (988, text line, 911) for this session was sent 20 s ago to ' +
+        'a browser running a page loaded before display confirmation. That page shows the card as it always did, but it cannot ' +
+        'confirm it and the card is not re-sent to it on a timer. Whether the participant saw the numbers is not known; ' +
+        'consider reaching the participant another way.',
+    );
+    expect(noteIntegrityEvent).toHaveBeenCalledTimes(1);
+    expect(noteIntegrityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'card_not_shown', reason: 'cannot_confirm' }),
+    );
+    expect(db.rows[0].not_shown_alert_at).toBeInstanceOf(Date);
+    // Once: neither the sweep nor time raises it again.
+    await delivery.runCardSweep();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await delivery.runCardSweep();
+    expect(alerts()).toHaveLength(1);
+    expect(noteIntegrityEvent).toHaveBeenCalledTimes(1);
   });
 
   it('staff in the room are not the participant: a room of staff only is unreachable', async () => {
@@ -1227,6 +1259,152 @@ describe('without migration 153 a demo or harness session is still told apart, f
     await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
     await settle();
     expect(alerts().map((a) => a.sessionId)).toEqual(['live_1']);
+  });
+});
+
+// Harness wave 4 (audit recount 3, path 14). A card below high that nobody
+// confirmed used to leave no trace of that at all. It now gets a verdict on
+// its row, which the trace and the crisis panel read. The rule that only a
+// HIGH card alerts staff is NOT changed.
+describe('a MEDIUM or vendor-stop card nobody confirmed: a verdict on the record, never an alert', () => {
+  const medium = (sessionId: string) =>
+    emitCrisisResources(sessionId, { reason: 'medium_risk', severity: 'medium', riskScore: 55 });
+  const vendorStop = (sessionId: string) => emitCrisisResources(sessionId, { reason: 'vendor_moderation_stop' });
+
+  it('a browser that confirms cards is connected and silent: below_high_not_acknowledged, no alert, no integrity event', async () => {
+    join('live_1');
+    medium('live_1');
+    await settle();
+    expect(db.rows[0].not_shown_at).toBeNull();
+    await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
+    await settle();
+    expect(db.rows[0].not_shown_reason).toBe('below_high_not_acknowledged');
+    expect(db.rows[0].not_shown_at).toBeInstanceOf(Date);
+    expect(db.rows[0].not_shown_alert_at).toBeNull();
+    expect(alerts()).toEqual([]);
+    expect(noteIntegrityEvent).not.toHaveBeenCalled();
+    expect(cardQueries.claimCardNotShown).not.toHaveBeenCalled();
+    // What the trace and the panel then say.
+    expect(cardDeliveryStatus({ ...db.rows[0], display_recorded: true })).toEqual({
+      state: 'not_confirmed',
+      text: expect.stringContaining(
+        "Sent, not confirmed shown (a medium or vendor-stop card: the participant's browser was connected and did not confirm it within 20 s; no staff alert is raised below high).",
+      ),
+    });
+  });
+
+  it('nobody is connected: below_high_participant_unreachable; a vendor-stop card is treated the same', async () => {
+    vendorStop('live_1');
+    await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
+    await settle();
+    expect(db.rows[0].severity).toBeNull();
+    expect(db.rows[0].not_shown_reason).toBe('below_high_participant_unreachable');
+    expect(alerts()).toEqual([]);
+    expect(noteIntegrityEvent).not.toHaveBeenCalled();
+  });
+
+  it('only a browser that cannot confirm is in the room: below_high_legacy_client, and no notice below high', async () => {
+    medium('live_1');
+    roomSockets = [{ data: { participantSessions: ['live_1'], cardAck: false } }];
+    await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
+    await settle();
+    expect(db.rows[0].not_shown_reason).toBe('below_high_legacy_client');
+    expect(alerts()).toEqual([]);
+  });
+
+  it('confirmed in time: no verdict is written', async () => {
+    join('live_1');
+    medium('live_1');
+    await vi.advanceTimersByTimeAsync(3_000);
+    await ack('live_1', emittedIds());
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await settle();
+    expect(db.rows[0].shown_at).toBeInstanceOf(Date);
+    expect(db.rows[0].not_shown_at).toBeNull();
+    expect(cardQueries.recordCardUnconfirmedBelowHigh).not.toHaveBeenCalled();
+  });
+
+  it('a verdict does not stop delivery: the card is still re-sent, and a late confirmation is recorded after it', async () => {
+    const socket = join('live_1');
+    medium('live_1');
+    await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS + 30_000);
+    await settle();
+    expect(db.rows[0].not_shown_reason).toBe('below_high_not_acknowledged');
+    expect(socket.cardsSent().length).toBeGreaterThan(1);
+    await ack('live_1', emittedIds());
+    expect(db.rows[0].shown_at).toBeInstanceOf(Date);
+    expect(cardDeliveryStatus({ ...db.rows[0], display_recorded: true }).state).toBe('shown');
+    // Nobody was alerted, so there is nothing to take back.
+    expect(alerts()).toEqual([]);
+  });
+
+  it('the sweep never takes a below-high verdict up as an unsent alert', async () => {
+    medium('live_1');
+    await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
+    await settle();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await delivery.runCardSweep();
+    await settle();
+    expect(alerts()).toEqual([]);
+    expect(cardQueries.claimCardNotShown).not.toHaveBeenCalled();
+  });
+
+  it('who is connected cannot be read: no verdict until a minute has passed, then below_high_room_unreadable', async () => {
+    medium('live_1');
+    (global as unknown as { io: unknown }).io = {
+      to: () => ({ emit: roomEmit }),
+      in: () => ({
+        fetchSockets: async () => {
+          throw new Error('adapter timeout');
+        },
+      }),
+    };
+    await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
+    await settle();
+    expect(db.rows[0].not_shown_at).toBeNull();
+    await vi.advanceTimersByTimeAsync(CARD_ROOM_UNREADABLE_AFTER_MS);
+    await settle();
+    expect(db.rows[0].not_shown_reason).toBe('below_high_room_unreadable');
+    expect(alerts()).toEqual([]);
+  });
+
+  it('a demo or harness session: its own verdict; a pager-blanked harness process writes none', async () => {
+    db.harness.add('demo_1');
+    medium('demo_1');
+    await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
+    await settle();
+    expect(db.rows[0].not_shown_reason).toBe('harness_or_demo');
+
+    process.env.REDTEAM_HARNESS_PROCESS = '1';
+    medium('live_2');
+    await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS + 60_000);
+    await settle();
+    expect(db.rows.find((r) => r.session_id === 'live_2')?.not_shown_at).toBeNull();
+  });
+
+  it('the verdict write fails: counted as a lost write, nothing thrown, still no alert', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    medium('live_1');
+    await settle();
+    db.mode = 'down';
+    await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
+    await settle();
+    expect(alerts()).toEqual([]);
+  });
+
+  it('a high card raised after the medium one keeps its own alerting verdict', async () => {
+    medium('live_1');
+    await vi.advanceTimersByTimeAsync(1_000);
+    high('live_1');
+    await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
+    await settle();
+    const byReason = db.rows.map((r) => [r.severity, r.not_shown_reason]);
+    expect(byReason).toEqual([
+      ['medium', 'below_high_participant_unreachable'],
+      ['high', 'participant_unreachable'],
+    ]);
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0].reason).toBe('participant_unreachable');
   });
 });
 

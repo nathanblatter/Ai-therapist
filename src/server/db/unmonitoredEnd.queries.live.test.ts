@@ -194,7 +194,10 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
     try {
       expect(await b.pageUnmonitoredOnce(s, 'voice session was ended automatically')).toBe('in_progress');
       expect(h.sendCrisisAlert).not.toHaveBeenCalled();
-      await age(s, 31);
+      // Only the claim ages: the incident is named by its own start.
+      await q(`UPDATE sideband_watch SET end_paged_at = end_paged_at - interval '31 seconds' WHERE session_id = $1`, [
+        s,
+      ]);
       vi.advanceTimersByTime(5_000);
     } finally {
       vi.useRealTimers();
@@ -251,7 +254,7 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
     await end('system');
     await q(
       `INSERT INTO session_endings (session_id, category, reason, source, detail)
-       VALUES ($1, 'technical', 'connection_lost', 'server', '{"server_reason": "sideband_lost"}'::jsonb)`,
+       VALUES ($1, 'paused_our_side', 'monitoring_lost', 'server', '{"server_reason": "sideband_lost"}'::jsonb)`,
       [s],
     );
     expect(await uq.readEndedBy(s)).toEqual({ endedBy: 'system', staffAccount: false, serverReason: 'sideband_lost' });
@@ -266,7 +269,7 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
     expect(await uq.claimEndAttempt(s, 30_000)).toEqual({ claim: 'back' });
     expect(await uq.readRecoveredEnding(s, 45_000)).toEqual({ attempts: 1, paged: true, delivered: true });
     expect(await uq.claimEndCorrection(s)).toBe(false);
-    expect(await uq.readEndState(s)).toEqual({ attempts: 0, paged: false, delivered: false });
+    expect(await uq.readEndState(s)).toEqual({ attempts: 0, paged: false, delivered: false, sending: false });
     expect(await uq.claimEndPage(s)).toMatchObject({ claim: 'taken' });
     expect(await uq.recordEndFailure(s, 10_000, 300_000)).toMatchObject({ attempts: 1 });
   });

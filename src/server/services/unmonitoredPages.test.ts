@@ -498,6 +498,31 @@ describe('the page is claimed and its sender has not answered', () => {
     expect(pages()).toEqual([1, 0]);
   });
 
+  it('a new gap while the page of the first is still followed: each gap gets its page', async () => {
+    claimedBySomebodyDead();
+    const b = await instance();
+    await b.trigger();
+    await run(2_000);
+    beat();
+    await run(1_000);
+    // The next gap; another instance claims its page and dies as well.
+    Object.assign(h.row, { incidentAt: Date.now(), pagedAt: Date.now(), delivered: null });
+    await b.trigger('attach rejected with HTTP 404');
+    await run(3 * 60_000);
+    expect(pages()[0]).toBe(2);
+  });
+
+  it('no row, and a sideband opened elsewhere since the page: that was another gap, this one is paged', async () => {
+    h.store.available = false;
+    const a = await instance();
+    await a.trigger();
+    await a.trigger();
+    expect(pages()[0]).toBe(1);
+    h.openedElsewhere.value = true;
+    await a.trigger();
+    expect(pages()[0]).toBe(2);
+  });
+
   it('the row cannot be read afterwards: sent within a minute (a possible duplicate, never a missed page)', async () => {
     claimedBySomebodyDead();
     endingWorks();

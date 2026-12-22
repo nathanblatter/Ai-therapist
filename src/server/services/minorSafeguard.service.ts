@@ -21,6 +21,7 @@ import { getOpenAIKey } from '../config/secrets.js';
 import { recordLlmUsage } from '../db/index.js';
 import { createLogger } from '../utils/logger.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
+import { noteMinorConfirmed } from '../utils/confirmedMinors.js';
 
 const log = createLogger('minorSafeguard');
 
@@ -171,6 +172,9 @@ export async function confirmMinorDisclosure(
   const statedAge =
     typeof parsed.stated_age === 'number' && Number.isFinite(parsed.stated_age) ? parsed.stated_age : null;
 
+  // The same test the callers end a session on.
+  if (parsed.is_minor === true && confidence !== 'low') noteMinorConfirmed(sessionId);
+
   return {
     isMinor: parsed.is_minor === true,
     statedAge,
@@ -285,12 +289,31 @@ export async function handleConfirmedMinor(opts: HandleConfirmedMinorOpts): Prom
               reason: 'eligibility_minor_end',
             }),
           )
-          .catch((err) => console.error('[MinorSafeguard] realtime end failed:', err));
+          .catch((err) => {
+            console.error('[MinorSafeguard] realtime end failed:', err);
+            noteConfirmedMinorNotHandled(sessionId, channel);
+          });
       }, REALTIME_END_GRACE_MS);
     }
   } catch (err) {
     log.error({ err, sessionId }, 'handleConfirmedMinor failed (non-fatal)');
+    noteConfirmedMinorNotHandled(sessionId, channel);
   }
+}
+
+/** A CONFIRMED minor whose handling failed part-way: an integrity event and a
+ *  staff notice that says whether the session is ended (harness wave 4).
+ *  Record only, in the background; never throws. */
+function noteConfirmedMinorNotHandled(sessionId: string, channel: 'realtime' | 'chat'): void {
+  void import('./ageConfirmFailure.js')
+    .then((m) =>
+      m.noteAgeConfirmFailed({
+        sessionId,
+        channel: channel === 'chat' ? 'chat' : 'voice',
+        reason: 'minor_confirmed_handling_failed',
+      }),
+    )
+    .catch((err: unknown) => log.error({ err }, 'could not record that a confirmed minor was not handled'));
 }
 
 /** End a CHAT session the same way /api/chat/end does, so an eligibility-ended

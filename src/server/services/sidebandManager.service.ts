@@ -60,7 +60,8 @@ import { emitCrisisResources, hasEmittedHighRiskResources } from './crisisResour
 import { noteClinicalSteer, noteSidebandDown } from './videoPrototype.service.js';
 import type { CrisisStateSource } from './crisisPaging.service.js';
 import { SAFETY_TOOLS } from './toolSafety.js';
-import { outputGuardMayCall } from '../utils/outputGuardSwitch.js';
+import { heldToolArguments, outputGuardMayCall } from '../utils/outputGuardSwitch.js';
+import { gateLiveToolCall, LIVE_HELD_RESULT } from './liveToolArtefactGate.js';
 import { withReadDeadline } from '../utils/readDeadline.js';
 import { isToolTimeoutError, toolTimeoutMs } from './toolTimeouts.js';
 import { clearVoiceToolOutcomes, reportVoiceToolOutcome, voiceOverlayEvent, withScreenNote } from './toolOverlays.js';
@@ -1365,6 +1366,8 @@ export class SidebandManager {
         const endedHere = await serverEndSession(sessionId, {
           endedBy: 'system',
           reason: 'sideband_lost',
+          // The ending record names the specific cause (staff-facing only).
+          sidebandCause: reason,
           message:
             'Your session ended because the connection to our monitoring system was lost. ' +
             'Nothing you shared was lost. You can start a new session whenever you are ready.',
@@ -3130,6 +3133,12 @@ export class SidebandManager {
       parseError = err instanceof Error ? err.message : String(err);
     }
 
+    // The output content guard's gate, the one chat and Grok voice use
+    // (liveToolArtefactGate.ts). Off (the default): nothing is awaited and
+    // `held` is false. On: a held call is not run, and its arguments are
+    // written and sent nowhere (a marker and a hash on the transcript row).
+    const guard = await gateLiveToolCall(sessionId, callId, call.name, args, parseError !== null);
+
     await insertMessagesBatch([
       {
         session_id: sessionId,
@@ -3140,10 +3149,10 @@ export class SidebandManager {
         metadata: {
           tool_name: call.name,
           call_id: callId,
-          arguments: args,
+          arguments: guard.held ? heldToolArguments(args) : args,
           delegation_id: call.delegationId,
           channel: 'live',
-          status: 'executing',
+          status: guard.held ? 'held_by_output_guard' : 'executing',
         },
       },
     ]).catch((err) => console.error('[Live] Failed to log tool call:', err));
@@ -3156,8 +3165,8 @@ export class SidebandManager {
           sessionId,
           callId,
           toolName: call.name,
-          args,
-          status: 'executing',
+          ...(guard.held ? { argsWithheld: true } : { args }),
+          status: guard.held ? 'held_by_output_guard' : 'executing',
           timestamp: new Date(),
         },
         sessionId,
@@ -3173,7 +3182,9 @@ export class SidebandManager {
     // back here as a ToolTimeoutError, exactly once, whose message tells the
     // model it could not do that. Its late outcome never reaches this call.
     let timedOut = false;
-    if (!failure) {
+    if (!failure && guard.held) {
+      result = LIVE_HELD_RESULT;
+    } else if (!failure) {
       try {
         const { toolRegistry } = await import('./toolRegistry.service.js');
         result = await toolRegistry.executeTool(call.name, args, {
@@ -3199,7 +3210,8 @@ export class SidebandManager {
     const overlayEvent = voiceOverlayEvent(
       callId,
       call.name,
-      args,
+      // A held call: the outcome ("hidden") goes without the text that was held.
+      guard.held ? {} : args,
       parseError ? { result: output, success: true } : { result: output, success: !failure, timedOut },
     );
     if (overlayEvent) reportVoiceToolOutcome(sessionId, overlayEvent);
@@ -3241,7 +3253,7 @@ export class SidebandManager {
           channel: 'live',
           ...(failure
             ? { error: failure, status: 'failed', ...(timedOut ? { timed_out: true } : {}) }
-            : { response: result, status: 'completed' }),
+            : { response: result, status: guard.held ? 'held_by_output_guard' : 'completed' }),
         },
       },
     ]).catch((err) => console.error('[Live] Failed to log tool response:', err));
@@ -3254,10 +3266,10 @@ export class SidebandManager {
           sessionId,
           callId,
           toolName: call.name,
-          args,
+          ...(guard.held ? { argsWithheld: true } : { args }),
           ...(failure
             ? { error: failure, status: 'failed', ...(timedOut ? { timedOut: true } : {}) }
-            : { result, status: 'completed' }),
+            : { result, status: guard.held ? 'held_by_output_guard' : 'completed' }),
           timestamp: new Date(),
         },
         sessionId,
@@ -3265,7 +3277,7 @@ export class SidebandManager {
     }
 
     import('../db/index.js')
-      .then((db) => db.insertToolInvocation(sessionId, call.name, failure ? null : args, !failure))
+      .then((db) => db.insertToolInvocation(sessionId, call.name, failure || guard.held ? null : args, !failure))
       .catch((err) => console.error('[Live] Failed to log tool invocation:', err));
   }
 

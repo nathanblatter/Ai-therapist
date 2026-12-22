@@ -435,6 +435,7 @@ export const END_REASON_LABEL: Record<string, string> = {
   voice_service_failed: 'the voice service could not carry on',
   start_failed: 'the session never came up',
   server_error: 'a server-side failure ended it',
+  server_restarted: 'the server restarted (or was deployed) and the session did not come back',
   abandoned: 'swept up after a disconnect or long inactivity (closed laptop or dead network: not known which)',
   unspecified: 'the browser asked to end it and did not say why',
   not_recorded: 'nothing was recorded about why',

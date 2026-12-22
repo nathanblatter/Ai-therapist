@@ -386,6 +386,18 @@ describe('switch ON: the session is treated as unmonitored', () => {
     }
   });
 
+  it.each([
+    [true, '(not back after a server restart)'],
+    [false, '(monitoring did not come back)'],
+    [null, '(monitoring did not come back)'],
+  ])('a waiting gap names a restart as its cause only when one happened within it (%s)', async (booted, words) => {
+    m.getEnforcementPending.mockResolvedValue([{ session_id: 'sess_gap_1', gap_ms: 400_000 }]);
+    m.instanceBootedWithin.mockImplementation(async (s: number) => (s === 400 ? booted : false));
+    m.sideband.endUnmonitoredSession.mockResolvedValue({ result: 'ended', page: 'delivered' });
+    await runSidebandGapWatch({ judge: true });
+    expect(m.sideband.endUnmonitoredSession.mock.calls[0][1]).toContain(words);
+  });
+
   // Review 2 of PR 197, M2.
   describe('the ending AND the re-queue are refused (the same database outage)', () => {
     const failed = { result: 'failed', page: 'not_attempted', failure: 'status_unreadable' };

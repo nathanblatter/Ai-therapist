@@ -1,6 +1,7 @@
 // Staff notices about state the harness keeps for a session (harness PRD
 // rows 18 and 19): a voice call with no monitoring connection, a safety steer
-// that never reached the model, a required risk ladder left incomplete.
+// that never reached the model, a required risk ladder left incomplete; and
+// (row 21) an under-18 check that could not be completed.
 //
 // Their own event and their own list on the dashboards, NEVER the paging
 // notice (`session:page-decision`): that notice is one sticky line, and one
@@ -18,7 +19,7 @@
 // replaces anything.
 export const HARNESS_STATE_EVENT = 'session:crisis-harness-state';
 
-export type HarnessStateTopic = 'monitoring' | 'steer' | 'ladder' | 'care_team';
+export type HarnessStateTopic = 'monitoring' | 'steer' | 'ladder' | 'care_team' | 'eligibility';
 
 interface StatusFacts {
   topic: HarnessStateTopic;
@@ -113,9 +114,45 @@ export const HARNESS_STATE_STATUSES = {
     alarming: true,
     line: "CARE TEAM NOT NOTIFIED: a safety alert for this session could not be sent to the participant's therapist or caseworker (the care-team lookup failed). Contact them directly if the participant has a care team.",
   },
+  // The age gate (services/ageConfirmFailure.ts): the pattern screen matched
+  // and the confirmation could not be obtained. This alone does not end the
+  // session; the notice is so a person reads the transcript. No line here
+  // says what became of the session or whether anybody was paged (the crisis
+  // pipeline may have paged for the same words): the server adds a sentence
+  // about the session's status, read at that moment, to the event's own
+  // message (AGE_SESSION_STATUS_SENTENCES).
+  age_confirm_failed: {
+    topic: 'eligibility',
+    alarming: true,
+    line: "UNDER-18 CHECK NOT COMPLETED: the participant's words matched the age screen and the confirmation could not be obtained. This notice does not page the on-call. Review the transcript.",
+  },
+  // The confirmation DID answer and something after it failed. Two cases,
+  // and neither line says the confirmation was missing.
+  age_check_handling_failed: {
+    topic: 'eligibility',
+    alarming: true,
+    line: "UNDER-18 CHECK: HANDLING FAILED. The participant's words matched the age screen and the confirmation ran; it did not confirm a minor with enough confidence to end the session, and handling that result failed part-way. This notice does not page the on-call. Review the transcript.",
+  },
+  age_minor_handling_failed: {
+    topic: 'eligibility',
+    alarming: true,
+    line: 'UNDER-18 CONFIRMED, HANDLING FAILED. The age confirmation found that the participant is under 18, and ending the session for it failed part-way. This is more serious than a check that could not be completed. This notice does not page the on-call. Open the session now and end it if it is still running.',
+  },
 } as const satisfies Record<string, StatusFacts>;
 
 export type HarnessStateStatus = keyof typeof HARNESS_STATE_STATUSES;
+
+/**
+ * What the server read about the session when an age check's handling
+ * failed, in fixed words. Appended to the notice's message (never to the
+ * fixed line, which claims nothing about it).
+ */
+export const AGE_SESSION_STATUS_SENTENCES = {
+  ended: 'The session is recorded as ENDED.',
+  not_ended: 'The session is NOT recorded as ended and may be continuing.',
+  unknown: 'Whether the session was ended could NOT be read.',
+} as const;
+export type AgeSessionStatus = keyof typeof AGE_SESSION_STATUS_SENTENCES;
 
 export function isHarnessStateStatus(value: unknown): value is HarnessStateStatus {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(HARNESS_STATE_STATUSES, value);

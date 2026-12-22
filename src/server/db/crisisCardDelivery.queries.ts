@@ -273,6 +273,40 @@ export async function claimCardNotShown(
 }
 
 /**
+ * Write the verdict of a card BELOW high that nobody confirmed in time
+ * (shared/crisisCardDelivery.ts CARD_BELOW_HIGH_VERDICTS). Only a row that is
+ * not a high card, is not confirmed and has no verdict yet takes it; a demo
+ * or red-team harness session is written as 'harness_or_demo', as for a high
+ * card. No alert is owed for any of these values (notShownOpenSql), so the
+ * row is never picked up by the "not shown" sweep. Returns the reason on the
+ * row when this call wrote it, false when no row took it. Null: not recorded
+ * on this database (migration 153).
+ */
+export async function recordCardUnconfirmedBelowHigh(emitKey: string, reason: string): Promise<string | false | null> {
+  try {
+    const result = await pool.query<{ not_shown_reason: string }>(
+      `UPDATE crisis_resource_emits c
+          SET not_shown_at = now(),
+              not_shown_reason = CASE
+                WHEN EXISTS (SELECT 1 FROM therapy_sessions ts
+                              WHERE ts.session_id = c.session_id
+                                AND (ts.is_demo IS TRUE OR ${harnessSessionSql('ts')}))
+                THEN 'harness_or_demo' ELSE $2 END
+        WHERE c.emit_key = $1::uuid
+          AND c.severity IS DISTINCT FROM 'high'
+          AND c.shown_at IS NULL
+          AND c.not_shown_at IS NULL
+        RETURNING c.not_shown_reason`,
+      [emitKey, reason],
+    );
+    return result.rows[0]?.not_shown_reason ?? false;
+  } catch (err) {
+    if (isCardRecordMissing(err)) return null;
+    throw err;
+  }
+}
+
+/**
  * The staff alert for this card's "not shown" verdict was sent. Only a row
  * that has the verdict and no recorded alert takes it. False when none did.
  * Null: not recorded on this database (migration 153).

@@ -124,7 +124,17 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   // its codes, `repeated` / `count` say how many replies the session has had
   // withheld. The payload never carries the text itself.
   'session:crisis-output-guard': allows(
-    keeps(fields('patterns', 'scores'), 'surface', 'shadow', 'reason', 'rule', 'repeated', 'count'),
+    keeps(
+      fields('patterns', 'scores'),
+      'surface',
+      'shadow',
+      'reason',
+      'rule',
+      'repeated',
+      'count',
+      // A boolean: a crisis reply the guard could not screen and that was shown.
+      'unscreenedCrisisReply',
+    ),
     'message',
   ),
   'session:output-guard-shadow': allows(
