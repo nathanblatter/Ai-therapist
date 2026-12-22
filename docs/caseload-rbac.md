@@ -45,14 +45,39 @@ Routing of one event (`broadcastAdminEvent` / `broadcastAdminEventForSession`):
 | in organization X (not sandbox) | X's researcher room + caseload | the same, + `researchers:unscoped` |
 | none: anonymous session, or a study-level notice | `admin-broadcast` | `admin-broadcast` + `researchers:unscoped` |
 | a sandbox participant (C13, unchanged) | caseload only | caseload only |
-| **unknown** (session or user lookup failed, session row missing, user has no organization, irb-study org unreadable) | **no researcher**; caseload if the participant is known | **every researcher** (all three rooms), then the lookup is retried (250 ms, 1 s) so the caseload is reached too |
+| **unknown** (see below) | **no researcher**; caseload if the participant is known | **every researcher** (all three rooms), then the lookup is retried (250 ms, 1 s) so the caseload is reached too |
+
+When is the organization unknown? Only when there is nothing to go on:
+
+- A participant already seen by this process keeps their **last known**
+  organization while lookups fail, however old the entry (stale-while-error).
+  An entry older than 30 s is still used at once and refreshed in the
+  background; an emit never waits on a refresh. A session already resolved
+  needs no lookup at all. So a database problem does not blind the
+  researchers of sessions in progress.
+- Unknown is: a participant or session never seen while the lookup fails, a
+  session row that does not exist, a user with no organization, an unreadable
+  irb-study organization.
+- One lookup runs per participant and per session at a time, and after a
+  failure (or a miss) none for 2 s, so a transcript stream cannot put a query
+  per fragment on a struggling pool.
+- An ordinary event for a session whose row is not there yet looks once more
+  after 400 ms before it is dropped.
+- A safety-critical event waits at most 250 ms for a lookup it has no cached
+  answer for; after that it goes to every researcher and the lookup carries
+  on for the care team. (The short wait is what keeps the first crisis alert
+  after a restart inside its own organization when the database is healthy.)
+- Nothing in the application changes `users.organization_id` after an account
+  is created; `invalidateUserOrgScope(userId)` exists for any code that ever
+  does.
 
 Safety-critical (`isSafetyCriticalEvent`): every `session:crisis-*` and
 `message:crisis-*` event, `session:page-decision`,
 `session:escalation-requested`, `session:risk-check-required`,
 `session:risk-assessment-degraded`, `session:moderation-terminated`,
 `session:text-handoff`, `sideband:unmonitored`, `sideband:attach-failed`,
-`sideband:transcript-unverified`. The rule is deliberate: an isolation failure
+`sideband:transcript-unverified`, `sideband:error`, `sideband:disconnected`,
+`session:eligibility-violation`. The rule is deliberate: an isolation failure
 must never silence a crisis alert. The price is that, only when the
 organization cannot be determined, another organization's researchers see the
 alert payload (they still cannot open the session). The old sandbox-lookup
@@ -60,12 +85,11 @@ failure path (an event of unknown sandbox status kept going to all
 researchers) is gone: that lookup is now the organization lookup, and its
 failure follows the table above.
 
-`system:on-call-paging-failed` (no participant data) goes to every researcher
-socket through `broadcastSystemAlert`. The other `system:*` health alerts
-(`riskAssessorHealth`, `redactionHealth`) still address `admin-broadcast` by
-name, so they reach the irb-study researchers only. A test
-(`staffSocketRooms.test.ts`) fails if anything other than a `system:*` alert
-is emitted straight to `admin-broadcast`.
+Every `system:*` health alert (paging, risk assessor, redaction, voice
+vendor; no participant data) goes to every researcher socket through
+`broadcastSystemAlert`, including one whose organization has not resolved. A
+test (`staffSocketRooms.test.ts`) fails if server code outside the room
+modules names `admin-broadcast` at all.
 
 Work items: `participant_withdrawal` notifies the researchers of the item's
 organization (it used to notify every researcher account), and a work item's

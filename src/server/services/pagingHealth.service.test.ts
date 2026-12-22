@@ -40,7 +40,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   targetMock.mockResolvedValue(CONFIGURED);
   rowsMock.mockResolvedValue([]);
-  (global as unknown as { io: unknown }).io = { to: vi.fn(() => ({ emit: emitMock })) };
+  // A system alert goes to each researcher room in turn; count one room's.
+  (global as unknown as { io: unknown }).io = {
+    to: vi.fn((room: string) => ({ emit: room === 'admin-broadcast' ? emitMock : vi.fn() })),
+  };
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);

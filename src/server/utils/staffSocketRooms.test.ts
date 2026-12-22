@@ -23,7 +23,7 @@ import {
   broadcastSystemAlert,
   clearSessionUserCache,
   clearUserScopeCache,
-  setCriticalRetryDelaysForTest,
+  setBroadcastTimingForTest,
   type AdminBroadcastIo,
 } from './adminBroadcast.js';
 import { joinStaffRooms, type StaffSocket } from './staffSocketRooms.js';
@@ -72,7 +72,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   clearSessionUserCache();
   clearUserScopeCache();
-  setCriticalRetryDelaysForTest([0, 0]);
+  setBroadcastTimingForTest({ criticalRetryDelaysMs: [0, 0], missingRowRetryMs: 0, backoffMs: 0, criticalWaitMs: 100 });
   db.getIrbStudyOrgId.mockResolvedValue(IRB_ORG);
   db.getTherapistIdsForClient.mockResolvedValue([]);
   db.getCaseworkerIdsForClient.mockResolvedValue([]);
@@ -339,10 +339,12 @@ describe('who receives what: two organizations, the real broadcast code', () => 
   });
 });
 
-describe('nothing emits participant data straight to the researcher room', () => {
+describe('nothing addresses the researcher room by name', () => {
   // A direct `io.to('admin-broadcast').emit(...)` skips the organization
-  // routing. Only system:* health alerts (no participant data) may do it, and
-  // only this module family may name the room at all.
+  // routing (and, for a system alert, misses researchers outside the
+  // irb-study room). Participant events go through broadcastAdminEvent,
+  // system alerts through broadcastSystemAlert; only this module family may
+  // name the room.
   const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const ROOM_OWNERS = new Set(['utils/researcherRooms.ts', 'utils/adminBroadcast.ts', 'utils/staffSocketRooms.ts']);
 
@@ -354,31 +356,22 @@ describe('nothing emits participant data straight to the researcher room', () =>
     });
   }
 
-  it('every literal emit to admin-broadcast is a system:* alert, and the room constant is not used elsewhere', () => {
+  it("no server code outside the room modules names 'admin-broadcast' or its constant", () => {
     const offenders: string[] = [];
-    let literalEmits = 0;
+    let scanned = 0;
     for (const file of sourceFiles(serverDir)) {
       const rel = path.relative(serverDir, file).split(path.sep).join('/');
       if (ROOM_OWNERS.has(rel)) continue;
+      scanned++;
       // Comment lines may name the room; code may not.
       const source = readFileSync(file, 'utf8')
         .split('\n')
         .filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line))
         .join('\n');
       if (/\bADMIN_BROADCAST_ROOM\b/.test(source)) offenders.push(`${rel}: uses ADMIN_BROADCAST_ROOM`);
-      for (const match of source.matchAll(/\.to\(\s*['"`]admin-broadcast['"`]\s*\)\s*\.emit\(\s*([^,)]+)/g)) {
-        literalEmits++;
-        if (!/^['"`]system:/.test(match[1].trim()))
-          offenders.push(`${rel}: emits ${match[1].trim()} to admin-broadcast`);
-      }
-      // The room named any other way (a join, a variable) is not allowed either.
-      const named = (source.match(/['"`]admin-broadcast['"`]/g) ?? []).length;
-      const emitted = (source.match(/\.to\(\s*['"`]admin-broadcast['"`]\s*\)\s*\.emit\(/g) ?? []).length;
-      if (named !== emitted) offenders.push(`${rel}: names 'admin-broadcast' outside a direct emit`);
+      if (/['"`]admin-broadcast['"`]/.test(source)) offenders.push(`${rel}: names 'admin-broadcast'`);
     }
     expect(offenders).toEqual([]);
-    // The health services still raise their system alerts this way; if they
-    // stop, this guard is checking nothing and should be revisited.
-    expect(literalEmits).toBeGreaterThan(0);
+    expect(scanned).toBeGreaterThan(100);
   });
 });

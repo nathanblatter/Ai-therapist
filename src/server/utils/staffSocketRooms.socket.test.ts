@@ -26,7 +26,7 @@ import {
   broadcastSystemAlert,
   clearSessionUserCache,
   clearUserScopeCache,
-  setCriticalRetryDelaysForTest,
+  setBroadcastTimingForTest,
 } from './adminBroadcast.js';
 import { joinStaffRooms } from './staffSocketRooms.js';
 
@@ -115,7 +115,7 @@ beforeEach(() => {
   for (const name of Object.keys(received)) received[name] = [];
   clearSessionUserCache();
   clearUserScopeCache();
-  setCriticalRetryDelaysForTest([0, 0]);
+  setBroadcastTimingForTest({ criticalRetryDelaysMs: [0, 0], missingRowRetryMs: 0, backoffMs: 0, criticalWaitMs: 100 });
   db.getIrbStudyOrgId.mockResolvedValue(IRB_ORG);
   db.getSessionAccessInfo.mockImplementation(async (sessionId: string) =>
     sessionId in SESSIONS ? { status: 'active', user_id: SESSIONS[sessionId], session_type: 'voice' } : null,

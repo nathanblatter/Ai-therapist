@@ -28,9 +28,10 @@ import {
   broadcastSystemAlert,
   clearSessionUserCache,
   clearUserScopeCache,
+  invalidateUserOrgScope,
   isSafetyCriticalEvent,
   researcherRoomForOrg,
-  setCriticalRetryDelaysForTest,
+  setBroadcastTimingForTest,
   type AdminBroadcastIo,
 } from './adminBroadcast.js';
 
@@ -56,7 +57,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   clearSessionUserCache();
   clearUserScopeCache();
-  setCriticalRetryDelaysForTest([0, 0]);
+  setBroadcastTimingForTest({ criticalRetryDelaysMs: [0, 0], missingRowRetryMs: 0, backoffMs: 0, criticalWaitMs: 100 });
   mocks.getIrbStudyOrgId.mockResolvedValue(IRB_ORG);
   mocks.getUserOrgScope.mockImplementation(async (userId: number) => USERS[userId] ?? null);
   mocks.getTherapistIdsForClient.mockResolvedValue([]);
@@ -105,6 +106,9 @@ describe('isSafetyCriticalEvent', () => {
     'session:risk-check-required',
     'session:risk-assessment-degraded',
     'sideband:unmonitored',
+    'sideband:error',
+    'sideband:disconnected',
+    'session:eligibility-violation',
   ])('%s is safety-critical', (event) => {
     expect(isSafetyCriticalEvent(event)).toBe(true);
   });
@@ -204,26 +208,196 @@ describe('broadcastAdminEvent: routing by the participant organization', () => {
     expect(rooms()).toEqual(['therapist:7', 'therapist:7']);
   });
 
-  it('caches the organization lookup across events, and re-reads it after 30 seconds', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
+  it('caches the organization lookup across events', async () => {
     const { io } = makeIo();
+    for (let i = 0; i < 5; i++) await broadcastAdminEvent(io, 'session:activity', {}, 42);
+    expect(mocks.getUserOrgScope).toHaveBeenCalledTimes(1);
+  });
+});
 
-    await broadcastAdminEvent(io, 'session:activity', {}, 42);
-    await broadcastAdminEvent(io, 'session:activity', {}, 42);
+describe('the organization cache: expiry, a failing database, and safety-critical events', () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const never = () => new Promise<never>(() => undefined);
+  /** Warm the cache for user 42 (irb-study), then make it 31 seconds old. */
+  async function warmThenExpire(): Promise<void> {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await broadcastAdminEvent(makeIo().io, 'session:activity', {}, 42);
+    expect(mocks.getUserOrgScope).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + 31_000);
+  }
+
+  it('an expired entry is used at once and refreshed in the background: the emit never waits on the refresh', async () => {
+    await warmThenExpire();
+    mocks.getUserOrgScope.mockImplementation(never); // the refresh hangs
+    const { io, rooms } = makeIo();
+
+    await broadcastAdminEvent(io, 'sideband:transcript', {}, 42); // resolves although the lookup never does
+
+    expect(rooms()).toEqual(['admin-broadcast']);
+    expect(mocks.getUserOrgScope).toHaveBeenCalledTimes(2);
+  });
+
+  it('a successful background refresh takes effect for the next event', async () => {
+    await warmThenExpire();
+    mocks.getUserOrgScope.mockResolvedValue({ organization_id: OTHER_ORG, is_sandbox: false });
+    const first = makeIo();
+    await broadcastAdminEvent(first.io, 'session:activity', {}, 42);
+    expect(first.rooms()).toEqual(['admin-broadcast']); // the last known answer, not held up
+    await flush();
+    const second = makeIo();
+    await broadcastAdminEvent(second.io, 'session:activity', {}, 42);
+    expect(second.rooms()).toEqual(['researchers:org:5']);
+  });
+
+  it('STALE-WHILE-ERROR: when the lookup fails, the last known organization keeps being used, however old', async () => {
+    await warmThenExpire();
+    mocks.getUserOrgScope.mockRejectedValue(new Error('pool exhausted'));
+    mocks.getTherapistIdsForClient.mockResolvedValue([7]);
+
+    const ordinary = makeIo();
+    await broadcastAdminEvent(ordinary.io, 'sideband:transcript', {}, 42);
+    await flush();
+    await broadcastAdminEvent(ordinary.io, 'sideband:tool-call', {}, 42);
+    expect(ordinary.rooms()).toEqual(['admin-broadcast', 'therapist:7', 'admin-broadcast', 'therapist:7']);
+
+    // An hour into the outage it is still the last known answer.
+    vi.setSystemTime(Date.now() + 3_600_000);
+    const later = makeIo();
+    await broadcastAdminEvent(later.io, 'session:activity', {}, 42);
+    await broadcastAdminEvent(later.io, 'session:crisis-detected', {}, 42);
+    expect(later.rooms()).toEqual([
+      'admin-broadcast',
+      'therapist:7',
+      'admin-broadcast',
+      'researchers:unscoped',
+      'therapist:7',
+    ]);
+    // Never the every-researcher fallback: the organization IS known.
+    expect(later.rooms()).not.toContain('researchers:other-orgs');
+  });
+
+  it('a failing refresh is not re-issued per fragment: one query per back-off window', async () => {
+    setBroadcastTimingForTest({ backoffMs: 2000, criticalRetryDelaysMs: [0, 0] });
+    await warmThenExpire();
+    mocks.getUserOrgScope.mockRejectedValue(new Error('pool exhausted'));
+    const { io, rooms } = makeIo();
+
+    for (let i = 0; i < 20; i++) {
+      await broadcastAdminEvent(io, 'sideband:transcript', { i }, 42);
+      await flush();
+    }
+    expect(mocks.getUserOrgScope).toHaveBeenCalledTimes(2); // the warm-up and ONE failed refresh
+    expect(rooms()).toHaveLength(20); // every fragment still delivered
+
+    vi.setSystemTime(Date.now() + 2100);
+    await broadcastAdminEvent(io, 'sideband:transcript', {}, 42);
+    await flush();
+    expect(mocks.getUserOrgScope).toHaveBeenCalledTimes(3);
+  });
+
+  it('a participant never seen, lookup failing: unknown, and the failure is remembered for the back-off window', async () => {
+    setBroadcastTimingForTest({ backoffMs: 2000, criticalRetryDelaysMs: [0, 0] });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    mocks.getUserOrgScope.mockRejectedValue(new Error('pool exhausted'));
+    const { io, rooms } = makeIo();
+
+    for (let i = 0; i < 20; i++) await broadcastAdminEvent(io, 'sideband:transcript', { i }, 42);
+    expect(rooms()).toEqual([]);
     expect(mocks.getUserOrgScope).toHaveBeenCalledTimes(1);
 
-    // The participant moves organization (a consumed invite): the old room
-    // stops receiving once the cached entry expires.
-    USERS[42] = { organization_id: OTHER_ORG, is_sandbox: false };
-    try {
-      vi.setSystemTime(Date.now() + 31_000);
-      const next = makeIo();
-      await broadcastAdminEvent(next.io, 'session:activity', {}, 42);
-      expect(mocks.getUserOrgScope).toHaveBeenCalledTimes(2);
-      expect(next.rooms()).toEqual(['researchers:org:5']);
-    } finally {
-      USERS[42] = { organization_id: IRB_ORG, is_sandbox: false };
-    }
+    // The database recovers; after the window the next event routes normally.
+    mocks.getUserOrgScope.mockResolvedValue({ organization_id: IRB_ORG, is_sandbox: false });
+    vi.setSystemTime(Date.now() + 2100);
+    await broadcastAdminEvent(io, 'sideband:transcript', {}, 42);
+    expect(rooms()).toEqual(['admin-broadcast']);
+  });
+
+  it('single flight: events arriving while one lookup is in the air share it', async () => {
+    let answer: (row: { organization_id: number; is_sandbox: boolean }) => void = () => undefined;
+    mocks.getUserOrgScope.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const { io, rooms } = makeIo();
+    const sends = Array.from({ length: 8 }, (_, i) => broadcastAdminEvent(io, 'sideband:transcript', { i }, 77));
+    await flush();
+    expect(mocks.getUserOrgScope).toHaveBeenCalledTimes(1);
+    answer({ organization_id: OTHER_ORG, is_sandbox: false });
+    await Promise.all(sends);
+    expect(rooms()).toEqual(Array(8).fill('researchers:org:5'));
+  });
+
+  it('SAFETY-CRITICAL never waits on a hanging lookup: every researcher within the short wait', async () => {
+    setBroadcastTimingForTest({ criticalWaitMs: 20, criticalRetryDelaysMs: [0, 0], backoffMs: 0 });
+    mocks.getUserOrgScope.mockImplementation(never);
+    mocks.getTherapistIdsForClient.mockResolvedValue([7]);
+    const { io, rooms } = makeIo();
+    const started = Date.now();
+
+    await broadcastAdminEvent(io, 'session:crisis-detected', {}, 42);
+
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'therapist:7']);
+  });
+
+  it('SAFETY-CRITICAL with a cached organization and a hanging refresh: emitted at once to the last known audience', async () => {
+    await warmThenExpire();
+    setBroadcastTimingForTest({ criticalWaitMs: 60_000, criticalRetryDelaysMs: [0, 0] }); // would hang if it waited
+    mocks.getUserOrgScope.mockImplementation(never);
+    const { io, rooms } = makeIo();
+
+    await broadcastAdminEvent(io, 'session:crisis-detected', {}, 42);
+
+    expect(rooms()).toEqual(['admin-broadcast', 'researchers:unscoped']);
+  });
+
+  it('SAFETY-CRITICAL, first event for a participant, healthy database: the organization room, not every researcher', async () => {
+    const { io, rooms } = makeIo();
+    await broadcastAdminEvent(io, 'session:crisis-detected', {}, 77);
+    expect(rooms()).toEqual(['researchers:org:5', 'researchers:unscoped']);
+  });
+
+  it('an ordinary event for a participant never seen does wait for the lookup (it has nowhere safe to go meanwhile)', async () => {
+    let answer: (row: { organization_id: number; is_sandbox: boolean }) => void = () => undefined;
+    mocks.getUserOrgScope.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const { io, rooms } = makeIo();
+    const send = broadcastAdminEvent(io, 'sideband:tool-call', {}, 77);
+    await flush();
+    expect(rooms()).toEqual([]);
+    answer({ organization_id: OTHER_ORG, is_sandbox: false });
+    await send;
+    expect(rooms()).toEqual(['researchers:org:5']);
+  });
+
+  it('invalidateUserOrgScope: the next event re-reads the organization instead of using the old one', async () => {
+    const before = makeIo();
+    await broadcastAdminEvent(before.io, 'session:activity', {}, 42);
+    expect(before.rooms()).toEqual(['admin-broadcast']);
+
+    mocks.getUserOrgScope.mockResolvedValue({ organization_id: OTHER_ORG, is_sandbox: false });
+    invalidateUserOrgScope(42);
+
+    const after = makeIo();
+    await broadcastAdminEvent(after.io, 'session:crisis-detected', {}, 42);
+    expect(after.rooms()).toEqual(['researchers:org:5', 'researchers:unscoped']);
+    expect(mocks.getUserOrgScope).toHaveBeenCalledTimes(2);
+  });
+
+  it('a refresh that finds the user gone replaces the old entry (a definite answer is not a failure)', async () => {
+    await warmThenExpire();
+    mocks.getUserOrgScope.mockResolvedValue(null);
+    await broadcastAdminEvent(makeIo().io, 'session:activity', {}, 42);
+    await flush();
+    const { io, rooms } = makeIo();
+    await broadcastAdminEvent(io, 'session:activity', {}, 42);
+    expect(rooms()).toEqual([]);
   });
 });
 
@@ -426,7 +600,7 @@ describe('broadcastAdminEventForSession', () => {
     expect(mocks.getSessionAccessInfo).toHaveBeenCalledTimes(3);
   });
 
-  it('CRISIS ALERT, session row missing: every researcher, and the care team once the row lands', async () => {
+  it('CRISIS ALERT, session row missing then present a moment later: routed normally, to the owner organization', async () => {
     const { io, rooms } = makeIo();
     mocks.getSessionAccessInfo
       .mockResolvedValueOnce(null)
@@ -435,7 +609,116 @@ describe('broadcastAdminEventForSession', () => {
 
     await broadcastAdminEventForSession(io, 'session:crisis-flagged', {}, 'sess-race');
 
+    expect(rooms()).toEqual(['admin-broadcast', 'researchers:unscoped', 'therapist:7']);
+  });
+
+  it('CRISIS ALERT, session row still missing: every researcher, and the care team once the row lands', async () => {
+    const { io, rooms } = makeIo();
+    mocks.getSessionAccessInfo
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({ status: 'active', user_id: 42, session_type: 'chat' });
+    mocks.getTherapistIdsForClient.mockResolvedValue([7]);
+
+    await broadcastAdminEventForSession(io, 'session:crisis-flagged', {}, 'sess-race-2');
+
     expect(rooms()).toEqual([...EVERY_RESEARCHER, 'therapist:7']);
+  });
+
+  it('CRISIS ALERT never waits on a hanging session lookup: every researcher within the short wait, the care team when it answers', async () => {
+    setBroadcastTimingForTest({
+      criticalWaitMs: 20,
+      criticalRetryDelaysMs: [0, 0],
+      backoffMs: 0,
+      missingRowRetryMs: 0,
+    });
+    let answer: (row: unknown) => void = () => undefined;
+    mocks.getSessionAccessInfo.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    mocks.getTherapistIdsForClient.mockResolvedValue([9]);
+    const { io, rooms } = makeIo();
+
+    const send = broadcastAdminEventForSession(io, 'session:crisis-detected', {}, 'sess-slow');
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(rooms()).toEqual(EVERY_RESEARCHER); // sent while the lookup is still hanging
+
+    answer({ status: 'active', user_id: 77, session_type: 'voice' });
+    await send;
+    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'therapist:9']); // researchers not sent it twice
+  });
+
+  it('ORDINARY event, session row not there yet: looks once more shortly, then delivers', async () => {
+    setBroadcastTimingForTest({ missingRowRetryMs: 30, backoffMs: 0 });
+    const { io, rooms } = makeIo();
+    mocks.getSessionAccessInfo
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({ status: 'active', user_id: 77, session_type: 'voice' });
+    const started = Date.now();
+
+    await broadcastAdminEventForSession(io, 'session:started', {}, 'sess-early');
+
+    expect(Date.now() - started).toBeGreaterThanOrEqual(25);
+    expect(mocks.getSessionAccessInfo).toHaveBeenCalledTimes(2);
+    expect(rooms()).toEqual(['researchers:org:5']);
+  });
+
+  it('ORDINARY events for a session that stays missing or keeps failing: one lookup per back-off window, not one per fragment', async () => {
+    setBroadcastTimingForTest({ missingRowRetryMs: 0, backoffMs: 2000 });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { io, rooms } = makeIo();
+
+    mocks.getSessionAccessInfo.mockResolvedValue(null);
+    for (let i = 0; i < 20; i++) await broadcastAdminEventForSession(io, 'sideband:transcript', { i }, 'sess-gone');
+    expect(mocks.getSessionAccessInfo).toHaveBeenCalledTimes(2); // the look and the one retry
+
+    mocks.getSessionAccessInfo.mockClear().mockRejectedValue(new Error('pool exhausted'));
+    for (let i = 0; i < 20; i++) await broadcastAdminEventForSession(io, 'sideband:transcript', { i }, 'sess-fail');
+    expect(mocks.getSessionAccessInfo).toHaveBeenCalledTimes(1); // a failure is not retried at once
+    expect(rooms()).toEqual([]);
+
+    // After the window the session is looked up again, and found.
+    mocks.getSessionAccessInfo.mockResolvedValue({ status: 'active', user_id: 42, session_type: 'voice' });
+    vi.setSystemTime(Date.now() + 2100);
+    await broadcastAdminEventForSession(io, 'sideband:transcript', {}, 'sess-fail');
+    expect(rooms()).toEqual(['admin-broadcast']);
+  });
+
+  it('single flight: fragments arriving while the session lookup is in the air share it, and keep their order', async () => {
+    let answer: (row: unknown) => void = () => undefined;
+    mocks.getSessionAccessInfo.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const { io, emit } = makeIo();
+    const sends = Array.from({ length: 6 }, (_, i) =>
+      broadcastAdminEventForSession(io, 'sideband:transcript', { i }, 'sess-burst'),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(mocks.getSessionAccessInfo).toHaveBeenCalledTimes(1);
+    answer({ status: 'active', user_id: 42, session_type: 'voice' });
+    await Promise.all(sends);
+    expect(emit.mock.calls.map((call) => (call[1] as { i: number }).i)).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it('a session already resolved needs no lookup at all while the database is down', async () => {
+    mocks.getSessionAccessInfo.mockResolvedValue({ status: 'active', user_id: 42, session_type: 'voice' });
+    await broadcastAdminEventForSession(makeIo().io, 'session:activity', {}, 'sess-live');
+    mocks.getSessionAccessInfo.mockClear().mockRejectedValue(new Error('pool exhausted'));
+    mocks.getUserOrgScope.mockClear().mockRejectedValue(new Error('pool exhausted'));
+
+    const { io, rooms } = makeIo();
+    await broadcastAdminEventForSession(io, 'sideband:transcript', {}, 'sess-live');
+    await broadcastAdminEventForSession(io, 'session:crisis-detected', {}, 'sess-live');
+
+    expect(rooms()).toEqual(['admin-broadcast', 'admin-broadcast', 'researchers:unscoped']);
+    expect(mocks.getSessionAccessInfo).not.toHaveBeenCalled();
+    expect(mocks.getUserOrgScope).not.toHaveBeenCalled();
   });
 });
 

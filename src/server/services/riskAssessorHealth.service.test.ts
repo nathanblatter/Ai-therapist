@@ -27,7 +27,9 @@ const TIMEOUT = failure('timeout');
 const QUOTA = failure('quota', 'organization_spend_limit_exceeded');
 
 const emitMock = vi.fn();
-const toMock = vi.fn(() => ({ emit: emitMock }));
+// A system alert goes to each researcher room in turn (utils/researcherRooms.ts);
+// these tests count alerts, so they watch one room, the irb-study one.
+const toMock = vi.fn((room: string) => ({ emit: room === 'admin-broadcast' ? emitMock : vi.fn() }));
 /** Let the fire-and-forget page settle. */
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const systemEvents = (event: string) => emitMock.mock.calls.filter((c) => c[0] === event);
