@@ -811,6 +811,67 @@ describe('control surface', () => {
   });
 });
 
+// Harness PRD row 18, review R4: the proxy knows when the upstream closed.
+// A turn scored after that has no call to steer, so its steer is recorded as
+// not applicable (crisisIntervention asks sidebandManager.callFinished, which
+// asks this) and never stored as a debt that is later "never injected".
+describe('callFinished: the proxy knows when the vendor call is over', () => {
+  it('a call that is running, and a session this proxy never had, are not finished', async () => {
+    await bringUp();
+    expect(grokVoiceManager.callFinished(SESSION)).toBe(false);
+    expect(grokVoiceManager.callFinished('never-seen')).toBe(false);
+    await grokVoiceManager.disconnect(SESSION);
+  });
+
+  it('the upstream closes normally (1000): the call is over, while the proxy still owns the session', async () => {
+    const { upstream } = await bringUp();
+    upstream.emit('close', 1000, Buffer.from(''));
+    await flush();
+    expect(grokVoiceManager.owns(SESSION)).toBe(true);
+    expect(grokVoiceManager.callFinished(SESSION)).toBe(true);
+    await grokVoiceManager.disconnect(SESSION);
+  });
+
+  it('known BEFORE the turn the close cut is finalized and scored', async () => {
+    const { upstream } = await bringUp();
+    fire(upstream, { type: 'response.output_audio_transcript.delta', item_id: 'a9', delta: 'I hear' });
+    await flush();
+    let finishedWhenPersisted: boolean | null = null;
+    insertMessagesBatchMock.mockImplementationOnce(async () => {
+      finishedWhenPersisted = grokVoiceManager.callFinished(SESSION);
+      return [];
+    });
+    upstream.emit('close', 1000, Buffer.from(''));
+    await flush();
+    if (finishedWhenPersisted !== null) expect(finishedWhenPersisted).toBe(true);
+    expect(grokVoiceManager.callFinished(SESSION)).toBe(true);
+    await grokVoiceManager.disconnect(SESSION);
+  });
+
+  it('the upstream drops and IS being re-dialled: not finished (a steer is queued for the resume)', async () => {
+    const { upstream } = await bringUp({ reconnectWindowMs: 60_000 });
+    upstream.emit('close', 1006, Buffer.from(''));
+    await flush();
+    expect(grokVoiceManager.callFinished(SESSION)).toBe(false);
+    await grokVoiceManager.disconnect(SESSION);
+    expect(grokVoiceManager.callFinished(SESSION)).toBe(true);
+  });
+
+  it('the upstream drops and cannot be resumed: finished, also after the proxy has let the session go', async () => {
+    const { upstream } = await bringUp({ conversationId: null });
+    upstream.emit('close', 1006, Buffer.from(''));
+    await flush();
+    expect(grokVoiceManager.owns(SESSION)).toBe(false);
+    expect(grokVoiceManager.callFinished(SESSION)).toBe(true);
+  });
+
+  it('the server ended the session: finished', async () => {
+    await bringUp();
+    await grokVoiceManager.disconnect(SESSION);
+    expect(grokVoiceManager.callFinished(SESSION)).toBe(true);
+  });
+});
+
 describe('failure handling', () => {
   it('fails closed when xAI drops the socket mid-session and there is no conversation id to resume', async () => {
     const { client, upstream } = await bringUp({ conversationId: null });

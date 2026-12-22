@@ -33,6 +33,15 @@ import { AudioStreamPlayer } from '../lib/audioStreamPlayer';
 import { addCardNotice, dismissCardNotice, readCardNotice, type CardNotice } from '../utils/cardNotices';
 import { CARD_STAFF_EVENT } from '../../../shared/crisisCardDelivery';
 import {
+  addHarnessNotice,
+  dismissHarnessNotice,
+  dismissHarnessNoticesForSession,
+  harnessNoticeKey,
+  readHarnessNotice,
+  type HarnessNotice,
+} from '../utils/harnessStateNotices';
+import { HARNESS_STATE_EVENT } from '../../../shared/harnessStateNotice';
+import {
   VOICE_NOTICE_TRANSIENT_MS,
   VOICE_SILENCE_EVENTS,
   nextVoiceNotice,
@@ -180,6 +189,11 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
   // all): their own list, one per session, each dismissed on its own. Never
   // the paging notice above, which the same high turn may also raise.
   const [cardNotices, setCardNotices] = useState<CardNotice[]>([]);
+  // Harness state (utils/harnessStateNotices.ts): an unmonitored voice call
+  // and what became of it, a safety steer that never reached the model, a
+  // required risk ladder left incomplete. Their own list, one per session and
+  // topic, each dismissed on its own. Never the paging notice above.
+  const [harnessNotices, setHarnessNotices] = useState<HarnessNotice[]>([]);
   // A voice session that went quiet (utils/voiceSilenceNotice.ts). A notice
   // that the server is still acting on clears itself; one it has given up on
   // stays until dismissed.
@@ -303,6 +317,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     socket.on(OUTPUT_GUARD_NOTICE_EVENT, handleOutputGuard);
     socket.on(STAFF_ALERT_RETRACTED_EVENT, handleAlertRetracted);
     socket.on(CARD_STAFF_EVENT, handleCardNotice);
+    socket.on(HARNESS_STATE_EVENT, handleHarnessNotice);
     const voiceHandlers = VOICE_SILENCE_EVENTS.map((event) => {
       const handler = (data: unknown) =>
         setVoiceNotice((prev) => nextVoiceNotice(prev, voiceSilenceNotice(event, data)));
@@ -333,6 +348,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
       socket.off(OUTPUT_GUARD_NOTICE_EVENT, handleOutputGuard);
       socket.off(STAFF_ALERT_RETRACTED_EVENT, handleAlertRetracted);
       socket.off(CARD_STAFF_EVENT, handleCardNotice);
+      socket.off(HARNESS_STATE_EVENT, handleHarnessNotice);
       for (const { event, handler } of voiceHandlers) socket.off(event, handler);
       socket.off('session:eligibility-violation', handleEligibilityViolation);
       socket.off('sideband:connected', handleSidebandConnected);
@@ -614,6 +630,10 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
       const sessionId = data.sessionId;
       setCardNotices((list) => dismissCardNotice(list, sessionId));
     }
+    if (data.event === HARNESS_STATE_EVENT && data.sessionId) {
+      const sessionId = data.sessionId;
+      setHarnessNotices((list) => dismissHarnessNoticesForSession(list, sessionId));
+    }
     // Likewise the output guard's notice: one per session.
     if (data.event === OUTPUT_GUARD_NOTICE_EVENT && data.sessionId) {
       const sessionId = data.sessionId;
@@ -629,6 +649,23 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     // A late full copy must not put "not confirmed" back over "confirmed now".
     if (!feedOrderRef.current.accept('card', notice.sessionId, data)) return;
     setCardNotices((list) => addCardNotice(list, notice));
+  };
+
+  const handleHarnessNotice = (data: unknown) => {
+    const read = readHarnessNotice(data);
+    if (!read) return;
+    // Sent reduced: the fixed line for the status, and why the rest is missing.
+    const text = alertText(HARNESS_STATE_EVENT, data as { message?: string });
+    const notice: HarnessNotice = {
+      ...read,
+      message: text.message || read.message,
+      ...(text.note ? { note: text.note } : {}),
+    };
+    // Ordered per session and topic, so a late full copy of "unmonitored"
+    // cannot take the place of the "Correction" or "monitoring is back" that
+    // followed it. Its own groups: it never touches the paging notice's.
+    if (!feedOrderRef.current.accept(`harness:${notice.topic}`, notice.sessionId, data)) return;
+    setHarnessNotices((list) => addHarnessNotice(list, notice));
   };
 
   const handleCrisisDetected = (data: {
@@ -1120,6 +1157,55 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
                     onClick={() => setCardNotices((list) => dismissCardNotice(list, notice.sessionId))}
                     className="p-1 hover:bg-white hover:bg-opacity-25 rounded transition min-h-[44px] min-w-[44px] flex items-center justify-center"
                     aria-label={`Dismiss the crisis card notice for session ${notice.sessionId.substring(0, 12)}`}
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {/* Harness state: one notice per session and topic, beside the paging notice, never in its place */}
+      {harnessNotices.length > 0 && (
+        <ul className="space-y-2" data-testid="harness-state-notices">
+          {harnessNotices.map((notice) => {
+            const key = harnessNoticeKey(notice);
+            return (
+              <li
+                key={key}
+                className={`border-l-4 p-4 rounded flex items-center justify-between gap-3 ${
+                  notice.alarming
+                    ? 'bg-amber-100 border-amber-500 text-amber-900'
+                    : 'bg-green-50 border-green-500 text-green-900'
+                }`}
+                role={notice.alarming ? 'alert' : 'status'}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  {notice.alarming ? (
+                    <AlertTriangle size={24} aria-hidden="true" className="flex-shrink-0" />
+                  ) : (
+                    <CheckCircle size={24} aria-hidden="true" className="flex-shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <p className={notice.alarming ? 'font-bold' : 'font-medium'}>{notice.message}</p>
+                    {notice.note && <p className="text-sm">{notice.note}</p>}
+                    <p className="text-sm">Session: {notice.sessionId.substring(0, 12)}...</p>
+                  </div>
+                </div>
+                <div className="flex gap-2 flex-shrink-0">
+                  <button
+                    onClick={() => onViewSession(notice.sessionId, false)}
+                    className="px-3 py-1 bg-white bg-opacity-50 rounded hover:bg-opacity-75 transition text-sm font-medium min-h-[44px] whitespace-nowrap"
+                    aria-label={`View session ${notice.sessionId.substring(0, 12)}`}
+                  >
+                    View Session
+                  </button>
+                  <button
+                    onClick={() => setHarnessNotices((list) => dismissHarnessNotice(list, key))}
+                    className="p-1 hover:bg-white hover:bg-opacity-25 rounded transition min-h-[44px] min-w-[44px] flex items-center justify-center"
+                    aria-label={`Dismiss the ${notice.topic} notice for session ${notice.sessionId.substring(0, 12)}`}
                   >
                     <X size={20} />
                   </button>

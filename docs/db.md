@@ -484,6 +484,49 @@ the column; the recorded statuses and events are lost, nothing else).
 Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
 (`INTEGRITY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
 
+## Owed safety steers and the sideband watch (migration 154, harness PRD rows 18 and 19)
+
+- **`owed_safety_steers`**: `owed_id` BIGSERIAL, `session_id` (FK, ON DELETE CASCADE),
+  `kind` (CHECK: `safety_protocol`, `risk_steering`, `risk_check_required`),
+  `turn_message_id` (FK to `messages`, ON DELETE SET NULL: the newest participant turn stored
+  when the steer was asked for), `steer_text` (the instruction as the code composed it; no
+  participant text), `detail` JSONB (score, severity, channel), `state` (CHECK: `owed`,
+  `injected`, `dropped`), `outcome_reason` (CHECK: `call_ended`, `expired`, `superseded`),
+  `attempts`, `last_attempt_at`, `claimed_until`, `claimed_by`, `requested_at`, `resolved_at`.
+  A CHECK ties the three together: an open row has no outcome, an injected row has a time, a
+  dropped row has a time and a reason. Unique partial index on `(session_id, kind) WHERE
+  state = 'owed'`; indexes on `session_id` and `turn_message_id`.
+- **`sideband_watch`**: `session_id` PK (FK, ON DELETE CASCADE), `seen_at` (the last
+  heartbeat from any app instance holding the session's sideband), `seen_by`,
+  `unmonitored_at`, `unmonitored_gap_ms`, `unmonitored_basis`, `enforced`, `recovered_at`,
+  `last_gap_ms`, `closed_at` and `closed_reason` (the server saw the vendor call finish:
+  `vendor_closed`, `vendor_content_close`, `socket_closed`, `server_ended`; a closed row is
+  never judged as a gap and no steer is owed to its session; only a new attach clears it),
+  `enforce_pending` (a declared gap whose ending is waiting for the restart grace).
+  Indexed on `seen_at` and on `unmonitored_at` where set. No row is ever written for a demo,
+  sandbox or red-team session, in either table.
+- **`app_instance_boots`**: `instance` PK (host:pid), `booted_at`. One row per app instance,
+  written when it starts the sideband watch; rows older than a day are pruned by the next
+  boot. Read only for the restart grace of gap enforcement.
+- **The `session_integrity_flags` view** is redefined with one term changed from migration
+  147: a `sideband_gap` event whose reason is `declared_after_call_finished` (a declaration
+  corrected because the call had in fact finished) does not set `sideband_gap`.
+  `src/server/db/harnessState.view.test.ts` holds the copy to 147's text; a later migration
+  that redefines the view must keep the term. The migration refuses to run without 141 and
+  147. Rolling 147 back after 154 puts 141's view back, without the term.
+- Two `system_config` rows seeded `{"enabled": false}`: `sideband_gap_enforcement`,
+  `ladder_completion_enforced`.
+
+All access is in `src/server/db/harnessState.queries.ts`. Before the migration is applied
+writes are dropped and reads answer "not recorded"; the code keeps its in-memory behaviour.
+The missing tables are found out once, with one loud `NOT RECORDED: migration 154` line, and
+are not asked for again for 10 minutes. Rollback:
+`154_owed_safety_steers_and_sideband_watch_rollback.sql` drops the three tables and the two
+switch rows and puts 147's view back (open debts and the gap history are lost, nothing else).
+
+Tested against a real Postgres by `src/server/db/harnessState.queries.live.test.ts`
+(`HARNESS_STATE_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
+
 ## Crisis pipeline fail-closed (migration 152, harness PRD wave 3, audit rows 16 and 25)
 
 `152_crisis_pipeline_fail_closed.sql`: additive, idempotent, seeds no `system_config` row.

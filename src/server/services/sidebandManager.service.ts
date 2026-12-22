@@ -747,6 +747,12 @@ export interface VoiceSidebandDelegate {
   triggerTool(sessionId: string, toolName: string, args?: Record<string, unknown>): Promise<void>;
   disconnect(sessionId: string, opts?: { graceMs?: number }): Promise<void>;
   shutdown(): Promise<void>;
+  /**
+   * Does this backend know the session's vendor call is over (it ended the
+   * call, or its upstream closed and is not being re-dialled)? Asked for
+   * sessions it no longer owns too. Optional: absent means "not known".
+   */
+  callFinished?(sessionId: string): boolean;
 }
 
 /**
@@ -788,6 +794,15 @@ export class SidebandManager {
   private delegates: VoiceSidebandDelegate[] = [];
   /** Sessions that have ended. Never re-attach: the live session id is gone. */
   private endedSessions = new Set<string>();
+  /**
+   * Sessions whose vendor call this process SAW finish (the vendor's
+   * session.closed, or the server ending the call), and when. A socket that
+   * closed with no session.closed is NOT one, whatever its close code. A finished call is not a monitoring gap and is owed no steer
+   * (harness PRD row 18; sidebandGapWatch.service, owedSteers.service). A
+   * sideband that was merely lost is NOT in here: that call may still be
+   * running.
+   */
+  private finishedCalls = new Map<string, number>();
   /** Pending "did the session close after that filtered reply" checks (ai-therapist-413), by session. */
   private filteredReplyWatches = new Map<string, NodeJS.Timeout>();
   /** Sessions handed off after a filtered reply on an open session: a late vendor close must not do it twice. */
@@ -2189,10 +2204,96 @@ export class SidebandManager {
       await this.armReconnectGapWatch(sessionId);
       await this.schedulePhaseNudges(sessionId);
       await this.scheduleRegrounding(sessionId);
+      this.deliverOwedSteersOnAttach(sessionId, opened?.openingAttach === true);
       console.log(`[Live] Sideband established for ${sessionId.substring(0, 12)}...`);
     } catch (err) {
       console.error('[Live] handleOpen failed:', err);
     }
+  }
+
+  /**
+   * A sideband for this session is open in this process (the opening attach,
+   * a reconnect, a re-attach after a restart): beat for it, and deliver any
+   * safety steer the session is still owed (harness PRD row 18a;
+   * owedSteers.service). The steer may have been owed by another app
+   * instance, or by a process that no longer exists. In the background;
+   * never throws.
+   */
+  private deliverOwedSteersOnAttach(sessionId: string, opening: boolean): void {
+    // A sideband that has just opened is attached to a live call.
+    this.finishedCalls.delete(sessionId);
+    try {
+      void import('./sidebandGapWatch.service.js')
+        .then((m) => m.noteSidebandAttached(sessionId))
+        .catch((err: unknown) => console.error('[Live] Could not beat for the attached sideband:', err));
+      void import('./crisisIntervention.service.js')
+        .then((m) => m.deliverPendingSteer(sessionId, opening ? 'socket_ready' : 'reconnect'))
+        .catch((err: unknown) => console.error('[Live] Delivering the owed safety steer failed:', err));
+    } catch (err) {
+      console.error('[Live] Could not start delivering the owed safety steer:', err);
+    }
+  }
+
+  /**
+   * This process saw the session's vendor call finish. Remembered here (so a
+   * steer earned by the call's last turn is not owed to a call that is gone)
+   * and written to the sideband watch in the background (so no instance
+   * judges the finished call as a monitoring gap). Synchronous; never throws.
+   */
+  private noteCallFinished(sessionId: string, reason: string): void {
+    try {
+      if (!this.finishedCalls.has(sessionId)) {
+        this.finishedCalls.set(sessionId, Date.now());
+        if (this.finishedCalls.size > 2000) {
+          for (const id of this.finishedCalls.keys()) {
+            if (this.finishedCalls.size <= 1000) break;
+            this.finishedCalls.delete(id);
+          }
+        }
+      }
+      // Every path that sees the finish says so (session.closed, the socket
+      // close after it, the disconnect): the watch starts ONE write and
+      // retries it until it lands, so a later path is how a write that was
+      // given up on gets another go, never a second row.
+      void import('./sidebandGapWatch.service.js')
+        .then((m) => m.noteSidebandCallOver(sessionId, reason))
+        .catch((err: unknown) => console.error('[Live] Could not record that the call finished:', err));
+    } catch (err) {
+      console.error('[Live] Could not note that the call finished:', err);
+    }
+  }
+
+  /**
+   * Did this process see the session's vendor call finish? False for a call
+   * that is running, for one whose sideband was merely lost (a socket close
+   * with no session.closed, whatever its code), and for one this process
+   * never held (unknown is not "finished"). Another backend's call (Grok) is
+   * answered by that backend: its proxy knows when the upstream closed.
+   */
+  callFinished(sessionId: string): boolean {
+    for (const d of this.delegates) {
+      try {
+        if (d.callFinished?.(sessionId) === true) return true;
+      } catch (err) {
+        console.error('[Live] A voice backend could not say whether its call is over:', err);
+      }
+    }
+    if (this.delegateFor(sessionId)) return this.finishedCalls.has(sessionId);
+    return (
+      this.finishedCalls.has(sessionId) ||
+      this.endedSessions.has(sessionId) ||
+      this.sessions.get(sessionId)?.finalized === true
+    );
+  }
+
+  /**
+   * End a session that the gap watch has declared unmonitored
+   * (sidebandGapWatch.service, only with system_config.sideband_gap_enforcement
+   * on): the same fail-closed path a sideband that cannot be re-attached
+   * takes. Never throws.
+   */
+  async endUnmonitoredSession(sessionId: string, reason: string): Promise<void> {
+    await this.failClosedUnmonitored(sessionId, reason);
   }
 
   private startKeepalive(sessionId: string): void {
@@ -2373,6 +2474,9 @@ export class SidebandManager {
       case 'session.closed': {
         // Before anything is flushed: which turns a content cut landed on.
         if (event.reason === 'content') this.noteVendorCutTurns(sessionId, 'content_close');
+        // The vendor says the call is over. Noted before the flush below
+        // scores the last turn: a steer that turn earns has no call to go to.
+        this.noteCallFinished(sessionId, event.reason === 'content' ? 'vendor_content_close' : 'vendor_closed');
         const state = this.sessions.get(sessionId);
         if (state) {
           const usage = event.usage as { seconds?: number } | undefined;
@@ -3987,6 +4091,24 @@ export class SidebandManager {
     // can exist before the call has started.)
     noteSidebandDown(sessionId);
 
+    // The call is OVER only when the server ended it or the vendor already
+    // said session.closed: never judged as a monitoring gap, and owed no
+    // steer. Noted before the flush below sends the last turn to be scored.
+    //
+    // A socket that closes WITHOUT session.closed does not confirm the
+    // session ended, whatever its code (docs/gpt-live.md; a normal 1000
+    // included): the state of that call is unknown. It is not marked
+    // finished, so the gap watch, which is its backstop, keeps judging it
+    // (no reconnect is scheduled for a 1000 below: that is unchanged).
+    if (this.endedSessions.has(sessionId) || state?.finalized === true) {
+      this.noteCallFinished(sessionId, 'socket_closed');
+    } else if (code === 1000 && state) {
+      console.error(
+        `[Live] Sideband for ${sessionId.substring(0, 12)}... closed normally (1000) WITHOUT session.closed: ` +
+          'whether the call ended is not known. No reconnect is scheduled; the gap watch judges it.',
+      );
+    }
+
     // Flush pending fragments before losing them with the connection.
     state?.userTranscript.flush();
     state?.assistantTranscript.flush();
@@ -4089,11 +4211,16 @@ export class SidebandManager {
     // teardown) and hold participant content (toolOverlays.ts).
     clearVoiceToolOutcomes(sessionId);
     const delegate = this.delegateFor(sessionId);
-    if (delegate) return delegate.disconnect(sessionId, opts);
+    if (delegate) {
+      // The other backend's call is over too: no steer is owed to it.
+      this.noteCallFinished(sessionId, 'server_ended');
+      return delegate.disconnect(sessionId, opts);
+    }
     // Before the graceful-close wait below, not after it: a check-in timer
     // due during that wait must not speak into a closing call.
     stopQuietCheckIn(sessionId);
     this.endedSessions.add(sessionId);
+    this.noteCallFinished(sessionId, 'server_ended');
     this.sidebandClosedAt.delete(sessionId);
     if (this.endedSessions.size > 1000) {
       for (const id of this.endedSessions) {

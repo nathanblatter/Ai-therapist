@@ -41,6 +41,8 @@ const INDIRECT: Record<string, string[]> = {
   INPUT_SCREENED_EVENT: ['session:input-screened'],
   // shared/crisisCardDelivery.ts: export const CARD_STAFF_EVENT = 'session:crisis-card-status'
   CARD_STAFF_EVENT: ['session:crisis-card-status'],
+  // shared/harnessStateNotice.ts: export const HARNESS_STATE_EVENT = 'session:crisis-harness-state'
+  HARNESS_STATE_EVENT: ['session:crisis-harness-state'],
   // The helpers' own parameters and pass-throughs (adminBroadcast.ts,
   // researcherRooms.ts, escalations.routes.ts emitEscalationEvent).
   event: [],
@@ -354,6 +356,19 @@ describe('minimalPayload: what crosses an organisation boundary', () => {
       },
       ['message'],
       /^CRISIS CARD NOT CONFIRMED ON SCREEN: the participant may not have seen the crisis numbers \(988, text line, 911\)\. Consider reaching the participant another way\. \(not_acknowledged\) \[/,
+    ],
+    [
+      'session:crisis-harness-state',
+      {
+        sessionId: 's1',
+        status: 'corrected',
+        message:
+          'Correction: this voice session was reported as unmonitored, but its call had already finished when that was declared',
+        riskScore: null,
+        at: '2026-12-22T00:00:00.000Z',
+      },
+      ['message'],
+      /^Correction: this voice session was reported as unmonitored, but its call had already finished\. There was no monitoring gap\. \[/,
     ],
     [
       'session:crisis-output-guard',

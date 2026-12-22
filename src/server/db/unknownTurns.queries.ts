@@ -38,6 +38,7 @@ import { BOOKKEEPING_MESSAGE_TYPES } from './crisis.queries.js';
 import { harnessSessionSql } from './paging.queries.js';
 import { notUnverifiedSpeechSql } from './unverifiedSpeech.js';
 import { insertRiskScoreRow } from './sessionIntegrity.queries.js';
+import { getSteerDebtSince } from './harnessState.queries.js';
 
 const UNDEFINED_COLUMN = '42703';
 
@@ -1581,10 +1582,17 @@ export async function getResponseRecord(
     // Migration 149 not applied: nothing says a card was sent.
     if ((err as { code?: string } | null)?.code !== '42P01') throw err;
   }
+  // A steer (or the ladder requirement) asked for since the turn that is a
+  // delivery DEBT (owed_safety_steers, migration 154): still owed to the
+  // call, or injected late. It is on record: the debt is delivered by
+  // whichever instance holds the sideband, and closed and recorded as never
+  // injected if it cannot be, so a resumed response does not ask for it
+  // again. Without migration 154 nothing is owed on record.
+  const debt = await getSteerDebtSince(sessionId, row.since);
   return {
     record: {
-      steer: row.steer === true,
-      ladder: row.ladder === true,
+      steer: row.steer === true || debt.steer,
+      ladder: row.ladder === true || debt.ladder,
       flag: row.flag === true,
       autoFlag: row.auto_flag === true,
       respond: row.respond === true,

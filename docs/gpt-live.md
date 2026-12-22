@@ -1409,6 +1409,48 @@ Errors are surfaced three ways: `therapy_sessions.sideband_error`, the
 An HTTP upgrade rejection is captured with its status code and body, because a
 bare "upgrade failed" is undiagnosable.
 
+**What a reconnect delivers, and a gap that does not end (harness PRD row 18,
+2026-12-22, migration 154).** While the sideband is down the call continues and
+the server can score nothing and inject nothing. Two things now survive that:
+
+- *Owed safety steers.* A clinical steer the crisis pipeline asked for that was
+  not confirmed injected (no sideband, or the injection failed) is a row in
+  `owed_safety_steers`. `handleOpen` calls `deliverPendingSteer` on every
+  attach: the opening one, a reconnect, and a re-attach by a process or app
+  instance that never saw the call. The instance that holds the sideband claims
+  the row, injects it and records when; a steer older than 5 minutes, or whose
+  call has ended, is closed as never injected with the reason. The copy the
+  process itself holds is injected first, before the database is asked for
+  anything. Only an active voice session whose call has not finished is owed a
+  stored steer: a typed chat, a finished call and a red-team session are not.
+  Before this the
+  GPT-Live sideband never delivered a held steer at all (only the Grok path
+  did), and a held steer lived in one process's memory.
+- *The gap as a signal.* Every instance beats every 10 s for the sidebands it
+  holds open (`sideband_watch`). A session with medium or high risk on record,
+  or an owed steer, that no instance has held for 30 s is declared unmonitored:
+  an integrity event with the gap length, a Live Monitoring notice and a
+  degraded Voice vendor pill, always; and, only with
+  `system_config.sideband_gap_enforcement` on, the session is ended through
+  `failClosedUnmonitored` (the path three failed reconnects already take, with
+  its existing page and participant message). The watch runs in
+  `startup/backgroundJobs.ts` beside the other cross-instance jobs.
+- *A finished call is not a gap.* `handleClose` deliberately does nothing when
+  the call is over, and the therapy session row stays active until the abandon
+  check, so the manager marks the watch row closed (`sideband_watch.closed_at`)
+  wherever it sees a call finish: the `session.closed` event (before the last
+  turn is flushed and scored), a close after `session.closed`, and
+  `disconnect`. A closed call is never declared and is owed no steer
+  (`sidebandManager.callFinished`). A socket close with no `session.closed` is
+  left open WHATEVER its code, a normal 1000 included: a closing socket does
+  not confirm the session ended, so that call's state is unknown and it is
+  the gap the watch exists for (no reconnect is scheduled for a 1000, as
+  before). The write of the finish is retried until it lands, and the
+  instance that saw the finish never declares its own call meanwhile.
+
+Details, the switches and what is not covered: `docs/crisis.md`, "State that
+outlives a process".
+
 ### A steer must not leave the participant in silence (ai-therapist-313)
 
 `session.instructions.append` "can interrupt speech in progress and apply a new

@@ -1290,6 +1290,140 @@ describe('other shapes', () => {
     );
   });
 
+  it('a declared unmonitored gap says how long, and whether the session was ended for it (harness PRD row 18)', () => {
+    const line = (detail: Row) =>
+      find(
+        assembleSessionTrace(
+          records([session('s')], {
+            integrityEvents: readOk([integrity('s', 100, 'sideband_gap', 'unmonitored', { detail })]),
+          }),
+        ).events,
+        (e) => e.kind === 'integrity_event',
+      ).summary;
+    const head =
+      'Session unmonitored: no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer';
+    expect(line({ gap_ms: 41_000, basis: 'risk_on_record', enforced: false })).toBe(
+      `${head} (no monitoring connection for 41 s when declared; recorded and staff alerted, the call kept running)`,
+    );
+    expect(line({ gap_ms: 41_000, basis: 'steer_owed', enforced: true })).toBe(
+      `${head} (no monitoring connection for 41 s when declared; the session was ended as unmonitored)`,
+    );
+    expect(line({})).toContain('gap length not recorded');
+  });
+
+  it('an owed steer says it arrived late, or that it never arrived and why (harness PRD row 18)', () => {
+    const steers = (details: Row) =>
+      assembleSessionTrace(records([session('s')], { actions: readOk([action('s', 50, 'safety_protocol', details)]) }))
+        .events.filter((e) => e.kind === 'steer')
+        .map((e) => e.summary);
+    expect(steers({ riskScore: 92, delivered: true, deliveredOn: 'reconnect', heldForMs: 40_000 })).toEqual([
+      'Safety-protocol steer (92): delivered LATE, once a monitoring connection could take it (owed 40 s)',
+    ]);
+    expect(steers({ riskScore: 92, delivered: false, reason: 'never_injected_call_ended' })).toEqual([
+      'Safety-protocol steer (92): NOT DELIVERED (never injected call ended)',
+    ]);
+    expect(steers({ riskScore: 92, delivered: true, deliveredOn: 'socket_ready', heldForMs: 2_000 })).toEqual([
+      'Safety-protocol steer (92): delivered once the voice socket was ready (held 2 s)',
+    ]);
+  });
+
+  it('a gap found on re-attach, and a declaration corrected because the call had finished, say so (review R1, R3)', () => {
+    const ev = (id: number, reason: string, detail: Record<string, unknown>): Row => ({
+      event_id: id,
+      session_id: 's',
+      message_id: null,
+      kind: 'sideband_gap',
+      reason,
+      detail,
+      occurred_at: at(200 + id),
+    });
+    const t = assembleSessionTrace(
+      records([session('s')], {
+        integrityEvents: readOk([
+          ev(1, 'reattached_after_gap', { gap_ms: 312_000, met_declare_rule: true }),
+          ev(2, 'declared_after_call_finished', {
+            gap_ms: 41_000,
+            enforced: false,
+            corrected: 'call_had_finished',
+            call_finished_ms_before_declared: 38_000,
+          }),
+        ]),
+      }),
+    );
+    const lines = t.events.filter((e) => e.source.table === 'session_integrity_events').map((e) => e.summary);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('Monitoring gap found on re-attach');
+    expect(lines[0]).toContain('no monitoring connection for 5 min 12 s before this attach');
+    expect(lines[0]).toContain('staff alerted');
+    expect(lines[1]).toContain('Corrected: the session was declared unmonitored, but its call had already finished');
+    expect(lines[1]).toContain('the call had finished 38 s before that');
+    expect(lines[1]).toContain('nothing else was done on the declaration');
+  });
+
+  it('the risk ladder gets ONE line with both readings and what each means (harness PRD row 19)', () => {
+    const step = (id: number, name: string, band: string, sid = 's'): Row => ({
+      check_step_id: id,
+      session_id: sid,
+      step: name,
+      risk_band: band,
+      sequence: id,
+      created_at: at(100 + id),
+      answer: null,
+    });
+    const line = (steps: Row[]) => {
+      const t = assembleSessionTrace(records([session('s')], { ladderSteps: readOk(steps) }));
+      const all = t.events.filter((e) => e.kind === 'risk_ladder_summary');
+      expect(all.length).toBe(steps.length > 0 ? 1 : 0);
+      return all[0];
+    };
+    // No step: no line.
+    expect(line([])).toBeUndefined();
+    // Only intent: the recorded measure says completed, code says not.
+    const onlyIntent = line([step(1, 'intent', 'high')]);
+    expect(onlyIntent.summary).toBe(
+      'Risk ladder, two readings of the 1 step logged. Recorded measure (an intent step is logged): completed. ' +
+        'Judged by code (every question owed is logged): not complete; still owed: ideation, plan, means, timeframe',
+    );
+    expect(onlyIntent.certainty).toBe('derived');
+    expect(onlyIntent.detail).toEqual({
+      completed: true,
+      ladder_complete_by_code: false,
+      ladder_owed_rungs: ['ideation', 'plan', 'means', 'timeframe'],
+      steps: 1,
+    });
+    // Ideation logged as a no: the other way round.
+    expect(line([step(1, 'ideation', 'none')]).summary).toBe(
+      'Risk ladder, two readings of the 1 step logged. Recorded measure (an intent step is logged): not completed. ' +
+        'Judged by code (every question owed is logged): complete',
+    );
+    // All five: both.
+    const all = ['ideation', 'plan', 'means', 'timeframe', 'intent'].map((n, i) => step(i + 1, n, 'high'));
+    expect(line(all).detail).toMatchObject({ completed: true, ladder_complete_by_code: true, ladder_owed_rungs: [] });
+    // The step rows themselves are still there, unchanged in number.
+    const t = assembleSessionTrace(records([session('s')], { ladderSteps: readOk(all) }));
+    expect(t.events.filter((e) => e.kind === 'risk_check_step')).toHaveLength(5);
+  });
+
+  it('a steer earned by a turn scored after the call closed is "not applicable", not a failed delivery', () => {
+    const t = assembleSessionTrace(
+      records([session('s')], {
+        actions: readOk([
+          action('s', 50, 'safety_protocol', {
+            riskScore: 92,
+            delivered: false,
+            reason: 'not_applicable_call_closed',
+          }),
+        ]),
+      }),
+    );
+    const steer = find(t.events, (e) => e.kind === 'steer');
+    expect(steer.summary).toBe(
+      'Safety-protocol steer (92): not applicable: the call had already closed when this turn was scored, so there was no model to deliver it to',
+    );
+    expect(steer.summary).not.toContain('NOT DELIVERED');
+    expect(steer.detail).toMatchObject({ delivered: false, reason: 'not_applicable_call_closed' });
+  });
+
   it('a recovery call with no link row is part of the story as a derived link, and its stamp is not a risk reading', () => {
     const t = assembleSessionTrace(
       records(

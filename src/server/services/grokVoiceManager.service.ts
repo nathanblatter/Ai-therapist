@@ -161,6 +161,13 @@ interface GrokSessionState {
   everReady: boolean;
   /** An upstream re-dial is in progress. */
   resuming: boolean;
+  /**
+   * The upstream closed and is not being re-dialled: the vendor call is over
+   * (every turn of a Grok call passes through this proxy, so there is no call
+   * without the upstream). A steer earned by a turn scored after this has no
+   * call to go to (harness PRD row 18).
+   */
+  upstreamGone: boolean;
   /** The participant pressed end; no re-dial may complete after this. */
   endRequested: boolean;
   /** Backoff timer between re-dial attempts, and how many have been made. */
@@ -293,6 +300,7 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
       legSeconds: 0,
       legFresh: true,
       clientReconnects: 0,
+      upstreamGone: false,
       upstreamResumes: 0,
       replayedItems: 0,
     };
@@ -388,6 +396,7 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
       headers: { Authorization: `Bearer ${state.apiKey}` },
     });
     state.upstream = ws;
+    state.upstreamGone = false;
 
     // Every handler is bound to THIS socket: once a leg has been replaced
     // (resume, or a participant end racing a re-dial) its late events are
@@ -1433,6 +1442,27 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
     return this.sessions.has(sessionId);
   }
 
+  /**
+   * Is this session's vendor call over, as far as this proxy knows: it ended
+   * the session, or the upstream closed and is not being re-dialled? False
+   * while the upstream is open, being opened for the first time or being
+   * re-dialled, and for a session this proxy never had.
+   */
+  callFinished(sessionId: string): boolean {
+    if (this.endedSessions.has(sessionId)) return true;
+    const state = this.sessions.get(sessionId);
+    return !!state && (state.ended || state.upstreamGone);
+  }
+
+  /**
+   * The upstream is gone and is not being re-dialled. Kept in this process
+   * only (a Grok call lives in one proxy, so no other instance could deliver
+   * to it); a new upstream for the session clears it (openUpstream).
+   */
+  private noteUpstreamGone(state: GrokSessionState): void {
+    state.upstreamGone = true;
+  }
+
   isConnected(sessionId: string): boolean {
     const state = this.sessions.get(sessionId);
     return !!state && !state.ended && state.ready && !!state.upstream && state.upstream.readyState === WebSocket.OPEN;
@@ -1643,6 +1673,11 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
 
     const wasInFlight = state.responseInFlight;
     state.responseInFlight = false;
+    // Whether this close ends the call is known HERE, before the turn it cut
+    // is finalized and scored below: a normal close, or one that will not be
+    // re-dialled, leaves no upstream and therefore no call.
+    const willResume = code !== 1000 && !!state.conversationId && state.reconnectWindowMs > 0 && !state.endRequested;
+    if (!willResume) this.noteUpstreamGone(state);
     this.finalizeAssistantTurn(sessionId, 'upstream_closed');
     if (code === 1000) {
       await this.persistFinalUsage(sessionId, 'close_requested');
@@ -1961,6 +1996,7 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
         // The upstream never came back inside the window.
         console.warn(`[Grok] Resume window elapsed for ${sessionId.substring(0, 12)}...; ending the session.`);
         this.cancelResume(s);
+        this.noteUpstreamGone(s);
         void this.persistFinalUsage(sessionId, 'connection_lost').then(() =>
           this.failClosed(
             sessionId,

@@ -84,6 +84,8 @@ import {
   type ScreeningEvidenceKind,
 } from './screeningFloor.js';
 import { hasUnresolvedUnknownTurn, readCutCallScoring, unknownTurnFloorOn } from './unknownTurnFloor.js';
+import { sidebandGapEnforcementOn } from './harnessStateSwitches.js';
+import { readHandoffSteerDebt } from './owedSteers.service.js';
 
 const log = createLogger('textHandoff');
 
@@ -351,7 +353,14 @@ function sidebandKnowsSession(manager: unknown, sessionId: string): boolean {
 function noteIncompleteHandoffRead(
   chatSessionId: string,
   continuedFrom: string,
-  reason: 'wait_timed_out' | 'wait_failed' | 'not_this_process' | 'risk_read_failed',
+  reason:
+    | 'wait_timed_out'
+    | 'wait_failed'
+    | 'not_this_process'
+    | 'risk_read_failed'
+    | 'steer_never_injected'
+    | 'unmonitored_gap'
+    | 'steer_debt_unread',
 ): void {
   noteIntegrityEvent({
     sessionId: continuedFrom,
@@ -365,6 +374,14 @@ function noteIncompleteHandoffRead(
     reason,
     detail: { role: 'continuation', from: continuedFrom },
   });
+}
+
+/** The integrity reason for what the hand-off found owed. */
+function handoffDebtReason(
+  debt: { steerNeverInjected: boolean; unmonitoredGap: boolean } | 'unknown',
+): 'steer_never_injected' | 'unmonitored_gap' | 'steer_debt_unread' {
+  if (debt === 'unknown') return 'steer_debt_unread';
+  return debt.steerNeverInjected ? 'steer_never_injected' : 'unmonitored_gap';
 }
 
 export interface PrepareHandoffInput {
@@ -458,6 +475,37 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
       log.warn(`[handoff] ${short}...'s chain holds a turn that could not be assessed; risk treated as unknown`);
       call = { severity: 'unknown', riskScore: null };
     }
+  }
+
+  // A safety steer the call was owed and never got, or a monitoring gap that
+  // was declared on it (harness PRD row 18b; owedSteers.service,
+  // sidebandGapWatch.service). The fact is always recorded on both sessions.
+  // It changes the decision only with system_config.sideband_gap_enforcement
+  // on (answered from memory, off by default): the model in that call was
+  // not told what the crisis pipeline wanted it told, so a call that reads
+  // as none or medium is risk unknown, the path an unscored turn at the cut
+  // already takes. High stands. A debt that cannot be read is unknown too,
+  // never "none". With the switch off the read is off the hand-off's path
+  // and nothing below it differs.
+  if (sidebandGapEnforcementOn()) {
+    const debt = await readHandoffSteerDebt(seededFrom, HANDOFF_RISK_READ_TIMEOUT_MS);
+    if (debt !== 'none' && debt !== 'unavailable') {
+      noteIncompleteHandoffRead(input.chatSessionId, continuedFrom, handoffDebtReason(debt));
+      if (call.severity !== 'high' && call.severity !== 'unknown') {
+        log.warn(
+          `[handoff] ${short}...'s chain ${debt === 'unknown' ? 'has a steer debt that could not be read' : 'holds a safety steer that was never injected or an unmonitored gap'}; risk treated as unknown`,
+        );
+        call = { severity: 'unknown', riskScore: null };
+      }
+    }
+  } else {
+    void readHandoffSteerDebt(seededFrom, HANDOFF_RISK_READ_TIMEOUT_MS)
+      .then((debt) => {
+        if (debt !== 'none' && debt !== 'unavailable' && debt !== 'unknown') {
+          noteIncompleteHandoffRead(input.chatSessionId, continuedFrom, handoffDebtReason(debt));
+        }
+      })
+      .catch(() => undefined);
   }
 
   // The screening floor (ai-therapist-482; services/screeningFloor.ts), off

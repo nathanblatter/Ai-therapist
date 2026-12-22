@@ -38,6 +38,9 @@ export interface Ladder {
   resolved_band: RiskBand | null;
   furthest_step: string | null;
   completed: boolean;
+  /** A separate reading beside `completed`: complete as code judges it. */
+  ladder_complete_by_code?: boolean;
+  ladder_owed_rungs?: string[];
   started_at: string | null;
   last_step_at: string | null;
 }
@@ -100,6 +103,35 @@ function LadderTrack({ steps }: { steps: LadderStep[] }) {
   );
 }
 
+/** What the two completion readings say, and what each means. Pure. */
+export function ladderReadings(ladder: Pick<Ladder, 'completed' | 'ladder_complete_by_code' | 'ladder_owed_rungs'>): {
+  recorded: string;
+  byCode: string | null;
+} {
+  const recorded = `Recorded measure (an intent step is logged): ${ladder.completed ? 'completed' : 'not completed'}`;
+  if (typeof ladder.ladder_complete_by_code !== 'boolean') return { recorded, byCode: null };
+  const owed = (ladder.ladder_owed_rungs ?? []).map((r) => STEP_LABEL[r] ?? r);
+  return {
+    recorded,
+    byCode: ladder.ladder_complete_by_code
+      ? 'Judged by code (every question owed is logged): complete'
+      : `Judged by code (every question owed is logged): not complete${owed.length > 0 ? `; still owed: ${owed.join(', ')}` : ''}`,
+  };
+}
+
+/** The two readings, side by side. The first is the measure this panel has
+ *  always shown; the second is what the session-end guard and the staff
+ *  flags use. They can differ. */
+function LadderReadings({ ladder }: { ladder: Ladder }) {
+  const { recorded, byCode } = ladderReadings(ladder);
+  return (
+    <div className="text-xs text-gray-600 flex flex-wrap gap-x-4 gap-y-1">
+      <span>{recorded}</span>
+      {byCode && <span>{byCode}</span>}
+    </div>
+  );
+}
+
 function LadderBody({ ladder, onViewSession }: { ladder: Ladder; onViewSession?: (id: string) => void }) {
   const protective = ladder.steps.filter((s) => s.step === 'protective_factors');
   return (
@@ -127,6 +159,8 @@ function LadderBody({ ladder, onViewSession }: { ladder: Ladder; onViewSession?:
           </button>
         )}
       </div>
+
+      <LadderReadings ladder={ladder} />
 
       <LadderTrack steps={ladder.steps} />
 

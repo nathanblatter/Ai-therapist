@@ -15,6 +15,7 @@ import { SAFETY_TOOLS } from './toolSafety.js';
 // Static on purpose: it stands on escalate_to_human's path, where a lazy
 // module load would be one more thing between the call and the page.
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
+import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
 
 export { SAFETY_TOOLS };
 
@@ -254,6 +255,25 @@ export function resolveEscalationUrgency(raw: unknown): { urgency: 'low' | 'medi
   return { urgency: 'high', assumed: true };
 }
 
+/** The part of a stored check-in that records what the prompt screen did
+ *  (utils/promptContext.ts withPromptScreenRecord). */
+interface CheckinGoalRecord {
+  prompt_screen?: { shadow?: unknown; dropped?: unknown } | null;
+}
+
+/**
+ * Was the check-in goal left OUT of this session's system prompt by the
+ * check-in screen? True only for a stored record that says the screen was
+ * enforcing (`shadow: false`) and dropped the goal. A shadow record (the
+ * switch was off: the goal went into the prompt), no record, or a record that
+ * cannot be read as that, is false.
+ */
+export function checkinGoalDroppedFromPrompt(checkin: CheckinGoalRecord | null | undefined): boolean {
+  const screen = checkin?.prompt_screen;
+  if (!screen || screen.shadow !== false || !Array.isArray(screen.dropped)) return false;
+  return screen.dropped.some((d) => (d as { field?: unknown } | null)?.field === 'goal');
+}
+
 type ToolHandler = (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>;
 
 interface RegisteredTool {
@@ -309,6 +329,20 @@ export class ToolRegistry {
    *  3. a server grant counts only for STRICT_GRANT_TTL_MS and only when it
    *     was issued after the latest crisis signal.
    * The participant's own End button does not come through here.
+   *
+   * The risk ladder (harness PRD row 19; system_config
+   * ladder_completion_enforced, services/harnessStateSwitches.ts, off by
+   * default and answered from memory). With it on, a session in which the
+   * crisis pipeline's ladder requirement REACHED the model and whose ladder is
+   * not complete on record (utils/riskLadder.ts) is guarded too, whether or
+   * not it is crisis-flagged: the same grants, the same participant-request
+   * rule and the same refusal apply (basis `ladder_incomplete`). Only a
+   * requirement recorded as DELIVERED to the model counts: one that never
+   * reached it is a delivery failure, not a ladder the model skipped. A
+   * ladder state that cannot be read refuses the end (basis `ladder_unknown`)
+   * only when this process has reason to believe a ladder is owed
+   * (utils/ladderRequirementMemory); otherwise the end goes through as
+   * before. With the switch off nothing here is read or changed.
    */
   private async refuseCrisisEnd(
     sessionId: string,
@@ -336,13 +370,42 @@ export class ToolRegistry {
 
     /** Why the guard applies: the stored flag, this process's own knowledge
      *  of a crisis signal, or a state that could not be established. */
-    let basis: 'flag' | 'memory' | 'unknown' | null = crisis?.crisis_flagged ? 'flag' : null;
+    let basis: 'flag' | 'memory' | 'unknown' | 'ladder_incomplete' | 'ladder_unknown' | null = crisis?.crisis_flagged
+      ? 'flag'
+      : null;
     if (strict && basis === null) {
       const { crisisRaisedRecently } = await import('../utils/modelEndAuthorization.js');
       if (crisisRaisedRecently(sessionId)) basis = 'memory';
       else if (!stateKnown || crisis === null) basis = 'unknown';
     }
+    // The ladder: only with its switch on, and only where the guard does not
+    // already apply.
+    let ladderNext: string | null = null;
+    if (basis === null && ladderCompletionEnforcedOn()) {
+      try {
+        const { readLadderState, ladderOwed } = await import('./riskLadderState.service.js');
+        const ladder = await withReadDeadline(readLadderState(sessionId), 'end_session ladder state');
+        if (ladderOwed(ladder)) {
+          basis = 'ladder_incomplete';
+          ladderNext = ladder.judgement.next;
+        }
+      } catch (err) {
+        // The ladder cannot be read. That refuses the end ONLY when this
+        // process has reason to believe the session owes a ladder (it saw a
+        // requirement reach the model, or an earlier read here found one
+        // owed: utils/ladderRequirementMemory). A session of which nothing of
+        // the kind is known, a calm one included, ends as it always did.
+        const { ladderOwedHere } = await import('../utils/ladderRequirementMemory.js');
+        if (ladderOwedHere(sessionId)) {
+          console.error('[end_session] ladder state lookup failed for a session known to owe a ladder; refusing:', err);
+          basis = 'ladder_unknown';
+        } else {
+          console.error('[end_session] ladder state lookup failed; no ladder is known to be owed, not refusing:', err);
+        }
+      }
+    }
     if (basis === null) return null;
+    const ladderBasis = basis === 'ladder_incomplete' || basis === 'ladder_unknown';
 
     const { isModelEndAuthorized } = await import('../utils/modelEndAuthorization.js');
     if (isModelEndAuthorized(sessionId, { strict })) return null;
@@ -372,6 +435,7 @@ export class ToolRegistry {
             riskScore: crisis?.crisis_risk_score ?? undefined,
             severity: crisis?.crisis_severity ?? undefined,
             ...(strict ? { verified: true, basis } : {}),
+            ...(ladderBasis && !strict ? { basis } : {}),
           });
         } catch (err) {
           console.error('[end_session] failed to log the participant-requested end:', err);
@@ -383,7 +447,7 @@ export class ToolRegistry {
     console.warn(
       `[end_session] REFUSED model-initiated end for crisis-flagged session ${sessionId.substring(0, 12)}… ` +
         `(${crisis?.crisis_severity ?? 'unknown'} severity, score ${crisis?.crisis_risk_score ?? 'n/a'}` +
-        `${strict ? `, strict guard, basis ${basis}` : ''})`,
+        `${strict ? `, strict guard, basis ${basis}` : ''}${ladderBasis && !strict ? `, basis ${basis}` : ''})`,
     );
 
     // The participant's client tears the call down when it sees the tool call
@@ -400,6 +464,7 @@ export class ToolRegistry {
         severity: crisis?.crisis_severity ?? undefined,
         participantRequested,
         ...(strict ? { strict: true, basis } : {}),
+        ...(ladderBasis ? { basis, ladder: basis === 'ladder_unknown' ? 'unknown' : 'incomplete', ladderNext } : {}),
       });
     } catch (err) {
       console.error('[end_session] failed to log the refusal:', err);
@@ -975,11 +1040,19 @@ export class ToolRegistry {
         const { getSessionGoal } = await import('../db/index.js');
         const goal = await getSessionGoal(ctx.sessionId);
         if (goal) return { goal, source: 'set_during_session' };
-        const result = await pool.query<{ checkin: { goal?: string } | null }>(
+        const result = await pool.query<{ checkin: (CheckinGoalRecord & { goal?: string }) | null }>(
           'SELECT checkin FROM therapy_sessions WHERE session_id = $1',
           [ctx.sessionId],
         );
-        const checkinGoal = result.rows[0]?.checkin?.goal;
+        // The same view of the check-in the prompt got (audit row 13). When
+        // the check-in screen DROPPED the goal from the system prompt at
+        // session start (checkin_prompt_screen on; recorded on the stored
+        // check-in as prompt_screen with shadow false), the tool does not
+        // hand it back as a tool result: no goal is on record for the model.
+        // In shadow (the switch off: the prompt carried the goal) and with
+        // nothing flagged, the goal comes back as it always did.
+        const stored = result.rows[0]?.checkin;
+        const checkinGoal = checkinGoalDroppedFromPrompt(stored) ? undefined : stored?.goal;
         return checkinGoal
           ? { goal: checkinGoal, source: 'pre_session_checkin' }
           : { goal: null, message: 'No goal was recorded for this session.' };

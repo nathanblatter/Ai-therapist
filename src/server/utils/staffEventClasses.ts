@@ -137,6 +137,10 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   // What is known about a crisis card's display (services/crisisCardDelivery.service.ts):
   // a status, a reason code and a fixed sentence. Nothing a participant said.
   'session:crisis-card-status': keeps(NONE, 'reason'),
+  // Harness state for a session (shared/harnessStateNotice.ts): a status code
+  // and a sentence composed by code from enums and numbers. Nothing a
+  // participant said.
+  'session:crisis-harness-state': NONE,
   'session:eligibility-violation': NONE,
   'session:moderation-terminated': NONE,
   'session:page-decision': keeps(NONE, 'foldedIntoSessionId', 'foldedIntoActionId'),

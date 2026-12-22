@@ -33,6 +33,7 @@
  *                                to be safe are sent
  */
 import { CARD_SHOWN_AFTER_ALERT_MESSAGE } from './crisisCardDelivery.js';
+import { HARNESS_STATE_EVENT, harnessStateLine } from './harnessStateNotice.js';
 
 export const STAFF_FEED_WITHHELD_REASONS = [
   'monitoring_duty_required',
@@ -248,6 +249,8 @@ export function staffFeedOperationalLine(event: string, payload: unknown): strin
       }
       return `Crisis card status: ${code(p.status) ?? 'not stated'}. Review the session.`;
     }
+    case HARNESS_STATE_EVENT:
+      return harnessStateLine(p.status);
     case 'session:crisis-output-guard':
       return outputGuardLine(p);
     case 'session:escalation-requested':

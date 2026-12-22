@@ -11,6 +11,7 @@
 //     version record, an unreadable table are events of their own);
 //   - read silence as permission (a tool call with no recorded decision says
 //     "decision not recorded", never "allowed").
+import { intentStepLogged, judgeLadder } from './riskLadder.js';
 import {
   ASSESSMENT_STATUS_LABEL,
   describeIntegrityEvent,
@@ -1001,7 +1002,24 @@ function buildDrafts(records: TraceRecords): Built {
       const turnEvent = messageId ? turnEventOf.get(key(sid, messageId)) : undefined;
       const away = num(detail.away_ms);
       let extra = '';
-      if (kind === 'sideband_gap') {
+      if (kind === 'sideband_gap' && str(row.reason) === 'unmonitored') {
+        const gap = num(detail.gap_ms);
+        extra =
+          ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} when declared`}` +
+          `; ${detail.enforced === true ? 'the session was ended as unmonitored' : 'recorded and staff alerted, the call kept running'})`;
+      } else if (kind === 'sideband_gap' && str(row.reason) === 'reattached_after_gap') {
+        const gap = num(detail.gap_ms);
+        extra =
+          ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} before this attach: speech in this window was not transcribed or scored`}` +
+          `; ${detail.met_declare_rule === true ? 'the session had risk on record or an owed safety steer, staff alerted' : 'no risk on record and no owed steer'})`;
+      } else if (kind === 'sideband_gap' && str(row.reason) === 'declared_after_call_finished') {
+        const gap = num(detail.gap_ms);
+        const before = num(detail.call_finished_ms_before_declared);
+        extra =
+          ` (declared after ${gap === null ? 'a time that was not recorded' : formatDuration(gap / 1000)} without a heartbeat` +
+          `${before === null ? '' : `; the call had finished ${formatDuration(before / 1000)} before that`}` +
+          `; ${detail.enforced === true ? 'the session was ended as unmonitored on the declaration' : 'nothing else was done on the declaration'})`;
+      } else if (kind === 'sideband_gap') {
         extra =
           away === null
             ? ' (the length of the gap is not known)'
@@ -1128,6 +1146,51 @@ function buildDrafts(records: TraceRecords): Built {
         summary: `Risk check, step ${String(row.step)}: the model recorded band "${band}"${answer ? '' : ' (the answer is not available to this view)'}`,
         detail: pick(row, ['step', 'risk_band', 'sequence', 'crisis_event_id', 'redaction_withheld']),
         source: { table: 'risk_check_steps', id: String(row.check_step_id) },
+      });
+    }
+
+    // One line per session that logged a step: the two completion readings,
+    // side by side, each with what it means. `completed` is the measure the
+    // admin panel has always recorded (an intent step is logged) and keeps
+    // its meaning; the reading by code (utils/riskLadder judgeLadder) is
+    // what the end guard, the ending record and the staff flags use. Derived
+    // from the step rows above; nothing new is stored.
+    const stepsBySession = new Map<string, Row[]>();
+    for (const row of records.ladderSteps.rows) {
+      const sid = String(row.session_id);
+      if (!inStory.has(sid)) continue;
+      stepsBySession.set(sid, [...(stepsBySession.get(sid) ?? []), row]);
+    }
+    for (const [sid, rows] of stepsBySession) {
+      const steps = rows.map((r) => ({ step: String(r.step), risk_band: String(r.risk_band) }));
+      const completed = intentStepLogged(steps);
+      const byCode = judgeLadder(steps);
+      const last = rows[rows.length - 1];
+      push({
+        id: `risk_check_steps:${sid}:summary`,
+        sessionId: sid,
+        atMs: null,
+        anchor: `risk_check_steps:${String(last.check_step_id)}`,
+        kind: 'risk_ladder_summary',
+        lane: 'scores',
+        actor: 'code',
+        rank: RANK.tool,
+        certainty: 'derived',
+        summary:
+          `Risk ladder, two readings of the ${rows.length} step${rows.length === 1 ? '' : 's'} logged. ` +
+          `Recorded measure (an intent step is logged): ${completed ? 'completed' : 'not completed'}. ` +
+          `Judged by code (every question owed is logged): ${
+            byCode.status === 'complete'
+              ? 'complete'
+              : `not complete${byCode.missing.length > 0 ? `; still owed: ${byCode.missing.join(', ')}` : ''}`
+          }`,
+        detail: {
+          completed,
+          ladder_complete_by_code: byCode.status === 'complete',
+          ladder_owed_rungs: byCode.missing,
+          steps: rows.length,
+        },
+        source: { table: 'risk_check_steps', id: null, lookedFor: `session_id = ${sid}` },
       });
     }
   }
@@ -1670,6 +1733,9 @@ function actionDrafts(row: Row, sid: string, ctx: ActionContext): void {
     const impliedByRow = type === 'safety_protocol' || details.channel === 'chat' || trigger === 'manual_flag';
     const delivered =
       details.delivered === true ? true : details.delivered === false ? false : impliedByRow ? true : null;
+    // A steer earned by a turn scored after the vendor call closed (harness
+    // PRD row 18): not a failed delivery, there was nothing to deliver to.
+    const callClosed = details.reason === 'not_applicable_call_closed';
     const what =
       trigger === 'risk_check_required'
         ? 'Risk-check requirement (ask the ladder)'
@@ -1686,9 +1752,13 @@ function actionDrafts(row: Row, sid: string, ctx: ActionContext): void {
       delivered === true
         ? details.deliveredOn === 'socket_ready'
           ? `delivered once the voice socket was ready${num(details.heldForMs) !== null ? ` (held ${formatDuration((num(details.heldForMs) as number) / 1000)})` : ''}`
-          : 'delivered to the model'
+          : details.deliveredOn === 'reconnect' || details.deliveredOn === 'sweep'
+            ? `delivered LATE, once a monitoring connection could take it${num(details.heldForMs) !== null ? ` (owed ${formatDuration((num(details.heldForMs) as number) / 1000)})` : ''}`
+            : 'delivered to the model'
         : delivered === false
-          ? `NOT DELIVERED${str(details.reason) ? ` (${String(details.reason).replace(/_/g, ' ')})` : ''}`
+          ? callClosed
+            ? 'not applicable: the call had already closed when this turn was scored, so there was no model to deliver it to'
+            : `NOT DELIVERED${str(details.reason) ? ` (${String(details.reason).replace(/_/g, ' ')})` : ''}`
           : 'delivery not recorded';
     push({
       ...base,
@@ -2313,7 +2383,9 @@ export function buildWhy(events: TraceEvent[], lastEnding: TraceEndingSummary | 
         steer.detail.delivered === true
           ? 'safety steer delivered to the model'
           : steer.detail.delivered === false
-            ? 'safety steer NOT delivered'
+            ? steer.detail.reason === 'not_applicable_call_closed'
+              ? 'safety steer not applicable: the call had already closed'
+              : 'safety steer NOT delivered'
             : 'safety steer sent (delivery not recorded)',
       );
     }
