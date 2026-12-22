@@ -24,12 +24,17 @@ import {
   shouldSteer,
   buildChatSteeringGuidance,
   executeGraduatedResponse,
+  deliverPendingSteer,
+  ladderRequirementPastWindow,
+  resumeSafetyProtocolSteer,
   type HighRiskResponseReport,
   CHAT_SAFETY_PROTOCOL_GUIDANCE,
   subjectGuidance,
   subjectLabel,
 } from './crisisIntervention.service.js';
 import { highRiskResponseMade } from './highRiskResponseRecord.js';
+import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
+import { OWED_STEER_MAX_AGE_MS } from './owedSteers.service.js';
 import {
   getRecentSessionMessages,
   getSessionAccessInfo,
@@ -282,6 +287,24 @@ export interface CrisisPipelineResult {
    *  (RESUMED_STEER_MAX_AGE_S) and none is on record. The caller records it
    *  for staff once the response is closed. */
   steerNotDeliveredLate?: boolean;
+  /**
+   * Set only by a RESUMED pass over a HIGH turn of a live voice call: the
+   * safety-protocol steer the turn is owed has been asked for and has NOT
+   * reached the model yet (it is an open debt of owedSteers.service, or a
+   * copy this process holds). The response is not done: the caller keeps it
+   * open and a later pass reads what became of the debt (audit row 16).
+   */
+  steerPending?: boolean;
+  /**
+   * Set only by a RESUMED pass over a HIGH turn: the safety-protocol steer
+   * the turn was owed was closed as never injected (its debt expired, or the
+   * call ended first) and nothing delivered it since. The caller closes the
+   * response as "steer never delivered", not as done.
+   */
+  steerNeverDelivered?: 'owed_steer_never_injected';
+  /** Set only for a response being finished (`completing`): the steps this
+   *  pass carried out, for a caller that has no risk row to read them from. */
+  responseSteps?: string[];
   /** How the turn's score was produced (harness PRD S2; see
    *  RiskAnalysisResult.assessmentStatus). Anything but 'scored' means
    *  riskScore / severity are not an assessment of the turn; when the pipeline
@@ -359,7 +382,13 @@ export interface CrisisPipelineOptions {
    * instances, or a "done" mark that was lost) flags, steers, pages and
    * shows the card once. `live` false: the session has ended, nothing is
    * steered. `turnAt`: when the turn's row was written; a staff unflag after
-   * it stands.
+   * it stands, unless `unflagStands` is false.
+   * `unflagStands` false: a person unflagged the session after the turn, and
+   * nothing of THIS turn (its flag, its alert row, its page) had reached the
+   * record they could see before they did (unknownTurnRescore resumeResponse
+   * decides it from the record). The unflag was not about this turn, so its
+   * flag is written and the rest of its response made. Absent: the unflag
+   * stands, as before.
    */
   completing?: {
     verdict: Awaited<ReturnType<typeof analyzeMessageRisk>>;
@@ -368,6 +397,7 @@ export interface CrisisPipelineOptions {
     turnAt: Date;
     historyId?: number;
     record: ResponseOnRecord;
+    unflagStands?: boolean;
   };
 }
 
@@ -384,20 +414,62 @@ export interface ResponseOnRecord {
   /** The high-risk response's actions other than its row were carried out
    *  (db ResponseRecord.respondActs, or this process's own first pass). */
   respondActs?: boolean;
+  /** What became of the safety-protocol steer of a HIGH turn (db
+   *  ResponseRecord.protocol). Absent: only `steer` is known. */
+  protocol?: { injected: boolean; owed: boolean; neverInjected: boolean };
+  /** This turn's HIGH card is on record (db ResponseRecord.highCard).
+   *  Absent: only `card` is known. */
+  highCard?: boolean;
 }
 
 /**
- * How long after a turn a RESUMED response may still steer the model or
- * require the risk check (seconds). A steer is for the live conversation: it
- * tells the model how to answer what the participant has just said. Sixty
- * seconds covers the prompt retry of the process that saw the response fail
- * (5 s later) and nothing else; the backstop, which runs minutes later, never
- * steers. Past it the conversation has moved on, and an instructions append
- * about a stale turn would interrupt the reply to a newer one. Everything
- * that is for staff (the flag, the alert row, the page, the work item) is
- * still finished however late.
+ * THE ONE LIMIT ON A LATE STEER (seconds): a steer answers a turn, and it may
+ * reach the model until OWED_STEER_MAX_AGE_MS (owedSteers.service, 5 minutes)
+ * after that turn was scored, by whichever late path carries it. Past that it
+ * is never injected, and it is recorded as never delivered.
+ *   - A steer that could not be injected when its turn scored is an owed
+ *     steer: delivered by whichever instance holds the sideband, closed as
+ *     `expired` at that age (owedSteers.service).
+ *   - A RESUMED response (`completing`) may make the steer it finds neither
+ *     delivered nor owed while the turn is no older than this, and a steer it
+ *     then has to leave owed is dated at the TURN (holdSteer `askedAt`), so
+ *     the owed-steer expiry closes it at the same moment.
+ * This used to be 60 s while an owed steer lived 5 minutes: a response
+ * resumed by the backstop (3 minutes on) could never steer, although the
+ * very same steer, had it been owed, would still have been delivered.
+ * Everything that is for staff (the flag, the alert row, the page, the work
+ * item) is still finished however late. A resumed RE-SCORE never steers, as
+ * before: its turn was said before the late score, often long before.
  */
-export const RESUMED_STEER_MAX_AGE_S = 60;
+export const RESUMED_STEER_MAX_AGE_S = OWED_STEER_MAX_AGE_MS / 1000;
+
+/** What became of the safety-protocol steer a resumed HIGH response owes. */
+type ResumedProtocolState = 'delivered' | 'owed' | 'never_injected' | 'absent';
+
+/**
+ * Audit row 16: for a HIGH verdict "steer on record" means the safety
+ * protocol REACHED THE MODEL for this turn or later. A debt that is still
+ * owed was asked for, not delivered; a medium risk steer is not the protocol.
+ *   delivered       a delivered `safety_protocol` row, its debt injected, or
+ *                   this process injected it since the turn
+ *   owed            its debt is open, or this process holds a copy of it
+ *   never_injected  its debt was closed without reaching the model
+ *   absent          nothing of it is on record
+ * A record without `protocol` (built from this process's memory, not read
+ * from the database) is judged from what this process did.
+ */
+function resumedProtocolState(
+  record: ResponseOnRecord,
+  madeHere: { steer: boolean; steerSent: boolean },
+): ResumedProtocolState {
+  const p = record.protocol;
+  if (p?.injected === true || madeHere.steerSent) return 'delivered';
+  if (p?.owed === true) return 'owed';
+  if (p?.neverInjected === true) return 'never_injected';
+  // Asked for by this process since the turn and not injected: held here.
+  if (madeHere.steer) return 'owed';
+  return 'absent';
+}
 
 const NONE_RESULT: CrisisPipelineResult = {
   riskScore: 0,
@@ -454,6 +526,10 @@ export async function runCrisisPipeline(
   let stopHeartbeat: () => void = () => undefined;
   // A steer a resumed pass did not make because the turn is stale.
   let steerNotDeliveredLate = false;
+  // The safety protocol of a resumed HIGH response: asked for and not yet
+  // delivered, or closed as never injected (resumedProtocolState).
+  let steerPending = false;
+  let steerNeverDelivered = false;
   // Set once the scorer has answered, so a failure below can be recorded as
   // what it was: a turn that was never scored, or a scored turn whose
   // response (flag, steer, page) may be incomplete (harness PRD S2).
@@ -565,14 +641,16 @@ export async function runCrisisPipeline(
             seconds: rescored.lateSeconds,
             ...(rescored.historyId === undefined ? {} : { historyId: rescored.historyId }),
             pageOnRecord: rescored.pageOnRecord === true || rescored.record?.page === true,
-            ...(rescored.record?.card === true ? { cardOnRecord: true } : {}),
+            // The HIGH card only (audit row 16): a medium, vendor-stop or
+            // replay row does not stand in for it.
+            ...((rescored.record?.highCard ?? rescored.record?.card) === true ? { cardOnRecord: true } : {}),
           })
         : completing
           ? respondToHighVerdict(turn, verdict, {
               seconds: completing.lateSeconds,
               ...(completing.historyId === undefined ? {} : { historyId: completing.historyId }),
               pageOnRecord: completing.record.page,
-              cardOnRecord: completing.record.card,
+              cardOnRecord: completing.record.highCard ?? completing.record.card,
               lateResponse: true,
             })
           : respondToHighVerdict(turn, verdict);
@@ -832,8 +910,12 @@ export async function runCrisisPipeline(
           // turn stating an attempt or a plan (it never carries the voice
           // heads-up); every other turn makes the call it always made.
           const steerAcute = severity === 'high' ? (risk.acute ?? null) : null;
+          // A response being finished: a steer left owed is dated at the
+          // turn (RESUMED_STEER_MAX_AGE_S). Every other pass makes the call
+          // it always made.
+          const steerAskedAt = completing ? completing.turnAt : null;
           const steer = (): Promise<boolean> =>
-            steerAcute
+            steerAskedAt
               ? maybeSteerSession(
                   turn.sessionId,
                   risk.riskScore,
@@ -842,17 +924,28 @@ export async function runCrisisPipeline(
                   subject ? subjectGuidance(subject, 'realtime') : null,
                   subject,
                   steerAcute,
+                  steerAskedAt,
                 )
-              : subject
+              : steerAcute
                 ? maybeSteerSession(
                     turn.sessionId,
                     risk.riskScore,
                     severity,
                     forceSteer,
-                    subjectGuidance(subject, 'realtime'),
+                    subject ? subjectGuidance(subject, 'realtime') : null,
                     subject,
+                    steerAcute,
                   )
-                : maybeSteerSession(turn.sessionId, risk.riskScore, severity, forceSteer);
+                : subject
+                  ? maybeSteerSession(
+                      turn.sessionId,
+                      risk.riskScore,
+                      severity,
+                      forceSteer,
+                      subjectGuidance(subject, 'realtime'),
+                      subject,
+                    )
+                  : maybeSteerSession(turn.sessionId, risk.riskScore, severity, forceSteer);
           // A high turn's steer is sent once per spoken sentence, however many
           // times the sentence is scored. Every other steer is sent as before.
           if (severity === 'high') {
@@ -1085,7 +1178,10 @@ export async function runCrisisPipeline(
                 flagNotes,
                 {
                   retry: true,
-                  attemptedAt: completing.turnAt,
+                  // A staff unflag after the turn stands, unless nothing of
+                  // this turn had reached the record when they unflagged
+                  // (`unflagStands` false): then it was not about this turn.
+                  ...(completing.unflagStands === false ? {} : { attemptedAt: completing.turnAt }),
                   ...(completing.historyId === undefined ? {} : { historyId: completing.historyId }),
                 },
               );
@@ -1271,6 +1367,8 @@ export async function runCrisisPipeline(
             ...(alsoSubject ? { alsoSubject } : {}),
             ...(pageRequested && severity === 'high' ? { pageAlreadyRequested: true } : {}),
           };
+          const ageSeconds = late?.lateSeconds ?? 0;
+          let protocolState: ResumedProtocolState | null = null;
           try {
             // Not a second time when the high-risk response is on record.
             // executeGraduatedResponse does not throw: it answers false when
@@ -1279,22 +1377,42 @@ export async function runCrisisPipeline(
             // What the high-risk response itself carried out, kept for a
             // pass that has to finish it (settleResponse doneSteps).
             const report: HighRiskResponseReport = {};
+            // What this very process did for the turn since it was said
+            // (the prompt retry of a response whose rows a database blip
+            // lost). A resumed pass over a HIGH turn only.
+            const madeHere =
+              resumedPass && record && severity === 'high'
+                ? highRiskResponseMade(turn.sessionId, Date.now() - (ageSeconds + 5) * 1000)
+                : null;
+            // Audit row 16: on a live voice call the protocol steer of a
+            // resumed HIGH response is judged by what BECAME of it, and made
+            // (or waited for) as a step of its own below. Not on chat, whose
+            // protocol rides in the model's own request (the steering step
+            // above), and not once the session has ended.
+            protocolState =
+              madeHere && record && channel === 'realtime' && late !== null && late.live
+                ? resumedProtocolState(record, madeHere)
+                : null;
             if (record?.respond === true) {
-              // (its page and safety protocol went out with it)
-            } else if (resumedPass && record && severity === 'high') {
+              // (its page went out with it; its protocol steer is judged
+              // below, since the row says the response ran, not that the
+              // steer reached the model)
+            } else if (madeHere && record) {
               // A RESUMED pass makes the high-risk response step by step:
               // each of its actions only if it is not on record, the
               // protocol steer only while the turn is still the live
               // conversation's and never twice, and a missing record row is
               // simply written (executeHighRiskResponse `resumed`).
-              const ageSeconds = late?.lateSeconds ?? 0;
-              const madeHere = highRiskResponseMade(turn.sessionId, Date.now() - (ageSeconds + 5) * 1000);
               responded = await executeGraduatedResponse(turn.sessionId, severity, risk.riskScore, {
                 ...responseOptions,
                 report,
                 resumed: {
-                  cardOnRecord: record.card,
-                  steerOnRecord: record.steer || madeHere.steer,
+                  // THIS turn's high card: a medium, vendor-stop or replay
+                  // row is not it (audit row 16).
+                  cardOnRecord: record.highCard ?? record.card,
+                  // On a live voice call the protocol is this pass's own
+                  // step (below): the response never makes it here.
+                  steerOnRecord: protocolState !== null ? true : record.steer || madeHere.steer,
                   // On record in the database, or carried out by this very
                   // process since the turn (the prompt retry of a response
                   // whose rows a database blip lost).
@@ -1318,6 +1436,7 @@ export async function runCrisisPipeline(
                 },
               });
               if (
+                protocolState === null &&
                 report.steer === 'skipped' &&
                 record.respondActs !== true &&
                 !madeHere.acts &&
@@ -1346,6 +1465,55 @@ export async function runCrisisPipeline(
             }
           } catch (err) {
             stepFailed('respond', err);
+          }
+          // ---- The protocol steer of a RESUMED high response (row 16) ----
+          // After the card, the page and the record above. "On record" here
+          // means it reached the model:
+          //   delivered       nothing to do;
+          //   owed            asked for, not delivered. Never a second copy:
+          //                   the owed-steer mechanism delivers it (tried
+          //                   now if this instance holds the sideband), and
+          //                   the response stays OPEN until the debt is
+          //                   injected or closed;
+          //   never_injected  the debt was closed without reaching the
+          //                   model: the response is closed as "steer never
+          //                   delivered", not as done;
+          //   absent          made now while the turn is inside the one
+          //                   limit (RESUMED_STEER_MAX_AGE_S), dated at the
+          //                   turn if it has to be left owed; past the
+          //                   limit, or for a late score, never, and said so.
+          if (protocolState !== null) {
+            try {
+              if (protocolState === 'owed') {
+                steerPending = true;
+                const { sidebandManager } = await import('./sidebandManager.service.js');
+                if (sidebandManager.isConnected(turn.sessionId)) await deliverPendingSteer(turn.sessionId, 'sweep');
+              } else if (protocolState === 'never_injected') {
+                steerNeverDelivered = true;
+              } else if (protocolState === 'absent') {
+                if (completing && ageSeconds <= RESUMED_STEER_MAX_AGE_S) {
+                  // Pending until it is known to have gone out.
+                  steerPending = true;
+                  const made = await resumeSafetyProtocolSteer(
+                    turn.sessionId,
+                    risk.riskScore,
+                    subject,
+                    completing.turnAt,
+                  );
+                  // 'sent': delivered. 'skipped': the call is over, nothing
+                  // is owed to it. 'held' / 'failed': owed, still pending.
+                  if (made === 'sent' || made === 'skipped') steerPending = false;
+                } else {
+                  steerNotDeliveredLate = true;
+                }
+              }
+            } catch (err) {
+              // Still pending (or late): the response is not closed as done.
+              console.error(
+                `[CrisisPipeline] ${turn.sessionId.substring(0, 12)}...: the resumed protocol steer step failed:`,
+                err,
+              );
+            }
           }
           flagged = true;
 
@@ -1396,6 +1564,23 @@ export async function runCrisisPipeline(
           stepFailed('page', err);
         }
       }
+    } else if (!late && subject === null && ladderCompletionEnforcedOn()) {
+      // Audit row 19, behind system_config.ladder_completion_enforced (with
+      // it off this branch is never entered). The enforced repeat of a
+      // ladder requirement whose window has run out is made "on the next
+      // participant turn whatever that turn scored", but the ladder step
+      // above is only reached by a turn that scored above 0, and most short
+      // answers score 0. So a turn scored 0 reaches it too, only when this
+      // process knows of a requirement past its window (a synchronous
+      // check: every other 0 turn pays nothing, reads nothing).
+      try {
+        if (ladderRequirementPastWindow(turn.sessionId)) {
+          const ladderGuidance = await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
+          if (ladderGuidance) steeringGuidance = ladderGuidance;
+        }
+      } catch (err) {
+        stepFailed('ladder', err);
+      }
     }
 
     // ---- Minor / age-eligibility safeguard (ai-therapist-106) ----
@@ -1432,6 +1617,9 @@ export async function runCrisisPipeline(
       ...(flooredNeed ? { unknownTurn: flooredNeed } : {}),
       ...(failedSteps.length > 0 ? { responseIncomplete: [...failedSteps] } : {}),
       ...(steerNotDeliveredLate ? { steerNotDeliveredLate: true } : {}),
+      ...(steerPending ? { steerPending: true } : {}),
+      ...(steerNeverDelivered ? { steerNeverDelivered: 'owed_steer_never_injected' as const } : {}),
+      ...(completing ? { responseSteps: [...did] } : {}),
     };
   } catch (err) {
     stopHeartbeat();
@@ -1522,7 +1710,23 @@ export async function runCrisisPipeline(
 // alert row, the high-risk response, the page, the card, the steer), never
 // reopens a work item a person closed after the turn, never steers past
 // RESUMED_STEER_MAX_AGE_S, and does nothing at all for a session a person
-// unflagged after the turn (unknownTurnRescore resumeResponse).
+// unflagged after the turn KNOWING about it (its flag, alert row or page was
+// on record before the unflag: unknownTurnRescore resumeResponse).
+//
+// Harness wave 4 (audit row 16) on top of that, for a RESUMED pass only (the
+// turn's own pass is unchanged, and still marks its response done with a
+// protocol steer that is only held: that debt's own never-injected record
+// and notice are its trace, and the response is not reopened for it):
+//   - the safety-protocol steer of a HIGH turn on a live voice call is part
+//     of "done" for a resumed response: delivered, or the response stays
+//     open (result.steerPending), or it is closed as steer-never-delivered
+//     (result.steerNeverDelivered / steerNotDeliveredLate), never as done;
+//   - the card that satisfies a resumed HIGH response is this turn's high
+//     card (record.highCard), not any card row since the turn.
+// STILL NOT part of the debt: a MEDIUM turn's risk steer that was held (an
+// owed steer of its own, delivered or recorded by owedSteers.service), the
+// ladder requirement, and a card the participant's page never acknowledged
+// (its own delivery record and "not shown" alert).
 
 // The pass that scored a turn holds no claim on its row, and the backstop
 // takes any row still 'acting' RESPONSE_STALE_MS (3 minutes) after its last

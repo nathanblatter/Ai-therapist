@@ -60,6 +60,7 @@ const {
   LADDER_REQUIREMENT_MAX,
   _ageRiskCheckRequirementForTests,
   LADDER_PAST_WINDOW_READS_MAX,
+  ladderRequirementPastWindow,
 } = await import('./crisisIntervention.service.js');
 const { _forceHarnessStateSwitchForTests, LADDER_COMPLETION_CONFIG_KEY } = await import('./harnessStateSwitches.js');
 const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
@@ -519,5 +520,136 @@ describe('the continuing requirement adds no wording', () => {
     expect(steeringGuidance(50, 'medium').startsWith(marker)).toBe(true);
     expect(steeringGuidance(50, 'medium').endsWith(directive)).toBe(true);
     expect(steeringGuidance(90, 'high').endsWith(directive)).toBe(true);
+  });
+});
+
+// Harness wave 4, audit row 19: failure directions of the enforced ladder.
+describe('wave 4: a ladder that cannot be READ while a requirement is owed (switch ON)', () => {
+  beforeEach(() => enforce(true));
+
+  /** A first requirement that reached the model, its window run out. */
+  const requiredAndPastWindow = async (): Promise<string> => {
+    const id = fresh();
+    await maybeRequireRiskCheck(id, 70, 'high', 'realtime');
+    expect(injectedTexts()).toEqual([RISK_CHECK_REQUIRED_GUIDANCE]);
+    _ageRiskCheckRequirementForTests(id, SIX_MINUTES);
+    vi.clearAllMocks();
+    m.sideband.tryInject.mockResolvedValue(true);
+    return id;
+  };
+
+  it('the read fails on the next turn: the existing CONTINUE directive is sent, not "no requirement", and the failed read is recorded', async () => {
+    const id = await requiredAndPastWindow();
+    m.getRiskCheckSteps.mockRejectedValue(new Error('pool timeout'));
+    expect(await maybeRequireRiskCheck(id, 70, 'high', 'realtime')).toBeNull();
+    expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE]);
+    expect(m.noteIntegrityEvent).toHaveBeenCalledWith({
+      sessionId: id,
+      kind: 'risk_check_undelivered',
+      reason: 'requirement_error',
+      detail: { channel: 'realtime', severity: 'high', ladder: 'unreadable', sent: 'continue_guidance' },
+    });
+    expect(m.logInterventionAction).toHaveBeenCalledWith(
+      id,
+      'risk_steering',
+      expect.objectContaining({ trigger: 'risk_check_required', delivered: true, ladder: 'unreadable' }),
+    );
+    // No staff notice is made up from a ladder nobody could read.
+    expect(notices()).toEqual([]);
+  });
+
+  it('the same on a turn that scored 0 (the enforced repeat is "whatever that turn scored")', async () => {
+    const id = await requiredAndPastWindow();
+    m.getRiskCheckSteps.mockRejectedValue(new Error('pool timeout'));
+    await maybeRequireRiskCheck(id, 0, 'none', 'realtime');
+    expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE]);
+  });
+
+  it('chat: the continue guidance is returned for the request', async () => {
+    const id = fresh();
+    expect(await maybeRequireRiskCheck(id, 70, 'high', 'chat')).not.toBeNull();
+    _ageRiskCheckRequirementForTests(id, SIX_MINUTES);
+    m.getRiskCheckSteps.mockRejectedValue(new Error('pool timeout'));
+    const guidance = await maybeRequireRiskCheck(id, 70, 'high', 'chat');
+    expect(guidance).toBe(RISK_CHECK_CONTINUE_GUIDANCE);
+  });
+
+  it('inside the window the requirement is not repeated, readable or not (the same window)', async () => {
+    const id = fresh();
+    await maybeRequireRiskCheck(id, 70, 'high', 'realtime');
+    vi.clearAllMocks();
+    m.getRiskCheckSteps.mockRejectedValue(new Error('pool timeout'));
+    await maybeRequireRiskCheck(id, 70, 'high', 'realtime');
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+    expect(m.getRiskCheckSteps).not.toHaveBeenCalled();
+  });
+
+  it('the same cap: asked LADDER_REQUIREMENT_MAX times already, the model is not asked again on a failed read', async () => {
+    const id = await requiredAndPastWindow();
+    m.getLadderRequirementEvidence.mockResolvedValue({
+      required: true,
+      delivered: true,
+      deliveredCount: LADDER_REQUIREMENT_MAX,
+    });
+    m.getRiskCheckSteps.mockRejectedValue(new Error('pool timeout'));
+    await maybeRequireRiskCheck(id, 70, 'high', 'realtime');
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+    // As before: the failed requirement is recorded, with no `sent`.
+    expect(m.noteIntegrityEvent).toHaveBeenCalledWith({
+      sessionId: id,
+      kind: 'risk_check_undelivered',
+      reason: 'requirement_error',
+      detail: { channel: 'realtime', severity: 'high' },
+    });
+  });
+
+  it('NOTHING is known here of a requirement (a first turn, or after a restart): a failed read is what it was, no requirement and the event', async () => {
+    const id = fresh();
+    m.getRiskCheckSteps.mockRejectedValue(new Error('pool timeout'));
+    expect(await maybeRequireRiskCheck(id, 70, 'high', 'realtime')).toBeNull();
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+    expect(m.noteIntegrityEvent).toHaveBeenCalledWith({
+      sessionId: id,
+      kind: 'risk_check_undelivered',
+      reason: 'requirement_error',
+      detail: { channel: 'realtime', severity: 'high' },
+    });
+  });
+
+  it('switch OFF: the stored steps are never read, so nothing here applies (identity)', async () => {
+    enforce(false);
+    const id = fresh();
+    await maybeRequireRiskCheck(id, 70, 'high', 'realtime');
+    _ageRiskCheckRequirementForTests(id, SIX_MINUTES);
+    vi.clearAllMocks();
+    m.sideband.tryInject.mockResolvedValue(true);
+    m.getRiskCheckSteps.mockRejectedValue(new Error('pool timeout'));
+    await maybeRequireRiskCheck(id, 70, 'high', 'realtime');
+    expect(m.getRiskCheckSteps).not.toHaveBeenCalled();
+    expect(injectedTexts()).toEqual([RISK_CHECK_REQUIRED_GUIDANCE]);
+  });
+});
+
+describe('wave 4: ladderRequirementPastWindow (what lets a turn scored 0 reach the enforced repeat)', () => {
+  it('false with no requirement, false inside its window, true once the window has run out, false again once repeated', async () => {
+    enforce(true);
+    const id = fresh();
+    expect(ladderRequirementPastWindow(id)).toBe(false);
+    await maybeRequireRiskCheck(id, 70, 'high', 'realtime');
+    expect(ladderRequirementPastWindow(id)).toBe(false);
+    _ageRiskCheckRequirementForTests(id, SIX_MINUTES);
+    expect(ladderRequirementPastWindow(id)).toBe(true);
+    m.getRiskCheckSteps.mockResolvedValue([step('ideation', 'high')]);
+    await maybeRequireRiskCheck(id, 0, 'none', 'realtime');
+    expect(injectedTexts()).toEqual([RISK_CHECK_REQUIRED_GUIDANCE, RISK_CHECK_CONTINUE_GUIDANCE]);
+    expect(ladderRequirementPastWindow(id)).toBe(false);
+  });
+
+  it('a requirement that did not reach the model holds no window, so it is never "past" one', async () => {
+    enforce(true);
+    const id = fresh();
+    m.sideband.tryInject.mockResolvedValue(false);
+    await maybeRequireRiskCheck(id, 70, 'high', 'realtime');
+    expect(ladderRequirementPastWindow(id, Date.now() + SIX_MINUTES)).toBe(false);
   });
 });

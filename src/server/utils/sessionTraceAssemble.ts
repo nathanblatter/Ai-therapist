@@ -149,6 +149,9 @@ export interface TraceRecords {
 // ---- small readers ----------------------------------------------------------
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
+/** Staff-facing: the end record holds no count of unassessed turns. */
+export const RISK_NOT_ASSESSED_NOT_COUNTED = 'turns with no risk assessment: not counted';
+
 const num = (v: unknown): number | null => {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
   if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
@@ -627,10 +630,20 @@ function buildDrafts(records: TraceRecords): Built {
       const label = endingLabel(ending);
       const actor: TraceActor = endingActor(ending.reason);
       // The end record's count of turns with no risk assessment (audit row
-      // 16, path b). Absent from the record: not counted, which is not "none".
-      const notAssessed = num(obj(ending.detail).risk_not_assessed_turns) ?? 0;
+      // 16, path b). Absent from the record: not counted, which is not
+      // "none", and the trace says so (it used to read an absent count as 0,
+      // so a count that could not be read looked like a session with every
+      // turn assessed). Only for an ending that WAS recorded: the line of one
+      // that was not already says nothing about it is known.
+      const notAssessed = num(obj(ending.detail).risk_not_assessed_turns);
       const notAssessedNote =
-        notAssessed > 0 ? `; risk not assessed for ${notAssessed} ${notAssessed === 1 ? 'turn' : 'turns'}` : '';
+        notAssessed === null
+          ? ending.recorded
+            ? `; ${RISK_NOT_ASSESSED_NOT_COUNTED}`
+            : ''
+          : notAssessed > 0
+            ? `; risk not assessed for ${notAssessed} ${notAssessed === 1 ? 'turn' : 'turns'}`
+            : '';
       push({
         id: `session_endings:${sid}`,
         sessionId: sid,
@@ -655,6 +668,9 @@ function buildDrafts(records: TraceRecords): Built {
           teamAlerted: ending.facts.teamAlerted,
           saved: ending.facts.saved,
           endedOnGenericMessage: ending.endedOnGenericMessage,
+          // A number when the end record counted them; 'not_counted' when it
+          // could not (unknown, never 0).
+          riskNotAssessedTurns: notAssessed === null ? 'not_counted' : notAssessed,
           recorded: ending.detail,
         },
         source: ending.recorded

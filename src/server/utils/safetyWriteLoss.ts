@@ -35,6 +35,10 @@ export const SAFETY_WRITERS = [
   'crisis_card_shown',
   'owed_steer',
   'output_guard_event',
+  // Harness wave 4 (audit row 16): the response owed to a scored turn whose
+  // risk row could not be written, given up after its retries. There is no
+  // row for any other instance to finish it from.
+  'owed_response',
 ] as const;
 export type SafetyWriter = (typeof SAFETY_WRITERS)[number];
 

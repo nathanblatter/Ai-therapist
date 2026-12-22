@@ -3,10 +3,14 @@
 // alert and monitoring change were last made. Asked by a pass that resumes a
 // response seconds later (the crisis pipeline's prompt retry), for the case
 // where the database could not record them either. Memory only.
-const highRiskMade = new Map<string, { steerAt?: number; actsAt?: number }>();
+// `steerAt`: the protocol steer was sent OR held for a socket (it was asked
+// for, so it is not asked for again). `steerSentAt`: it was injected into the
+// live model, which is the only one of the two that is delivery (audit row
+// 16: a held steer is owed, not delivered).
+const highRiskMade = new Map<string, { steerAt?: number; steerSentAt?: number; actsAt?: number }>();
 const HIGH_RISK_MADE_MAX_SESSIONS = 500;
 
-export function noteHighRiskMade(sessionId: string, what: 'steerAt' | 'actsAt'): void {
+export function noteHighRiskMade(sessionId: string, what: 'steerAt' | 'steerSentAt' | 'actsAt'): void {
   const entry = highRiskMade.get(sessionId) ?? {};
   entry[what] = Date.now();
   highRiskMade.delete(sessionId);
@@ -21,10 +25,14 @@ export function noteHighRiskMade(sessionId: string, what: 'steerAt' | 'actsAt'):
 
 /** Did this process carry out the high-risk response's steer / its other
  *  actions for the session at or after `sinceMs`? */
-export function highRiskResponseMade(sessionId: string, sinceMs: number): { steer: boolean; acts: boolean } {
+export function highRiskResponseMade(
+  sessionId: string,
+  sinceMs: number,
+): { steer: boolean; steerSent: boolean; acts: boolean } {
   const entry = highRiskMade.get(sessionId);
   return {
     steer: entry?.steerAt !== undefined && entry.steerAt >= sinceMs,
+    steerSent: entry?.steerSentAt !== undefined && entry.steerSentAt >= sinceMs,
     acts: entry?.actsAt !== undefined && entry.actsAt >= sinceMs,
   };
 }

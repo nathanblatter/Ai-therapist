@@ -162,6 +162,7 @@ describe('the writers', () => {
     ['owed_steer', 'db/harnessState.queries.ts', /FAILED to store the owed/],
     ['integrity_event', 'db/harnessState.queries.ts', /\[integrity\] FAILED to record/],
     ['output_guard_event', 'db/outputGuard.queries.ts', /the output guard event is NOT RECORDED/],
+    ['owed_response', 'services/unknownTurnRescore.service.ts', /LOST SAFETY RESPONSE: the response to a turn/],
   ] as const)('%s: counted beside its loss line in %s', (writer, file, lossLine) => {
     const lines = fs.readFileSync(path.join(SERVER, file), 'utf8').split('\n');
     const at = lines.findIndex((l) => lossLine.test(l));
@@ -178,6 +179,7 @@ describe('the writers', () => {
         'data_access_audit',
         'integrity_event',
         'output_guard_event',
+        'owed_response',
         'owed_steer',
         'safety_tool_anomaly',
         'unknown_turn_row',

@@ -24,6 +24,9 @@ const m = vi.hoisted(() => ({
   buildChatSteeringGuidance: vi.fn(),
   maybeRequireRiskCheck: vi.fn(),
   executeGraduatedResponse: vi.fn(),
+  resumeSafetyProtocolSteer: vi.fn(),
+  deliverPendingSteer: vi.fn(),
+  ladderRequirementPastWindow: vi.fn((..._args: unknown[]) => false),
   getRecentSessionMessages: vi.fn(),
   getSessionCrisisState: vi.fn(),
   isDemoAccountSession: vi.fn(),
@@ -52,6 +55,9 @@ vi.mock('./crisisIntervention.service.js', () => ({
   buildChatSteeringGuidance: m.buildChatSteeringGuidance,
   maybeRequireRiskCheck: m.maybeRequireRiskCheck,
   executeGraduatedResponse: m.executeGraduatedResponse,
+  resumeSafetyProtocolSteer: m.resumeSafetyProtocolSteer,
+  deliverPendingSteer: m.deliverPendingSteer,
+  ladderRequirementPastWindow: m.ladderRequirementPastWindow,
   CHAT_SAFETY_PROTOCOL_GUIDANCE: 'CHAT_HIGH_GUIDANCE',
   subjectGuidance: () => null,
   subjectLabel: () => null,
@@ -128,6 +134,9 @@ beforeEach(() => {
   m.maybeSteerSession.mockResolvedValue(true);
   m.maybeRequireRiskCheck.mockResolvedValue(null);
   m.executeGraduatedResponse.mockResolvedValue(undefined);
+  m.resumeSafetyProtocolSteer.mockResolvedValue('sent');
+  m.deliverPendingSteer.mockResolvedValue(false);
+  m.ladderRequirementPastWindow.mockReturnValue(false);
   m.logInterventionAction.mockResolvedValue(undefined);
   m.recordRecoveryDisclosure.mockResolvedValue({ recorded: false, eventId: null, stampedScore: null });
   m.incidentHasCrisisAdverseEvent.mockResolvedValue(false);
@@ -608,30 +617,72 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
     const options = m.executeGraduatedResponse.mock.calls[0][3] as { resumed: Record<string, unknown> };
     expect(options.resumed).toMatchObject({
       cardOnRecord: true,
-      steerOnRecord: false,
+      // On a live voice call the protocol steer is the pipeline's own step
+      // (wave 4, audit row 16): the response itself never makes it.
+      steerOnRecord: true,
       actsOnRecord: false,
-      // 200 s after the turn: the backstop never steers.
-      steerAllowed: false,
+      // 200 s after the turn is inside the one limit on a late steer (the
+      // owed-steer limit, 5 minutes from the turn).
+      steerAllowed: true,
       pageOnRecord: false,
     });
-    // (the mocked response does not say it skipped a steer; the pipeline's
-    // own steer step does)
-    expect(r.steerNotDeliveredLate).toBe(true);
-    expect(m.maybeSteerSession).not.toHaveBeenCalled();
+    // Nothing of the protocol was on record: made now, dated at the turn.
+    expect(m.resumeSafetyProtocolSteer).toHaveBeenCalledTimes(1);
+    expect(m.resumeSafetyProtocolSteer.mock.calls[0]).toEqual([
+      expect.any(String),
+      85,
+      null,
+      new Date('2026-12-22T10:00:00Z'),
+    ]);
+    expect(r.steerPending).toBeUndefined();
+    expect(r.steerNotDeliveredLate).toBeUndefined();
+    // The pipeline's own steer step is dated at the turn too (8th argument).
+    expect(m.maybeSteerSession).toHaveBeenCalledTimes(1);
+    expect(m.maybeSteerSession.mock.calls[0][7]).toEqual(new Date('2026-12-22T10:00:00Z'));
   });
 
-  it('inside the limit the resumed high response may steer, unless a steer is on record', async () => {
+  it('past the one limit a resumed HIGH response makes no steer at all and says so', async () => {
+    const { RESUMED_STEER_MAX_AGE_S } = await import('./crisisPipeline.service.js');
+    const r = await runCrisisPipeline(
+      turn(),
+      'realtime',
+      completing(verdict(85, 'high'), { card: true, flag: true, autoFlag: true }, true, RESUMED_STEER_MAX_AGE_S + 1),
+    );
+    await _settleBackgroundForTests();
+    const options = m.executeGraduatedResponse.mock.calls[0][3] as { resumed: Record<string, unknown> };
+    expect(options.resumed).toMatchObject({ steerOnRecord: true, steerAllowed: false });
+    expect(m.resumeSafetyProtocolSteer).not.toHaveBeenCalled();
+    expect(m.maybeSteerSession).not.toHaveBeenCalled();
+    expect(r.steerNotDeliveredLate).toBe(true);
+    expect(r.steerPending).toBeUndefined();
+  });
+
+  it('inside the limit the resumed high response makes the protocol steer, unless it reached the model or the session is over', async () => {
+    const protocol = (state: Partial<{ injected: boolean; owed: boolean; neverInjected: boolean }>) => ({
+      protocol: { injected: false, owed: false, neverInjected: false, ...state },
+    });
+    // Nothing on record: made.
     await runCrisisPipeline(turn(), 'realtime', completing(verdict(85, 'high'), {}, true, 5));
+    expect(m.resumeSafetyProtocolSteer).toHaveBeenCalledTimes(1);
+    // A steer that is only "asked for" (any kind) is not the protocol: made.
     await runCrisisPipeline(turn(), 'realtime', completing(verdict(85, 'high'), { steer: true }, true, 5));
+    expect(m.resumeSafetyProtocolSteer).toHaveBeenCalledTimes(2);
+    // The protocol reached the model: not made again.
+    await runCrisisPipeline(
+      turn(),
+      'realtime',
+      completing(verdict(85, 'high'), { steer: true, ...protocol({ injected: true }) }, true, 5),
+    );
+    expect(m.resumeSafetyProtocolSteer).toHaveBeenCalledTimes(2);
+    // The session has ended: there is no model to steer.
     await runCrisisPipeline(turn(), 'realtime', completing(verdict(85, 'high'), {}, false, 5));
+    expect(m.resumeSafetyProtocolSteer).toHaveBeenCalledTimes(2);
     await _settleBackgroundForTests();
     const resumed = m.executeGraduatedResponse.mock.calls.map(
       (c) => (c[3] as { resumed: { steerAllowed: boolean; steerOnRecord: boolean } }).resumed,
     );
-    expect(resumed[0]).toMatchObject({ steerAllowed: true, steerOnRecord: false });
-    expect(resumed[1]).toMatchObject({ steerAllowed: true, steerOnRecord: true });
-    // The session has ended: there is no model to steer.
-    expect(resumed[2]).toMatchObject({ steerAllowed: false });
+    expect(resumed[0]).toMatchObject({ steerAllowed: true, steerOnRecord: true });
+    expect(resumed[3]).toMatchObject({ steerAllowed: false });
   });
 
   it("the turn's OWN pass makes the high-risk response exactly as before: no `resumed`, the same arguments", async () => {
@@ -644,15 +695,15 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
   });
 
   it('a steer skipped because the turn is stale is reported, once the steer is neither on record nor the session over', async () => {
-    const stale = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 200));
+    const stale = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 400));
     expect(stale.steerNotDeliveredLate).toBe(true);
     const onRecord = await runCrisisPipeline(
       turn(),
       'realtime',
-      completing(verdict(55, 'medium'), { steer: true }, true, 200),
+      completing(verdict(55, 'medium'), { steer: true }, true, 400),
     );
     expect(onRecord.steerNotDeliveredLate).toBeUndefined();
-    const over = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, false, 200));
+    const over = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, false, 400));
     expect(over.steerNotDeliveredLate).toBeUndefined();
     const fresh = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 5));
     expect(fresh.steerNotDeliveredLate).toBeUndefined();
@@ -661,8 +712,11 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
 
   it('a stale turn is never steered: past the limit a resumed response does everything for staff and nothing to the model', async () => {
     const { RESUMED_STEER_MAX_AGE_S } = await import('./crisisPipeline.service.js');
-    expect(RESUMED_STEER_MAX_AGE_S).toBe(60);
-    // The backstop, 3 minutes after a medium turn whose cooldown has expired.
+    // The one limit on a late steer: the owed-steer limit, from the turn.
+    const { OWED_STEER_MAX_AGE_MS } = await import('./owedSteers.service.js');
+    expect(RESUMED_STEER_MAX_AGE_S).toBe(OWED_STEER_MAX_AGE_MS / 1000);
+    expect(RESUMED_STEER_MAX_AGE_S).toBe(300);
+    // A backstop pass past it, for a medium turn whose cooldown has expired.
     const r = await runCrisisPipeline(
       turn(),
       'realtime',
@@ -675,7 +729,7 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
     expect(actions('auto_flag')).toHaveLength(1);
     expect(r.responseIncomplete).toBeUndefined();
     // Chat: no guidance is returned for a stale turn either.
-    const chat = await runCrisisPipeline(turn(), 'chat', completing(verdict(55, 'medium'), {}, true, 200));
+    const chat = await runCrisisPipeline(turn(), 'chat', completing(verdict(55, 'medium'), {}, true, 400));
     expect(chat.steeringGuidance).toBeNull();
     expect(m.shouldSteer).not.toHaveBeenCalled();
   });
@@ -827,5 +881,85 @@ describe('a RESUMED response to a late score (options.rescored.resumed): capped,
     // the flag the floor wrote for the turn earlier (review F4).
     expect(m.flagSessionCrisis.mock.calls[0][8]).toEqual({ historyId: 88, historyFlag: 'rescore' });
     expect(m.enqueueWorkItem.mock.calls[0][0]).not.toHaveProperty('reopenIfClosedBefore');
+  });
+});
+
+// Harness wave 4, audit row 19: the enforced repeat of a ladder requirement
+// past its window is "on the next participant turn whatever that turn
+// scored", but the ladder step sat inside the `riskScore > 0` block, so a
+// turn scored 0 (most short answers) never reached it.
+describe('row 19: a turn scored 0 reaches the past-window ladder check (behind ladder_completion_enforced)', () => {
+  const ZERO = () => verdict(0, 'none');
+  let force: (on: boolean | null) => void;
+  beforeEach(async () => {
+    const sw = await import('./harnessStateSwitches.js');
+    force = (on) => sw._forceHarnessStateSwitchForTests(sw.LADDER_COMPLETION_CONFIG_KEY, on);
+  });
+  afterEach(() => force(null));
+
+  it('switch ON and a requirement past its window: the ladder step runs for the 0 turn', async () => {
+    force(true);
+    m.ladderRequirementPastWindow.mockReturnValue(true);
+    m.analyzeMessageRisk.mockResolvedValue(ZERO());
+    const t = turn();
+    const r = await runCrisisPipeline(t, 'realtime');
+    await _settleBackgroundForTests();
+    expect(m.ladderRequirementPastWindow).toHaveBeenCalledWith(t.sessionId);
+    expect(m.maybeRequireRiskCheck).toHaveBeenCalledTimes(1);
+    expect(m.maybeRequireRiskCheck).toHaveBeenCalledWith(t.sessionId, 0, 'none', 'realtime');
+    // Nothing else of a response is made for a turn that scored 0.
+    expect(m.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(m.maybeSteerSession).not.toHaveBeenCalled();
+    expect(m.emitCrisisResources).not.toHaveBeenCalled();
+    expect(r.flagged).toBe(false);
+  });
+
+  it('chat: the guidance it returns rides in the request', async () => {
+    force(true);
+    m.ladderRequirementPastWindow.mockReturnValue(true);
+    m.maybeRequireRiskCheck.mockResolvedValue('CONTINUE_LADDER');
+    m.analyzeMessageRisk.mockResolvedValue(ZERO());
+    const r = await runCrisisPipeline(turn(), 'chat');
+    await _settleBackgroundForTests();
+    expect(r.steeringGuidance).toBe('CONTINUE_LADDER');
+  });
+
+  it('switch ON, no requirement past its window: a 0 turn reads nothing and does nothing (every ordinary turn)', async () => {
+    force(true);
+    m.analyzeMessageRisk.mockResolvedValue(ZERO());
+    const r = await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(m.maybeRequireRiskCheck).not.toHaveBeenCalled();
+    expect(r.steeringGuidance).toBeNull();
+  });
+
+  it('switch OFF (the default): a 0 turn never reaches the ladder step, and the memory is not even asked (identity)', async () => {
+    force(false);
+    m.ladderRequirementPastWindow.mockReturnValue(true);
+    m.analyzeMessageRisk.mockResolvedValue(ZERO());
+    await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(m.ladderRequirementPastWindow).not.toHaveBeenCalled();
+    expect(m.maybeRequireRiskCheck).not.toHaveBeenCalled();
+  });
+
+  it('the step throwing never breaks the turn', async () => {
+    force(true);
+    m.ladderRequirementPastWindow.mockReturnValue(true);
+    m.maybeRequireRiskCheck.mockRejectedValue(new Error('down'));
+    m.analyzeMessageRisk.mockResolvedValue(ZERO());
+    const r = await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(r.riskScore).toBe(0);
+  });
+
+  it('a turn scored above 0 is unchanged: one ladder call, from the ordinary step', async () => {
+    force(true);
+    m.ladderRequirementPastWindow.mockReturnValue(true);
+    m.analyzeMessageRisk.mockResolvedValue(verdict(55, 'medium'));
+    await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(m.maybeRequireRiskCheck).toHaveBeenCalledTimes(1);
+    expect(m.ladderRequirementPastWindow).not.toHaveBeenCalled();
   });
 });

@@ -548,9 +548,11 @@ Tested against a real Postgres by `src/server/db/harnessState.queries.live.test.
   with one loud log line and the screening floor treats the cut as unrecognised.
 
 JSON marks on `risk_score_history.score_factors` that need no migration:
-`response = { state: 'acting' | 'done' | 'withdrawn' | 'abandoning' | 'abandoned', ... }` (the
+`response = { state: 'acting' | 'done' | 'steer_never_delivered' | 'withdrawn' | 'abandoning' | 'abandoned', ... }` (the
 response owed to a turn scored medium or high, or floored at medium; always claimed and
-closed by the row's own `history_id`; `withdrawn` carries a `reason`, `abandoning` is the
+closed by the row's own `history_id`; `withdrawn` and `steer_never_delivered` carry a `reason`
+(the latter: the staff side was made and the safety-protocol steer never reached the model,
+`owed_steer_never_injected` or `resumed_too_late`), `abandoning` is the
 claim under which the staff record of a given-up response is written; `actingAt` is the
 last sign of life of whoever is responding: a claim's, or, with no `claimedBy`, the
 heartbeat of the pass that scored the turn; `flagAt` / `rescoreFlagAt` say a keyed flag
