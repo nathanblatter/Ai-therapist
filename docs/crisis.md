@@ -578,13 +578,15 @@ described above). Code: `services/unknownTurnFloor.ts` (the rule),
 
 **How the switch is read (this one and `voice_medium_crisis_card`).** No turn, hand-off or
 page ever waits for the switch: `unknownTurnFloorOn()` and `voiceMediumCrisisCardOn()` are
-synchronous and answer from memory. The values are read in the background, at boot
-(`startSafetySwitchRefresh` in `index.ts`) and then every 15 s, one read at a time, each
-bounded at 1 s. A read that fails or times out keeps the last value read (stale-while-error);
-a switch never read successfully is off. So a change takes effect within about 15 s on each
-app instance, a turn in the first moments after boot may still see "off", and a switch that
-was read as on stays on through a database outage (the floor is most needed exactly then). The
-re-score pass, which is background work, refreshes before it decides. With either switch off
+synchronous and answer from memory. Since harness wave 3 that memory is the one safety switch
+substrate every switch uses ("Safety switches: one reader", below): read once before the
+server accepts traffic, then every 5 s in the background, one read at a time, each bounded at
+1 s. A read that fails or times out keeps the last value read; a process that restarts during
+a database outage takes the last value from the last-known-good file; only a switch with
+neither is off. So a change takes effect within about 5 s on each app instance, and a switch
+that was read as on stays on through a database outage and a restart (the floor is most
+needed exactly then). The re-score pass, which is background work, refreshes before it
+decides. With either switch off
 no code path makes a config read on a turn (tested by asserting the config reader is not
 called).
 
@@ -1875,11 +1877,12 @@ pins hole by hole. With it on:
 route and never reaches `end_session` or this guard, with the switch on or
 off. Nothing here can hold a participant in a session.
 
-The switch read itself (uncached, 1 s bound, on every `end_session` call) is
-off when it fails, with one exception: a process that has already read the row
-as on keeps it on through a failed read, since "the database cannot be read"
-is the first case the strict guard exists for. A process that restarts while
-the database is down reads it as off until a read succeeds.
+The switch is answered from memory by the safety switch substrate ("Safety
+switches: one reader", below; until harness wave 3 it was an uncached read
+bounded at 1 s on every `end_session` call). A failed read keeps the last
+value, since "the database cannot be read" is the first case the strict guard
+exists for, and a process that restarts while the database is down takes the
+value from the last-known-good file instead of reading it as off.
 
 Not changed: the wording of any prompt, steer or tool description; the Grok
 and GPT-Live teardown handshake (`session:end-approved` / `session:end-vetoed`);
@@ -2815,8 +2818,9 @@ the health strip below.
 
 ## Health strip (PRD S3, 2026-12-22)
 
-Every admin page shows five pills under the header: **Risk assessor**, **Redaction**,
-**Paging**, **Voice vendor**, **Version record**. Each reads `ok`, `degraded` or `unknown`, with since when.
+Every admin page shows eight pills under the header: **Risk assessor**, **Redaction**,
+**Paging**, **Voice vendor**, **Version record**, and since harness wave 3 **Safety
+switches**, **Safety records** and **Safety jobs**. Each reads `ok`, `degraded` or `unknown`, with since when.
 `unknown` is a state of its own and is never drawn as ok: a component that has not been
 exercised since the server started, a reading that failed, and a strip that cannot reach the
 server all read `unknown`. The strip is a reading; it changes no participant-facing behaviour.
@@ -2835,8 +2839,11 @@ never transcript text, a session id or a provider message.
 |---|---|---|
 | Risk assessor | 2 assessments failed in a row (`riskAssessorHealth.service.ts`, unchanged rule) | This process. `unknown` until a turn has been assessed. |
 | Redaction | the end-of-session job failed for 2 distinct sessions in a row (`redactionHealth.service.ts`, unchanged rule) | This process. Before it has run a job, the database backlog (`getRedactionBacklog`, read at most every 5 minutes): 2 or more ended sessions waiting for the job is `degraded` (`backlog`), none is `ok`. |
-| Paging | a page would be skipped (`disabled`, `no_on_call_phone`, `no_channel_configured`), or the most recent page was not accepted by every channel it was sent on (`not_delivered: ...`, `channel_failed: ...`) | Configuration, plus the stored page rows of the last 30 days (`db/pagingHealth.queries.ts`), so it survives a restart. Configured with no page in 30 days reads `ok` with `configured_no_recent_page`. |
+| Paging | a page would be skipped (`disabled`, `no_on_call_phone`, `no_channel_configured`), or the most recent page was not accepted by every channel it was sent on (`not_delivered: ...`, `channel_failed: ...`) | Configuration, plus the stored page rows of the last 30 days (`db/pagingHealth.queries.ts`), so it survives a restart. Configured with no page in 30 days reads **`unknown`** with `configured_no_page_evidence` (harness wave 3; it read `ok` with `configured_no_recent_page` before): "configured" says a page would be attempted, not that one arrives, and `npm run page:test` writes no row. It is `ok` only on evidence: a stored page of the last 30 days that every channel accepted. |
 | Version record | the most recent capture of a session's version record at session start failed (`capture_failed`), or the record table is missing (`migration_missing`); `ok` again on the next capture that is written (`sessionConfigRecordHealth` in `sessionConfigRecord.service.ts`, PRD R1) | This process. `unknown` until a session has started. Sends no alert of its own: the strip shows it on its next poll. |
+| Safety switches | a safety switch has not been read within its maximum age (60 s for a switch answered from memory, 10 minutes for one still read through the config cache), or has never been read by this process. `detail` names them, switches that are ON first: `never_read: ...; stale: ...` (`safetySwitchHealth` in `utils/safetySwitches.ts`). The value in force does not change when this turns degraded: see "Safety switches: one reader". | This process. `unknown` (`not_started`) only in a process that never started the reader (scripts, tests). |
+| Safety records | a background safety writer dropped a write in the last hour: integrity events, crisis card send records and shown confirmations, safety-tool anomalies, data-access audit rows, video grant events, unknown-turn rows (once given up on), vendor cut evidence, owed safety steers, output guard events. A write that is kept and retried is not counted until it is given up on. `detail` is `<writer>: N writes lost since <time>` per writer (`utils/safetyWriteLoss.ts`, counted at the log line where each writer already reported the loss). After an hour without a loss it reads `ok` and keeps the count in `detail`. | This process: the count restarts with the process, and `since` on `ok` with no loss is the process start. The rows themselves are gone either way; the server log has each one. |
+| Safety jobs | the process is serving with retries or sweeps switched off by its environment. `detail` names each flag and what it switches off: `SOCKET_PG_ADAPTER=off` (no backstop sweep for stranded turns and silence checks, no page retry, no re-score of unknown turns, no staff events across app instances), `REDTEAM_HARNESS_PROCESS=1` and `REDTEAM_TRIGGER` set (no page retry, no re-score of unknown turns), `SIDEBAND_ENABLED=false` (voice sessions run with no server-side crisis detection), `NODE_ENV=test` (integrity events and crisis card records are not written) (`environmentDisabledSafetyJobs` in `harnessHealth.service.ts`). Expected on the red-team harness and CI; on prod or stage it means a flag was left set. | This process's environment, read at each health reading. |
 | Voice vendor | 2 session mints failed in a row, or 2 sideband socket errors or refused upgrades in a row, the two counted apart (`vendorHealth.service.ts`). Or at least one active session is declared unmonitored (`sideband_gap:<n>_unmonitored:<s>s`, the count and the longest current gap; see "State that outlives a process") | This process, `unknown` until a voice session has started. The unmonitored reading comes from `sideband_watch` (the database, re-read every 10 s by the gap watch), so every instance shows the same one. |
 
 Process-local readings reset on a restart and can differ between the two containers during a
@@ -2849,13 +2856,78 @@ clear it.
 **Alerts.** A component that turns degraded raises one alert naming it and one notice when it
 recovers, per incident per process, on the path the assessor and redaction already use: an
 error-level log line and a `system:*` event to `admin-broadcast`. The assessor and redaction
-keep their own events and are not alerted a second time. Paging and the vendor use
+keep their own events and are not alerted a second time. Paging, the vendor, safety switches,
+safety records and safety jobs use
 `system:health-degraded` / `system:health-restored` (`healthAlert.service.ts`); a page a
 channel refused is already announced by `system:on-call-paging-failed`, so that case opens the
 incident without a second event. Paging is also read once, 10 seconds after start, so a
 process that cannot page says so then and not when the first page is skipped. None of this
 pages or texts anyone: a pager cannot report its own outage, and whether a vendor or paging
 outage should reach the on-call phone is an open owner decision.
+
+### Safety switches: one reader (harness wave 3, 2026-12-22)
+
+Before this, every safety switch had a reader and a cache of its own (uncached with a 1 s
+bound, a 5 s cache, a 15 s background refresh, the 10-minute config cache), most of them read
+"off" when the read failed, was slow or had not happened yet, nothing showed staff that a
+switch was running on a guess, and the per-session version record read a different cache from
+the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts`.
+
+- **One read, in memory, never in front of a safety action.** One query
+  (`getSystemConfigValues`) reads every registered row every 5 s (`SAFETY_SWITCH_REFRESH_MS`),
+  one at a time, bounded at 1 s, on an unref'd timer; an admin save triggers a read at once.
+  Every reader (`unknownTurnFloorOn`, `voiceMediumCrisisCardOn`, `screeningFloorEnabled`,
+  `endSessionGuardStrict`, `checkinPromptScreenEnabled`, `checkinBlockFramingEnabled`,
+  `openingContractEnabled`, `honestEndingsEnabled`, `participantSwitchEnabled`,
+  `researcherRedactionGateEnabled`, `staffFeedGateOn`, `sidebandGapEnforcementOn`,
+  `ladderCompletionEnforcedOn`, `outputContentGuardOn`, `outputGuardShadowCallsOn`,
+  `crisisCardRedeliveryOn`, and the tool kill switch at execution) answers from that
+  memory. The modules that used to carry their own copy of a reader
+  (`unknownTurnFloor.ts`, `harnessStateSwitches.ts`, `outputGuardSwitch.ts`,
+  `crisisCardDelivery.service.ts`, `staffFeedGate.ts`) keep their exported names as thin
+  wrappers. None of them makes or waits for a database read. A change takes effect within about
+  5 s per app instance (the camera prototype keeps its own 10 s cache on top: about 15 s).
+- **Read before traffic.** `index.ts` awaits `bootSafetySwitches()` (bounded at 5 s) before
+  `listen`. If that read fails the server still starts.
+- **Last known good.** Each successful read is written to a small file (values of the
+  registered fields only; a phone number is stored as "set", never the number) at
+  `os.tmpdir()/ai-therapist/safety-switches-<hash of DATABASE_URL>.json`
+  (`SAFETY_SWITCH_STATE_FILE` overrides the path; empty or `off` disables it). A process that
+  boots while the database cannot be read restores from it. Why a file in the container:
+  neither compose file mounts a volume into the app container and this adds none; a table
+  cannot be read during the outage it is for. The container's filesystem survives a crash
+  restart (`restart: unless-stopped`) and the host's weekly reboot, which are the restarts
+  that can coincide with a database outage. A deploy creates a new container with no file,
+  and a new container is not given traffic until `/health/deep` answers 200, which needs the
+  database, so by then it has read the switches itself.
+- **The rule: a switch read as ON never becomes OFF because a read failed**, on this process
+  or after a restart. Each switch declares what "cannot be read" means
+  (`SWITCH_DECLARATIONS`; the table is in `docs/system-config-keys.md`, "Safety switches:
+  what unknown means"). Most are *last known good, else the seeded default*. Two differ on
+  purpose: `video_input_prototype` is on only while read as on within the last 11 s, two refreshes (it opens
+  something; unknown is always off), and the tool kill switch with nothing ever read refuses
+  every non-safety tool (as before).
+- **Why not "unknown = on" for the safety floors.** With no value ever read and no file, the
+  seeded default (off) applies. Turning `unknown_turn_floor` on by itself would flag, steer
+  and page in a deployment whose owner has it off. That case now needs a first boot with the
+  database down and no file, and it is on the health strip while it lasts.
+- **Stale is used, and said.** A value older than its maximum age is still the value in
+  force; the **Safety switches** pill turns degraded and names the switch (ON ones first),
+  with one staff alert per incident and one notice on recovery. Nobody is paged.
+- **The version record** stores, per switch answered from memory, the value in force from
+  this same memory, so it cannot disagree with what the session ran under, plus
+  `switches_in_force[id] = { value, state: read | stale | never_read, age_s }`
+  (`docs/system-config-keys.md`, "Per-session version record").
+
+With a healthy database every switch behaves as it did, except that a change made in SQL takes
+up to 5 s to apply (it was immediate for the switches read uncached, and up to 5 s or 15 s for
+the ones with their own refresh), and a change made through the admin screen applies at once.
+
+Switches still read through the 10-minute config cache by code outside this module
+(`crisis.*`, `crisis_alert.*`, `crisis_contact.enabled`, `session_limits.*` and the others
+marked "config cache" in the table) are tracked for the health pill and the file, but their
+own readers are unchanged: each already resolves "unreadable" to a protective default (page
+with the environment phone, show 988, enforce limits), not to off.
 
 ---
 

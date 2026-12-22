@@ -44,6 +44,7 @@
 import { noteLiveOpeningCrisis } from './liveOpening.service.js';
 import { VOICE_MEDIUM_RESOURCES_EVENT } from '../../shared/crisisCardEvents.js';
 import { trackBackground } from '../utils/backgroundWork.js';
+import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
 import { newEmitKey, registerCardEmit } from './crisisCardDelivery.service.js';
 
@@ -134,9 +135,18 @@ function noteCrisisResourceEmit(
             emitKey: withEmitKey && typeof event.emitId === 'string' ? event.emitId : null,
           }),
         )
-        .catch((err: unknown) => console.error('[CrisisResources] could not record the card sent:', err)),
+        // insertCrisisResourceEmit does not throw: false is "not written",
+        // which it has already logged. Counted for the health strip.
+        .then((written) => {
+          if (written === false) noteSafetyWriteLost('crisis_card_emit');
+        })
+        .catch((err: unknown) => {
+          noteSafetyWriteLost('crisis_card_emit');
+          console.error('[CrisisResources] could not record the card sent:', err);
+        }),
     );
   } catch (err) {
+    noteSafetyWriteLost('crisis_card_emit');
     console.error('[CrisisResources] could not start recording the card sent:', err);
   }
 }

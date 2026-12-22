@@ -1,8 +1,8 @@
-// The health strip's snapshot (PRD S3): five components in one shape, each
+// The health strip's snapshot (PRD S3, wave 3): eight components in one shape, each
 // read from its own tracker. Unknown is never folded into ok, the assessor and
 // redaction keep their own single alert (no second one from here), and no
 // reading carries anything but a status, a time and an error class.
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const { pagingMock, backlogMock, pageMock, versionRecordMock } = vi.hoisted(() => ({
   pagingMock: vi.fn(),
@@ -17,7 +17,23 @@ vi.mock('./crisisAlert.service.js', () => ({ reportRiskAssessorOutage: pageMock 
 vi.mock('./crisisDetection.service.js', () => ({ logInterventionAction: vi.fn(async () => undefined) }));
 vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: vi.fn(async () => undefined) }));
 
-import { getHarnessHealth, _resetHarnessHealthForTests } from './harnessHealth.service.js';
+import {
+  environmentDisabledSafetyJobs,
+  getHarnessHealth,
+  _resetHarnessHealthForTests,
+  _setSafetyJobsEnvForTests,
+} from './harnessHealth.service.js';
+import {
+  SAFETY_SWITCH_MAX_AGE_MS,
+  _configureSafetySwitchesForTests,
+  _resetSafetySwitchesForTests,
+  bootSafetySwitches,
+} from '../utils/safetySwitches.js';
+import {
+  SAFETY_WRITE_LOSS_WINDOW_MS,
+  noteSafetyWriteLost,
+  _resetSafetyWriteLossForTests,
+} from '../utils/safetyWriteLoss.js';
 import {
   noteAssessorFailure,
   noteAssessorSuccess,
@@ -54,8 +70,24 @@ async function reading(component: string) {
   return found;
 }
 
+/** The switches as a server that has just read them all holds them. */
+async function switchesRead(loader = vi.fn(async () => new Map<string, unknown>())) {
+  _configureSafetySwitchesForTests({ loader });
+  await bootSafetySwitches();
+  return loader;
+}
+
+afterEach(() => {
+  _resetSafetySwitchesForTests();
+  vi.useRealTimers();
+});
+
 beforeEach(() => {
   _resetHarnessHealthForTests();
+  _resetSafetyWriteLossForTests();
+  // A server's environment, not the unit suite's (NODE_ENV=test,
+  // SOCKET_PG_ADAPTER=off), unless a test says otherwise.
+  _setSafetyJobsEnvForTests({ NODE_ENV: 'production' });
   _resetAssessorHealthForTests();
   _resetRedactionHealthForTests();
   _resetVendorHealthForTests();
@@ -74,7 +106,7 @@ beforeEach(() => {
 });
 
 describe('harness health snapshot', () => {
-  it('always reports the five components, in a fixed order, in one shape', async () => {
+  it('always reports the eight components, in a fixed order, in one shape', async () => {
     const snapshot = await getHarnessHealth();
     expect(snapshot.components.map((c) => c.component)).toEqual([
       'risk_assessor',
@@ -82,6 +114,9 @@ describe('harness health snapshot', () => {
       'paging',
       'vendor',
       'version_record',
+      'safety_switches',
+      'safety_writes',
+      'safety_jobs',
     ]);
     for (const c of snapshot.components) {
       expect(Object.keys(c).sort()).toEqual(['component', 'detail', 'since', 'source', 'status']);
@@ -100,15 +135,22 @@ describe('harness health snapshot', () => {
       paging: 'ok',
       vendor: 'unknown',
       version_record: 'unknown',
+      // Not started in this process: unknown, never ok.
+      safety_switches: 'unknown',
+      // Exact for this process: nothing has been lost, no job is switched off.
+      safety_writes: 'ok',
+      safety_jobs: 'ok',
     });
     expect(snapshot.status).toBe('unknown');
-    for (const c of snapshot.components.filter((x) => x.status === 'unknown')) {
+    for (const c of snapshot.components.filter((x) => x.status === 'unknown' && x.component !== 'safety_switches')) {
       expect(c.since).not.toBeNull();
       expect(c.detail).toMatch(/_since_start$/);
     }
+    expect(await reading('safety_switches')).toMatchObject({ detail: 'not_started' });
   });
 
-  it('is ok only when all five are ok; degraded outranks unknown', async () => {
+  it('is ok only when all eight are ok; degraded outranks unknown', async () => {
+    await switchesRead();
     noteAssessorSuccess();
     versionRecordMock.mockReturnValue({ status: 'ok', since: '2026-12-22T17:00:00.000Z', detail: null });
     noteRedactionSuccess();
@@ -139,6 +181,7 @@ describe('harness health snapshot', () => {
       source: 'process',
     });
     // One failing capture makes the whole strip degraded.
+    await switchesRead();
     noteAssessorSuccess();
     noteRedactionSuccess();
     noteVendorSuccess('mint');
@@ -150,8 +193,111 @@ describe('harness health snapshot', () => {
   it('a component whose reading throws is unknown, and the others are still reported', async () => {
     pagingMock.mockRejectedValue(new Error('boom'));
     const snapshot = await getHarnessHealth();
-    expect(snapshot.components).toHaveLength(5);
+    expect(snapshot.components).toHaveLength(8);
     expect(await reading('paging')).toMatchObject({ status: 'unknown', detail: 'health_read_failed' });
+  });
+});
+
+describe('safety switches reading (wave 3)', () => {
+  it('ok when every switch was read; degraded, naming the switches and since when, once a value is past its maximum age; ok again on recovery; one alert', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-22T10:00:00.000Z'));
+    const loader = await switchesRead(
+      vi.fn(async () => new Map<string, unknown>([['unknown_turn_floor', { enabled: true }]])),
+    );
+    expect(await reading('safety_switches')).toMatchObject({ status: 'ok', detail: null, source: 'process' });
+
+    // The database stops answering. Inside the maximum age nothing is said.
+    loader.mockRejectedValue(new Error('db down'));
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_MAX_AGE_MS - 5_000);
+    expect((await reading('safety_switches')).status).toBe('ok');
+    await vi.advanceTimersByTimeAsync(10_000);
+    const down = await reading('safety_switches');
+    expect(down.status).toBe('degraded');
+    expect(down.since).toBe('2026-12-22T10:00:00.000Z');
+    // The switch that is ON is named first, and marked.
+    expect(down.detail).toMatch(/^stale: unknown_turn_floor\.enabled \(on\), /);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(events('system:health-degraded').filter((c) => c[1].component === 'safety_switches')).toHaveLength(1);
+
+    loader.mockResolvedValue(new Map<string, unknown>([['unknown_turn_floor', { enabled: true }]]));
+    await vi.advanceTimersByTimeAsync(5_001);
+    expect((await reading('safety_switches')).status).toBe('ok');
+    expect(events('system:health-restored').filter((c) => c[1].component === 'safety_switches')).toHaveLength(1);
+  });
+
+  it('a server that could not read at start and has no last known good is degraded: never read', async () => {
+    vi.useFakeTimers();
+    await Promise.all([
+      switchesRead(vi.fn(async () => Promise.reject(new Error('db down')))),
+      vi.advanceTimersByTimeAsync(6_000),
+    ]);
+    const s = await reading('safety_switches');
+    expect(s.status).toBe('degraded');
+    expect(s.detail).toMatch(/^never_read: /);
+    expect(s.since).not.toBeNull();
+  });
+});
+
+describe('background safety records reading (wave 3)', () => {
+  it('counts each lost write per writer, is degraded while one is under an hour old, and keeps showing the count after', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-22T10:00:00.000Z'));
+    expect(await reading('safety_writes')).toMatchObject({ status: 'ok', detail: null, source: 'process' });
+    noteSafetyWriteLost('integrity_event');
+    noteSafetyWriteLost('integrity_event');
+    noteSafetyWriteLost('crisis_card_emit');
+    const lost = await reading('safety_writes');
+    expect(lost.status).toBe('degraded');
+    expect(lost.since).toBe('2026-12-22T10:00:00.000Z');
+    expect(lost.detail).toBe(
+      'integrity_event: 2 writes lost since 2026-12-22T10:00:00.000Z; crisis_card_emit: 1 write lost since 2026-12-22T10:00:00.000Z',
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events('system:health-degraded').filter((c) => c[1].component === 'safety_writes')).toHaveLength(1);
+
+    vi.setSystemTime(new Date(Date.parse('2026-12-22T10:00:00.000Z') + SAFETY_WRITE_LOSS_WINDOW_MS + 1));
+    const later = await reading('safety_writes');
+    expect(later.status).toBe('ok');
+    expect(later.detail).toMatch(/integrity_event: 2 writes lost since/);
+  });
+});
+
+describe('background safety jobs reading (wave 3)', () => {
+  it.each([
+    [{ SOCKET_PG_ADAPTER: 'off' }, /^SOCKET_PG_ADAPTER=off: no backstop sweep.*no page retry.*no re-score/],
+    [{ REDTEAM_HARNESS_PROCESS: '1' }, /^REDTEAM_HARNESS_PROCESS=1: no page retry, no re-score/],
+    [{ REDTEAM_TRIGGER: '' }, /^REDTEAM_TRIGGER is set: no page retry/],
+    [{ SIDEBAND_ENABLED: 'false' }, /^SIDEBAND_ENABLED=false: voice sessions run with no server-side crisis detection/],
+    [{ NODE_ENV: 'test' }, /^NODE_ENV=test: integrity events and crisis card records are not written/],
+  ])('%j is degraded and named', async (env, detail) => {
+    _setSafetyJobsEnvForTests(env as NodeJS.ProcessEnv);
+    const s = await reading('safety_jobs');
+    expect(s).toMatchObject({ status: 'degraded', source: 'config' });
+    expect(s.detail).toMatch(detail);
+    for (let i = 0; i < 3; i++) await getHarnessHealth();
+    const alerts = events('system:health-degraded').filter((c) => c[1].component === 'safety_jobs');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0][1].detail).toMatch(detail);
+  });
+
+  it('a server environment with none of them is ok', async () => {
+    _setSafetyJobsEnvForTests({ NODE_ENV: 'production', SOCKET_PG_ADAPTER: 'on', SIDEBAND_ENABLED: 'true' });
+    expect(await reading('safety_jobs')).toMatchObject({ status: 'ok', detail: null });
+  });
+
+  it('every variable that makes this a pager-blanked process is one of the named ones', async () => {
+    const { isPagerBlankedHarnessProcess } = await import('../utils/pagerBlankedProcess.js');
+    for (const env of [
+      { SOCKET_PG_ADAPTER: 'off' },
+      { REDTEAM_HARNESS_PROCESS: '1' },
+      { REDTEAM_TRIGGER: 'nightly' },
+    ]) {
+      expect(isPagerBlankedHarnessProcess(env as NodeJS.ProcessEnv)).toBe(true);
+      expect(environmentDisabledSafetyJobs(env as NodeJS.ProcessEnv)).toHaveLength(1);
+    }
+    // And the unit suite's own environment is one of them: it must not be mistaken for a server.
+    expect(environmentDisabledSafetyJobs(process.env).length).toBeGreaterThan(0);
   });
 });
 

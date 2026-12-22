@@ -72,9 +72,11 @@ describe('paging health: configuration', () => {
     }
     expect(events('system:health-degraded')).toHaveLength(1);
 
+    // Configured again, and nothing has been sent: the configuration incident
+    // is over (one restored notice), but the reading is unknown, not ok.
     targetMock.mockResolvedValue(CONFIGURED);
     _expirePagingHealthCacheForTests();
-    expect((await getPagingHealth()).status).toBe('ok');
+    expect((await getPagingHealth()).status).toBe('unknown');
     expect(events('system:health-restored')).toHaveLength(1);
     _expirePagingHealthCacheForTests();
     await getPagingHealth();
@@ -86,10 +88,19 @@ describe('paging health: configuration', () => {
     expect(events('system:health-degraded')).toHaveLength(2);
   });
 
-  it('configured with no recent page is ok, and says delivery has not been exercised', async () => {
+  it('configured with no page on record and none sent by this process is UNKNOWN, never ok', async () => {
     const s = await getPagingHealth();
-    expect(s).toMatchObject({ status: 'ok', detail: 'configured_no_recent_page', source: 'config' });
+    expect(s).toMatchObject({ status: 'unknown', detail: 'configured_no_page_evidence', source: 'config' });
+    // Since this process first saw the configuration: no evidence since then.
+    expect(Number.isNaN(Date.parse(s.since))).toBe(false);
+    // Unknown is not an incident: nobody is alerted.
     expect(emitMock).not.toHaveBeenCalled();
+  });
+
+  it('a page this process sent and every channel accepted is the evidence that makes it ok', async () => {
+    expect((await getPagingHealth()).status).toBe('unknown');
+    await notePageDelivery(sent(channel({ ok: true })));
+    expect(await getPagingHealth()).toMatchObject({ status: 'ok', detail: null, source: 'process' });
   });
 
   it('a skipped page raises the alert at that moment, not at the next poll', async () => {
@@ -131,7 +142,7 @@ describe('paging health: delivery', () => {
   });
 
   it('a failed page seen in-process opens the incident without a second alert, and a clean page closes it', async () => {
-    expect((await getPagingHealth()).status).toBe('ok');
+    expect((await getPagingHealth()).status).toBe('unknown');
     // crisisAlert has already sent system:on-call-paging-failed for this page.
     await notePageDelivery(sent(channel({ ok: false, error: 'http_502', partsAccepted: 0 })));
     const down = await getPagingHealth();

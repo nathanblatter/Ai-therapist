@@ -27,6 +27,8 @@ const {
 } = await import('./outputGuardSwitch.js');
 const { SAFETY_TOOLS } = await import('../services/toolSafety.js');
 
+const readsOf = (key: string) => mocks.getSystemConfigByKey.mock.calls.filter(([k]) => k === key).length;
+
 beforeEach(() => {
   mocks.getSystemConfigByKey.mockReset();
   _readOutputGuardSwitchInTests(true);
@@ -78,14 +80,17 @@ describe('output_content_guard switch', () => {
         release = resolve;
       }),
     );
-    // The first question starts the background read (one read per row) and
-    // is answered from memory.
+    // The first question starts the background read (one read per row; since
+    // harness wave 3 the one refresh every safety switch shares) and is
+    // answered from memory.
     expect(outputContentGuardOn()).toBe(false);
-    expect(mocks.getSystemConfigByKey).toHaveBeenCalledTimes(2);
+    expect(readsOf(OUTPUT_CONTENT_GUARD_CONFIG_KEY)).toBe(1);
+    expect(readsOf(OUTPUT_CONTENT_GUARD_SHADOW_CONFIG_KEY)).toBe(1);
+    const reads = mocks.getSystemConfigByKey.mock.calls.length;
     expect(outputContentGuardOn()).toBe(false);
     expect(outputGuardShadowCallsOn()).toBe(false);
     // Still the same reads: a question never reads on its own path again.
-    expect(mocks.getSystemConfigByKey).toHaveBeenCalledTimes(2);
+    expect(mocks.getSystemConfigByKey).toHaveBeenCalledTimes(reads);
     release({ config_value: { enabled: true } });
   });
 
@@ -129,7 +134,8 @@ describe('output_content_guard switch', () => {
     const a = refreshOutputGuardSwitch();
     const b = refreshOutputGuardSwitch();
     // One read per row, not two.
-    expect(mocks.getSystemConfigByKey).toHaveBeenCalledTimes(2);
+    expect(readsOf(OUTPUT_CONTENT_GUARD_CONFIG_KEY)).toBe(1);
+    expect(readsOf(OUTPUT_CONTENT_GUARD_SHADOW_CONFIG_KEY)).toBe(1);
     release({ config_value: { enabled: true } });
     await Promise.all([a, b]);
     expect(outputContentGuardOn()).toBe(true);

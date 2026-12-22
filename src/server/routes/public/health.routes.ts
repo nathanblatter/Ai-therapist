@@ -68,8 +68,9 @@ export default function healthRoutes(): Router {
   // outage must not take the app down, block the deploy that fixes it, or
   // page anyone by this route. Status, error class and since when only.
   //
-  // `health` (PRD S3) is the five components of the admin health strip: risk
-  // assessor, redaction, paging, vendor, version record (PRD R1), each ok /
+  // `health` (PRD S3) is the components of the admin health strip: risk
+  // assessor, redaction, paging, vendor, version record (PRD R1), safety
+  // switches, safety records and safety jobs (harness wave 3), each ok /
   // degraded / unknown with
   // since when, and nothing else (no detail, no error class: see
   // PublicHealthBlock). It is a reading only: it changes neither the

@@ -60,8 +60,13 @@ import {
   _resetPendingUnknownTurnsForTests,
   _retryUnscoredRowsInTests,
 } from './unknownTurnFloor.js';
+import { SAFETY_SWITCHES } from '../utils/safetySwitches.js';
 import { ASSESSMENT_STATUSES } from '../../shared/sessionIntegrity.js';
 import { RISK_BANDS } from '../../shared/riskBands.js';
+
+/** The rows the substrate answers from memory: one read each per refresh in
+ *  a unit test (the server reads them all in one query). */
+const ROWS_FROM_MEMORY = new Set(SAFETY_SWITCHES.filter((s) => s.reader === 'memory').map((s) => s.key)).size;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -176,7 +181,7 @@ describe.each([
 });
 
 describe('the background refresh of the switches', () => {
-  // Review (second round) 7: the refresh runs every 15 s; an unreadable table
+  // Review (second round) 7: the refresh runs every few seconds; an unreadable table
   // must not write two warning lines each time.
   it('an unreadable switch is logged once when it stops being readable, then at most once per 10 minutes, and once when it is readable again', async () => {
     vi.useFakeTimers();
@@ -185,41 +190,44 @@ describe('the background refresh of the switches', () => {
     await refreshSafetySwitches();
     logged.warn.mockClear();
     m.getSystemConfigByKey.mockRejectedValue(new Error('relation unreadable'));
-    // 10 minutes of refreshes, one every 15 s.
+    // 10 minutes of refreshes, one per refresh interval.
     for (let t = 0; t < SAFETY_SWITCH_UNREADABLE_LOG_MS; t += SAFETY_SWITCH_REFRESH_MS) {
       await refreshSafetySwitches();
       await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS);
     }
-    // One line per switch for the change of state, nothing since.
-    expect(unreadable()).toHaveLength(2);
-    expect(String(unreadable()[0][1])).toMatch(/keeping it ON \(last value read\)/);
+    // One line for the change of state (the switches are read together since
+    // utils/safetySwitches.ts), naming what stays on; nothing since.
+    expect(unreadable()).toHaveLength(1);
+    expect(String(unreadable()[0][1])).toMatch(/every switch keeps the last value read \(ON: .*unknown_turn_floor/);
     await refreshSafetySwitches();
-    // The 10 minutes are up: one more line per switch, saying for how long.
-    expect(unreadable()).toHaveLength(4);
-    expect(String(unreadable()[3][1])).toMatch(/unreadable for 10 min/);
+    // The 10 minutes are up: one more line, saying for how long.
+    expect(unreadable()).toHaveLength(2);
+    expect(String(unreadable()[1][1])).toMatch(/unreadable for 10 min/);
     await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS);
     await refreshSafetySwitches();
-    expect(unreadable()).toHaveLength(4);
-    // Readable again: said once per switch, and a later failure is a new state.
+    expect(unreadable()).toHaveLength(2);
+    // Readable again: said once, and a later failure is a new state.
     logged.warn.mockClear();
     m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: true } });
     await refreshSafetySwitches();
     await refreshSafetySwitches();
-    expect(logged.warn.mock.calls.filter((c) => /can be read again/.test(String(c[0])))).toHaveLength(2);
+    expect(logged.warn.mock.calls.filter((c) => /can be read again/.test(String(c[0])))).toHaveLength(1);
     m.getSystemConfigByKey.mockRejectedValue(new Error('relation unreadable'));
     await refreshSafetySwitches();
-    expect(unreadable()).toHaveLength(2);
+    expect(unreadable()).toHaveLength(1);
     // The value never moved.
     expect(unknownTurnFloorOn()).toBe(true);
   });
 
-  it('single flight: callers during a read share it; one read per switch', async () => {
+  it('single flight: callers during a read share it; one read per row', async () => {
     let release: (row: unknown) => void = () => undefined;
     m.getSystemConfigByKey.mockReturnValue(new Promise((resolve) => (release = resolve)));
     const a = refreshSafetySwitches();
     const b = refreshSafetySwitches();
-    expect(b).toBe(a);
-    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(2);
+    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(ROWS_FROM_MEMORY);
+    await Promise.resolve();
+    void b;
+    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(ROWS_FROM_MEMORY);
     release({ config_value: { enabled: true } });
     await a;
   });
@@ -236,7 +244,7 @@ describe('the background refresh of the switches', () => {
     m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: false } });
     m.getSystemConfigByKey.mockClear();
     await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 1);
-    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(2);
+    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(ROWS_FROM_MEMORY);
     expect(unknownTurnFloorOn()).toBe(false);
     expect(voiceMediumCrisisCardOn()).toBe(false);
   });
@@ -248,9 +256,9 @@ describe('the background refresh of the switches', () => {
     startSafetySwitchRefresh();
     unknownTurnFloorOn();
     await vi.advanceTimersByTimeAsync(1);
-    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(2);
+    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(ROWS_FROM_MEMORY);
     await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS);
-    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(4);
+    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(2 * ROWS_FROM_MEMORY);
   });
 
   it('one switch unreadable does not hold the other', async () => {

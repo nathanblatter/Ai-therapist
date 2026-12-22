@@ -59,6 +59,7 @@ import { createLogger } from '../utils/logger.js';
 import { insertClientEvent } from '../db/clientEvents.queries.js';
 import { participantSwitchEnabled } from './participantExperience.service.js';
 import { hasEmittedRiskResources } from './crisisResources.js';
+import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
 import { PERCEPTION_INDICATOR_CONFIG_KEY } from '../../shared/participantExperience.js';
 import {
   VIDEO_CAPABLE_MODELS,
@@ -239,6 +240,7 @@ async function record(
   } catch (err) {
     // Loud: a grant that happened and is not on record is a session nobody
     // can find to exclude.
+    noteSafetyWriteLost('video_grant_event');
     log.error({ err, sessionId, event }, 'VIDEO GRANT EVENT NOT RECORDED');
     return false;
   }

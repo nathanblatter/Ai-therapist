@@ -1,4 +1,4 @@
-// Health strip (PRD S3): five pills on every admin page. Unknown is never
+// Health strip (PRD S3): one pill per component on every admin page. Unknown is never
 // drawn as ok, and the status is in the words, not only the colour.
 import { describe, it, expect } from 'vitest';
 import { createElement } from 'react';
@@ -28,7 +28,7 @@ const HEALTH: HarnessHealth = {
 const statuses = (pills: ComponentHealth[]) => Object.fromEntries(pills.map((p) => [p.component, p.status]));
 
 describe('pillsFor', () => {
-  it('always yields the five components in the same order', () => {
+  it('always yields every component in the same order', () => {
     for (const pills of [pillsFor(null, false), pillsFor(HEALTH, false), pillsFor(HEALTH, true)]) {
       expect(pills.map((p) => p.component)).toEqual(COMPONENT_ORDER);
     }
@@ -41,6 +41,11 @@ describe('pillsFor', () => {
       paging: 'degraded',
       vendor: 'unknown',
       version_record: 'ok',
+      // The fixture carries no reading for the wave 3 components: a component
+      // the server did not report is unknown, never ok.
+      safety_switches: 'unknown',
+      safety_writes: 'unknown',
+      safety_jobs: 'unknown',
     });
   });
 
@@ -67,6 +72,9 @@ describe('pillsFor', () => {
       paging: 'unknown',
       vendor: 'unknown',
       version_record: 'unknown',
+      safety_switches: 'unknown',
+      safety_writes: 'unknown',
+      safety_jobs: 'unknown',
     });
   });
 });
@@ -115,9 +123,42 @@ describe('explain', () => {
   });
 
   it('does not call configured-but-unexercised paging proven', () => {
-    expect(explain({ component: 'paging', status: 'ok', since: null, detail: 'configured_no_recent_page' })).toMatch(
-      /delivery has not been exercised/,
+    expect(
+      explain({ component: 'paging', status: 'unknown', since: null, detail: 'configured_no_page_evidence' }),
+    ).toMatch(/nothing shows that a page gets through.*Not known to work/);
+  });
+
+  it('safety switches: says the last values stay in force, and names the switches', () => {
+    const at = (status: 'ok' | 'degraded' | 'unknown', detail: string | null) =>
+      explain({ component: 'safety_switches', status, since: null, detail });
+    expect(at('degraded', 'stale: unknown_turn_floor.enabled')).toMatch(
+      /cannot be read.*keeps the last value.*\(stale: unknown_turn_floor\.enabled\)/,
     );
+    expect(at('unknown', 'not_started')).toMatch(/not been loaded/);
+    expect(at('ok', null)).toMatch(/read from the database within its time limit/);
+  });
+
+  it('safety records: lost writes are counted, and an old loss is still shown when the last hour is clean', () => {
+    const at = (status: 'ok' | 'degraded' | 'unknown', detail: string | null) =>
+      explain({ component: 'safety_writes', status, since: null, detail });
+    const lost = 'integrity_event: 3 writes lost since 2026-12-22T10:00:00.000Z';
+    expect(at('degraded', lost)).toMatch(
+      /could not be written in the last hour \(integrity_event: 3 writes lost since/,
+    );
+    expect(at('ok', lost)).toMatch(/No background safety record was lost in the last hour\. Earlier.*3 writes lost/);
+    expect(at('ok', null)).toMatch(/has been lost since the server started/);
+  });
+
+  it('safety jobs: names the environment variable that switched a job off', () => {
+    expect(
+      explain({
+        component: 'safety_jobs',
+        status: 'degraded',
+        since: null,
+        detail: 'SOCKET_PG_ADAPTER=off: no page retry',
+      }),
+    ).toMatch(/switches off a background safety job \(SOCKET_PG_ADAPTER=off: no page retry\)/);
+    expect(explain({ component: 'safety_jobs', status: 'ok', since: null, detail: null })).toMatch(/not switched off/);
   });
 });
 
@@ -131,8 +172,11 @@ describe('HealthStripView', () => {
     return match[0];
   };
 
-  it('renders five labelled pills with the status as a word and since when', () => {
-    expect(html.match(/<li /g)).toHaveLength(5);
+  it('renders every labelled pill with the status as a word and since when', () => {
+    expect(html.match(/<li /g)).toHaveLength(COMPONENT_ORDER.length);
+    expect(pill('safety_switches')).toMatch(/Safety switches:.*>unknown</);
+    expect(pill('safety_writes')).toMatch(/Safety records:.*>unknown</);
+    expect(pill('safety_jobs')).toMatch(/Safety jobs:.*>unknown</);
     expect(pill('version_record')).toMatch(/Version record:.*>ok<.*since/);
     expect(pill('risk_assessor')).toMatch(/Risk assessor:.*>ok<.*since/);
     expect(pill('redaction')).toMatch(/Redaction:.*>degraded<.*since/);

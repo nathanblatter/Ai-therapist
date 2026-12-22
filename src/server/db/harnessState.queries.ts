@@ -14,6 +14,7 @@
 // arrangement as db/paging.queries and db/sessionIntegrity.queries): the many
 // tests that mock db/index.js with a partial factory keep working.
 import { pool } from '../config/db.js';
+import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
 import { harnessSessionSql } from './paging.queries.js';
 
 const UNDEFINED_TABLE = '42P01';
@@ -172,6 +173,7 @@ export async function upsertOwedSteer(input: OweSteerInput): Promise<string | nu
     const id = result.rows[0]?.owed_id;
     return id === undefined ? null : String(id);
   } catch (err) {
+    noteSafetyWriteLost('owed_steer');
     if (isHarnessStateMissing(err)) logHarnessStateMissing('an owed safety steer', err);
     else {
       console.error(
@@ -245,6 +247,7 @@ export async function markOwedSteerInjected(owedId: string): Promise<boolean> {
     );
     return (result.rowCount ?? 0) > 0;
   } catch (err) {
+    noteSafetyWriteLost('owed_steer');
     console.error(
       `[harness-state] owed steer ${owedId} WAS INJECTED but could not be marked so: it may be injected once more ` +
         'when its claim runs out.',
@@ -270,6 +273,7 @@ export async function markOwedSteersInjected(sessionId: string, kinds: readonly 
     );
     return result.rowCount ?? 0;
   } catch (err) {
+    noteSafetyWriteLost('owed_steer');
     if (isHarnessStateMissing(err)) logHarnessStateMissing('the outcome of an owed safety steer', err);
     else {
       console.error(
@@ -1082,6 +1086,7 @@ export async function insertIntegrityEventOnce(input: {
     );
     return (result.rowCount ?? 0) > 0;
   } catch (err) {
+    noteSafetyWriteLost('integrity_event');
     console.error(
       `[integrity] FAILED to record '${input.kind}' (${input.reason}) for session ` +
         `${input.sessionId.substring(0, 12)}...: the event is lost.`,

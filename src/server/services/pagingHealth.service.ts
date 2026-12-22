@@ -20,12 +20,15 @@
 //             recent page was not accepted by every channel it was sent on:
 //             'not_delivered' when no channel took it, 'channel_failed' when
 //             one did and another did not (the redundancy is gone).
-//   ok        configured, and the most recent page (if any in the last
-//             PAGE_EVIDENCE_LOOKBACK_MS) was accepted on every channel.
-//             Configured with no recent page reads ok with the detail
-//             'configured_no_recent_page': configuration is known, delivery
-//             has not been exercised.
-//   unknown   configured, but the page history could not be read.
+//   ok        configured, and the most recent page in the last
+//             PAGE_EVIDENCE_LOOKBACK_MS was accepted on every channel.
+//   unknown   configured, and there is NO evidence that a page gets through:
+//             no page in the last PAGE_EVIDENCE_LOOKBACK_MS on record and
+//             none sent by this process ('configured_no_page_evidence'), or
+//             the page history could not be read ('page_history_unreadable').
+//             Configured is not delivering: a wrong key, a blocked number or
+//             a dead bridge all look configured. This used to read ok
+//             (it used to read ok, 'configured_no_recent_page'); it is unknown (principle 2).
 //
 // A degraded reading from an undelivered page stays until a later page is
 // accepted on every channel: there is no evidence of recovery before that. A
@@ -61,7 +64,7 @@ export interface PagingHealthSnapshot {
   since: string;
   /** Short class: 'disabled', 'no_on_call_phone', 'no_channel_configured',
    *  'not_delivered: imessage:http_502', 'channel_failed: aws_sms:timeout',
-   *  'configured_no_recent_page', 'page_history_unreadable'; null when a
+   *  'configured_no_page_evidence', 'page_history_unreadable'; null when a
    *  recent page was accepted on every channel. */
   detail: string | null;
   /** Where the reading came from. */
@@ -150,9 +153,12 @@ async function compute(): Promise<PagingHealthSnapshot> {
   if (!newest) {
     return historyRead
       ? {
-          status: 'ok',
+          // Configured, and nothing has ever shown that a page arrives:
+          // unknown, not ok. `since` is when this process first saw the
+          // configuration, which is at the latest its start.
+          status: 'unknown',
           since: new Date(configState.since).toISOString(),
-          detail: 'configured_no_recent_page',
+          detail: 'configured_no_page_evidence',
           source: 'config',
         }
       : {
@@ -198,7 +204,10 @@ function alertFor(snapshot: PagingHealthSnapshot, alreadyAnnounced: boolean): vo
       message: describe(snapshot.detail),
       alreadyAnnounced,
     });
-  } else if (snapshot.status === 'ok') {
+  } else if (snapshot.status === 'ok' || snapshot.detail === 'configured_no_page_evidence') {
+    // No evidence either way is not degraded: whatever raised the incident
+    // (a configuration problem, an undelivered page that has aged out) is
+    // no longer what the reading says.
     clearComponentDegraded('paging');
   }
 }
