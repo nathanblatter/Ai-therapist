@@ -78,6 +78,44 @@ describe('insertCrisisResourceEmit', () => {
     expect(errors).toHaveBeenCalledTimes(2);
   });
 
+  it('a card with an id (migration 153) is written with it', async () => {
+    query.mockResolvedValue({ rowCount: 1 });
+    expect(await insertCrisisResourceEmit({ ...emit, emitKey: '0b0f2a52-6f0e-4d2a-9d55-3f1f5a8f1c11' })).toBe(true);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0][0]).toContain('emit_key');
+    expect(query.mock.calls[0][1]).toEqual([
+      'live_1',
+      'high_risk',
+      'high',
+      88,
+      'room_emit',
+      '0b0f2a52-6f0e-4d2a-9d55-3f1f5a8f1c11',
+    ]);
+  });
+
+  it('without migration 153: the SEND is still recorded as migration 149 knew it, and the gap is said loudly', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-22T08:00:00Z'));
+    const missingColumn = Object.assign(new Error('column "emit_key" does not exist'), { code: '42703' });
+    query.mockImplementation(async (sql: string) => {
+      if (sql.includes('emit_key')) throw missingColumn;
+      return { rowCount: 1 };
+    });
+    const withKey = { ...emit, emitKey: '0b0f2a52-6f0e-4d2a-9d55-3f1f5a8f1c11' };
+    expect(await insertCrisisResourceEmit(withKey)).toBe(true);
+    expect(await insertCrisisResourceEmit(withKey)).toBe(true);
+    expect(query).toHaveBeenCalledTimes(4);
+    expect(query.mock.calls[1][0]).not.toContain('emit_key');
+    expect(query.mock.calls[1][1]).toEqual(['live_1', 'high_risk', 'high', 88, 'room_emit']);
+    expect(errors).toHaveBeenCalledTimes(1); // one line a minute
+    expect(String(errors.mock.calls[0][0])).toContain(
+      'whether the crisis card was SHOWN is NOT RECORDED: migration 153',
+    );
+    vi.setSystemTime(new Date('2026-12-22T08:01:01Z'));
+    await insertCrisisResourceEmit(withKey);
+    expect(errors).toHaveBeenCalledTimes(2);
+  });
+
   it('any other failure: false, never a throw, logged every time', async () => {
     query.mockRejectedValue(new Error('deadlock detected'));
     expect(await insertCrisisResourceEmit(emit)).toBe(false);

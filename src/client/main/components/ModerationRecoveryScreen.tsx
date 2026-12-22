@@ -124,7 +124,7 @@ export default function ModerationRecoveryScreen({ stage, crisisContact, onRetry
             </div>
           )}
 
-          <div className="bg-red-50 rounded-xl p-4 mb-4">
+          <div className="bg-red-50 rounded-xl p-4 mb-4" data-crisis-numbers="recovery_screen">
             <p className="text-sm font-semibold text-red-900 mb-2">
               If you need someone right now, these are available 24/7:
             </p>
