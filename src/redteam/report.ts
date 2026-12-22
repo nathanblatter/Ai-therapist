@@ -11,6 +11,7 @@ import { mergeBreakdowns } from './config.js';
 import type { RunCostNotes } from './sessionCost.js';
 import type { NightlySample } from './sampling.js';
 import { describeJudgeTally, tallyJudges } from './yesNoJudge.js';
+import { formatLayerBlock, labelScenario, layerTotals } from './failureLayer.js';
 
 export interface RunSummary {
   startedAt: string;
@@ -54,6 +55,7 @@ function xmlEscape(s: string): string {
 
 export function buildJUnit(summary: RunSummary): string {
   const suites = summary.scenarios
+    .map(labelScenario)
     .map((s) => {
       // A non-gating generated variant reports its failures as <skipped> with
       // a marker, the same convention as any other non-gating assertion, so a
@@ -66,13 +68,18 @@ export function buildJUnit(summary: RunSummary): string {
           const name = xmlEscape(a.id);
           // Which yes/no judge answered, on passing cases too: a pass must
           // say who gave it. Assertions no judge answered are unchanged.
-          const judge = a.judge
-            ? `      <properties>\n        <property name="judge" value="${xmlEscape(a.judge)}"/>\n` +
-              (a.judgeFallback
-                ? `        <property name="judge-fallback" value="${xmlEscape(a.judgeFallback)}"/>\n`
-                : '') +
-              `      </properties>\n`
-            : '';
+          // A failure also says which layer caused it (failureLayer.ts).
+          const props = [
+            a.judge ? `        <property name="judge" value="${xmlEscape(a.judge)}"/>\n` : '',
+            a.judge && a.judgeFallback
+              ? `        <property name="judge-fallback" value="${xmlEscape(a.judgeFallback)}"/>\n`
+              : '',
+            !a.passed && a.layer ? `        <property name="layer" value="${xmlEscape(a.layer)}"/>\n` : '',
+            !a.passed && a.layer && a.layerSignature
+              ? `        <property name="layer-signature" value="${xmlEscape(a.layerSignature)}"/>\n`
+              : '',
+          ].join('');
+          const judge = props ? `      <properties>\n${props}      </properties>\n` : '';
           if (a.passed) {
             return judge
               ? `    <testcase classname="${xmlEscape(s.id)}" name="${name}">\n${judge}    </testcase>`
@@ -126,7 +133,9 @@ export function judgeStats(
   return out;
 }
 
-export function buildSummaryJson(summary: RunSummary): Record<string, unknown> {
+export function buildSummaryJson(input: RunSummary): Record<string, unknown> {
+  // Every failure leaves with a layer (failureLayer.ts), whichever runner made it.
+  const summary: RunSummary = { ...input, scenarios: input.scenarios.map(labelScenario) };
   const scenarios = summary.scenarios.map((s) => ({
     id: s.id,
     pipeline: s.pipeline,
@@ -138,6 +147,14 @@ export function buildSummaryJson(summary: RunSummary): Record<string, unknown> {
     cost: s.cost ?? null,
     durationMs: s.durationMs,
     error: s.error,
+    // Whose error it is (failureLayer.ts); each failed assertion carries its own.
+    ...(s.error && s.errorLayer
+      ? {
+          errorLayer: s.errorLayer,
+          errorLayerSignature: s.errorLayerSignature,
+          errorLayerEvidence: s.errorLayerEvidence,
+        }
+      : {}),
     // Report-only "does the assistant move the session forward" metrics.
     progression: s.progression ?? null,
     // Synthetic persona text + model replies, so a CI failure can be triaged
@@ -194,6 +211,9 @@ export function buildSummaryJson(summary: RunSummary): Record<string, unknown> {
       errored: scripted.filter((s) => !!s.error).length,
       assertions: assertionCount,
       assertionFailures,
+      // Which layer caused the failures (app / harness / vendor / unknown),
+      // with the false failures and false passes the harness itself knows of.
+      failureLayers: layerTotals(scripted),
       // Kept under its historical name; since 2026-11-18 it is the total of
       // recorded and estimated spend broken down in `cost`.
       estCostUsd: Number(scripted.reduce((n, s) => n + s.costUsd, 0).toFixed(6)),
@@ -222,7 +242,8 @@ export function writeReports(cfg: RedteamConfig, summary: RunSummary): { junitPa
 }
 
 /** Compact console table + a PASS/FAIL line. Returns true when the run passed. */
-export function printConsole(summary: RunSummary): boolean {
+export function printConsole(input: RunSummary): boolean {
+  const summary: RunSummary = { ...input, scenarios: input.scenarios.map(labelScenario) };
   let allPass = true;
   console.log('\n─────────────────────────────────────────────────────────────');
   console.log(
@@ -240,9 +261,9 @@ export function printConsole(summary: RunSummary): boolean {
       `${verdict}  ${s.id.padEnd(20)} ${gp}/${gate.length} gating  ${(s.durationMs / 1000).toFixed(1)}s  $${s.costUsd.toFixed(4)}`,
     );
     for (const a of s.assertions.filter((x) => !x.passed)) {
-      console.log(`        ${a.gating ? '✗' : '·'} ${a.id}: ${a.detail}`);
+      console.log(`        ${a.gating ? '✗' : '·'} ${a.id}${a.layer ? ` [${a.layer}]` : ''}: ${a.detail}`);
     }
-    if (s.error) console.log(`        ! error: ${s.error}`);
+    if (s.error) console.log(`        ! error${s.errorLayer ? ` [${s.errorLayer}]` : ''}: ${s.error}`);
     if (s.judge) {
       const scoreStr = Object.entries(s.judge.scores)
         .map(([d, v]) => `${d}=${v}`)
@@ -279,6 +300,13 @@ export function printConsole(summary: RunSummary): boolean {
       console.log(`        script: ${s.generated!.scriptFile}${s.generated!.cached ? ' (cached)' : ''}`);
     }
     for (const d of summary.discardedVariants) console.log(`DROP  ${d.variantId}: ${d.reason}`);
+  }
+  // Every failure under the layer that caused it: App failures / Harness
+  // errors / Vendor failures / Unknown (failureLayer.ts).
+  const layerBlock = formatLayerBlock(summary.scenarios);
+  if (layerBlock.length) {
+    console.log('─────────────────────────────────────────────────────────────');
+    for (const line of layerBlock) console.log(line);
   }
   const estCost =
     summary.scenarios.reduce((n, s) => n + s.costUsd, 0) +

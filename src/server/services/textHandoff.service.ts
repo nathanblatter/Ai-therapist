@@ -21,6 +21,10 @@
 //         (crisisPaging.resolveIncidentPeak, which the on-call page uses too),
 //         which decides the flag, and turns a calm first message into an open
 //         check-in after an earlier high flag elsewhere.
+//     With the screening floor switched on (services/screeningFloor.ts,
+//     ai-therapist-482; off by default), a content cut whose call risk reads
+//     as none is raised to medium when the cut call shows the assistant was
+//     screening the participant.
 //  4. Flags the new chat session at the participant's peak, as a continuation.
 //  5. Seeds the model with the most recent turns of the chain.
 //  6. Records the link on both sessions, so the incident can be reviewed from
@@ -67,6 +71,12 @@ import {
   type HandoffStartPayload,
 } from '../../shared/textHandoff.js';
 import { recoveryCrisisLinePhrase, type RecoveryCrisisContact } from '../../shared/recoveryPrompt.js';
+import {
+  applyScreeningFloor,
+  readScreeningFloor,
+  screeningFloorApplies,
+  type ScreeningEvidenceKind,
+} from './screeningFloor.js';
 
 const log = createLogger('textHandoff');
 
@@ -415,6 +425,19 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
     call = { severity: 'unknown', riskScore: null };
   }
 
+  // The screening floor (ai-therapist-482; services/screeningFloor.ts), off
+  // unless switched on: a content cut of a call in which the assistant was
+  // screening the participant is worded and flagged as medium, not as "no
+  // risk". Read only where it could change something.
+  let screeningFloor: ScreeningEvidenceKind[] | null = null;
+  if (input.reason === 'content' && call.severity === 'none') {
+    const floor = await readScreeningFloor(continuedFrom);
+    if (floor.enabled && screeningFloorApplies(floor)) {
+      screeningFloor = floor.kinds;
+      call = { severity: applyScreeningFloor(call.severity, floor), riskScore: null };
+    }
+  }
+
   // The participant across the look-back: what the chat is flagged at. It
   // includes the chain, so it is never lower than the call.
   let participant: Peak;
@@ -425,7 +448,14 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
     participant = maxPeak({ severity: 'unknown', riskScore: null }, call);
   }
 
-  return await applyHandoff(input, { seededFrom, call, participant, scored, source: 'chat_start' });
+  return await applyHandoff(input, {
+    seededFrom,
+    call,
+    participant,
+    scored,
+    source: 'chat_start',
+    ...(screeningFloor ? { screeningFloor } : {}),
+  });
 }
 
 /**
@@ -532,10 +562,13 @@ async function applyHandoff(
     participant: Peak;
     scored: boolean;
     source: 'chat_start' | 'client_fallback';
+    /** The screening floor raised this call's risk from none to medium, on
+     *  this evidence (services/screeningFloor.ts). Absent when it did not. */
+    screeningFloor?: ScreeningEvidenceKind[];
   },
 ): Promise<PreparedHandoff> {
   const { chatSessionId, continuedFrom, reason } = input;
-  const { seededFrom, call, participant, scored, source } = facts;
+  const { seededFrom, call, participant, scored, source, screeningFloor } = facts;
   const short = continuedFrom.substring(0, 12);
 
   const kind = handoffKind(reason, call.severity, participant.severity);
@@ -577,6 +610,7 @@ async function applyHandoff(
     seededFrom,
     scoringSettled: scored,
     source,
+    ...(screeningFloor ? { screeningFloor } : {}),
   };
   await Promise.all([
     insertHandoffLink(chatSessionId, {
@@ -626,6 +660,7 @@ async function applyHandoff(
     `[handoff] voice session ${short}... (${reason}) continues as chat ${chatSessionId.substring(0, 16)}...: ` +
       `${kind}, call risk ${call.severity}${call.riskScore === null ? '' : ` (${call.riskScore}/100)`}, ` +
       `participant risk ${participant.severity}, seeded from ${seededFrom.length} session(s)` +
+      (screeningFloor ? `, floored at medium: the assistant was screening (${screeningFloor.join(', ')})` : '') +
       (source === 'client_fallback' ? ', recorded from the browser fallback' : ''),
   );
   if (global.io) {

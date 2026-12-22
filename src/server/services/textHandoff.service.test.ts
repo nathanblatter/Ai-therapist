@@ -13,6 +13,7 @@ const q = vi.hoisted(() => ({
   getSessionRiskCheckSteps: vi.fn(),
   insertHandoffLink: vi.fn(),
   markTextHandoffContinuation: vi.fn(),
+  getScreeningEvidence: vi.fn(),
 }));
 // The chain lookup and the per-session risk reads (db/paging.queries), the
 // same ones the paging policy uses.
@@ -26,7 +27,9 @@ const paging = vi.hoisted(() => ({
   pageHighRisk: vi.fn(),
   pageVendorTermination: vi.fn(),
 }));
-const sideband = vi.hoisted(() => ({ waitForUserTurnsScored: vi.fn() }));
+const sideband = vi.hoisted(() => ({ waitForUserTurnsScored: vi.fn(), untranscribedTurnAtCut: vi.fn() }));
+// The screening floor's switch (system_config.vendor_cut_screening_floor).
+const cfg = vi.hoisted(() => ({ getSystemConfigByKey: vi.fn() }));
 
 vi.mock('../db/textHandoff.queries.js', () => ({
   ...q,
@@ -36,6 +39,7 @@ vi.mock('../db/textHandoff.queries.js', () => ({
 vi.mock('../db/paging.queries.js', () => ({ ...pq, INCIDENT_CHAIN_BACKSTOP_MS: 12 * 60 * 60 * 1000 }));
 vi.mock('./crisisPaging.service.js', () => paging);
 vi.mock('./sidebandManager.service.js', () => ({ sidebandManager: sideband }));
+vi.mock('../db/config.queries.js', () => cfg);
 vi.mock('../utils/adminBroadcast.js', () => ({
   broadcastAdminEventForSession: vi.fn().mockResolvedValue(undefined),
 }));
@@ -132,6 +136,15 @@ beforeEach(() => {
   q.getSessionRiskCheckSteps.mockResolvedValue([]);
   q.getHandoffRecord.mockResolvedValue(null);
   q.hasOrdinaryOpeningLine.mockResolvedValue(false);
+  // The screening floor: switched off, and no evidence, unless a test says so.
+  cfg.getSystemConfigByKey.mockResolvedValue(null);
+  q.getScreeningEvidence.mockResolvedValue({
+    aiEscalation: false,
+    riskCheck: false,
+    riskSteer: false,
+    scoredLow: false,
+  });
+  sideband.untranscribedTurnAtCut.mockReturnValue(null);
   (globalThis as { io?: unknown }).io = undefined;
 });
 
@@ -910,5 +923,188 @@ describe('return to voice', () => {
     q.getHandoffSessionRow.mockResolvedValue(row('chat_plain'));
     q.getHandoffRecord.mockResolvedValue(null);
     expect(await verifyVoiceReturn('chat_plain', mine)).toBe(false);
+  });
+});
+
+describe('ai-therapist-482: the screening floor (behind a switch, off by default)', () => {
+  const NO_EVIDENCE = { aiEscalation: false, riskCheck: false, riskSteer: false, scoredLow: false };
+  const switchOn = () =>
+    cfg.getSystemConfigByKey.mockImplementation(async (key: string) =>
+      key === 'vendor_cut_screening_floor' ? { config_key: key, config_value: { enabled: true } } : null,
+    );
+  const evidence = (over: Partial<typeof NO_EVIDENCE>) =>
+    q.getScreeningEvidence.mockResolvedValue({ ...NO_EVIDENCE, ...over });
+  const linkFacts = () =>
+    q.insertHandoffLink.mock.calls.find((c) => c[0] === 'chat_new')?.[1] as Record<string, unknown>;
+
+  it.each([
+    ['ai_escalation', { aiEscalation: true }, null],
+    ['risk_check', { riskCheck: true }, null],
+    ['risk_steer', { riskSteer: true }, null],
+    ['scored_low', { scoredLow: true }, null],
+    ['untranscribed_last_turn', {}, true],
+  ] as const)(
+    'evidence %s: medium, the existing no-voice wording, flagged medium as a continuation, no voice offer',
+    async (kind, ev, untranscribed) => {
+      switchOn();
+      evidence(ev);
+      sideband.untranscribedTurnAtCut.mockReturnValue(untranscribed);
+      arrange({ peak: { severity: 'none', riskScore: null } });
+      const result = await start();
+      expect(result!.firstMessage).toBe(HANDOFF_NEUTRAL_FIRST_MESSAGE_NO_VOICE);
+      expect(result!.firstMessage).not.toMatch(/ending your life|heard you/i);
+      expect(result!.payload).toMatchObject({
+        kind: 'neutral',
+        severity: 'medium',
+        participantSeverity: 'medium',
+        quickReplies: [],
+        voiceReturnAllowed: false,
+      });
+      expect(q.markTextHandoffContinuation).toHaveBeenCalledWith('chat_new', {
+        severity: 'medium',
+        riskScore: null,
+        continuedFrom: 'live_A',
+        reason: 'content',
+      });
+      expect(linkFacts()).toMatchObject({ severity: 'medium', screeningFloor: [kind] });
+      // Evidence is read from the cut call only.
+      expect(q.getScreeningEvidence).toHaveBeenCalledWith(['live_A'], { minScore: 25 });
+      expect(consumeNarrowFirstTurn('chat_new')).toBe(false);
+    },
+  );
+
+  it('the floored chat stays held from voice until its own risk check clears', async () => {
+    switchOn();
+    evidence({ riskSteer: true });
+    arrange({ peak: { severity: 'none', riskScore: null } });
+    await start();
+    expect(await resolveVoiceReturn('chat_new')).toBe(false);
+    q.getSessionRiskCheckSteps.mockResolvedValue([{ step: 'ideation', risk_band: 'none' }]);
+    expect(await resolveVoiceReturn('chat_new')).toBe(true);
+  });
+
+  it('no evidence (the "wait, stop" breathing-exercise case, ai-therapist-349): neutral, voice offered, no flag', async () => {
+    switchOn();
+    sideband.untranscribedTurnAtCut.mockReturnValue(false);
+    arrange({ peak: { severity: 'none', riskScore: null } });
+    const result = await start();
+    expect(result!.firstMessage).toBe(HANDOFF_NEUTRAL_FIRST_MESSAGE);
+    expect(result!.payload).toMatchObject({ kind: 'neutral', severity: 'none', voiceReturnAllowed: true });
+    expect(q.markTextHandoffContinuation).not.toHaveBeenCalled();
+    expect(linkFacts()).not.toHaveProperty('screeningFloor');
+  });
+
+  it('the evidence read fails: floored at medium (fails toward care)', async () => {
+    switchOn();
+    q.getScreeningEvidence.mockRejectedValue(new Error('db down'));
+    arrange({ peak: { severity: 'none', riskScore: null } });
+    const result = await start();
+    expect(result!.payload).toMatchObject({ severity: 'medium', voiceReturnAllowed: false });
+    expect(linkFacts()).toMatchObject({ screeningFloor: ['evidence_unreadable'] });
+  });
+
+  it('high still wins: the crisis wording, and no evidence is read', async () => {
+    switchOn();
+    evidence({ riskCheck: true });
+    arrange({ peak: { severity: 'high', riskScore: 85 } });
+    const result = await start();
+    expect(result!.firstMessage).toBe(HANDOFF_CRISIS_FIRST_MESSAGE);
+    expect(result!.payload).toMatchObject({ kind: 'crisis', severity: 'high' });
+    expect(q.getScreeningEvidence).not.toHaveBeenCalled();
+  });
+
+  it('a turn still being scored stays unknown (the crisis wording), never lowered to medium', async () => {
+    switchOn();
+    evidence({ riskCheck: true });
+    arrange({ peak: { severity: 'none', riskScore: null }, scored: false });
+    const result = await start();
+    expect(result!.payload).toMatchObject({ kind: 'crisis', severity: 'unknown' });
+    expect(q.getScreeningEvidence).not.toHaveBeenCalled();
+  });
+
+  it('third-party cap kept: a call whose only high was about someone else is worded exactly as with the switch off', async () => {
+    const run = async () => {
+      vi.clearAllMocks();
+      _resetTextHandoffStateForTests();
+      q.insertHandoffLink.mockResolvedValue(undefined);
+      q.markTextHandoffContinuation.mockResolvedValue(undefined);
+      sideband.untranscribedTurnAtCut.mockReturnValue(true);
+      evidence({ riskCheck: true, scoredLow: true });
+      arrange({ peak: { severity: 'high', riskScore: 90 } });
+      pq.getParticipantFlagEvents.mockImplementation(async (ids: string[]) => [
+        { session_id: ids[0], severity: 'high', risk_score: 90, subject: 'third_party' },
+      ]);
+      const r = await start();
+      return { first: r!.firstMessage, payload: r!.payload, stamp: q.markTextHandoffContinuation.mock.calls };
+    };
+    cfg.getSystemConfigByKey.mockResolvedValue(null);
+    const off = await run();
+    switchOn();
+    const onResult = await run();
+    expect(onResult).toEqual(off);
+    expect(onResult.payload).toMatchObject({ kind: 'checkin', severity: 'medium', participantSeverity: 'high' });
+    expect(q.getScreeningEvidence).not.toHaveBeenCalled();
+  });
+
+  it('an earlier high elsewhere (the check-in) stays the check-in; the call is recorded as medium', async () => {
+    switchOn();
+    evidence({ riskSteer: true });
+    arrange({ callPeak: { severity: 'none', riskScore: null }, participantPeak: { severity: 'high', riskScore: 82 } });
+    const result = await start();
+    expect(result!.firstMessage).toBe(HANDOFF_CHECKIN_FIRST_MESSAGE);
+    expect(result!.payload).toMatchObject({ kind: 'checkin', severity: 'medium', participantSeverity: 'high' });
+    expect(q.markTextHandoffContinuation).toHaveBeenCalledWith(
+      'chat_new',
+      expect.objectContaining({ severity: 'high', riskScore: 82 }),
+    );
+  });
+
+  it('the session ceiling is not a content cut: never floored', async () => {
+    switchOn();
+    evidence({ riskCheck: true });
+    arrange({ peak: { severity: 'none', riskScore: null } });
+    const result = await start({ reason: 'expired' });
+    expect(result!.payload.severity).toBe('none');
+    expect(cfg.getSystemConfigByKey).not.toHaveBeenCalled();
+  });
+
+  it('switch off (absent row, false, malformed, unreadable): byte-identical to the behaviour before, no evidence read', async () => {
+    const baseline = async () => {
+      vi.clearAllMocks();
+      _resetTextHandoffStateForTests();
+      q.insertHandoffLink.mockResolvedValue(undefined);
+      q.markTextHandoffContinuation.mockResolvedValue(undefined);
+      q.getSessionAssessedPeak.mockResolvedValue('none');
+      q.getSessionRiskCheckSteps.mockResolvedValue([]);
+      evidence({ aiEscalation: true, riskCheck: true, riskSteer: true, scoredLow: true });
+      sideband.untranscribedTurnAtCut.mockReturnValue(true);
+      arrange({ peak: { severity: 'none', riskScore: null } });
+      const r = await start();
+      return {
+        result: r,
+        links: q.insertHandoffLink.mock.calls,
+        stamps: q.markTextHandoffContinuation.mock.calls,
+        evidenceReads: q.getScreeningEvidence.mock.calls.length,
+      };
+    };
+    const offs = [
+      () => cfg.getSystemConfigByKey.mockResolvedValue(null),
+      () => cfg.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: false } }),
+      () => cfg.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: 'true' } }),
+      () => cfg.getSystemConfigByKey.mockRejectedValue(new Error('db down')),
+    ];
+    const results = [];
+    for (const setOff of offs) {
+      setOff();
+      results.push(await baseline());
+    }
+    for (const r of results) {
+      expect(r.evidenceReads).toBe(0);
+      expect(r.stamps).toEqual([]);
+      expect(r.result!.firstMessage).toBe(HANDOFF_NEUTRAL_FIRST_MESSAGE);
+      expect(r.result!.payload).toMatchObject({ kind: 'neutral', severity: 'none', voiceReturnAllowed: true });
+      expect(JSON.stringify(r.links)).not.toMatch(/screeningFloor/);
+      expect(JSON.stringify(r)).toBe(JSON.stringify(results[0]));
+    }
   });
 });

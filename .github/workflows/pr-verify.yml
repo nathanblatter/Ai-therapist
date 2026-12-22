@@ -16,6 +16,7 @@ name: PR verify
 #     src/server/services/sessionFeatures.live.test.ts        SESSION_FEATURES_SQL_DATABASE_URL
 #     src/server/db/paging.queries.live.test.ts               PAGING_SQL_DATABASE_URL
 #     src/server/services/crisisPaging.handoffYes.live.test.ts  PAGING_SQL_DATABASE_URL
+#     src/server/db/pagingHealth.live.test.ts                 PAGING_SQL_DATABASE_URL
 #     src/server/db/leakCheck.queries.live.test.ts            LEAKCHECK_SQL_DATABASE_URL
 #     src/server/db/sessionIntegrity.live.test.ts             INTEGRITY_SQL_DATABASE_URL
 #     src/server/services/sessionRedaction.live.test.ts       REDACTION_SQL_DATABASE_URL
@@ -183,6 +184,7 @@ jobs:
             src/server/services/sessionFeatures.live.test.ts
             src/server/db/paging.queries.live.test.ts
             src/server/services/crisisPaging.handoffYes.live.test.ts
+            src/server/db/pagingHealth.live.test.ts
             src/server/db/leakCheck.queries.live.test.ts
             src/server/db/sessionIntegrity.live.test.ts
             src/server/services/sessionRedaction.live.test.ts

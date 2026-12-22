@@ -139,6 +139,7 @@ import { ToolTimeoutError, toolTimeoutMessage, toolTimeoutMs } from './toolTimeo
 import { EXPECTED_OVERLAY, OUTCOME_CASES, OVERLAY_ARGS, REGISTRY_RESULT } from './toolOverlays.testTable.js';
 import { OVERLAY_NOT_SHOWN_NOTE, OVERLAY_UNCONFIRMED_NOTE } from '../../shared/toolOverlayPolicy.js';
 import { getVoiceToolOutcome } from './toolOverlays.js';
+import { vendorHealthSnapshot } from './vendorHealth.service.js';
 import { appendChunk, abort as abortRecording, MUTED_TURN_TIMEOUT_MS } from './recorder.service.js';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -2067,6 +2068,8 @@ describe('opening attach', () => {
 
     expect(await settled).toBe('opened');
     expect(sb.sessions.get('s-attach-retry').initialAttach).toBe(false);
+    // Health strip (PRD S3): an opened sideband is the vendor connection working.
+    expect(vendorHealthSnapshot().signals.sideband.lastSuccessAt).not.toBeNull();
   });
 
   it('records a queryable failure on the session row once the attach budget is spent', async () => {
@@ -2148,12 +2151,16 @@ describe('opening attach', () => {
         if (event === 'end') handler();
       },
     };
+    const failuresBefore = vendorHealthSnapshot().signals.sideband.consecutiveFailures;
     sockets[0].emit('unexpected-response', {}, res);
     await flush();
     sockets[0].emit('close', 1006, Buffer.from(''));
     await flush();
 
     expect(failClosed).not.toHaveBeenCalled();
+    // Health strip (PRD S3): a refused upgrade counts against the vendor
+    // connection, as an error class only.
+    expect(vendorHealthSnapshot().signals.sideband.consecutiveFailures).toBe(failuresBefore + 1);
 
     await vi.advanceTimersByTimeAsync(12_000);
     await flush();
