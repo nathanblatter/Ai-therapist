@@ -10,9 +10,20 @@ name: PR verify
 #   scripts/redteam-db-setup.sh the red-team jobs use). The unit suite mocks
 #   the DB pool, so without this job a query, an upsert rule or a CHECK
 #   constraint is never executed before it merges. No secrets, no model
-#   calls, no cost: the files under test fake every model client. Add a file
-#   to the step's list when it follows the same pattern (skipped unless its
-#   *_DATABASE_URL variable names a throwaway database).
+#   calls, no cost: the files under test fake every model client and the
+#   pager. It runs (ai-therapist-463):
+#     src/server/services/allianceRating.live.test.ts         ALLIANCE_SQL_DATABASE_URL
+#     src/server/services/sessionFeatures.live.test.ts        SESSION_FEATURES_SQL_DATABASE_URL
+#     src/server/db/paging.queries.live.test.ts               PAGING_SQL_DATABASE_URL
+#     src/server/services/crisisPaging.handoffYes.live.test.ts  PAGING_SQL_DATABASE_URL
+#     src/server/db/leakCheck.queries.live.test.ts            LEAKCHECK_SQL_DATABASE_URL
+#     src/server/services/sessionRedaction.live.test.ts       REDACTION_SQL_DATABASE_URL
+#     src/server/config/db.pool.live.test.ts                  DB_POOL_LIVE_DATABASE_URL
+#   To add another file that follows the same pattern (skipped unless its
+#   *_DATABASE_URL variable names a throwaway database, no model call): add
+#   its variable to the step's env and the file to SQL_TEST_FILES. The step
+#   fails when any file skips a test or does not report its tests as passed.
+#   The other *.live.test.ts files call a paid model and stay manual.
 # - changes: what the WHOLE pull request changes against its base (the
 #   merge-base diff), whatever the last push touched. Docs-only pull requests
 #   stop at verify.
@@ -91,7 +102,9 @@ jobs:
           echo "$files"
 
           # code: anything the unit suite can be affected by.
-          if echo "$files" | grep -Eq '^(src/|evals/|package\.json$|package-lock\.json$|tsconfig\.json$|vitest\.config\.ts$)'; then
+          # This workflow file counts too: a change to the jobs below must run
+          # them, or an edit to the SQL-test list would merge unexercised.
+          if echo "$files" | grep -Eq '^(src/|evals/|package\.json$|package-lock\.json$|tsconfig\.json$|vitest\.config\.ts$|\.github/workflows/pr-verify\.yml$)'; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -155,15 +168,39 @@ jobs:
         env:
           ALLIANCE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           SESSION_FEATURES_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          PAGING_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          LEAKCHECK_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          REDACTION_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          # db.pool.live.test.ts refuses any database not named rt_dbpool_*;
+          # the step makes this one as a copy of the migrated rt_sql_tests.
+          DB_POOL_LIVE_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_dbpool_ci
+          SQL_TEST_FILES: >-
+            src/server/services/allianceRating.live.test.ts
+            src/server/services/sessionFeatures.live.test.ts
+            src/server/db/paging.queries.live.test.ts
+            src/server/services/crisisPaging.handoffYes.live.test.ts
+            src/server/db/leakCheck.queries.live.test.ts
+            src/server/services/sessionRedaction.live.test.ts
+            src/server/config/db.pool.live.test.ts
         run: |
           set -o pipefail
-          # One file per vitest run, one after the other: each file's backfill
-          # test walks every waiting session in the database, so the two must
-          # not have rows in it at the same time. Each cleans up after itself.
-          npx vitest run src/server/services/allianceRating.live.test.ts 2>&1 | tee sql-tests.log
-          npx vitest run src/server/services/sessionFeatures.live.test.ts 2>&1 | tee -a sql-tests.log
-          # A file that skipped itself (wrong variable, wrong database name)
-          # must fail the job, not pass it.
+          # Copied before any test writes a row or holds a connection.
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -c 'CREATE DATABASE rt_dbpool_ci TEMPLATE rt_sql_tests'
+          # One file per vitest run, one after the other: several files walk
+          # every waiting session in the database (the backfill and sweep
+          # tests), so no two may have rows in it at the same time. Each
+          # cleans up after itself.
+          : > sql-tests.log
+          for file in $SQL_TEST_FILES; do
+            npx vitest run "$file" 2>&1 | tee sql-tests-one.log
+            cat sql-tests-one.log >> sql-tests.log
+            # A file that skipped itself (wrong variable, wrong database name)
+            # exits 0, so the summary line has to say its tests passed.
+            if ! grep -Eq '^ +Tests +[0-9]+ passed \([0-9]+\)' sql-tests-one.log; then
+              echo "::error::$file did not report its tests as passed (skipped or not run)"
+              exit 1
+            fi
+          done
           if grep -Eq 'skipped' sql-tests.log; then
             echo "::error::SQL tests were skipped instead of run"
             exit 1

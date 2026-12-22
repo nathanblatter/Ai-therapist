@@ -279,7 +279,8 @@ describe.skipIf(!LIVE)('paging SQL against a scratch Postgres', () => {
       );
       const chain = await getIncidentChainSessionIds(b, new Date(Date.now() - 12 * HOUR));
       const assessed = await getParticipantAssessedRisk(chain, userId, new Date(Date.now() - 60_000));
-      expect(assessed).toEqual([{ session_id: b, severity: 'high', risk_score: 78 }]);
+      // subject null: the participant's own risk (no third-party or harm-to-others label).
+      expect(assessed).toEqual([{ session_id: b, severity: 'high', risk_score: 78, subject: null }]);
     });
   });
 
