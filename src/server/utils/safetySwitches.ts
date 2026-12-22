@@ -113,7 +113,8 @@ export const CONFIG_CACHE_MAX_AGE_MS = 10 * 60_000;
  *                      deployment that has it off (that changes what a
  *                      participant experiences without anyone deciding it).
  *   off_unless_fresh   on only while this process has read it as on within
- *                      its maximum age; otherwise off. For a switch that
+ *                      SAFETY_SWITCH_FRESH_MS (two refreshes: one missed
+ *                      read is tolerated, a second is not); otherwise off. For a switch that
  *                      opens something risky rather than closing it.
  *   killed_until_read  the last value read, as above; with none, the caller
  *                      is told nothing is known and refuses (the tool kill
@@ -781,7 +782,9 @@ export function safetySwitch(id: string, now: number = Date.now()): SafetySwitch
   const fresh = h.origin === 'read' && ageMs <= SAFETY_SWITCH_FRESH_MS;
   const overMaxAge = ageMs > spec.maxAgeMs;
   const state: SafetySwitchState = fresh ? 'read' : 'stale';
-  if (spec.unknown === 'off_unless_fresh' && (h.origin !== 'read' || overMaxAge)) {
+  // Not "within the maximum age": a refresh that has just failed is already
+  // unknown for a switch that opens something.
+  if (spec.unknown === 'off_unless_fresh' && !fresh) {
     return {
       value: spec.seeded,
       state,

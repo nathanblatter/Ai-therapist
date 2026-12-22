@@ -2904,7 +2904,7 @@ the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts
   or after a restart. Each switch declares what "cannot be read" means
   (`SWITCH_DECLARATIONS`; the table is in `docs/system-config-keys.md`, "Safety switches:
   what unknown means"). Most are *last known good, else the seeded default*. Two differ on
-  purpose: `video_input_prototype` is on only while read as on within the last 60 s (it opens
+  purpose: `video_input_prototype` is on only while read as on within the last 11 s, two refreshes (it opens
   something; unknown is always off), and the tool kill switch with nothing ever read refuses
   every non-safety tool (as before).
 - **Why not "unknown = on" for the safety floors.** With no value ever read and no file, the

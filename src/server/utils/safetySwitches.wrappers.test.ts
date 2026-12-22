@@ -130,7 +130,9 @@ describe.each([
         Promise.resolve(read()),
         new Promise<'waited'>((resolve) => setImmediate(() => resolve('waited'))),
       ]);
-      expect(answer, key).toBe(enabled);
+      // The camera prototype is the one switch whose unknown is OFF: it
+      // opens something, so it does not outlive the reads that said so.
+      expect(answer, key).toBe(key === 'video_input_prototype' ? false : enabled);
     }
   });
 });

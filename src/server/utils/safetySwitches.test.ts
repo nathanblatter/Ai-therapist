@@ -314,15 +314,16 @@ describe('THE RULE: a switch read as ON never silently becomes OFF because a rea
 });
 
 describe('declared direction of the two switches that are not "last known good"', () => {
-  it('video_input_prototype: on only while this process has read it as on within its maximum age; never from last known good', async () => {
+  it('video_input_prototype: on only while this process has read it as on within the last two refreshes; never from last known good', async () => {
     const { loader, state } = database({ video_input_prototype: { enabled: true } });
     _configureSafetySwitchesForTests({ loader, stateFile: file });
     await boot();
     expect(safetySwitchOn('video_input_prototype')).toBe(true);
     state.fail = true;
-    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_MAX_AGE_MS - SAFETY_SWITCH_REFRESH_MS);
+    // One missed refresh is tolerated; no longer than SAFETY_SWITCH_FRESH_MS.
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 1);
     expect(safetySwitchOn('video_input_prototype')).toBe(true);
-    await vi.advanceTimersByTimeAsync(2 * SAFETY_SWITCH_REFRESH_MS);
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_FRESH_MS - SAFETY_SWITCH_REFRESH_MS);
     expect(safetySwitch('video_input_prototype.enabled')).toMatchObject({
       value: false,
       state: 'stale',
