@@ -417,3 +417,22 @@ describe('the safety backstop tick', () => {
     }
   });
 });
+
+// Third audit 4(c): the scan tick reports its own passes (utils/sweepLiveness.ts).
+describe('the message-safety scan reports its liveness', () => {
+  it('a pass whose claim query fails is a failed pass; one that can read is a good one', async () => {
+    const live = await import('../utils/sweepLiveness.js');
+    live._resetSweepLivenessForTests();
+    live.sweepStarted('message_safety_scan', 180_000);
+    for (let i = 0; i < live.SWEEP_FAILING_AFTER_TICKS; i++) {
+      dbMocks.claimStaleScanMessages.mockRejectedValueOnce(new Error('db down'));
+      await sweepStaleScans();
+    }
+    expect(live.sweepReading('message_safety_scan')).toMatchObject({ problem: 'failing', consecutiveFailures: 3 });
+    dbMocks.claimStaleScanMessages.mockResolvedValueOnce([]);
+    await sweepStaleScans();
+    expect(live.sweepReading('message_safety_scan')).toMatchObject({ problem: null, consecutiveFailures: 0 });
+    expect(live.sweepReading('message_safety_scan').lastOkAt).not.toBeNull();
+    live._resetSweepLivenessForTests();
+  });
+});

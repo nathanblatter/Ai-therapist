@@ -1176,3 +1176,24 @@ describe('the response to a LATE score is capped like any owed response (review 
     expect(m.finishRescoreActAbandon).not.toHaveBeenCalled();
   });
 });
+
+// Third audit 4(c): the sweeps report their own passes (utils/sweepLiveness.ts).
+describe('the re-score sweep and the owed-response backstop report their liveness', () => {
+  it('a backstop that cannot look for owed responses is a failed pass; one that can is a good one', async () => {
+    const live = await import('../utils/sweepLiveness.js');
+    live._resetSweepLivenessForTests();
+    live.sweepStarted('owed_response_backstop', 180_000);
+    live.sweepStarted('unknown_turn_rescore', 180_000);
+    for (let i = 0; i < live.SWEEP_FAILING_AFTER_TICKS; i++) {
+      m.claimResponseActs.mockRejectedValueOnce(new Error('db down'));
+      await sweepUnknownTurnRescores();
+    }
+    expect(live.sweepReading('owed_response_backstop')).toMatchObject({ problem: 'failing', consecutiveFailures: 3 });
+    // The re-score sweep itself ran each time (its own pass did not fail).
+    expect(live.sweepReading('unknown_turn_rescore')).toMatchObject({ problem: null, consecutiveFailures: 0 });
+    expect(live.sweepReading('unknown_turn_rescore').lastOkAt).not.toBeNull();
+    await sweepUnknownTurnRescores();
+    expect(live.sweepReading('owed_response_backstop')).toMatchObject({ problem: null, consecutiveFailures: 0 });
+    live._resetSweepLivenessForTests();
+  });
+});

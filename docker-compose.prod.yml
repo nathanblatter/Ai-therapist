@@ -20,6 +20,14 @@ services:
       # per-session version record now reads env.DEMO_SITE as 'false' instead
       # of absent.
       DEMO_SITE: 'false'
+      # Last known good of the safety switches (src/server/utils/safetySwitches.ts),
+      # on the named volume below so it survives a deploy: a new container that
+      # starts while the database is down restores every switch from it instead
+      # of running with every gate off. Both replicas of a blue-green swap share
+      # the file. Pinned here so the box's .env cannot move or disable it.
+      SAFETY_SWITCH_STATE_FILE: /var/lib/ai-therapist/safety-switches/safety-switches.json
+    volumes:
+      - safety_switch_state:/var/lib/ai-therapist/safety-switches
     networks:
       - web
     healthcheck:
@@ -51,6 +59,9 @@ services:
 volumes:
   caddy_data:
   caddy_config:
+  # A few hundred bytes: the safety switches as last read (no secrets, no
+  # participant data).
+  safety_switch_state:
 
 networks:
   web:

@@ -29,7 +29,11 @@ import {
   SAFETY_SWITCH_FRESH_MS,
   SAFETY_SWITCH_MAX_AGE_MS,
   SAFETY_SWITCH_REFRESH_MS,
+  SAFETY_SWITCH_RESTORE_MAX_AGE_MS,
   SAFETY_SWITCH_TIMEOUT_MS,
+  TOOL_KILL_LIST_MAX_AGE_MS,
+  safetySwitchReadiness,
+  toolKillListExpired,
   SAFETY_SWITCH_UNREADABLE_LOG_MS,
   SWITCH_DECLARATIONS,
   UNTRACKED_CONFIG_KEYS,
@@ -653,5 +657,352 @@ describe('inside a unit test that asked for nothing', () => {
     expect(await safetySwitchOnAsync('opening_contract')).toBe(true);
     // Never read, and unreadable: the seeded off.
     expect(await safetySwitchOnAsync('honest_endings')).toBe(false);
+  });
+});
+
+// ---- wave 4, package X0: a never-read gate cannot serve ----------------------
+
+describe('readiness (third audit, cold-read): not ready until read or restored', () => {
+  it('inside a unit test there is no substrate: not applicable, ready', () => {
+    _resetSafetySwitchesForTests();
+    expect(safetySwitchReadiness()).toEqual({ ready: true, reason: null, basis: 'not_applicable' });
+  });
+
+  it('database unreachable at boot and no file: NOT ready, and it names the reason', async () => {
+    const { loader, state } = database(allOn());
+    state.fail = true;
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    expect(await boot()).toEqual({ read: false, restored: 0 });
+    expect(safetySwitchReadiness()).toEqual({ ready: false, reason: 'safety_switches_not_read', basis: null });
+  });
+
+  it('not ready is not for ever: the first refresh that succeeds makes it ready', async () => {
+    const { loader, state } = database(allOn());
+    state.fail = true;
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    expect(safetySwitchReadiness().ready).toBe(false);
+    state.fail = false;
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 10);
+    expect(safetySwitchReadiness()).toEqual({ ready: true, reason: null, basis: 'read' });
+  });
+
+  it('database unreachable at boot WITH a file: ready, restored, every gate on its last value', async () => {
+    const first = database(allOn());
+    _configureSafetySwitchesForTests({ loader: first.loader, stateFile: file });
+    await boot();
+    _restartSafetySwitchesForTests();
+    first.state.fail = true;
+    expect((await boot()).restored).toBe(SAFETY_SWITCHES.length);
+    expect(safetySwitchReadiness()).toEqual({ ready: true, reason: null, basis: 'last_known_good' });
+    for (const key of LKG_GATE_KEYS) expect(safetySwitchOn(key), key).toBe(true);
+  });
+
+  it('LATCHED: a ready process stays ready through any number of failed refreshes', async () => {
+    const { loader, state } = database(allOn());
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    expect(safetySwitchReadiness()).toMatchObject({ ready: true, basis: 'read' });
+    state.fail = true;
+    await vi.advanceTimersByTimeAsync(3 * 24 * 60 * 60_000);
+    expect(safetySwitchHealth().status).toBe('degraded');
+    expect(safetySwitchReadiness()).toEqual({ ready: true, reason: null, basis: 'read' });
+  });
+
+  it('a file that does not hold every gate (an older image wrote it) does not make a process ready', async () => {
+    const first = database(allOn());
+    _configureSafetySwitchesForTests({ loader: first.loader, stateFile: file });
+    await boot();
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as { switches: Record<string, unknown> };
+    delete saved.switches['end_session_crisis_guard_strict.enabled'];
+    fs.writeFileSync(file, JSON.stringify(saved));
+    _restartSafetySwitchesForTests();
+    first.state.fail = true;
+    expect((await boot()).restored).toBe(SAFETY_SWITCHES.length - 1);
+    expect(safetySwitchReadiness().ready).toBe(false);
+    expect(safetySwitchKnown('end_session_crisis_guard_strict.enabled')).toBe(false);
+  });
+});
+
+describe('last known good: maximum age on restore (24 hours)', () => {
+  it('the limit is 24 hours', () => {
+    expect(SAFETY_SWITCH_RESTORE_MAX_AGE_MS).toBe(24 * 60 * 60_000);
+  });
+
+  it('a file just inside the limit is restored', async () => {
+    const first = database(allOn());
+    _configureSafetySwitchesForTests({ loader: first.loader, stateFile: file });
+    await boot();
+    _restartSafetySwitchesForTests();
+    first.state.fail = true;
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_RESTORE_MAX_AGE_MS - 60_000);
+    expect((await boot()).restored).toBe(SAFETY_SWITCHES.length);
+    expect(safetySwitchOn('unknown_turn_floor')).toBe(true);
+  });
+
+  it('a file older than the limit is NOT restored: never read, not ready, declared defaults, and the strip says why', async () => {
+    const first = database({ ...allOn(), features: { disabled_tools: ['a_tool'] } });
+    _configureSafetySwitchesForTests({ loader: first.loader, stateFile: file });
+    await boot();
+    _restartSafetySwitchesForTests();
+    first.state.fail = true;
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_RESTORE_MAX_AGE_MS + 60_000);
+    expect(await boot()).toEqual({ read: false, restored: 0 });
+    for (const key of GATE_KEYS) {
+      expect(safetySwitch(`${key}.enabled`), key).toMatchObject({ value: false, state: 'unknown', origin: 'default' });
+    }
+    // The kill list is never read too: its caller refuses non-safety tools.
+    expect(safetySwitchKnown('features.disabled_tools')).toBe(false);
+    expect(safetySwitchReadiness().ready).toBe(false);
+    const health = safetySwitchHealth();
+    expect(health.status).toBe('degraded');
+    expect(health.detail).toMatch(/never_read: /);
+    expect(health.detail).toMatch(/last_known_good_too_old/);
+    expect(health.notes.map((n) => n.kind)).toContain('last_known_good_too_old');
+    expect(logged.error.mock.calls.some((c) => /older than 24 h/.test(String(c[0])))).toBe(true);
+
+    // The database answers: the old file is moot, and the note goes.
+    first.state.fail = false;
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 10);
+    expect(safetySwitchHealth()).toMatchObject({ status: 'ok', notes: [] });
+    expect(safetySwitchReadiness().ready).toBe(true);
+  });
+
+  it('video_input_prototype is never restored as on, whatever the file says and however fresh it is', async () => {
+    const first = database({ video_input_prototype: { enabled: true } });
+    _configureSafetySwitchesForTests({ loader: first.loader, stateFile: file });
+    await boot();
+    expect(safetySwitchOn('video_input_prototype')).toBe(true);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      switches: Record<string, { value?: unknown }>;
+    };
+    expect(saved.switches['video_input_prototype.enabled'].value).toBe(true);
+    _restartSafetySwitchesForTests();
+    first.state.fail = true;
+    await boot();
+    expect(safetySwitch('video_input_prototype.enabled')).toMatchObject({ value: false, origin: 'default' });
+    expect(safetySwitchOn('video_input_prototype')).toBe(false);
+  });
+});
+
+describe('last known good on a shared volume: two writers (blue and green)', () => {
+  it('the temporary file is named for its writer (host and pid), so two containers with the same pid never share one', async () => {
+    const writes: string[] = [];
+    const realWrite = fs.promises.writeFile;
+    const spy = vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (target, ...rest) => {
+      writes.push(String(target));
+      return (realWrite as (...a: unknown[]) => Promise<void>)(target, ...rest);
+    });
+    const { loader } = database(allOn());
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    spy.mockRestore();
+    expect(writes).toHaveLength(1);
+    const host = os
+      .hostname()
+      .replace(/[^A-Za-z0-9_-]/g, '_')
+      .slice(0, 64);
+    expect(writes[0]).toBe(`${file}.${host}.${process.pid}.tmp`);
+    // Renamed over: nothing is left beside the file.
+    expect(fs.readdirSync(dir)).toEqual([path.basename(file)]);
+  });
+
+  it('many interleaved whole-file writes from two writers: the file is always one complete, valid state', async () => {
+    // The same sequence the substrate uses (write beside, rename over), from
+    // two "containers" with the same pid and different host names.
+    const body = (who: string, n: number) =>
+      JSON.stringify({ version: 1, database: 'x', savedAt: `${who}-${n}`, switches: { who, pad: 'x'.repeat(4096) } });
+    const writer = async (who: string) => {
+      for (let n = 0; n < 60; n++) {
+        const tmp = `${file}.${who}.19.tmp`;
+        await fs.promises.writeFile(tmp, body(who, n), { mode: 0o600 });
+        await fs.promises.rename(tmp, file);
+      }
+    };
+    let reads = 0;
+    let stop = false;
+    const reader = (async () => {
+      while (!stop) {
+        try {
+          const parsed = JSON.parse(await fs.promises.readFile(file, 'utf8')) as { switches: { who: string } };
+          expect(['blue', 'green']).toContain(parsed.switches.who);
+          reads += 1;
+        } catch (err) {
+          // Before the first rename the file does not exist; nothing else may fail.
+          expect((err as NodeJS.ErrnoException).code).toBe('ENOENT');
+        }
+      }
+    })();
+    vi.useRealTimers();
+    await Promise.all([writer('blue'), writer('green')]);
+    stop = true;
+    await reader;
+    expect(reads).toBeGreaterThan(0);
+    expect(fs.readdirSync(dir)).toEqual([path.basename(file)]);
+  });
+
+  it('a process on another database ignores the shared file', async () => {
+    const first = database(allOn());
+    _configureSafetySwitchesForTests({ loader: first.loader, stateFile: file });
+    await boot();
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as { database: string };
+    fs.writeFileSync(file, JSON.stringify({ ...saved, database: 'another-database' }));
+    _restartSafetySwitchesForTests();
+    first.state.fail = true;
+    expect((await boot()).restored).toBe(0);
+    expect(safetySwitchReadiness().ready).toBe(false);
+  });
+});
+
+describe('the strip: a malformed or deleted switch row, and a file that cannot be saved', () => {
+  it('a malformed row is a successful read of off, and is REPORTED (it used to be one warn line)', async () => {
+    const { loader, state } = database({ unknown_turn_floor: { enabled: true } });
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    expect(safetySwitchHealth().status).toBe('ok');
+    state.rows.unknown_turn_floor = 'not json at all';
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 10);
+    expect(safetySwitchOn('unknown_turn_floor')).toBe(false);
+    const health = safetySwitchHealth();
+    expect(health.status).toBe('degraded');
+    expect(health.detail).toBe('malformed: unknown_turn_floor.enabled');
+    expect(health.notes).toEqual([
+      { kind: 'malformed', ids: ['unknown_turn_floor.enabled'], since: expect.any(String) },
+    ]);
+    expect(health.problems).toEqual([]);
+    // Fixed in the database: the reading clears on the next refresh.
+    state.rows.unknown_turn_floor = { enabled: true };
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 10);
+    expect(safetySwitchHealth()).toMatchObject({ status: 'ok', notes: [] });
+  });
+
+  it.each([
+    ['"true"', { enabled: 'true' }],
+    ['1', { enabled: 1 }],
+    ['null', { enabled: null }],
+  ])('an `enabled` that is %s (not a boolean) is read as off and reported as malformed', async (_name, row) => {
+    const { loader } = database({ output_content_guard: row });
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    expect(safetySwitchOn('output_content_guard')).toBe(false);
+    expect(safetySwitchHealth().detail).toBe('malformed: output_content_guard.enabled');
+  });
+
+  it('a tool kill list that is not a list disables nothing, as before, and is reported as malformed', async () => {
+    const { loader, state } = database({ features: { disabled_tools: 'log_mood' } });
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    expect(safetySwitchKnown('features.disabled_tools')).toBe(true);
+    expect(safetySwitchHealth()).toMatchObject({ status: 'degraded', detail: 'malformed: features.disabled_tools' });
+    // No list at all is ordinary (nothing was ever disabled).
+    state.rows.features = { voice_enabled: true };
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 10);
+    expect(safetySwitchHealth()).toMatchObject({ status: 'ok', notes: [] });
+  });
+
+  it('a switch that was ON and whose row is deleted is reported until the row is back', async () => {
+    const { loader, state } = database({ sideband_gap_enforcement: { enabled: true } });
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    delete state.rows.sideband_gap_enforcement;
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 10);
+    expect(safetySwitchOn('sideband_gap_enforcement')).toBe(false);
+    expect(safetySwitchHealth()).toMatchObject({
+      status: 'degraded',
+      detail: 'row_missing: sideband_gap_enforcement.enabled',
+    });
+    // Still gone an hour later: still reported.
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(safetySwitchHealth().detail).toBe('row_missing: sideband_gap_enforcement.enabled');
+    // Written back as off, on purpose: no longer a fault.
+    state.rows.sideband_gap_enforcement = { enabled: false };
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 10);
+    expect(safetySwitchHealth()).toMatchObject({ status: 'ok', notes: [] });
+  });
+
+  it('a row that was never there (a migration not applied yet) is not a fault', async () => {
+    const { loader } = database({});
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    expect(safetySwitchHealth()).toMatchObject({ status: 'ok', notes: [] });
+  });
+
+  it('a switch that was ON in last known good and whose row is gone at the first read is reported too', async () => {
+    const first = database({ honest_endings: { enabled: true } });
+    _configureSafetySwitchesForTests({ loader: first.loader, stateFile: file });
+    await boot();
+    _restartSafetySwitchesForTests();
+    delete first.state.rows.honest_endings;
+    await boot();
+    expect(safetySwitchHealth().detail).toBe('row_missing: honest_endings.enabled');
+  });
+
+  it('"state file could not be saved" is on the strip while it lasts, and clears when a write lands', async () => {
+    const { loader } = database(allOn());
+    // A directory where the file should be: every write fails.
+    const blocked = path.join(dir, 'blocked');
+    fs.mkdirSync(path.join(blocked, 'lkg.json'), { recursive: true });
+    _configureSafetySwitchesForTests({ loader, stateFile: path.join(blocked, 'lkg.json') });
+    await boot();
+    const health = safetySwitchHealth();
+    expect(health.status).toBe('degraded');
+    expect(health.detail).toBe('last_known_good_not_saved');
+    expect(health.notes).toEqual([{ kind: 'last_known_good_not_saved', ids: [], since: expect.any(String) }]);
+    // Nothing is left behind by the failed write.
+    expect(fs.readdirSync(blocked)).toEqual(['lkg.json']);
+
+    fs.rmdirSync(path.join(blocked, 'lkg.json'));
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 10);
+    await persisted();
+    expect(safetySwitchHealth()).toMatchObject({ status: 'ok', notes: [] });
+  });
+
+  it('the kill list past its limit is on the strip: tool_kill_list_expired', async () => {
+    const { loader, state } = database({ features: { disabled_tools: [] } });
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    expect(toolKillListExpired()).toBe(false);
+    state.fail = true;
+    await vi.advanceTimersByTimeAsync(TOOL_KILL_LIST_MAX_AGE_MS - 30_000);
+    expect(toolKillListExpired()).toBe(false);
+    expect(safetySwitchHealth().detail).not.toMatch(/tool_kill_list_expired/);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(toolKillListExpired()).toBe(true);
+    expect(safetySwitchHealth().detail).toMatch(/tool_kill_list_expired: features\.disabled_tools/);
+    state.fail = false;
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 10);
+    expect(toolKillListExpired()).toBe(false);
+  });
+
+  it('a kill list that was never read is not "expired": that case is the caller\'s own', async () => {
+    const { loader, state } = database({});
+    state.fail = true;
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    expect(toolKillListExpired()).toBe(false);
+    expect(safetySwitchKnown('features.disabled_tools')).toBe(false);
+  });
+});
+
+describe('the refresh reports its own liveness (utils/sweepLiveness.ts)', () => {
+  it('a refresh that cannot read is a failed pass of switch_refresh; one that reads is a good one', async () => {
+    const live = await import('./sweepLiveness.js');
+    live._resetSweepLivenessForTests();
+    const { loader, state } = database(allOn());
+    _configureSafetySwitchesForTests({ loader, stateFile: file });
+    await boot();
+    expect(live.sweepReading('switch_refresh')).toMatchObject({
+      started: true,
+      intervalMs: SAFETY_SWITCH_REFRESH_MS,
+      problem: null,
+      consecutiveFailures: 0,
+    });
+    state.fail = true;
+    await vi.advanceTimersByTimeAsync(3 * SAFETY_SWITCH_REFRESH_MS + 10);
+    expect(live.sweepReading('switch_refresh')).toMatchObject({ problem: 'failing', consecutiveFailures: 3 });
+    state.fail = false;
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 10);
+    expect(live.sweepReading('switch_refresh')).toMatchObject({ problem: null, consecutiveFailures: 0 });
+    live._resetSweepLivenessForTests();
   });
 });

@@ -785,8 +785,25 @@ describe('wave 4: the response that waits on a debt', () => {
     expect(upsert.mock.calls[1][0]).not.toHaveProperty('askedAt');
   });
 
-  it('the one limit on a late steer is five minutes', async () => {
+  it('an owed steer lives five minutes', async () => {
     const svc = await boot();
     expect(svc.OWED_STEER_MAX_AGE_MS).toBe(5 * 60 * 1000);
+  });
+});
+
+// Third audit 4(c): the sweep reports its own passes (utils/sweepLiveness.ts).
+describe('the owed-steer sweep reports its liveness', () => {
+  it('a pass on a store that cannot be read is a failed pass, not "nothing owed"; a readable one is good', async () => {
+    const svc = await boot();
+    const live = await import('../utils/sweepLiveness.js');
+    live._resetSweepLivenessForTests();
+    live.sweepStarted('owed_steer_sweep', 10_000);
+    await svc.sweepOwedSteers();
+    expect(live.sweepReading('owed_steer_sweep')).toMatchObject({ problem: null, consecutiveFailures: 0 });
+    expect(live.sweepReading('owed_steer_sweep').lastOkAt).not.toBeNull();
+    db.missing = true;
+    for (let i = 0; i < live.SWEEP_FAILING_AFTER_TICKS; i++) await svc.sweepOwedSteers();
+    expect(live.sweepReading('owed_steer_sweep')).toMatchObject({ problem: 'failing', consecutiveFailures: 3 });
+    live._resetSweepLivenessForTests();
   });
 });

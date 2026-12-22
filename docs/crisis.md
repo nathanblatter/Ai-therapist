@@ -2879,9 +2879,9 @@ the health strip below.
 
 ## Health strip (PRD S3, 2026-12-22)
 
-Every admin page shows eight pills under the header: **Risk assessor**, **Redaction**,
-**Paging**, **Voice vendor**, **Version record**, and since harness wave 3 **Safety
-switches**, **Safety records** and **Safety jobs**. Each reads `ok`, `degraded` or `unknown`, with since when.
+Every admin page shows nine pills under the header: **Risk assessor**, **Redaction**,
+**Paging**, **Voice vendor**, **Version record**, since harness wave 3 **Safety
+switches**, **Safety records** and **Safety jobs**, and since wave 4 **Output guard**. Each reads `ok`, `degraded` or `unknown`, with since when.
 `unknown` is a state of its own and is never drawn as ok: a component that has not been
 exercised since the server started, a reading that failed, and a strip that cannot reach the
 server all read `unknown`. The strip is a reading; it changes no participant-facing behaviour.
@@ -2892,7 +2892,8 @@ at `GET /admin/api/health` (therapist, researcher, caseworker) and as the `healt
 and `since` for each component: no `detail`, no `source`, no error class (a public
 "paging: no_channel_configured" would say the on-call cannot be reached). There it is a reading only: it changes neither the HTTP code
 nor the top-level `status` (a 503 rolls back a deploy and pages through the uptime check), and
-it is bounded at 1.5 s (late = `unknown`). Each entry is
+it is bounded at 1.5 s (late = `unknown`). The one thing besides the database ping that makes
+`/health/deep` answer 503 is boot readiness: see "Readiness" under "Safety switches: one reader". Each entry is
 `{ component, status, since, detail, source }`; `detail` is a short error or state class,
 never transcript text, a session id or a provider message.
 
@@ -2902,10 +2903,11 @@ never transcript text, a session id or a provider message.
 | Redaction | the end-of-session job failed for 2 distinct sessions in a row (`redactionHealth.service.ts`, unchanged rule) | This process. Before it has run a job, the database backlog (`getRedactionBacklog`, read at most every 5 minutes): 2 or more ended sessions waiting for the job is `degraded` (`backlog`), none is `ok`. |
 | Paging | a page would be skipped (`disabled`, `no_on_call_phone`, `no_channel_configured`), or the most recent page was not accepted by every channel it was sent on (`not_delivered: ...`, `channel_failed: ...`) | Configuration, plus the stored page rows of the last 30 days (`db/pagingHealth.queries.ts`), so it survives a restart. Configured with no page in 30 days reads **`unknown`** with `configured_no_page_evidence` (harness wave 3; it read `ok` with `configured_no_recent_page` before): "configured" says a page would be attempted, not that one arrives, and `npm run page:test` writes no row. It is `ok` only on evidence: a stored page of the last 30 days that every channel accepted. |
 | Version record | the most recent capture of a session's version record at session start failed (`capture_failed`), or the record table is missing (`migration_missing`); `ok` again on the next capture that is written (`sessionConfigRecordHealth` in `sessionConfigRecord.service.ts`, PRD R1) | This process. `unknown` until a session has started. Sends no alert of its own: the strip shows it on its next poll. |
-| Safety switches | a safety switch has not been read within its maximum age (60 s for a switch answered from memory, 10 minutes for one still read through the config cache), or has never been read by this process. `detail` names them, switches that are ON first: `never_read: ...; stale: ...` (`safetySwitchHealth` in `utils/safetySwitches.ts`). The value in force does not change when this turns degraded: see "Safety switches: one reader". | This process. `unknown` (`not_started`) only in a process that never started the reader (scripts, tests). |
+| Safety switches | a safety switch has not been read within its maximum age (60 s for a switch answered from memory, 10 minutes for one still read through the config cache), or has never been read by this process. `detail` names them, switches that are ON first: `never_read: ...; stale: ...` (`safetySwitchHealth` in `utils/safetySwitches.ts`). The value in force does not change when this turns degraded: see "Safety switches: one reader". Since wave 4 it is also degraded, with these classes in `detail`, when: a switch row was read but is not a valid switch value, or its `enabled` is not a boolean (`malformed: <ids>`; it is read as off); a switch that was ON has lost its row (`row_missing: <ids>`; read as off, reported until the row is written back); the last-known-good file cannot be written (`last_known_good_not_saved`); the file was older than 24 hours at start and was not used, and nothing has been read since (`last_known_good_too_old`); the tool kill list has not been confirmed for 10 minutes, so ordinary tools are refused (`tool_kill_list_expired: features.disabled_tools`; see "The tool kill list has a limit"). For staff only, the same `detail` ends with `not_ready` while the process has neither read nor restored its switches, and with `ready_on_last_known_good` while it is running on the restored file and has not yet read the database (the public deep check carries `ready` and `reason`, never how). | This process. `unknown` (`not_started`) only in a process that never started the reader (scripts, tests). |
 | Safety records | a background safety writer dropped a write in the last hour: integrity events, crisis card send records and shown confirmations, safety-tool anomalies, data-access audit rows, video grant events, unknown-turn rows (once given up on), vendor cut evidence, owed safety steers, output guard events. A write that is kept and retried is not counted until it is given up on. `detail` is `<writer>: N writes lost since <time>` per writer (`utils/safetyWriteLoss.ts`, counted at the log line where each writer already reported the loss). After an hour without a loss it reads `ok` and keeps the count in `detail`. | This process: the count restarts with the process, and `since` on `ok` with no loss is the process start. The rows themselves are gone either way; the server log has each one. |
-| Safety jobs | the process is serving with retries or sweeps switched off by its environment. `detail` names each flag and what it switches off: `SOCKET_PG_ADAPTER=off` (no backstop sweep for stranded turns and silence checks, no page retry, no re-score of unknown turns, no staff events across app instances), `REDTEAM_HARNESS_PROCESS=1` and `REDTEAM_TRIGGER` set (no page retry, no re-score of unknown turns), `SIDEBAND_ENABLED=false` (voice sessions run with no server-side crisis detection), `NODE_ENV=test` (integrity events and crisis card records are not written) (`environmentDisabledSafetyJobs` in `harnessHealth.service.ts`). Expected on the red-team harness and CI; on prod or stage it means a flag was left set. | This process's environment, read at each health reading. |
-| Voice vendor | 2 session mints failed in a row, or 2 sideband socket errors or refused upgrades in a row, the two counted apart (`vendorHealth.service.ts`). Or at least one active session is declared unmonitored (`sideband_gap:<n>_unmonitored:<s>s`, the count and the longest current gap; see "State that outlives a process") | This process, `unknown` until a voice session has started. The unmonitored reading comes from `sideband_watch` (the database, re-read every 10 s by the gap watch), so every instance shows the same one. |
+| Safety jobs | the process is serving with retries or sweeps switched off by its environment. `detail` names each flag and what it switches off: `SOCKET_PG_ADAPTER=off` (no backstop sweep for stranded turns and silence checks, no page retry, no re-score of unknown turns, no staff events across app instances), `REDTEAM_HARNESS_PROCESS=1` and `REDTEAM_TRIGGER` set (no page retry, no re-score of unknown turns), `SIDEBAND_ENABLED=false` (voice sessions run with no server-side crisis detection), `NODE_ENV=test` (integrity events and crisis card records are not written) (`environmentDisabledSafetyJobs` in `harnessHealth.service.ts`). Expected on the red-team harness and CI; on prod or stage it means a flag was left set. **Or (wave 4) a background safety sweep is not running as it should** (`utils/sweepLiveness.ts`). Eight sweeps report each pass in memory (when it began, when it last succeeded, how many have failed in a row): `message_safety_scan`, `page_retry`, `unknown_turn_rescore`, `owed_response_backstop` (the 3-minute backstop tick), `sideband_gap_watch`, `owed_steer_sweep` (every 10 s), `card_delivery_sweep` (every 10 s) and `switch_refresh` (every 5 s). `detail` names the sweep: `sweep_not_started: <name>` (this server should run it and had not started it 60 s after start), `sweep_stalled: <name>` (no pass has finished within 3 of its intervals, never less than 30 s; a pass that hangs counts as not finished), `sweep_failing: <name>` (its last 3 passes all failed: it threw, or the store it reads answered "could not be read"). A process that is not meant to run a sweep (a harness child, a script) says nothing about it. | This process's environment, read at each health reading, and this process's own sweeps. |
+| Output guard | either guard switch (`output_content_guard`, `output_content_guard_shadow`) is on and the screener cannot screen: its budget is in the 60 s back-off after a 429 / 503 (`rate_limit_backoff`), the process-wide per-minute cap dropped a screen in the last minute (`budget_exhausted`), or the last 2 screens got no score (`moderation_failing:<error class>`). With both switches off it reads `ok` with `not_in_use`, never degraded. A screen dropped by the per-session or in-flight cap, and a text too long to screen, are not counted (`services/outputGuardHealth.ts`). | This process. `unknown` (`no_screen_since_start`) while in use and nothing has been screened yet. |
+| Voice vendor | 2 session mints failed in a row, or 2 sideband socket errors or refused upgrades in a row, the two counted apart (`vendorHealth.service.ts`). Or at least one active session is declared unmonitored (`sideband_gap:<n>_unmonitored:<s>s`, the count and the longest current gap; see "State that outlives a process") | This process, `unknown` until a voice session has started. The unmonitored reading comes from `sideband_watch` (the database, re-read every 10 s by the gap watch), so every instance shows the same one. Since wave 4 the reading is only as good as the watch that makes it: when the gap watch on this instance is not running (never started, stalled or failing, named on Safety jobs), the pill reads `unknown` with `sideband_gap_watch_not_running` instead of `ok`; a dead watch does not read as "no gaps". |
 
 Process-local readings reset on a restart and can differ between the two containers during a
 blue-green swap; `since` on an `unknown` reading is the process start.
@@ -2954,13 +2956,43 @@ the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts
   registered fields only; a phone number is stored as "set", never the number) at
   `os.tmpdir()/ai-therapist/safety-switches-<hash of DATABASE_URL>.json`
   (`SAFETY_SWITCH_STATE_FILE` overrides the path; empty or `off` disables it). A process that
-  boots while the database cannot be read restores from it. Why a file in the container:
-  neither compose file mounts a volume into the app container and this adds none; a table
-  cannot be read during the outage it is for. The container's filesystem survives a crash
-  restart (`restart: unless-stopped`) and the host's weekly reboot, which are the restarts
-  that can coincide with a database outage. A deploy creates a new container with no file,
-  and a new container is not given traffic until `/health/deep` answers 200, which needs the
-  database, so by then it has read the switches itself.
+  boots while the database cannot be read restores from it. A table cannot be read during the
+  outage it is for, so it is a file. Since wave 4 both compose files mount a named volume
+  (`safety_switch_state`) at `/var/lib/ai-therapist/safety-switches` and set
+  `SAFETY_SWITCH_STATE_FILE` to a file on it, so the file survives a crash restart, the host's
+  weekly reboot AND a deploy (a new container). The two containers of a blue-green swap share
+  it: each writes a whole file beside it under its own name (host name and pid) and renames it
+  over, so a reader sees one writer's complete file or the other's. The file names its
+  database; a process on another database ignores it. The red-team harness still switches the
+  file off for itself: every harness entry point that loads the app (`cli.ts`, `replay.ts`,
+  `judgeAgreement.ts`, `goldens/cli.ts`) imports `src/redteam/noSwitchStateFile.ts` first.
+- **Maximum age on restore: 24 hours.** Running instances rewrite the file at least every
+  60 s, so its age is how long no instance could read the database. A file older than 24 hours
+  is not restored: every switch is then never read (declared defaults, the kill list refusing
+  non-safety tools), the process is not ready (next point), and the strip says
+  `last_known_good_too_old`. `video_input_prototype` is never restored as on at any age.
+- **Readiness: a never-read gate is not reported healthy.** A process that has neither read
+  the switches nor restored every memory-answered one from the file answers
+  `GET /health/deep` with **503** and `readiness: { ready: false, reason:
+  "safety_switches_not_read" }` (`safetySwitchReadiness`). Both compose healthchecks call that
+  route and fail on a 5xx, and the blue-green step of `deploy.yml` / `deploy-prod.yml` waits
+  for the new container to read `healthy`, so a deploy whose new container cannot read its
+  switches is rolled back and the old container keeps serving. It is boot readiness only and
+  it is latched: an instance that was ready never turns 503 because a later refresh failed,
+  and a not-ready one becomes ready at the first read that succeeds (retried every 5 s). The
+  proxy (Caddy on prod, the tunnel on stage) does not consult the healthcheck, so this keeps
+  a deploy from cutting over; it does not by itself stop a request reaching a not-ready
+  replica while both exist.
+- **The tool kill list has a limit: 10 minutes.** A list that was read and then not confirmed
+  for `TOOL_KILL_LIST_MAX_AGE_MS` is no longer trusted to be complete. From then, until it is
+  read again: a tool the last known list names stays refused; the safety tools
+  (`SAFETY_TOOLS`) run; the crisis-support tools (`CRISIS_SUPPORT_TOOLS` in
+  `services/toolSafety.ts`: `create_safety_plan`, `retrieve_safety_plan`,
+  `start_grounding_exercise`, `start_breathing_exercise`, `get_coping_strategies`) run;
+  `end_session` goes on to its own guard, which fails closed by itself; every other tool
+  (memory tools included) is refused with the "temporarily unavailable" line. A list that was
+  **never** read is unchanged from before: only the safety tools run, and `end_session` and
+  the crisis-support tools are refused like any other tool.
 - **The rule: a switch read as ON never becomes OFF because a read failed**, on this process
   or after a restart. Each switch declares what "cannot be read" means
   (`SWITCH_DECLARATIONS`; the table is in `docs/system-config-keys.md`, "Safety switches:
@@ -2973,7 +3005,8 @@ the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts
   and page in a deployment whose owner has it off. That case now needs a first boot with the
   database down and no file, and it is on the health strip while it lasts.
 - **Stale is used, and said.** A value older than its maximum age is still the value in
-  force; the **Safety switches** pill turns degraded and names the switch (ON ones first),
+  force (the two limits above are the exceptions: restore after 24 hours, the kill list after
+  10 minutes); the **Safety switches** pill turns degraded and names the switch (ON ones first),
   with one staff alert per incident and one notice on recovery. Nobody is paged.
 - **The version record** stores, per switch answered from memory, the value in force from
   this same memory, so it cannot disagree with what the session ran under, plus

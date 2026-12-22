@@ -22,6 +22,12 @@ services:
       # Connects to the shared Postgres in ~/docker-services via the host gateway.
       DATABASE_URL: postgresql://postgres:postgres@host.docker.internal:5432/ai_therapist
       DATABASE_SSL: 'false'
+      # Last known good of the safety switches (src/server/utils/safetySwitches.ts),
+      # on the named volume below so it survives a deploy: a new container that
+      # starts while the database is down restores every switch from it instead
+      # of running with every gate off. Both replicas of a blue-green swap share
+      # the file. Fixed here (compose precedence) so the .env cannot move it.
+      SAFETY_SWITCH_STATE_FILE: /var/lib/ai-therapist/safety-switches/safety-switches.json
       SESSION_SECRET: ${SESSION_SECRET}
       CORS_ORIGIN: https://ai-therapist.nathanblatter.com
       # Sign-in through Squawk (auth-service-33). All five unset => legacy
@@ -96,6 +102,8 @@ services:
       EMAIL_API_KEY: ${EMAIL_API_KEY}
       EMAIL_FROM: ${EMAIL_FROM}
       APP_BASE_URL: ${APP_BASE_URL}
+    volumes:
+      - safety_switch_state:/var/lib/ai-therapist/safety-switches
     networks:
       - default
       - flightdeck
@@ -127,6 +135,12 @@ services:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
     depends_on:
       - app
+
+volumes:
+  # A few hundred bytes: the safety switches as last read (no secrets, no
+  # participant data). Never needs a backup; deleting it only means the next
+  # start during a database outage is not ready until the database answers.
+  safety_switch_state:
 
 networks:
   flightdeck:

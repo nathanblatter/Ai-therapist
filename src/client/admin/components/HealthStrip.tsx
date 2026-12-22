@@ -1,8 +1,8 @@
 // Health strip (PRD S3): shown under the header on every admin page. One pill
 // per harness component staff rely on during a session (risk assessor,
 // redaction, on-call paging, voice vendor, version record, safety switches,
-// safety records, safety jobs), each reading ok, degraded or unknown, with
-// since when.
+// safety records, safety jobs, output guard), each reading ok, degraded or
+// unknown, with since when.
 //
 // Unknown is its own state and never drawn as ok: a component that has not
 // been exercised since the server started, a reading that failed, and a strip
@@ -27,7 +27,8 @@ export type HealthComponentName =
   | 'version_record'
   | 'safety_switches'
   | 'safety_writes'
-  | 'safety_jobs';
+  | 'safety_jobs'
+  | 'output_guard';
 
 export interface ComponentHealth {
   component: HealthComponentName;
@@ -66,6 +67,7 @@ export const COMPONENT_ORDER: HealthComponentName[] = [
   'safety_switches',
   'safety_writes',
   'safety_jobs',
+  'output_guard',
 ];
 
 export const COMPONENT_LABEL: Record<HealthComponentName, string> = {
@@ -77,6 +79,7 @@ export const COMPONENT_LABEL: Record<HealthComponentName, string> = {
   safety_switches: 'Safety switches',
   safety_writes: 'Safety records',
   safety_jobs: 'Safety jobs',
+  output_guard: 'Output guard',
 };
 
 /**
@@ -155,6 +158,11 @@ export function explain(pill: ComponentHealth): string {
       if (status === 'unknown') return 'Paging could not be checked.';
       return 'The last page was accepted on every channel.';
     case 'vendor':
+      if (detail?.includes('sideband_gap_watch_not_running')) {
+        return status === 'degraded'
+          ? `The voice vendor connection is failing, and the check for unmonitored voice sessions is not running${cls}.`
+          : 'The check for unmonitored voice sessions is not running, so whether any voice session is unmonitored is not known. See Safety jobs.';
+      }
       if (status === 'degraded') return `The voice vendor connection is failing${cls}.`;
       if (status === 'unknown') {
         return 'No voice session has started since the server started, so this is not yet known.';
@@ -172,7 +180,30 @@ export function explain(pill: ComponentHealth): string {
       return 'Each session start is recording the models, prompts and switches it ran under.';
     case 'safety_switches':
       if (status === 'degraded') {
-        return `Safety switches cannot be read from the database. Each keeps the last value that was read, or its default if it was never read${cls}.`;
+        // What the server names beyond "cannot be read", each in a sentence.
+        const notes: string[] = [];
+        if (detail?.includes('malformed:')) {
+          notes.push('A switch row holds a value that is not a valid switch setting and is read as off.');
+        }
+        if (detail?.includes('row_missing:')) {
+          notes.push('A switch that was on has lost its row and is read as off.');
+        }
+        if (detail?.includes('last_known_good_not_saved')) {
+          notes.push(
+            'The last known values could not be saved: a restart during a database outage would not have them.',
+          );
+        }
+        if (detail?.includes('last_known_good_too_old')) {
+          notes.push('The saved values were more than 24 hours old and were not used.');
+        }
+        if (detail?.includes('tool_kill_list_expired')) {
+          notes.push(
+            'The list of disabled tools has not been confirmed for over 10 minutes: tools are refused, except the safety tools, the safety plan, grounding, breathing and coping tools, and ending the session.',
+          );
+        }
+        const unread = Boolean(detail && /(^|; )(never_read|stale): /.test(detail));
+        if (notes.length > 0 && !unread) return `${notes.join(' ')}${cls}`;
+        return `Safety switches cannot be read from the database. Each keeps the last value that was read, or its default if it was never read.${notes.length ? ` ${notes.join(' ')}` : ''}${cls}`;
       }
       if (status === 'unknown') return 'The safety switches have not been loaded by this server.';
       return 'Every safety switch has been read from the database within its time limit.';
@@ -186,10 +217,27 @@ export function explain(pill: ComponentHealth): string {
         : 'No background safety record has been lost since the server started.';
     case 'safety_jobs':
       if (status === 'degraded') {
+        const sweep = Boolean(detail && /sweep_(not_started|stalled|failing): /.test(detail));
+        const env = Boolean(detail && /[A-Z_]{4,}(=| is set)/.test(detail));
+        if (sweep && !env) {
+          return `A background safety sweep is not running as it should: it was never started, has stopped, or fails every time${cls}. What it would have caught is not being caught.`;
+        }
+        if (sweep) {
+          return `A background safety sweep is not running as it should, and this server was started with a setting that switches off a background safety job${cls}.`;
+        }
         return `This server was started with a setting that switches off a background safety job${cls}.`;
       }
       if (status === 'unknown') return 'The background safety jobs could not be checked.';
-      return 'Page retries, the backstop sweep and the re-score sweep are not switched off by the environment.';
+      return 'The background safety sweeps are running, and page retries, the backstop sweep and the re-score sweep are not switched off by the environment.';
+    case 'output_guard':
+      if (detail === 'not_in_use') return 'The output content guard is switched off, so nothing is being screened.';
+      if (status === 'degraded') {
+        return `The output content guard cannot screen what the assistant says: the moderation check is failing or has run out of its budget${cls}.`;
+      }
+      if (status === 'unknown') {
+        return 'No assistant reply has been screened since the server started, so this is not yet known.';
+      }
+      return 'Assistant replies are being screened.';
   }
 }
 
