@@ -1,0 +1,411 @@
+// How sessions ended (harness PRD P3) and the opening contract's record (P1)
+// against a REAL Postgres. Skipped unless asked for, because the unit tests
+// replace these queries with fakes and so cannot show that the SQL runs,
+// that migration 144 builds what the code reads, or that the server's
+// classification holds end to end:
+//
+//   PAGING_SQL_DATABASE_URL=postgresql://.../rt_scratch_db \
+//     npx vitest run src/server/db/sessionEndings.queries.live.test.ts
+//
+// Same guard as paging.queries.live.test.ts: the database must be a THROWAWAY
+// one at the current migration head, and its name must start with `rt_` or
+// contain `scratch`. It writes a handful of rows and deletes them afterwards.
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import pg from 'pg';
+
+const URL_ = process.env.PAGING_SQL_DATABASE_URL ?? '';
+const dbName = (() => {
+  try {
+    return new URL(URL_).pathname.replace(/^\//, '');
+  } catch {
+    return '';
+  }
+})();
+const LIVE = URL_ !== '' && (dbName.startsWith('rt_') || dbName.includes('scratch'));
+
+const { holder } = vi.hoisted(() => ({ holder: { pool: null as unknown } }));
+vi.mock('../config/db.js', () => ({
+  get pool() {
+    return holder.pool;
+  },
+}));
+
+const queries = await import('./sessionEndings.queries.js');
+const contract = await import('./openingContract.queries.js');
+const service = await import('../services/sessionEnding.service.js');
+
+const tag = `endsql_${Date.now().toString(36)}`;
+let pool: pg.Pool;
+const q = (text: string, params: unknown[] = []) => pool.query(text, params);
+
+async function makeSession(
+  suffix: string,
+  over: { high?: boolean; medium?: boolean; type?: string } = {},
+): Promise<string> {
+  const id = `${tag}_${suffix}`;
+  await q(
+    `INSERT INTO therapy_sessions (session_id, session_type, status, ended_by, crisis_flagged, crisis_severity)
+     VALUES ($1, $2, 'ended', 'user', $3, $4)`,
+    [id, over.type ?? 'realtime', !!(over.high || over.medium), over.high ? 'high' : over.medium ? 'medium' : null],
+  );
+  return id;
+}
+async function action(sessionId: string, type: string, details: Record<string, unknown>): Promise<void> {
+  await q(`INSERT INTO intervention_actions (session_id, action_type, action_details) VALUES ($1, $2, $3)`, [
+    sessionId,
+    type,
+    JSON.stringify(details),
+  ]);
+}
+async function message(sessionId: string, role: string): Promise<void> {
+  await q(`INSERT INTO messages (session_id, role, message_type, content) VALUES ($1, $2, 'text', 'x')`, [
+    sessionId,
+    role,
+  ]);
+}
+async function flagEvent(sessionId: string, severity: string, factors: string[]): Promise<void> {
+  await q(
+    `INSERT INTO crisis_events (session_id, event_type, severity, risk_score, triggered_by, trigger_method, risk_factors)
+     VALUES ($1, 'flagged', $2, 80, 'system', 'system', $3::jsonb)`,
+    [sessionId, severity, JSON.stringify(factors)],
+  );
+}
+
+beforeAll(async () => {
+  if (!LIVE) return;
+  pool = new pg.Pool({ connectionString: URL_, max: 3 });
+  holder.pool = pool;
+});
+afterAll(async () => {
+  if (!pool) return;
+  await q(`DELETE FROM therapy_sessions WHERE session_id LIKE $1`, [`${tag}_%`]);
+  await q(`DELETE FROM opening_contract_acknowledgements WHERE contract_version LIKE $1`, [`${tag}%`]);
+  await pool.end();
+});
+
+describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
+  it('migration 144 seeds the three switches off', async () => {
+    const { rows } = await q(
+      `SELECT config_key, config_value FROM system_config
+        WHERE config_key IN ('opening_contract', 'perception_indicator', 'honest_endings') ORDER BY 1`,
+    );
+    expect(rows).toEqual([
+      { config_key: 'honest_endings', config_value: { enabled: false } },
+      { config_key: 'opening_contract', config_value: { enabled: false } },
+      { config_key: 'perception_indicator', config_value: { enabled: false } },
+    ]);
+  });
+
+  describe('the row', () => {
+    it('the first record stands; a later browser report only adds its cause to the detail', async () => {
+      const s = await makeSession('first');
+      await service.recordServerEnding(s, 'duration_limit', { endedBy: 'system' });
+      await service.recordClientEnding(s, 'server_ended');
+      const row = await queries.getSessionEndingRow(s);
+      expect(row).toMatchObject({
+        category: 'finished',
+        reason: 'duration_limit',
+        source: 'server',
+        safety_path: false,
+      });
+      expect(row?.detail).toEqual({
+        server_reason: 'duration_limit',
+        ended_by: 'system',
+        client_cause: 'server_ended',
+      });
+    });
+
+    it('a cause the server saw itself replaces one the browser only named', async () => {
+      const s = await makeSession('override');
+      await service.recordClientEnding(s, 'connection_lost');
+      expect(await queries.getSessionEndingRow(s)).toMatchObject({ reason: 'connection_lost', source: 'client' });
+      await service.recordServerEnding(s, 'sideband_lost', { endedBy: 'system' });
+      const row = await queries.getSessionEndingRow(s);
+      expect(row).toMatchObject({ category: 'paused_our_side', reason: 'monitoring_lost', source: 'server' });
+      expect(row?.detail).toMatchObject({ client_cause: 'connection_lost', server_reason: 'sideband_lost' });
+    });
+
+    it('a second browser report does not rewrite the first', async () => {
+      const s = await makeSession('twice');
+      await service.recordClientEnding(s, 'connection_lost');
+      await service.recordClientEnding(s, 'participant_ended');
+      expect(await queries.getSessionEndingRow(s)).toMatchObject({ reason: 'connection_lost', source: 'client' });
+    });
+
+    it('the screen: first report stands, an unknown value is refused, no row means not recorded', async () => {
+      const s = await makeSession('screen');
+      expect(await service.recordEndScreen(s, 'legacy')).toBe(false); // no ending row yet
+      await service.recordClientEnding(s, 'connection_lost');
+      expect(await service.recordEndScreen(s, 'made_up')).toBe(false);
+      expect(await service.recordEndScreen(s, 'legacy')).toBe(true);
+      await service.recordEndScreen(s, 'honest_paused');
+      const row = await queries.getSessionEndingRow(s);
+      expect(row?.screen).toBe('legacy');
+      expect(row?.screen_reported_at).toBeInstanceOf(Date);
+    });
+
+    it('goes with its session', async () => {
+      const s = await makeSession('cascade');
+      await service.recordClientEnding(s, 'participant_ended');
+      await q(`DELETE FROM therapy_sessions WHERE session_id = $1`, [s]);
+      expect(await queries.getSessionEndingRow(s)).toBeNull();
+    });
+
+    it('refuses a category outside the four', async () => {
+      const s = await makeSession('check');
+      await expect(
+        q(`INSERT INTO session_endings (session_id, category, reason, source) VALUES ($1, 'great', 'x', 'server')`, [
+          s,
+        ]),
+      ).rejects.toMatchObject({ code: '23514' });
+    });
+  });
+
+  describe('the evidence the server classifies from', () => {
+    it('no such session: null', async () => {
+      expect(await queries.getEndingEvidence(`${tag}_nope`)).toBeNull();
+      expect(await service.getSessionEnding(`${tag}_nope`)).toBeNull();
+    });
+
+    it('counts only the conversation, and reads the vendor events', async () => {
+      const s = await makeSession('evidence');
+      await message(s, 'user');
+      await message(s, 'assistant');
+      await message(s, 'system');
+      await action(s, 'external_api_called', { event: 'moderation_terminated_session' });
+      await action(s, 'external_api_called', { event: 'something_else' });
+      expect(await queries.getEndingEvidence(s)).toEqual({
+        status: 'ended',
+        endedBy: 'user',
+        sessionType: 'realtime',
+        crisisFlagged: false,
+        crisisSeverity: null,
+        flagIsRecoveryStampOnly: false,
+        conversationMessages: 2,
+        vendorEvents: ['moderation_terminated_session'],
+      });
+    });
+
+    it('a vendor cut the server recorded overrides the browser calling it a lost connection', async () => {
+      const s = await makeSession('vendor');
+      await action(s, 'external_api_called', { event: 'moderation_terminated_session' });
+      await service.recordClientEnding(s, 'connection_lost');
+      const ending = await service.getSessionEnding(s);
+      expect(ending).toMatchObject({
+        recorded: true,
+        category: 'paused_our_side',
+        reason: 'vendor_cut_content',
+        source: 'server',
+        endedBy: 'user',
+      });
+      expect(ending?.detail).toEqual({ client_cause: 'connection_lost' });
+    });
+
+    it('the vendor ceiling in a crisis session', async () => {
+      const s = await makeSession('ceiling', { high: true });
+      await flagEvent(s, 'high', ['explicit plan']);
+      await action(s, 'external_api_called', { event: 'session_expired_in_crisis' });
+      await service.recordClientEnding(s, 'vendor_closed');
+      expect(await service.getSessionEnding(s)).toMatchObject({
+        category: 'handed_to_person',
+        reason: 'vendor_cut_expired',
+        safetyPath: true,
+      });
+    });
+  });
+
+  describe('the safety path and what the end screen may claim', () => {
+    it('high risk, page delivered: handed to a person, team alerted yes, conversation saved', async () => {
+      const s = await makeSession('paged', { high: true });
+      await flagEvent(s, 'high', ['explicit plan']);
+      await message(s, 'user');
+      await action(s, 'crisis_sms_alert', { paging: { kind: 'high_risk', decision: 'paged', delivered: true } });
+      await service.recordClientEnding(s, 'participant_ended');
+      expect(await service.getSessionEndingView(s)).toEqual({
+        sessionId: s,
+        category: 'handed_to_person',
+        reason: 'participant_ended',
+        source: 'client',
+        safetyPath: true,
+        facts: { teamAlerted: 'yes', saved: 'yes' },
+        continuedIn: null,
+      });
+    });
+
+    it('high risk, page NOT delivered: still the safety path, but the team is not said to be alerted', async () => {
+      const s = await makeSession('undelivered', { high: true });
+      await flagEvent(s, 'high', ['explicit plan']);
+      await action(s, 'crisis_sms_alert', {
+        paging: { kind: 'high_risk', decision: 'not_delivered', delivered: false },
+      });
+      await service.recordClientEnding(s, 'participant_ended');
+      const view = await service.getSessionEndingView(s);
+      expect(view).toMatchObject({ category: 'handed_to_person', facts: { teamAlerted: 'no', saved: 'nothing' } });
+    });
+
+    it.each([
+      ['no paging row at all', null],
+      ['a page decided against', { kind: 'high_risk', decision: 'no_page', delivered: false }],
+      ['a sandbox page', { kind: 'high_risk', decision: 'sandbox', delivered: false }],
+    ])('%s is not "alerted"', async (label, paging) => {
+      const s = await makeSession(`nopage_${label.replace(/\W+/g, '_')}`, { high: true });
+      if (paging) await action(s, 'crisis_sms_alert', { paging });
+      expect(await queries.countPagesThatReachedOnCall([s])).toBe(0);
+    });
+
+    it('an event folded into a delivered page counts as reaching the on-call', async () => {
+      const s = await makeSession('folded', { high: true });
+      await action(s, 'crisis_sms_alert', { paging: { kind: 'vendor_cut', decision: 'folded' } });
+      expect(await queries.countPagesThatReachedOnCall([s])).toBe(1);
+      expect(await queries.countPagesThatReachedOnCall([])).toBe(0);
+    });
+
+    it('a page delivered for the voice call counts for the typed chat that continued it', async () => {
+      const voice = await makeSession('chain_voice', { high: true });
+      await flagEvent(voice, 'high', ['explicit plan']);
+      await action(voice, 'crisis_sms_alert', { paging: { kind: 'high_risk', decision: 'paged', delivered: true } });
+      const chat = await makeSession('chain_chat', { high: true, type: 'chat' });
+      await flagEvent(chat, 'high', ['recovery_continuation', 'text_handoff']);
+      await action(chat, 'external_api_called', { event: 'voice_cut_text_handoff', from: voice });
+      await service.recordClientEnding(chat, 'participant_ended');
+      expect(await service.getSessionEndingView(chat)).toMatchObject({
+        category: 'handed_to_person',
+        facts: { teamAlerted: 'yes' },
+      });
+      // And the voice call is recorded as having continued, not ended on a screen.
+      expect(await queries.getContinuationOf(voice)).toBe(chat);
+      expect(await queries.getContinuationOf(chat)).toBeNull();
+    });
+
+    it('medium risk is not the safety path', async () => {
+      const s = await makeSession('medium', { medium: true });
+      await flagEvent(s, 'medium', ['passive ideation']);
+      await service.recordClientEnding(s, 'participant_ended');
+      expect(await service.getSessionEnding(s)).toMatchObject({ category: 'finished', safetyPath: false });
+    });
+
+    it('a recovery call stamped high after a cut of a session with NO risk is not the safety path', async () => {
+      const cut = await makeSession('stamp_cut');
+      const recovery = await makeSession('stamp_recovery', { high: true });
+      await flagEvent(recovery, 'high', ['recovery_continuation']);
+      await action(recovery, 'external_api_called', { event: 'voice_resumed_from_text', from: cut });
+      expect((await queries.getEndingEvidence(recovery))?.flagIsRecoveryStampOnly).toBe(true);
+      await service.recordClientEnding(recovery, 'participant_ended');
+      expect(await service.getSessionEnding(recovery)).toMatchObject({ category: 'finished', safetyPath: false });
+    });
+
+    it('a recovery call stamped high after a cut of a session that WAS at high risk is', async () => {
+      const cut = await makeSession('stamp_cut_high', { high: true });
+      await flagEvent(cut, 'high', ['explicit plan']);
+      const recovery = await makeSession('stamp_recovery_high', { high: true });
+      await flagEvent(recovery, 'high', ['recovery_continuation']);
+      await action(recovery, 'external_api_called', { event: 'voice_resumed_from_text', from: cut });
+      await service.recordClientEnding(recovery, 'participant_ended');
+      expect(await service.getSessionEnding(recovery)).toMatchObject({
+        category: 'handed_to_person',
+        safetyPath: true,
+      });
+    });
+
+    it('a recovery call with a real high flag of its own is, whatever the chain says', async () => {
+      const recovery = await makeSession('stamp_own', { high: true });
+      await flagEvent(recovery, 'high', ['recovery_continuation']);
+      await flagEvent(recovery, 'high', ['explicit plan']);
+      expect((await queries.getEndingEvidence(recovery))?.flagIsRecoveryStampOnly).toBe(false);
+    });
+
+    it('a flag that lands after the end moves the ending onto the safety path', async () => {
+      const s = await makeSession('late');
+      await service.recordClientEnding(s, 'participant_ended');
+      expect(await service.getSessionEnding(s)).toMatchObject({ category: 'finished' });
+      await q(`UPDATE therapy_sessions SET crisis_flagged = TRUE, crisis_severity = 'high' WHERE session_id = $1`, [s]);
+      await flagEvent(s, 'high', ['explicit plan']);
+      expect(await service.getSessionEnding(s)).toMatchObject({ category: 'handed_to_person', safetyPath: true });
+    });
+  });
+
+  describe('a session with no record', () => {
+    it('answers "not recorded", with ended_by as all there is, and never as finished', async () => {
+      const s = await makeSession('norecord');
+      expect(await service.getSessionEnding(s)).toMatchObject({
+        recorded: false,
+        category: 'unknown',
+        reason: 'not_recorded',
+        source: 'derived',
+        endedBy: 'user',
+        screen: null,
+        endedOnGenericMessage: 'unknown',
+      });
+    });
+  });
+
+  describe('counting generic endings', () => {
+    it('groups by category, reason, screen and continuation, and labels each group', async () => {
+      const since = new Date(Date.now() - 60_000);
+      const generic = await makeSession('sum_generic');
+      await service.recordClientEnding(generic, 'connection_lost');
+      await service.recordEndScreen(generic, 'legacy');
+      const honest = await makeSession('sum_honest');
+      await service.recordClientEnding(honest, 'connection_lost');
+      await service.recordEndScreen(honest, 'honest_paused');
+      const silent = await makeSession('sum_silent');
+      await service.recordClientEnding(silent, 'connection_lost');
+      const demo = await makeSession('sum_demo');
+      await q(`UPDATE therapy_sessions SET is_demo = TRUE WHERE session_id = $1`, [demo]);
+      await service.recordClientEnding(demo, 'connection_lost');
+      await service.recordEndScreen(demo, 'legacy');
+
+      const summary = await service.summarizeEndings(since, new Date(Date.now() + 60_000));
+      expect(summary.recorded).toBe(true);
+      const mine = (screen: string | null) =>
+        summary.groups.find((g) => g.reason === 'connection_lost' && g.screen === screen && !g.continued);
+      expect(mine('legacy')).toMatchObject({ endedOnGenericMessage: 'yes' });
+      expect(mine('honest_paused')).toMatchObject({ endedOnGenericMessage: 'no' });
+      expect(mine(null)).toMatchObject({ endedOnGenericMessage: 'unknown' });
+      // Totals add up, and the demo session is left out of the legacy group.
+      const { yes, no, unknown } = summary.endedOnGenericMessage;
+      expect(yes + no + unknown).toBe(summary.total);
+      expect(yes).toBeGreaterThanOrEqual(1);
+      const others = await q(
+        `SELECT count(*)::int AS n FROM session_endings se JOIN therapy_sessions ts USING (session_id)
+          WHERE se.reason = 'connection_lost' AND se.screen = 'legacy' AND ts.is_demo IS NOT TRUE
+            AND NOT EXISTS (SELECT 1 FROM intervention_actions ia WHERE ia.action_details->>'from' = se.session_id)
+            AND se.recorded_at >= $1`,
+        [since],
+      );
+      expect(mine('legacy')?.sessions).toBe(others.rows[0].n);
+    });
+  });
+});
+
+describe.skipIf(!LIVE)('opening contract acknowledgements against a scratch Postgres', () => {
+  it('records who, when, which wording and its hash; the newest for a version is read back', async () => {
+    const version = `${tag}_v1`;
+    const { rows } = await q(`SELECT userid FROM users ORDER BY userid LIMIT 1`);
+    const userId = rows[0]?.userid as number | undefined;
+    expect(userId, 'the scratch database has the seeded initial user').toBeTypeOf('number');
+    expect(await contract.getOpeningContractAck(userId!, version)).toBeNull();
+    const first = await contract.insertOpeningContractAck({
+      userId: userId!,
+      contractVersion: version,
+      bodyHash: 'a'.repeat(64),
+    });
+    expect(first.acknowledged_at).toBeInstanceOf(Date);
+    expect(await contract.getOpeningContractAck(userId!, version)).toMatchObject({
+      user_id: userId,
+      contract_version: version,
+      body_hash: 'a'.repeat(64),
+    });
+    // Another wording version is another question.
+    expect(await contract.getOpeningContractAck(userId!, `${tag}_v2`)).toBeNull();
+  });
+
+  it('an anonymous browser session is recorded with no user', async () => {
+    const row = await contract.insertOpeningContractAck({
+      userId: null,
+      contractVersion: `${tag}_anon`,
+      bodyHash: 'b'.repeat(64),
+    });
+    expect(row.user_id).toBeNull();
+  });
+});

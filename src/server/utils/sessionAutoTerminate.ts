@@ -159,6 +159,13 @@ async function hardEnd(opts: AutoTerminateOptions, limitMinutes: number): Promis
   log.info(`Auto-terminating session ${sessionId} after ${limitMinutes} minutes (+grace)`);
   await updateSessionStatus(sessionId, 'ended', 'system');
   cancelAutoTermination(sessionId);
+  // Why it ended, for the end screen and for staff (harness PRD P3). Started
+  // now and not waited for here: the teardown below must not be held up by a
+  // record. Bounded and never throws; awaited before the socket notice, so a
+  // browser that asks what happened is answered from the record.
+  const endingRecorded = import('../services/sessionEnding.service.js')
+    .then((m) => m.recordServerEnding(sessionId, 'duration_limit', { endedBy: 'system' }))
+    .catch((e) => log.error({ err: e }, 'could not record how the session ended'));
 
   try {
     await teardown(sessionId);
@@ -187,6 +194,7 @@ async function hardEnd(opts: AutoTerminateOptions, limitMinutes: number): Promis
     .then((m) => m.maybeAutoEvalSession(sessionId))
     .catch((e) => log.error({ err: e }, '[Evals] auto-eval failed'));
 
+  await endingRecorded;
   global.io?.to(`session:${sessionId}`).emit('session:status', {
     status: 'ended',
     endedBy: 'system',

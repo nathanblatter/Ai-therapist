@@ -577,6 +577,11 @@ export default function liveSessionRoutes(): Router {
             await updateSessionStatus(sessionId, 'ended', 'system').catch((e: unknown) =>
               log.error({ err: e }, 'Failed to mark unmonitored session ended'),
             );
+            // Why it ended, for staff (harness PRD P3): it never started.
+            // Bounded and never throws.
+            await import('../../services/sessionEnding.service.js')
+              .then((m) => m.recordServerEnding(sessionId, 'start_failed', { endedBy: 'system' }))
+              .catch((e: unknown) => log.error({ err: e }, 'could not record how the session ended'));
 
             return res.status(503).json({
               error: 'monitoring_unavailable',

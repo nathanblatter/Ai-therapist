@@ -89,3 +89,11 @@ export * from './mail.queries.js';
 export * from './allianceRatings.queries.js';
 // Structured per-session features (ai-therapist-172, migration 135).
 export * from './sessionFeatures.queries.js';
+// How sessions ended and opening contract acknowledgements (harness PRD P1/P3,
+// migration 144). Their services import the modules directly (see the files).
+export * from './sessionEndings.queries.js';
+export {
+  insertOpeningContractAck,
+  getOpeningContractAck,
+  type OpeningContractAckRow,
+} from './openingContract.queries.js';
