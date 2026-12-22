@@ -16,6 +16,8 @@
 // sendCrisisAlert, session:crisis-emergency, and the AE auto-draft — is
 // channel-agnostic and reuses the existing functions untouched.
 import { analyzeMessageRisk, flagSessionCrisis, logInterventionAction } from './crisisDetection.service.js';
+import type { AssessmentStatus } from '../../shared/sessionIntegrity.js';
+import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import {
   maybeSteerSession,
   maybeRequireRiskCheck,
@@ -256,6 +258,14 @@ export interface CrisisPipelineResult {
    *  Realtime callers ignore it (sideband injection already happened);
    *  chat callers inject it into the model call. */
   steeringGuidance: string | null;
+  /** How the turn's score was produced (harness PRD S2; see
+   *  RiskAnalysisResult.assessmentStatus). Anything but 'scored' means
+   *  riskScore / severity are not an assessment of the turn; when the pipeline
+   *  itself failed it is 'unscored_error' and the 0 / 'none' beside it is not
+   *  a score. Absent when the pipeline did not run for the turn by design (a
+   *  demo account, an empty check-in). Recorded and shown to staff; nothing
+   *  acts on it. */
+  assessmentStatus?: AssessmentStatus;
 }
 
 const NONE_RESULT: CrisisPipelineResult = {
@@ -278,6 +288,10 @@ export async function runCrisisPipeline(
   turn: ParticipantTurn,
   channel: 'realtime' | 'chat',
 ): Promise<CrisisPipelineResult> {
+  // Set once the scorer has answered, so a failure below can be recorded as
+  // what it was: a turn that was never scored, or a scored turn whose
+  // response (flag, steer, page) may be incomplete (harness PRD S2).
+  let scoredAs: AssessmentStatus | null = null;
   try {
     // Demo-ACCOUNT (magic-link) sessions never enter the real crisis pipeline:
     // no scoring, no flags, no admin alerts, and crucially no SMS page to the
@@ -403,6 +417,7 @@ export async function runCrisisPipeline(
       assessorHistory,
       { onScored },
     );
+    scoredAs = risk.assessmentStatus ?? 'scored';
     // A scorer that returned without calling the hook (an error path) is
     // answered here, from what it returned.
     onScored(risk);
@@ -845,10 +860,31 @@ export async function runCrisisPipeline(
       await applyRealtimeMinorVerdict(turn, await minorVerdict);
     }
 
-    return { riskScore: risk.riskScore, severity, factors: risk.factors, flagged, steeringGuidance };
+    return {
+      riskScore: risk.riskScore,
+      severity,
+      factors: risk.factors,
+      flagged,
+      steeringGuidance,
+      assessmentStatus: scoredAs,
+    };
   } catch (err) {
     console.error('[CrisisPipeline] pipeline failed (non-fatal):', err);
-    return NONE_RESULT;
+    // What is returned is what was always returned (0 / 'none', no flag, no
+    // steer). It is not a score, and it is recorded as such: before this the
+    // turn simply had no trace, which read as clean (audit row 16).
+    noteIntegrityEvent({
+      sessionId: turn.sessionId,
+      messageId: turn.messageId,
+      kind: scoredAs === null ? 'turn_unscored' : 'pipeline_error_after_scoring',
+      reason: scoredAs === null ? 'pipeline_exception' : null,
+      detail: {
+        channel,
+        ...(turn.source ? { source: turn.source } : {}),
+        ...(scoredAs === null ? {} : { assessment_status: scoredAs }),
+      },
+    });
+    return { ...NONE_RESULT, assessmentStatus: 'unscored_error' };
   }
 }
 

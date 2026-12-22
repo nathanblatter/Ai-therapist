@@ -1,12 +1,21 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const { getSessionAccessInfoMock, updateSessionStatusMock, authorizeModelEndMock, clearModelEndAuthorizationMock } =
-  vi.hoisted(() => ({
-    getSessionAccessInfoMock: vi.fn(),
-    updateSessionStatusMock: vi.fn(),
-    authorizeModelEndMock: vi.fn(),
-    clearModelEndAuthorizationMock: vi.fn(),
-  }));
+const {
+  getSessionAccessInfoMock,
+  updateSessionStatusMock,
+  authorizeModelEndMock,
+  clearModelEndAuthorizationMock,
+  recordServerEndingMock,
+} = vi.hoisted(() => ({
+  getSessionAccessInfoMock: vi.fn(),
+  updateSessionStatusMock: vi.fn(),
+  authorizeModelEndMock: vi.fn(),
+  clearModelEndAuthorizationMock: vi.fn(),
+  recordServerEndingMock: vi.fn(async () => undefined),
+}));
+// Why the session ended is recorded for the end screen and for staff
+// (harness PRD P3, services/sessionEnding.service.ts).
+vi.mock('../services/sessionEnding.service.js', () => ({ recordServerEnding: recordServerEndingMock }));
 
 vi.mock('../db/index.js', () => ({
   getSessionAccessInfo: getSessionAccessInfoMock,
@@ -83,6 +92,18 @@ describe('normal mode', () => {
     expect(updateSessionStatusMock).toHaveBeenCalledWith('n1', 'ended', 'system');
     expect(teardown).toHaveBeenCalledWith('n1');
     expect(_armedCountForTests()).toBe(0);
+    // The ending is recorded as the planned time limit, by the server.
+    expect(recordServerEndingMock).toHaveBeenCalledExactlyOnceWith('n1', 'duration_limit', { endedBy: 'system' });
+  });
+
+  it('a slow ending record does not hold up the teardown', async () => {
+    let release: () => void = () => {};
+    recordServerEndingMock.mockImplementationOnce(() => new Promise<undefined>((r) => (release = () => r(undefined))));
+    const { teardown } = harness('n-slow', 20);
+    await vi.advanceTimersByTimeAsync(20 * MIN + 75 * 1000 + 5);
+    expect(recordServerEndingMock).toHaveBeenCalledWith('n-slow', 'duration_limit', { endedBy: 'system' });
+    expect(teardown).toHaveBeenCalledWith('n-slow');
+    release();
   });
 
   it('skips the long-range notices on a short session', async () => {

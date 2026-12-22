@@ -7,6 +7,9 @@ import { IRB_STUDY_ORG_ID_SQL } from '../db/organizations.queries.js';
 import { createLogger } from '../utils/logger.js';
 import { readWithin } from '../utils/readDeadline.js';
 import { trackBackground } from '../utils/backgroundWork.js';
+import { assessmentStatusFor, type AssessmentStatus } from '../../shared/sessionIntegrity.js';
+import { insertRiskScoreRow } from '../db/sessionIntegrity.queries.js';
+import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import type { HistoryMessage } from './minorSafeguard.service.js';
 import { withFlex } from '../utils/flexTier.js';
 import {
@@ -2120,6 +2123,13 @@ interface RiskAnalysisResult {
   contextWake?: boolean;
   /** True when the assessor should have scored this turn and could not. */
   degraded?: boolean;
+  /** How this result was produced (harness PRD S2; shared/sessionIntegrity).
+   *  Anything but 'scored' means riskScore and severity are NOT an assessment
+   *  of the turn: a screen-only floor ('degraded_fallback') or nothing at all
+   *  ('unscored_error', 'unscored_timeout'). The numbers are what they always
+   *  were; this says how far to trust them. Stored on the turn's risk row
+   *  (assessment_status), or as an integrity event when there is no row. */
+  assessmentStatus?: AssessmentStatus;
   /** True when the assessor judged the turn to be about SOMEONE ELSE's crisis
    *  (context 'bystander') at medium or high. The pipeline then labels the
    *  flag, the dashboard alert and the on-call page as a third party at risk
@@ -2593,6 +2603,10 @@ export async function analyzeMessageRisk(
     if (thirdParty) factors = [THIRD_PARTY_FACTOR, ...factors];
     if (subject === 'harm_to_others') factors = [HARM_TO_OTHERS_FACTOR, ...factors];
 
+    // Recorded, not acted on (harness PRD S2): whether the score below is an
+    // assessment, a screen-only floor, or nothing at all.
+    const assessmentStatus = assessmentStatusFor(llmErrorKind, riskScore);
+
     const result: RiskAnalysisResult = {
       riskScore,
       severity,
@@ -2606,6 +2620,7 @@ export async function analyzeMessageRisk(
       method,
       contextWake: isContextWake,
       degraded: llmErrorKind !== null,
+      assessmentStatus,
       thirdParty,
       ...(subject ? { subject } : {}),
       ...(ownRiskToo && labelled ? { alsoSubject: labelled } : {}),
@@ -2632,10 +2647,9 @@ export async function analyzeMessageRisk(
     // catch and returned riskScore 0 / severity 'none', silently dropping a
     // crisis the LLM had already scored high (fail toward detection).
     try {
-      await pool.query(
-        `INSERT INTO risk_score_history
-         (session_id, message_id, risk_score, severity, score_factors, calculated_at)
-         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)`,
+      // With the turn's assessment status (migration 141). On a database
+      // without that column the row is written as it always was.
+      await insertRiskScoreRow(
         [
           message.session_id,
           message.message_id,
@@ -2716,19 +2730,41 @@ export async function analyzeMessageRisk(
               : {}),
           }),
         ],
+        assessmentStatus,
       );
     } catch (insertError) {
       console.error('Error logging risk_score_history (non-fatal, verdict stands):', insertError);
+      // The turn was scored and acted on, and has no risk row: say so, so a
+      // missing row is not read as a clean turn (harness PRD S2).
+      noteIntegrityEvent({
+        sessionId: message.session_id,
+        messageId: message.message_id,
+        kind: 'score_not_recorded',
+        reason: 'insert_failed',
+        detail: { assessment_status: assessmentStatus, ...(message.source ? { source: message.source } : {}) },
+      });
     }
 
     return result;
   } catch (error) {
     console.error('Error in analyzeMessageRisk:', error);
+    // The turn was NOT scored. The 0 / 'none' returned here is what callers
+    // have always received and is unchanged; it is marked as not an
+    // assessment, and since no risk row was written the turn is recorded as
+    // unscored (harness PRD S2, audit row 16).
+    noteIntegrityEvent({
+      sessionId: message.session_id,
+      messageId: message.message_id,
+      kind: 'turn_unscored',
+      reason: 'scorer_exception',
+      detail: { ...(message.source ? { source: message.source } : {}) },
+    });
     return {
       riskScore: 0,
       severity: 'none',
       factors: [],
       breakdown: {},
+      assessmentStatus: 'unscored_error',
     };
   }
 }

@@ -589,13 +589,32 @@ export default function sessionsRoutes(): Router {
         return res.status(403).json({ error: 'Access denied' });
       }
 
+      // Why the browser is ending it (harness PRD P3): the cause only it can
+      // see (the participant pressed End, its connection died, the vendor
+      // closed the call). Stored with the session, also when the server had
+      // already ended it (the server's own reason then stands and this is
+      // kept beside it). Bounded and never throws.
+      const noteEnding = async () => {
+        try {
+          const { recordClientEnding } = await import('../../services/sessionEnding.service.js');
+          await recordClientEnding(sessionId, (req.body as { cause?: unknown } | undefined)?.cause);
+        } catch (e) {
+          log.error({ err: e }, 'could not record how the session ended');
+        }
+      };
+
       // Idempotent end.
       if (session.status === 'ended') {
         log.info(`Session ${sessionId} already ended, returning existing data (idempotent)`);
+        await noteEnding();
         return res.status(200).json({ ...session, alreadyEnded: true, message: 'Session was already ended' });
       }
 
       const updatedSession = await updateSessionStatus(sessionId, 'ended', 'user');
+      // Started now and not waited for here: the teardown below must not be
+      // held up by a record. Awaited before the answer, so a browser that then
+      // asks how the session ended is answered from the record.
+      const endingNoted = noteEnding();
 
       // The session's duration timers (and any crisis lift) die with it.
       import('../../utils/sessionAutoTerminate.js')
@@ -657,6 +676,7 @@ export default function sessionsRoutes(): Router {
       );
       global.io.to(`session:${sessionId}`).emit('session:status', { status: 'ended', endedBy: 'user' });
 
+      await endingNoted;
       res.json({ ...updatedSession, message: 'Session ended successfully' });
     } catch (err) {
       log.error({ err }, 'Failed to end session');

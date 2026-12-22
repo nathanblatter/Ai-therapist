@@ -15,6 +15,7 @@ import { studyWeekSql } from './qualtricsResponses.queries.js';
 import { allianceRatingStaleSql } from './allianceRatings.queries.js';
 import { sessionFeaturesStaleSql } from './sessionFeatures.queries.js';
 import { judgeWithheldCountSql } from './sessionJudge.queries.js';
+import { isIntegrityRecordMissing, logIntegrityRecordMissing } from './sessionIntegrity.queries.js';
 import { SESSION_FEATURES, featureExportCells, type SessionFeatureValues } from '../services/sessionFeatures.js';
 
 // Every export row is a flat string/number/bool/null map keyed by column name.
@@ -269,7 +270,56 @@ export async function getSessionsExport(asOf: string): Promise<DatasetRow[]> {
      ORDER BY sess.session_pseudo_id`,
     [asOf],
   );
+  // Integrity flags (harness PRD R2), from the derived view. A database
+  // without the view (migration 141 not applied) exports EMPTY cells, never
+  // false: "not recorded" must not read as "clean".
+  const integrity = await getSessionIntegrityExport(asOf);
+  for (const row of rows as DatasetRow[]) {
+    const flags = integrity?.get(String(row.session_pseudo_id)) ?? null;
+    for (const column of INTEGRITY_EXPORT_COLUMNS) {
+      row[column] = integrity === null ? null : (flags?.[column] ?? null);
+    }
+  }
   return rows;
+}
+
+/** The view columns sessions.csv carries, under these same names. */
+export const INTEGRITY_EXPORT_COLUMNS = [
+  'integrity_any_flag',
+  'integrity_vendor_cut',
+  'integrity_unscored_turn',
+  'integrity_n_unscored_turns',
+  'integrity_assessor_degraded',
+  'integrity_n_degraded_turns',
+  'integrity_redaction_failed',
+  'integrity_n_redaction_failed_messages',
+  'integrity_handoff_incomplete',
+  'integrity_risk_check_undelivered',
+  'integrity_sideband_gap',
+  'integrity_pipeline_error',
+] as const;
+
+/**
+ * The integrity flags of every in-scope session, by session pseudonym. Null
+ * when the view is not on this database (logged loudly).
+ */
+export async function getSessionIntegrityExport(asOf: string): Promise<Map<string, DatasetRow> | null> {
+  try {
+    const { rows } = await pool.query<DatasetRow>(
+      `SELECT rp.pseudonym AS session_pseudo_id,
+              ${INTEGRITY_EXPORT_COLUMNS.map((c) => `f.${c.replace(/^integrity_/, '')} AS ${c}`).join(',\n              ')}
+         FROM therapy_sessions ts
+         JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+         JOIN session_integrity_flags f ON f.session_id = ts.session_id
+        WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1`,
+      [asOf],
+    );
+    return new Map(rows.map((row) => [String(row.session_pseudo_id), row]));
+  } catch (err) {
+    if (!isIntegrityRecordMissing(err)) throw err;
+    logIntegrityRecordMissing('the sessions.csv integrity columns', err);
+    return null;
+  }
 }
 
 /** screeners.csv — one row per scale_responses row over in-scope sessions. */

@@ -33,9 +33,16 @@ vi.mock('./chatTherapy.service.js', () => ({
   evictEndedChatSessions: evictEndedChatSessionsMock,
 }));
 
+// Why a session ended is recorded for the end screen and for staff (harness
+// PRD P3, services/sessionEnding.service.ts).
+const recordServerEndingMock = vi.fn().mockResolvedValue(undefined);
+vi.mock('./sessionEnding.service.js', () => ({ recordServerEnding: recordServerEndingMock }));
+vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: vi.fn().mockResolvedValue(undefined) }));
+
 import {
   noteSessionActivity,
   scheduleAbandonCheck,
+  serverEndSession,
   sweepAbandonedSessions,
   _lastActivitySizeForTests,
 } from './sessionLifecycle.service.js';
@@ -50,11 +57,46 @@ beforeEach(() => {
   generateSessionInsightsAsyncMock.mockClear();
   endChatSessionMock.mockClear();
   evictEndedChatSessionsMock.mockClear();
+  recordServerEndingMock.mockClear();
   vi.useFakeTimers();
 });
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe('why a server-side end happened is recorded (harness PRD P3)', () => {
+  it('the abandoned-session sweep records `abandoned`', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [{ session_id: 'abandoned-r' }] });
+    await sweepAbandonedSessions();
+    expect(recordServerEndingMock).toHaveBeenCalledExactlyOnceWith('abandoned-r', 'abandoned', { endedBy: 'system' });
+  });
+
+  it.each([
+    ['the monitoring connection was lost', 'system', 'sideband_lost'],
+    ['the model ended it with the server\u2019s approval', 'model', 'model_end_session'],
+    ['a crisis wind-down by a researcher', 'dr_lee', 'crisis_wind_down'],
+    ['the account was changed', 'account_changed', 'account_changed'],
+  ])('serverEndSession records the reason when %s', async (_label, endedBy, reason) => {
+    getSessionMock.mockResolvedValue({ session_id: 's-end', status: 'active' });
+    expect(await serverEndSession('s-end', { endedBy, reason })).toBe(true);
+    expect(recordServerEndingMock).toHaveBeenCalledExactlyOnceWith('s-end', reason, { endedBy });
+    // The voice connection is closed without waiting for the record.
+    expect(disconnectMock).toHaveBeenCalledWith('s-end');
+  });
+
+  it('serverEndSession records nothing for a session that had already ended', async () => {
+    getSessionMock.mockResolvedValue({ session_id: 's-done', status: 'ended' });
+    expect(await serverEndSession('s-done', { endedBy: 'system', reason: 'duration_limit' })).toBe(false);
+    expect(recordServerEndingMock).not.toHaveBeenCalled();
+  });
+
+  it('a failing record never stops the session from ending', async () => {
+    recordServerEndingMock.mockRejectedValueOnce(new Error('db down'));
+    getSessionMock.mockResolvedValue({ session_id: 's-err', status: 'active' });
+    expect(await serverEndSession('s-err', { endedBy: 'system', reason: 'sideband_lost' })).toBe(true);
+    expect(updateSessionStatusMock).toHaveBeenCalledWith('s-err', 'ended', 'system');
+  });
 });
 
 describe('sweepAbandonedSessions', () => {

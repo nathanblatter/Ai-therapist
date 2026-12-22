@@ -11,6 +11,12 @@ export * from './analytics.queries.js';
 export * from './export.queries.js';
 export * from './rateLimits.queries.js';
 export * from './adminSessions.queries.js';
+export {
+  getSessionIntegrityFlags,
+  getSessionIntegrityEvents,
+  IntegrityFilterUnavailableError,
+  type IntegrityEventRow,
+} from './sessionIntegrity.queries.js';
 export * from './sideband.queries.js';
 export * from './users.queries.js';
 export * from './studyStatus.queries.js';
@@ -89,5 +95,13 @@ export * from './mail.queries.js';
 export * from './allianceRatings.queries.js';
 // Structured per-session features (ai-therapist-172, migration 135).
 export * from './sessionFeatures.queries.js';
+// How sessions ended and opening contract acknowledgements (harness PRD P1/P3,
+// migration 144). Their services import the modules directly (see the files).
+export * from './sessionEndings.queries.js';
+export {
+  insertOpeningContractAck,
+  getOpeningContractAck,
+  type OpeningContractAckRow,
+} from './openingContract.queries.js';
 // Recent on-call page deliveries for the admin health strip (PRD S3).
 export * from './pagingHealth.queries.js';

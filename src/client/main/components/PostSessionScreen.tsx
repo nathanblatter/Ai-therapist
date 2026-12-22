@@ -2,9 +2,10 @@
 // optional feedback survey, and a "download my work" button that builds a
 // printable recap of what the participant chose to keep — never the raw
 // transcript, and nothing beyond what they explicitly entered/shared.
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Download, Check } from 'react-feather';
 import type { SafetyPlanData } from './ToolOverlays';
+import type { ResolvedEnding } from '../lib/sessionEnding';
 
 export interface SessionRecapData {
   focus: string;
@@ -24,11 +25,17 @@ export interface PostSessionData {
   recap: SessionRecapData | null;
   safetyPlan: SafetyPlanData | null;
   writeups: SharedWriteup[];
+  /** How the session ended, resolved for the end screen (harness PRD P3).
+   *  Set only while the `honest_endings` switch is on. */
+  ending?: ResolvedEnding | null;
 }
 
 interface PostSessionScreenProps {
   data: PostSessionData;
   onDismiss: () => void;
+  /** Replaces the "Session complete" heading: the honest end screen's header
+   *  (SessionEndingScreen.tsx). Omitted: the heading as it always was. */
+  header?: ReactNode;
 }
 
 const LIKERT_LABELS = ['1', '2', '3', '4', '5'];
@@ -185,7 +192,7 @@ function downloadMyWork(data: PostSessionData): void {
   setTimeout(() => win.print(), 300);
 }
 
-export default function PostSessionScreen({ data, onDismiss }: PostSessionScreenProps) {
+export default function PostSessionScreen({ data, onDismiss, header }: PostSessionScreenProps) {
   const [helpfulness, setHelpfulness] = useState<number | null>(null);
   const [ease, setEase] = useState<number | null>(null);
   const [wouldReturn, setWouldReturn] = useState<number | null>(null);
@@ -222,10 +229,12 @@ export default function PostSessionScreen({ data, onDismiss }: PostSessionScreen
   return (
     <div className="flex items-center justify-center h-full sm:px-4 overflow-y-auto py-4 sm:py-8">
       <div className="w-full max-w-xl space-y-6">
-        <div className="text-center">
-          <h2 className="text-2xl font-semibold text-gray-800">Session complete</h2>
-          <p className="text-gray-500 mt-1">Thank you for taking this time for yourself.</p>
-        </div>
+        {header ?? (
+          <div className="text-center">
+            <h2 className="text-2xl font-semibold text-gray-800">Session complete</h2>
+            <p className="text-gray-500 mt-1">Thank you for taking this time for yourself.</p>
+          </div>
+        )}
 
         {hasAnyArtifact && (
           <div className="bg-white rounded-2xl shadow p-6">

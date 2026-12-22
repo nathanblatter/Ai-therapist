@@ -105,6 +105,86 @@ export function toCsv(columns: DatasetColumn[], rows: DatasetRow[]): string {
 // ---------------------------------------------------------------------------
 // Registry — default (de-identified) bundle.
 // ---------------------------------------------------------------------------
+// Integrity flags on sessions.csv (harness PRD R2). One filter excludes every
+// affected session: integrity_any_flag = false keeps the clean ones.
+const INTEGRITY_SOURCE = 'view session_integrity_flags (migration 141)';
+const INTEGRITY_EMPTY =
+  'EMPTY (not false) when the export database predates migration 141: not recorded, which is not the same as clean.';
+const INTEGRITY_COLUMNS: DatasetColumn[] = [
+  {
+    name: 'integrity_any_flag',
+    type: 'bool',
+    source: INTEGRITY_SOURCE,
+    notes: `true when any integrity_* flag below is true. Filter on integrity_any_flag = false to exclude every affected session, or analyse the true rows separately. Derived at export time from the session's records, never hand-set. A session from before a given record existed reads false for that flag (absence of a record, not proof). ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_vendor_cut',
+    type: 'bool',
+    source: `${INTEGRITY_SOURCE}: live_usage.close_reason = 'content'; intervention_actions vendor-stop rows; session_integrity_events vendor_cut_*`,
+    notes: `The voice vendor's content filter stopped an assistant reply or ended the call, or the vendor's time limit ended a call that was in crisis. The transcript of such a session ends, or has a turn that ends, where the vendor cut it. ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_unscored_turn',
+    type: 'bool',
+    source: `${INTEGRITY_SOURCE}: risk_score_history.assessment_status in (unscored_error, unscored_timeout); session_integrity_events turn_unscored, score_not_recorded, vendor_cut_participant_turn (untranscribed)`,
+    notes: `At least one participant turn has NO usable risk score: the assessor was needed and failed with nothing to stand in, the scorer or the pipeline threw, the score row could not be written, or the turn was never transcribed. A 0 or a missing row for such a turn is unknown, not "no risk". ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_n_unscored_turns',
+    type: 'int',
+    source: INTEGRITY_SOURCE,
+    notes: `How many such turns. ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_assessor_degraded',
+    type: 'bool',
+    source: `${INTEGRITY_SOURCE}: risk_score_history.assessment_status <> 'scored', or score_factors.assessment_degraded on rows from before the column`,
+    notes: `At least one turn was scored without the risk assessor (outage, rate limit, timeout): its score is the keyword / moderation screen's alone, a floor rather than an assessment. ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_n_degraded_turns',
+    type: 'int',
+    source: INTEGRITY_SOURCE,
+    notes: `How many such turns (the unscored ones caused by an assessor failure included). ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_redaction_failed',
+    type: 'bool',
+    source: `${INTEGRITY_SOURCE}: messages.metadata.redaction_error; content_redacted NULL more than 30 minutes after the session ended; redaction leak check flagged or errored and not yet reviewed`,
+    notes: `At least one participant or assistant message (or tool free text) has a redaction error, is still unredacted well after the session ended, or awaits leak review. Its text is missing from, or withheld in, the redacted transcript. Can change between exports as the sweep, a re-run or a review clears it. ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_n_redaction_failed_messages',
+    type: 'int',
+    source: INTEGRITY_SOURCE,
+    notes: `How many such messages. ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_handoff_incomplete',
+    type: 'bool',
+    source: `${INTEGRITY_SOURCE}: hand-off link rows with scoringSettled = false or severity = unknown; session_integrity_events handoff_incomplete_read`,
+    notes: `A typed hand-off after a vendor cut was decided without a complete risk read of the cut call (a turn still being scored, a failed read, or a server instance that never held the call). Set on both the cut voice session and the chat that continued it. ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_risk_check_undelivered',
+    type: 'bool',
+    source: `${INTEGRITY_SOURCE}: intervention_actions risk_check_required rows with delivered = false; session_integrity_events risk_check_undelivered`,
+    notes: `A risk-ladder requirement was raised for the session and did not reach the model. ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_sideband_gap',
+    type: 'bool',
+    source: `${INTEGRITY_SOURCE}: session_integrity_events sideband_gap`,
+    notes: `The server was detached from the voice call for longer than the vendor replays (about 3 s), or reattached after a restart: participant speech in the gap was not transcribed or scored. Recorded from migration 141 on only. ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_pipeline_error',
+    type: 'bool',
+    source: `${INTEGRITY_SOURCE}: session_integrity_events pipeline_error_after_scoring`,
+    notes: `The crisis pipeline failed after scoring a turn: the score is stored, the response to it (flag, steer, page) may be incomplete. Recorded from migration 141 on only. ${INTEGRITY_EMPTY}`,
+  },
+];
+
 export const DATASET_FILES: DatasetFileSpec[] = [
   {
     file: 'participants.csv',
@@ -288,6 +368,7 @@ export const DATASET_FILES: DatasetFileSpec[] = [
       { name: 'n_risk_check_steps', type: 'int', source: 'risk_check_steps' },
       { name: 'llm_tokens_in', type: 'int', source: 'SUM(session_llm_usage.tokens_in)' },
       { name: 'llm_tokens_out', type: 'int', source: 'SUM(session_llm_usage.tokens_out)' },
+      ...INTEGRITY_COLUMNS,
     ],
   },
   {

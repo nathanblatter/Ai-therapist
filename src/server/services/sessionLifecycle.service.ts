@@ -119,6 +119,11 @@ export async function serverEndSession(
   if (!session || session.status !== 'active') return false;
 
   await updateSessionStatus(sessionId, 'ended', opts.endedBy);
+  // Why it ended, for the end screen and for staff (harness PRD P3). Started
+  // now and not waited for here: closing the voice connection below must not
+  // be held up by a record. Bounded and never throws; awaited before the
+  // socket notice, so a browser that asks what happened is answered from it.
+  const endingRecorded = recordEnding(sessionId, opts.reason, opts.endedBy);
 
   import('../utils/modelEndAuthorization.js')
     .then((m) => {
@@ -150,6 +155,7 @@ export async function serverEndSession(
     .then((m) => m.maybeAutoEvalSession(sessionId))
     .catch((err) => log.error({ err }, `[serverEnd] auto-eval failed for ${sessionId}`));
 
+  await endingRecorded;
   if (global.io) {
     global.io.to(`session:${sessionId}`).emit('session:status', {
       status: 'ended',
@@ -189,9 +195,20 @@ async function dropChatTranscript(sessionId: string, where: string): Promise<voi
   }
 }
 
+/** Record how a server-side end happened (services/sessionEnding.service). Never throws. */
+async function recordEnding(sessionId: string, reason: string, endedBy: string): Promise<void> {
+  try {
+    const { recordServerEnding } = await import('./sessionEnding.service.js');
+    await recordServerEnding(sessionId, reason, { endedBy });
+  } catch (err) {
+    log.error({ err }, `could not record how session ${sessionId} ended`);
+  }
+}
+
 /** End the session, finalize its recording, and trigger redaction — mirrors the /end route. */
 async function finalizeAbandonedSession(sessionId: string): Promise<void> {
   await updateSessionStatus(sessionId, 'ended', 'system');
+  const endingRecorded = recordEnding(sessionId, 'abandoned', 'system');
 
   try {
     const { sidebandManager } = await import('./sidebandManager.service.js');
@@ -218,6 +235,7 @@ async function finalizeAbandonedSession(sessionId: string): Promise<void> {
     log.error({ err }, `[Insights] abandon-finalize failed for ${sessionId}`);
   }
 
+  await endingRecorded;
   if (global.io) {
     void broadcastAdminEventForSession(
       global.io,

@@ -709,7 +709,16 @@ describe('runCrisisPipeline — resilience', () => {
   it('never throws when analyzeMessageRisk rejects', async () => {
     analyzeMessageRiskMock.mockRejectedValue(new Error('LLM down'));
     const r = await runCrisisPipeline(TURN, 'chat');
-    expect(r).toEqual({ riskScore: 0, severity: 'none', factors: [], flagged: false, steeringGuidance: null });
+    // The numbers are what they always were; the result now says they are not
+    // a score (harness PRD S2; crisisPipeline.unknowns.test.ts).
+    expect(r).toEqual({
+      riskScore: 0,
+      severity: 'none',
+      factors: [],
+      flagged: false,
+      steeringGuidance: null,
+      assessmentStatus: 'unscored_error',
+    });
   });
 });
 
