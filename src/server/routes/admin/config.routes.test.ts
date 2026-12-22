@@ -51,7 +51,7 @@ vi.mock('../../utils/sessionHelpers.js', () => ({
   DEFAULT_MODALITY_PRESETS: {},
 }));
 
-import adminConfigRoutes, { UPSERTABLE_CONFIG_KEYS, auditValue } from './config.routes.js';
+import adminConfigRoutes, { UPSERTABLE_CONFIG_KEYS, auditValues } from './config.routes.js';
 
 function appAs(role: string | null, username = 'researcher1') {
   const app = express();
@@ -344,11 +344,81 @@ describe('PUT /admin/api/config/:key (audit and announcement)', () => {
     expect(without.body.features).not.toHaveProperty('last_change');
   });
 
-  it('a very large value is recorded as its size and hash', () => {
-    expect(auditValue({ enabled: true })).toEqual({ enabled: true });
-    expect(auditValue(undefined)).toBeNull();
+  it('a very large value is recorded as its size and fingerprint', () => {
+    expect(auditValues('grok_voice', true, { enabled: false }, { enabled: true })).toEqual({
+      old: { enabled: false },
+      new: { enabled: true },
+    });
+    expect(auditValues('grok_voice', true, undefined, { enabled: true }).old).toBeNull();
     const big = { prompt: 'x'.repeat(200_000) };
-    expect(auditValue(big)).toMatchObject({ truncated: true, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    const { old, new: next } = auditValues('grok_voice', true, { prompt: 'short' }, big);
+    expect(old).toEqual({ prompt: 'short' });
+    expect(next).toMatchObject({ truncated: true, fp: expect.stringMatching(/^[0-9a-f]{12}$/) });
+  });
+
+  // The audit is read by every researcher of every organisation.
+  it('crisis_alert: the on-call numbers are never copied into the audit row or the announcement', async () => {
+    const before = {
+      enabled: true,
+      phone: '+1 (801) 555-0142',
+      backup_phones: ['801-555-0177', '8015550188'],
+      on_call: [{ name: 'Dr A', number: '+18015550142', email: 'dr.a@example.edu' }],
+      quiet_hours: { start: 22, end: 7 },
+      mode: 'sms',
+    };
+    const after = {
+      ...before,
+      enabled: false,
+      phone: '+1 (801) 555-0199',
+      on_call: [{ name: 'Dr A', number: '+18015550142', email: 'dr.b@example.edu' }],
+    };
+    getSystemConfigByKeyMock.mockResolvedValue(row('crisis_alert', before));
+    updateSystemConfigMock.mockResolvedValueOnce(row('crisis_alert', after));
+    const res = await request(appAs('researcher')).put('/admin/api/config/crisis_alert').send({ value: after });
+    expect(res.status).toBe(200);
+
+    const detail = logDataAccessMock.mock.calls[0][0].detail;
+    const stored = JSON.stringify(detail);
+    for (const secret of ['555-01', '80155501', '801) 555', 'example.edu', 'dr.a', 'dr.b']) {
+      expect(stored).not.toContain(secret);
+    }
+    const fp = expect.stringMatching(/^[0-9a-f]{12}$/);
+    // Plain settings are kept whole; the numbers say only whether they changed.
+    expect(detail).toMatchObject({ key: 'crisis_alert', changed: true });
+    expect(detail.old).toMatchObject({ enabled: true, mode: 'sms', quiet_hours: { start: 22, end: 7 } });
+    expect(detail.new).toMatchObject({ enabled: false, mode: 'sms', quiet_hours: { start: 22, end: 7 } });
+    expect(detail.old.phone).toEqual({ masked: 'changed', fp });
+    expect(detail.new.phone).toEqual({ masked: 'changed', fp });
+    expect(detail.old.phone.fp).not.toBe(detail.new.phone.fp);
+    expect(detail.new.backup_phones).toEqual([
+      { masked: 'unchanged', fp },
+      { masked: 'unchanged', fp },
+    ]);
+    expect(detail.new.backup_phones[0].fp).toBe(detail.old.backup_phones[0].fp);
+    expect(detail.new.on_call[0]).toEqual({
+      name: 'Dr A',
+      number: { masked: 'unchanged', fp },
+      email: { masked: 'changed', fp },
+    });
+
+    expect(JSON.stringify(broadcastSystemAlertMock.mock.calls)).not.toMatch(/555|example\.edu/);
+    expect(broadcastSystemAlertMock.mock.calls[0][2]).toEqual({
+      key: 'crisis_alert',
+      changedBy: 'researcher1',
+      changedAt: expect.any(String),
+    });
+  });
+
+  it('crisis_alert: a number is masked even when the old value could not be read', async () => {
+    getSystemConfigByKeyMock.mockRejectedValue(new Error('db down'));
+    updateSystemConfigMock.mockResolvedValueOnce(row('crisis_alert', { enabled: true, phone: '+18015550142' }));
+    await request(appAs('researcher'))
+      .put('/admin/api/config/crisis_alert')
+      .send({ value: { enabled: true, phone: '+18015550142' } });
+    const detail = logDataAccessMock.mock.calls[0][0].detail;
+    expect(JSON.stringify(detail)).not.toContain('8015550142');
+    expect(detail.old).toEqual({ not_read: true });
+    expect(detail.new).toEqual({ enabled: true, phone: { masked: 'changed', fp: expect.any(String) } });
   });
 });
 

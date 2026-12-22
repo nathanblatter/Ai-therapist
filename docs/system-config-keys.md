@@ -24,8 +24,15 @@ arbitrary keys. Only `voices` and `languages` are schema-validated.
 
 Every change through the PUT is audited (harness PRD R3 review): a
 `config_flag_change` row in `data_access_log` with who, the key, the old and
-the new value (a value over 100 kB as its size and SHA-256), shown on the Data
-Access screen to every organisation; `system:config-changed` (key and who,
+the new value, shown on the Data Access screen to every organisation. The row
+never copies contact details or secrets: phone numbers, addresses, URLs with
+credentials, tokens, and every leaf under a key matching
+`/phone|number|email|contact|recipient|token|secret|key|password/i` (so the
+on-call number in `crisis_alert`, all of `crisis_contact` and
+`notification_email_recipients`) are stored as `changed` / `unchanged` plus a
+12-character keyed fingerprint, and only booleans, numbers and plain strings
+are kept whole (`src/server/utils/configAuditMask.ts`,
+`docs/data-access-boundary.md` section 8.6). Also `system:config-changed` (key and who,
 never the value) is emitted to signed-in researchers; and the System Config
 page lists who last changed each key, read from those rows
 (`system_config.updated_by` only names who pressed Save last, and the page

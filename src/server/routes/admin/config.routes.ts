@@ -22,7 +22,11 @@ import { getSystemPrompt, invalidateConfigCache, DEFAULT_MODALITY_PRESETS } from
 
 import { broadcastSystemAlert } from '../../utils/researcherRooms.js';
 import { canonicalJson } from '../../utils/evaluatedConfig.js';
-import { sha256Hex } from '../../utils/crypto.js';
+import {
+  configValueFingerprint,
+  maskConfigChangeForAudit,
+  maskConfigValueForAudit,
+} from '../../utils/configAuditMask.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('adminConfigRoutes');
@@ -79,11 +83,28 @@ function sameJson(a: unknown, b: unknown): boolean {
   return canonicalJson(a) === canonicalJson(b);
 }
 
-/** A config value as it is stored in the audit row. */
-export function auditValue(value: unknown): unknown {
-  const text = JSON.stringify(value ?? null);
-  if (Buffer.byteLength(text) <= AUDIT_VALUE_MAX_BYTES) return value ?? null;
-  return { truncated: true, bytes: Buffer.byteLength(text), sha256: sha256Hex(text) };
+/**
+ * The old and new value of a key as the audit row stores them: masked
+ * (utils/configAuditMask.ts: contact details and anything that looks like a
+ * credential are recorded as changed / unchanged plus a fingerprint, never
+ * copied), and a side too large to store is its size and fingerprint.
+ * `oldRead` false: the old value could not be read before the write.
+ */
+export function auditValues(
+  key: string,
+  oldRead: boolean,
+  oldValue: unknown,
+  newValue: unknown,
+): { old: unknown; new: unknown } {
+  const masked = oldRead
+    ? maskConfigChangeForAudit(key, oldValue ?? null, newValue ?? null)
+    : { old: { not_read: true }, new: maskConfigValueForAudit(key, newValue ?? null) };
+  const capped = (shown: unknown, real: unknown): unknown => {
+    const bytes = Buffer.byteLength(JSON.stringify(shown ?? null));
+    if (bytes <= AUDIT_VALUE_MAX_BYTES) return shown ?? null;
+    return { truncated: true, bytes, fp: configValueFingerprint(real ?? null) };
+  };
+  return { old: oldRead ? capped(masked.old, oldValue) : masked.old, new: capped(masked.new, newValue) };
 }
 
 export default function adminConfigRoutes(): Router {
@@ -391,8 +412,7 @@ export default function adminConfigRoutes(): Router {
           action: 'config_flag_change',
           detail: {
             key,
-            old: previous.read ? auditValue(previous.value) : { not_read: true },
-            new: auditValue(updated.config_value),
+            ...auditValues(key, previous.read, previous.value, updated.config_value),
             changed,
             actor_username: req.session.username ?? null,
             scope: 'all organisations',

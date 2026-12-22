@@ -9,9 +9,10 @@
 //   - who last SAVED it (system_config.updated_by). Saving this page writes
 //     every section, so this names whoever pressed Save last, whether or not
 //     they changed that setting. Shown so the two are not confused.
-// Newest change first. The full history, with the old and the new value of
-// every change, is in the data-access audit under "System configuration
-// changed".
+// Newest change first. The full history is in the data-access audit under
+// "System configuration changed": the old and the new value of every change,
+// except that contact details and credentials are recorded only as changed
+// or unchanged (server/utils/configAuditMask.ts).
 import { Clock } from 'react-feather';
 
 export interface ConfigChangeRow {
@@ -76,7 +77,8 @@ export default function ConfigChangeLog({ config }: { config: unknown }) {
       <p className="text-sm text-gray-600 mb-3">
         Who last changed each setting, newest first. Saving this page writes every section, so &ldquo;last saved&rdquo;
         names whoever pressed Save most recently, whether or not they changed that setting. Every change, with the old
-        and the new value, is in the data-access audit under &ldquo;System configuration changed&rdquo;.
+        and the new value, is in the data-access audit under &ldquo;System configuration changed&rdquo;; phone numbers,
+        addresses and credentials are recorded there only as changed or unchanged.
       </p>
       <div className="overflow-x-auto">
         <table className="w-full text-sm">

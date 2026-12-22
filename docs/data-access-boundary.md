@@ -480,13 +480,30 @@ Found in review of the gate and fixed unconditionally:
   access audit.
 - **Every `system_config` change is audited.** `PUT /admin/api/config/:key`
   writes a `config_flag_change` row to `data_access_log` (who, key, old
-  value, new value, when; a value over 100 kB is recorded as its size and
-  SHA-256), emits `system:config-changed` (key and who, never the value) to
+  value, new value, when), emits `system:config-changed` (key and who, never the value) to
   signed-in researchers, and the System Config page lists who last changed
   each key. A save that alters nothing writes no row: the page saves every
   section at once. No new role restriction was added: any researcher can
   still change any key, because no finer role exists; the change is now
   attributable.
+- **The audit row is not a second copy of contact details or secrets.** The
+  old and new value are stored masked (`src/server/utils/configAuditMask.ts`):
+  booleans, numbers and ordinary strings (a model id, a mode, a prompt) are
+  kept whole; a leaf is replaced by `{ masked: 'changed' | 'unchanged', fp }`
+  when it sits under a key matching
+  `/phone|number|email|contact|recipient|token|secret|key|password/i` (the
+  config key itself counts, so all of `crisis_contact` and
+  `notification_email_recipients` is masked) or when it is a string that
+  looks like a phone number, an email address, a URL carrying credentials or
+  a token. So a change to the on-call number in `crisis_alert` is recorded as
+  "phone: changed", never as the number. `fp` is the first 12 hex characters
+  of an HMAC-SHA-256 of the leaf keyed with `SESSION_SECRET` (a bare SHA-256
+  of a phone number can be reversed by trying every number); it lets two
+  rows be compared, and stops matching if that secret is rotated. Masking
+  errs towards hiding: a number under a key such as `max_number_of_turns`
+  is masked too, and the row still says it changed. A side still over 100 kB
+  after masking is recorded as its size and fingerprint. The value itself is
+  only ever in `system_config`.
 - **Redaction approvals** are refused for a row with no redacted text and
   are bound to the text shown (§8.2).
 - **`findInvalidRedactions.ts --re-redact`** clears the leak-check verdict
