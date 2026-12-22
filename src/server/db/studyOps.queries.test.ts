@@ -249,4 +249,51 @@ describe('scanForDeviations', () => {
     await scanForDeviations();
     expect(inserts).toBe(5); // 1a, 1b, 2, 3, 4
   });
+
+  describe('is the study organisation only', () => {
+    const inserts = (): string[] =>
+      queryMock.mock.calls.map((c) => String(c[0])).filter((sql) => sql.includes('INSERT INTO protocol_deviations'));
+    const withColumn = (present: boolean) =>
+      queryMock.mockImplementation((sqlArg: unknown) => {
+        const sql = String(sqlArg);
+        if (sql.includes('FROM system_config WHERE config_key')) {
+          return Promise.resolve({ rows: [{ config_value: { ...PROTOCOL, study_start: '2026-01-01T00:00:00Z' } }] });
+        }
+        if (!present && /created_by, organization_id\)/.test(sql)) {
+          return Promise.reject(Object.assign(new Error('no column'), { code: '42703' }));
+        }
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      });
+
+    it('all five inserts name the organisation, and every participant-derived one reads its rows only', async () => {
+      withColumn(true);
+      expect(await scanForDeviations()).toEqual({ inserted: 5 });
+      expect(inserts()).toHaveLength(5);
+      for (const sql of inserts()) {
+        expect(sql).toMatch(/created_by, organization_id\)/);
+        expect(sql).toMatch(/'system', \(SELECT org_id FROM organizations WHERE slug = 'irb-study'\)/);
+      }
+      const derived = inserts().filter((sql) => /therapy_sessions ts|participant_consents pc/.test(sql));
+      expect(derived).toHaveLength(4);
+      for (const sql of derived) expect(sql).toContain('ou.organization_id');
+    });
+
+    it('without the column each insert runs again without it, still filtered', async () => {
+      withColumn(false);
+      expect(await scanForDeviations()).toEqual({ inserted: 5 });
+      const legacy = inserts().filter((sql) => /created_by\)/.test(sql));
+      expect(legacy).toHaveLength(5);
+      expect(legacy.filter((sql) => sql.includes('ou.organization_id'))).toHaveLength(4);
+    });
+
+    it('any other failure is not retried', async () => {
+      queryMock.mockImplementation((sqlArg: unknown) =>
+        String(sqlArg).includes('INSERT INTO protocol_deviations')
+          ? Promise.reject(new Error('connection lost'))
+          : Promise.resolve({ rows: [{ config_value: PROTOCOL }] }),
+      );
+      await expect(scanForDeviations()).rejects.toThrow('connection lost');
+      expect(inserts()).toHaveLength(1);
+    });
+  });
 });

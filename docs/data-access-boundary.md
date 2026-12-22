@@ -331,8 +331,11 @@ served an active session whose crisis state cannot be read:
    for the routes and one for the live feed), not at recovery only: an outage
    that never ends in this process used to leave nothing. While the database
    is what is down that row is held in memory and written when it answers
-   (`src/server/services/heldIntegrityEvents.ts`); a row that could not be
-   kept is counted as a lost safety write.
+   (`src/server/services/heldIntegrityEvents.ts`); every row not written at
+   the first attempt is counted as a lost safety write. A row the database
+   refuses for good (a kind whose migration is not applied) is dropped and
+   logged; one whose session row is missing is tried 10 times, at least 30
+   seconds apart. Neither holds up the others.
 
 The allowance is in the server process's memory: a restart forgets it (one
 more 15 minutes at most) and loses the integrity rows of an outage still open

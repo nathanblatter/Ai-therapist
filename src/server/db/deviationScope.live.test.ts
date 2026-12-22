@@ -38,12 +38,14 @@ const D = await import('./studyOps.queries.js');
 const { getIrbDeviations } = await import('./irbPacket.queries.js');
 const { flagParticipantAudioProblem } = await import('./recording.queries.js');
 const { insertIntegrityEvent } = await import('./sessionIntegrity.queries.js');
+const Held = await import('../services/heldIntegrityEvents.js');
 
 let pool: pg.Pool;
 let client: pg.PoolClient;
 let irbOrg = 0;
 let otherOrg = 0;
 let otherUser = 0;
+let irbUser = 0;
 const q = (text: string, params: unknown[] = []) => client.query(text, params);
 
 /**
@@ -91,7 +93,7 @@ describe.skipIf(!LIVE)('protocol deviations are organisation-scoped (migration 1
         )
       ).rows[0].userid,
     );
-    const irbUser = Number(
+    irbUser = Number(
       (
         await q(
           `INSERT INTO users (username, password, role, organization_id)
@@ -217,6 +219,143 @@ describe.skipIf(!LIVE)('protocol deviations are organisation-scoped (migration 1
     expect(descriptions(forIrb)).not.toContain('practice row');
   });
 
+  // KNOWN DEFECT, on main since migration 053 and not fixed here: the arm
+  // imbalance and session-count statements use $3 as text and as a number, so
+  // Postgres refuses each of them and the scan stops at the first, before its
+  // consent rule. Fixing it starts writing those rows to the study's deviation
+  // log, which is the owner's call. The casts are supplied here so that what
+  // the rules read and where they file it is covered.
+  const runScan = async () => {
+    holder.pool = {
+      query: (text: string, params?: unknown[]) =>
+        guarded(
+          text.replace('NULLIF(t + f, 0) > $3', '$&::text::numeric').replace('g.n > $3', '$&::text::numeric'),
+          params,
+        ),
+    };
+    try {
+      return await D.scanForDeviations();
+    } finally {
+      holder.pool = { query: guarded };
+    }
+  };
+
+  // The automatic scan: both organisations are given the same anomalies, and
+  // only the study organisation's may become a row.
+  async function seedAnomalies(): Promise<void> {
+    await q(`DELETE FROM protocol_deviations`);
+    for (const [name, userId] of [
+      ['irb', irbUser],
+      ['other', otherUser],
+    ] as const) {
+      for (let i = 0; i < 12; i++) {
+        const id = `devscan_${name}_${i}`;
+        await q(
+          `INSERT INTO therapy_sessions (session_id, user_id, status, is_demo) VALUES ($1, $2, 'ended', FALSE)
+           ON CONFLICT DO NOTHING`,
+          [id, userId],
+        );
+        await q(`DELETE FROM session_configurations WHERE session_id = $1`, [id]);
+        await q(
+          `INSERT INTO session_configurations (session_id, ai_model, proactive_offering) VALUES ($1, $2, $3)`,
+          // The study organisation has two models and a balanced arm; the
+          // other organisation two models of its own, all on one arm.
+          [id, `${name}_model_${i % 2}`, name === 'other' ? true : i % 2 === 0],
+        );
+        // Half the consents name only their session.
+        await q(`INSERT INTO participant_consents (session_id, user_id, consent_version) VALUES ($1, $2, $3)`, [
+          id,
+          i % 4 < 2 ? userId : null,
+          `${name}_v${i % 2}`,
+        ]);
+      }
+    }
+  }
+  const expectStudyRowsOnly = (rows: Array<{ auto_key: string }>): void => {
+    const keys = rows.map((r) => r.auto_key);
+    expect(keys.filter((k) => k.includes('devscan') || k.includes('_model_') || k.includes('_v')).sort()).toEqual([
+      'cfg:ai_model:irb_model_0',
+      'cfg:ai_model:irb_model_1',
+      'consent:irb_v0',
+      'consent:irb_v1',
+    ]);
+    expect(keys.some((k) => k.startsWith(`overuse:${irbUser}:`))).toBe(true);
+    expect(keys.some((k) => k.startsWith(`overuse:${otherUser}:`))).toBe(false);
+    // Balanced in the study organisation; both together would be 18 to 6.
+    expect(keys.some((k) => k.startsWith('arm:'))).toBe(false);
+  };
+
+  it("the scan flags the study organisation's anomalies only, and files them there", async () => {
+    await seedAnomalies();
+    expect((await runScan()).inserted).toBeGreaterThan(0);
+    const { rows } = await q(`SELECT auto_key, organization_id FROM protocol_deviations WHERE source = 'auto'`);
+    expectStudyRowsOnly(rows);
+    expect(new Set(rows.map((r) => Number(r.organization_id)))).toEqual(new Set([irbOrg]));
+    expect(await runScan()).toEqual({ inserted: 0 });
+  });
+
+  // The held writer against the real constraints: the kind CHECK as it was
+  // before migration 157, and the session foreign key.
+  it('a kind the CHECK refuses and a session that is not there hold nothing up', async () => {
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const def = String(
+      (
+        await q(`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+                  WHERE conrelid = 'session_integrity_events'::regclass AND conname = 'session_integrity_events_kind_check'`)
+      ).rows[0].def,
+    );
+    const before157 = [...def.matchAll(/'([a-z0-9_]+)'/g)]
+      .map((m) => m[1])
+      .filter((k) => k !== 'care_team_not_notified');
+    await q('SAVEPOINT held_writer');
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    Held._resetHeldIntegrityEventsForTests();
+    Held._holdIntegrityEventsInTests(true);
+    try {
+      await q(`DELETE FROM session_integrity_events WHERE session_id LIKE 'devscope_%'`);
+      await q(`ALTER TABLE session_integrity_events DROP CONSTRAINT session_integrity_events_kind_check`);
+      await q(
+        `ALTER TABLE session_integrity_events ADD CONSTRAINT session_integrity_events_kind_check
+           CHECK (kind IN (${before157.map((k) => `'${k}'`).join(', ')}))`,
+      );
+      const note = (sessionId: string, kind: 'care_team_not_notified' | 'org_unknown_broadcast') =>
+        Held.noteIntegrityEventHeld({ sessionId, kind });
+      expect(await note('devscope_irb', 'care_team_not_notified')).toBe(false);
+      expect(Held.heldIntegrityEventCount()).toBe(0); // refused for good: dropped
+      expect(await note('devscope_late', 'org_unknown_broadcast')).toBe(false);
+      expect(await note('devscope_never', 'org_unknown_broadcast')).toBe(false);
+      expect(Held.heldIntegrityEventCount()).toBe(2); // the row may still land
+      expect(await note('devscope_other', 'org_unknown_broadcast')).toBe(true); // not held up
+
+      await q(`INSERT INTO therapy_sessions (session_id, status, is_demo) VALUES ('devscope_late', 'active', FALSE)`);
+      vi.setSystemTime(Date.now() + Held.HOLD_RETRY_MS);
+      await Held.flushHeldIntegrityEvents();
+      expect(Held.heldIntegrityEventCount()).toBe(1);
+      const rows = await q(
+        `SELECT session_id, kind, detail FROM session_integrity_events WHERE session_id LIKE 'devscope_%' ORDER BY 1`,
+      );
+      expect(rows.rows).toEqual([
+        {
+          session_id: 'devscope_late',
+          kind: 'org_unknown_broadcast',
+          detail: { recorded_late: true, held_ms: Held.HOLD_RETRY_MS },
+        },
+        { session_id: 'devscope_other', kind: 'org_unknown_broadcast', detail: {} },
+      ]);
+      for (let i = 0; i < Held.PARENT_MISSING_MAX_ATTEMPTS; i++) {
+        vi.setSystemTime(Date.now() + Held.HOLD_RETRY_MS);
+        await Held.flushHeldIntegrityEvents();
+      }
+      expect(Held.heldIntegrityEventCount()).toBe(0);
+    } finally {
+      Held._holdIntegrityEventsInTests(false);
+      Held._resetHeldIntegrityEventsForTests();
+      vi.useRealTimers();
+      await q('ROLLBACK TO SAVEPOINT held_writer');
+      quiet.mockRestore();
+    }
+  });
+
   // LAST: the same code on a database the migration has not reached. Every
   // row there is the study organisation's (the migration's own backfill), so
   // the study organisation is served the table as it was and every other
@@ -262,6 +401,12 @@ describe.skipIf(!LIVE)('protocol deviations are organisation-scoped (migration 1
       const forIrb = await getIrbDeviations({ ...WINDOW, orgId: irbOrg, includeUnattributed: true });
       expect(descriptions(forIrb)).toEqual(['row from before organisations']);
       expect(await getIrbDeviations({ ...WINDOW, orgId: otherOrg, includeUnattributed: false })).toEqual([]);
+    });
+
+    it("the scan still runs, on the study organisation's rows only", async () => {
+      await seedAnomalies();
+      expect((await runScan()).inserted).toBeGreaterThan(0);
+      expectStudyRowsOnly((await q(`SELECT auto_key FROM protocol_deviations WHERE source = 'auto'`)).rows);
     });
 
     it('an automatic participant-audio row is still written (without an organisation)', async () => {

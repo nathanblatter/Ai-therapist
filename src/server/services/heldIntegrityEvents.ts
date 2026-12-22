@@ -11,15 +11,32 @@
 // researcher not on duty was served content while a session's state was
 // unreadable (`gate_state_unknown_view`). For those:
 //
-//   - the write is attempted at once, in the background;
+//   - the write is attempted at once, in the background, whatever else is
+//     held;
 //   - when it is not written, it is COUNTED as a lost safety write at once
 //     (utils/safetyWriteLoss.ts: the health strip reads degraded, with the
-//     count), and the event is HELD in this process's memory;
+//     count). What happens next depends on why (IntegrityInsertOutcome):
+//       rejected        this database refuses this row every time (a kind its
+//                       CHECK does not list because a migration is not
+//                       applied yet): dropped, logged at error level;
+//       parent_missing  the session row is not there. It may be about to land
+//                       (its insert is deferred to POST /logs/batch), so the
+//                       event is held for PARENT_MISSING_MAX_ATTEMPTS attempts,
+//                       HOLD_RETRY_MS apart, then given up;
+//       unavailable     the database did not answer: HELD in memory;
 //   - held events are written again on a slow timer, and at once when anything
 //     reports that the database answers again (flushHeldIntegrityEvents, the
 //     pattern services/gateStateOutage.ts uses for its recovery row);
-//   - an event is given up only when it has been held for HOLD_MAX_MS, or the
-//     hold is full (the oldest goes): logged at error level, already counted.
+//   - an unavailable database ends a pass (so an outage does not cost one
+//     connection timeout per held event), and the event it ended on goes to
+//     the back: no event can keep the others from being tried;
+//   - an event is given up only when it is refused as above, has been held for
+//     HOLD_MAX_MS, or the hold is full (the oldest goes): logged at error
+//     level, already counted.
+//
+// ORDER is not kept, and nothing needs it: each row stands alone (its detail
+// says which event, alert or phase it is about) and the readers list or count
+// rows, they never pair them by position.
 //
 // A row written late carries `held_ms` and `recorded_late: true` in its detail
 // so its `occurred_at` (the insert time) is not read as the time of the event.
@@ -29,7 +46,7 @@
 import { trackBackground } from '../utils/backgroundWork.js';
 import { createLogger } from '../utils/logger.js';
 import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
-import type { IntegrityEventInput } from '../db/sessionIntegrity.queries.js';
+import type { IntegrityEventInput, IntegrityInsertOutcome } from '../db/sessionIntegrity.queries.js';
 
 const log = createLogger('heldIntegrityEvents');
 
@@ -39,10 +56,15 @@ export const HOLD_MAX_MS = 6 * 60 * 60_000;
 export const HOLD_MAX_EVENTS = 500;
 /** Pause between attempts while anything is held. */
 export const HOLD_RETRY_MS = 30_000;
+/** Attempts at an event whose session row is not there, the first included. */
+export const PARENT_MISSING_MAX_ATTEMPTS = 10;
 
 interface Held {
   input: IntegrityEventInput;
   since: number;
+  /** Attempts answered `parent_missing`, and when the last one was. */
+  parentMisses: number;
+  lastParentMissAt: number;
 }
 
 let held: Held[] = [];
@@ -53,7 +75,8 @@ let flushing: Promise<void> | null = null;
 // unless the test asked for it (most suites leave the pool unmocked). Keyed
 // on VITEST, not NODE_ENV: the red-team harness records.
 let recordInTests = false;
-type Writer = (input: IntegrityEventInput) => Promise<boolean>;
+/** A stand-in answers with an outcome, or a boolean (false: `unavailable`). */
+type Writer = (input: IntegrityEventInput) => Promise<boolean | IntegrityInsertOutcome>;
 let writerForTest: Writer | null = null;
 
 /** Test hook: let events through, optionally to a stand-in writer. */
@@ -75,14 +98,17 @@ export function heldIntegrityEventCount(): number {
   return held.length;
 }
 
-async function write(input: IntegrityEventInput): Promise<boolean> {
+async function write(input: IntegrityEventInput): Promise<IntegrityInsertOutcome> {
   try {
-    if (writerForTest) return await writerForTest(input);
-    const { insertIntegrityEvent } = await import('../db/sessionIntegrity.queries.js');
-    return await insertIntegrityEvent(input);
+    if (writerForTest) {
+      const answer = await writerForTest(input);
+      return typeof answer === 'string' ? answer : answer ? 'written' : 'unavailable';
+    }
+    const { insertIntegrityEventOutcome } = await import('../db/sessionIntegrity.queries.js');
+    return await insertIntegrityEventOutcome(input);
   } catch (err) {
     log.error({ err }, `integrity event '${input.kind}' could not be written`);
-    return false;
+    return 'unavailable';
   }
 }
 
@@ -95,7 +121,7 @@ function schedule(): void {
   timer.unref?.();
 }
 
-function hold(input: IntegrityEventInput, since: number): void {
+function hold(item: Held): void {
   if (held.length >= HOLD_MAX_EVENTS) {
     const dropped = held.shift();
     if (dropped) {
@@ -105,7 +131,7 @@ function hold(input: IntegrityEventInput, since: number): void {
       );
     }
   }
-  held.push({ input, since });
+  held.push(item);
   schedule();
 }
 
@@ -120,36 +146,49 @@ export function flushHeldIntegrityEvents(): Promise<void> {
   const pass = (async (): Promise<void> => {
     const batch = held;
     held = [];
-    let failed = false;
+    let unavailable = false;
+    // The event an unavailable database ended this pass on: back of the queue.
+    let endedOn: Held | null = null;
     for (const item of batch) {
       const now = Date.now();
+      const name = `integrity event '${item.input.kind}' for session ${item.input.sessionId.substring(0, 12)}...`;
       if (now - item.since > HOLD_MAX_MS) {
         log.error(
-          `integrity event '${item.input.kind}' for session ${item.input.sessionId.substring(0, 12)}... ` +
-            `could not be written for ${Math.round(HOLD_MAX_MS / 3_600_000)} h and is LOST (already counted).`,
+          `${name} could not be written for ${Math.round(HOLD_MAX_MS / 3_600_000)} h and is LOST (already counted).`,
         );
         continue;
       }
-      // After one failure in this pass the rest are kept without another
-      // attempt: the database is still refusing, and they keep their order.
-      if (failed) {
+      // A flush can be asked for at any moment; the attempts at a missing
+      // session row are spaced all the same, or a burst would use them up.
+      const waitingForParent = item.parentMisses > 0 && now - item.lastParentMissAt < HOLD_RETRY_MS;
+      if (unavailable || waitingForParent) {
         held.push(item);
         continue;
       }
-      const written = await write({
+      const outcome = await write({
         ...item.input,
         detail: { ...(item.input.detail ?? {}), recorded_late: true, held_ms: now - item.since },
       });
-      if (written) {
-        log.warn(
-          `integrity event '${item.input.kind}' for session ${item.input.sessionId.substring(0, 12)}... ` +
-            `written ${Math.round((now - item.since) / 1000)} s late (it was held while the database refused it)`,
-        );
+      if (outcome === 'written') {
+        log.warn(`${name} written ${Math.round((now - item.since) / 1000)} s late (it was held in memory)`);
+      } else if (outcome === 'rejected') {
+        log.error(`${name} is refused by this database and is LOST (already counted).`);
+      } else if (outcome === 'parent_missing') {
+        item.parentMisses += 1;
+        item.lastParentMissAt = now;
+        if (item.parentMisses >= PARENT_MISSING_MAX_ATTEMPTS) {
+          log.error(
+            `${name} is LOST (already counted): its session row was not there in ${item.parentMisses} attempts.`,
+          );
+        } else {
+          held.push(item);
+        }
       } else {
-        failed = true;
-        held.push(item);
+        unavailable = true;
+        endedOn = item;
       }
     }
+    if (endedOn) held.push(endedOn);
   })()
     .catch((err: unknown) => log.error({ err }, 'could not write the held integrity events'))
     .finally(() => {
@@ -170,15 +209,24 @@ export function noteIntegrityEventHeld(input: IntegrityEventInput): Promise<bool
   if (process.env.VITEST && !recordInTests) return Promise.resolve(false);
   const since = Date.now();
   const attempt = (async (): Promise<boolean> => {
-    // Keep the order of the record: behind anything already waiting.
-    const written = held.length === 0 ? await write(input) : false;
-    if (written) return true;
+    // Attempted whatever is held: an event that waits (for a session row, for
+    // the next pass) must not keep this one from being written.
+    const outcome = await write(input);
+    if (outcome === 'written') return true;
     noteSafetyWriteLost('integrity_event');
-    log.error(
+    const name =
       `integrity event '${input.kind}'${input.reason ? ` (${input.reason})` : ''} for session ` +
-        `${input.sessionId.substring(0, 12)}... was NOT written; it is held in memory and written when the database answers`,
+      `${input.sessionId.substring(0, 12)}...`;
+    if (outcome === 'rejected') {
+      log.error(`${name} is refused by this database (is a migration not applied?) and is LOST; counted.`);
+      return false;
+    }
+    const parentMissing = outcome === 'parent_missing';
+    log.error(
+      `${name} was NOT written; it is held in memory and ` +
+        (parentMissing ? 'tried again: its session row is not there yet' : 'written when the database answers'),
     );
-    hold(input, since);
+    hold({ input, since, parentMisses: parentMissing ? 1 : 0, lastParentMissAt: parentMissing ? Date.now() : 0 });
     return false;
   })().catch((err: unknown) => {
     log.error({ err }, `could not record integrity event '${input.kind}'`);

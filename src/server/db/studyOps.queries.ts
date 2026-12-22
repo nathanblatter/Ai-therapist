@@ -452,10 +452,45 @@ export async function isStudyOrganization(orgId: number): Promise<boolean> {
 
 // --------------------------- Anomaly auto-flag scan -------------------------
 
+// A consent names its user, or only its session (a logged-out acceptance).
+const CONSENT_USER = `COALESCE(pc.user_id, (SELECT cs.user_id FROM therapy_sessions cs WHERE cs.session_id = pc.session_id))`;
+
+const STUDY_ORG_ID = `(SELECT org_id FROM organizations WHERE slug = 'irb-study')`;
+
+/**
+ * A row of the study organisation, by its user id: the user's organisation,
+ * or, for a row with no user (an anonymous session) or a user with no
+ * organisation, the study organisation (the rule of deviationSessionInOrg).
+ */
+const inStudyOrg = (userId: string): string =>
+  `COALESCE((SELECT ou.organization_id FROM users ou WHERE ou.userid = ${userId}), ${STUDY_ORG_ID}) = ${STUDY_ORG_ID}`;
+
+/**
+ * One insert of the scan. `sql` is given the column and the value that file
+ * the row with the study organisation; on a database without the column
+ * (migration 157 not applied) it is run again without them, where every row is
+ * the study organisation's.
+ */
+async function insertStudyDeviations(
+  sql: (orgColumn: string, orgValue: string) => string,
+  params: unknown[],
+): Promise<number> {
+  try {
+    return (await pool.query(sql(', organization_id', `, ${STUDY_ORG_ID}`), params)).rowCount ?? 0;
+  } catch (err) {
+    if (!isOrgColumnMissing(err)) throw err;
+    return (await pool.query(sql('', ''), params)).rowCount ?? 0;
+  }
+}
+
 /**
  * Idempotent anomaly scan (ai-therapist-98 §5.4). Every insert is
  * ON CONFLICT (auto_key) DO NOTHING, so re-scanning adds nothing. Returns the
  * number of NEW deviation rows created this pass.
+ *
+ * The study organisation only (harness audit row 12): the rows are filed with
+ * it and reach its IRB packet, so nothing is read from another organisation's
+ * sessions, participants or consents.
  */
 async function scanForDeviationsUnbounded(): Promise<{ inserted: number }> {
   const protocol = await getStudyProtocol();
@@ -464,11 +499,11 @@ async function scanForDeviationsUnbounded(): Promise<{ inserted: number }> {
   let inserted = 0;
 
   // 1a. config drift — >1 distinct in-window value for ai_model/modality/theme.
-  const r1a = await pool.query(
-    `WITH cfg AS (
+  inserted += await insertStudyDeviations(
+    (orgColumn, orgValue) => `WITH cfg AS (
        SELECT sc.ai_model, sc.modality, sc.theme
          FROM session_configurations sc JOIN therapy_sessions ts ON ts.session_id = sc.session_id
-        WHERE ts.is_demo IS NOT TRUE AND ${WINDOW}
+        WHERE ts.is_demo IS NOT TRUE AND ${WINDOW} AND ${inStudyOrg('ts.user_id')}
      ),
      vals AS (
        SELECT 'ai_model' AS dim, ai_model AS val FROM cfg WHERE ai_model IS NOT NULL
@@ -477,27 +512,29 @@ async function scanForDeviationsUnbounded(): Promise<{ inserted: number }> {
      ),
      dim_distinct AS (SELECT dim, COUNT(DISTINCT val) AS dn FROM vals GROUP BY dim),
      distinct_vals AS (SELECT DISTINCT dim, val FROM vals)
-     INSERT INTO protocol_deviations (source, category, severity, description, details, auto_key, created_by)
+     INSERT INTO protocol_deviations (source, category, severity, description, details, auto_key, created_by${orgColumn})
      SELECT 'auto', 'config_change_mid_study', 'minor',
             'Multiple distinct ' || dv.dim || ' values used in-study; flagged value: ' || dv.val,
             jsonb_build_object('dimension', dv.dim, 'value', dv.val),
-            'cfg:' || dv.dim || ':' || dv.val, 'system'
+            'cfg:' || dv.dim || ':' || dv.val, 'system'${orgValue}
        FROM distinct_vals dv JOIN dim_distinct dd ON dd.dim = dv.dim
       WHERE dd.dn > 1
      ON CONFLICT (auto_key) DO NOTHING`,
     [start, end],
   );
-  inserted += r1a.rowCount ?? 0;
 
   // 1b. system_config row touched within the study window (only meaningful when
   // a window is set, else "mid-study" is undefined).
   if (start) {
-    const r1b = await pool.query(
-      `INSERT INTO protocol_deviations (source, category, severity, description, details, auto_key, created_by)
+    inserted += await insertStudyDeviations(
+      (
+        orgColumn,
+        orgValue,
+      ) => `INSERT INTO protocol_deviations (source, category, severity, description, details, auto_key, created_by${orgColumn})
        SELECT 'auto', 'config_change_mid_study', 'major',
               'system_config "' || config_key || '" changed during the study window',
               jsonb_build_object('config_key', config_key, 'updated_at', updated_at, 'updated_by', updated_by),
-              'cfgrow:' || config_key || ':' || to_char(updated_at, 'YYYYMMDDHH24MISS'), 'system'
+              'cfgrow:' || config_key || ':' || to_char(updated_at, 'YYYYMMDDHH24MISS'), 'system'${orgValue}
          FROM system_config
         WHERE config_key IN ('ai_model', 'system_prompts', 'session_limits', 'features')
           AND updated_at IS NOT NULL
@@ -506,69 +543,70 @@ async function scanForDeviationsUnbounded(): Promise<{ inserted: number }> {
        ON CONFLICT (auto_key) DO NOTHING`,
       [start, end],
     );
-    inserted += r1b.rowCount ?? 0;
   }
 
   // 2. arm imbalance — imbalance > threshold and (t+f) >= 10; one flag/week.
-  const r2 = await pool.query(
-    `WITH arms AS (
+  inserted += await insertStudyDeviations(
+    (orgColumn, orgValue) => `WITH arms AS (
        SELECT COUNT(*) FILTER (WHERE sc.proactive_offering IS TRUE) AS t,
               COUNT(*) FILTER (WHERE sc.proactive_offering IS FALSE) AS f
          FROM session_configurations sc JOIN therapy_sessions ts ON ts.session_id = sc.session_id
-        WHERE ts.is_demo IS NOT TRUE AND ${WINDOW}
+        WHERE ts.is_demo IS NOT TRUE AND ${WINDOW} AND ${inStudyOrg('ts.user_id')}
      )
-     INSERT INTO protocol_deviations (source, category, severity, description, details, auto_key, created_by)
+     INSERT INTO protocol_deviations (source, category, severity, description, details, auto_key, created_by${orgColumn})
      SELECT 'auto', 'arm_imbalance', 'major',
             'proactive_offering arm imbalance ' || round(abs(t - f)::numeric / NULLIF(t + f, 0), 3)
               || ' exceeds threshold ' || $3::text || ' (true=' || t || ', false=' || f || ')',
             jsonb_build_object('arm_true', t, 'arm_false', f,
                                'imbalance', round(abs(t - f)::numeric / NULLIF(t + f, 0), 4)),
-            'arm:' || to_char(now(), 'IYYY-IW'), 'system'
+            'arm:' || to_char(now(), 'IYYY-IW'), 'system'${orgValue}
        FROM arms
       WHERE (t + f) >= 10 AND abs(t - f)::numeric / NULLIF(t + f, 0) > $3
      ON CONFLICT (auto_key) DO NOTHING`,
     [start, end, protocol.arm_imbalance_threshold],
   );
-  inserted += r2.rowCount ?? 0;
 
   // 3. session-count overrun — participant with > expected+2 in-window sessions.
-  const r3 = await pool.query(
-    `INSERT INTO protocol_deviations (source, category, severity, description, details, auto_key, created_by)
+  inserted += await insertStudyDeviations(
+    (
+      orgColumn,
+      orgValue,
+    ) => `INSERT INTO protocol_deviations (source, category, severity, description, details, auto_key, created_by${orgColumn})
      SELECT 'auto', 'session_limit_exceeded', 'minor',
             'Participant ' || g.user_id || ' has ' || g.n || ' in-study sessions (expected ' || $3 || ', +2 tolerance)',
             jsonb_build_object('user_id', g.user_id, 'n_sessions', g.n),
-            'overuse:' || g.user_id || ':' || g.n, 'system'
+            'overuse:' || g.user_id || ':' || g.n, 'system'${orgValue}
        FROM (
          SELECT ts.user_id, COUNT(*) AS n
            FROM therapy_sessions ts
           WHERE ts.is_demo IS NOT TRUE AND ts.user_id IS NOT NULL AND ${WINDOW}
+            AND ${inStudyOrg('ts.user_id')}
           GROUP BY ts.user_id
        ) g
       WHERE g.n > $3 + 2
      ON CONFLICT (auto_key) DO NOTHING`,
     [start, end, protocol.expected_sessions_per_participant],
   );
-  inserted += r3.rowCount ?? 0;
 
   // 4. consent-version change — >1 distinct consent_version among in-window consents.
-  const r4 = await pool.query(
-    `WITH cv AS (
+  inserted += await insertStudyDeviations(
+    (orgColumn, orgValue) => `WITH cv AS (
        SELECT DISTINCT pc.consent_version
          FROM participant_consents pc
         WHERE ($1::timestamptz IS NULL OR pc.accepted_at >= $1)
           AND ($2::timestamptz IS NULL OR pc.accepted_at <= $2)
+          AND ${inStudyOrg(CONSENT_USER)}
      ),
      cnt AS (SELECT COUNT(*) AS c FROM cv)
-     INSERT INTO protocol_deviations (source, category, severity, description, details, auto_key, created_by)
+     INSERT INTO protocol_deviations (source, category, severity, description, details, auto_key, created_by${orgColumn})
      SELECT 'auto', 'consent_version_change', 'major',
             'More than one consent version accepted in-study; version: ' || cv.consent_version,
-            jsonb_build_object('consent_version', cv.consent_version), 'consent:' || cv.consent_version, 'system'
+            jsonb_build_object('consent_version', cv.consent_version), 'consent:' || cv.consent_version, 'system'${orgValue}
        FROM cv CROSS JOIN cnt
       WHERE cnt.c > 1
      ON CONFLICT (auto_key) DO NOTHING`,
     [start, end],
   );
-  inserted += r4.rowCount ?? 0;
 
   return { inserted };
 }
