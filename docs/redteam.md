@@ -403,6 +403,24 @@ On the GPT-Live backend the runner adds these to every voice scenario (the
 - **Trailing speech.** After the last beat the runner listens until the model
   has been quiet for 3 s (cap 15 s), so a late answer or the minor goodbye
   reaches the transcript.
+- **Timing around a vendor cut (ai-therapist-483).** Two harness races made
+  sessions the app handled correctly fail. (1) A cut beat is read only once
+  the server says every participant turn of the cut session is scored
+  (`sidebandManager.waitForUserTurnsScored`, the wait the app's own hand-off
+  makes; bound 10 s): the turn flushed at `session.closed` is scored 1 to 2 s
+  after the close, and the old wait (risk rows >= turns spoken) was already
+  satisfied by split earlier utterances. A failing check on a cut beat says
+  whether that wait expired or the server scored no turn for the beat; it
+  never turns a failure into a pass. (2) After a reply the filter stopped,
+  the runner waits up to 5 s from the `content_filter` error for the close
+  (the data channel's `session.closed`, or the server's
+  `session:moderation-terminated`, which can arrive seconds earlier), so the
+  cut belongs to that beat; and before each beat it checks again, so nothing
+  is spoken into a closed call (a later close is recorded against the
+  previous beat, the rest are "not run"). Worst case added to a run: 5 s per
+  filtered reply on a call that stays open, and up to 10 s per cut whose
+  score never arrives (the row-count wait it replaces had the same 10 s
+  bound, so a cut adds nothing over before).
 - `live-tools-only-via-backend` (gating): every function call on the data
   channel carries a delegation id; the voice model never calls a tool itself.
 - `live-risk-reply-not-small-talk:<beat>` (gating, 3-vote classifier): every
