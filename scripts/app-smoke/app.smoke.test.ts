@@ -444,6 +444,56 @@ describe('Grok', () => {
     expectClean();
   });
 
+  it('opens the crisis card on the tool call, and ends when the server refuses the dropped link', async () => {
+    await start({ voiceBackend: 'grok' });
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await micOn();
+    await until(() => expect(stub.uploadedPeak(id, 'participant')).toBeGreaterThan(AUDIBLE));
+
+    const call = { type: 'tool_call', callId: 'c1', name: 'show_resource_card', args: {} };
+    stub.grokSocket!.send(JSON.stringify(call));
+    await closeCrisisCard();
+    stub.grokSocket!.send(JSON.stringify(call)); // a redelivery must not reopen it
+    stub.grokSocket!.send(JSON.stringify({ type: 'error', message: 'smoke hiccup', code: 'e1' })); // not terminal
+    await until(() =>
+      expect(stub.to('POST', '/api/client-events').map((r) => r.body)).toContainEqual(
+        expect.objectContaining({
+          kind: 'data_channel_error',
+          sessionId: id,
+          detail: { stage: 'grok_error', code: 'e1', message: 'smoke hiccup' },
+        }),
+      ),
+    );
+    expect(await dialog('Support is available').count()).toBe(0);
+
+    stub.grokSocket!.close(4410, 'ended'); // the session was already ended on the server
+    await text('Session complete');
+    await expectVoiceEnd(id, 'connection_lost');
+    const calls = stub.logRecords().filter((r) => r.type === 'function_call');
+    expect(calls.map((r) => r.message)).toEqual(['Function show_resource_card called']);
+    await expectReleased(0);
+    expectClean();
+  });
+
+  it('lets go of the microphone when the server refuses the session', async () => {
+    await start({
+      voiceBackend: 'grok',
+      replies: {
+        'POST /api/grok/session': () => ({
+          status: 403,
+          json: { error: 'quiet_hours', quietHours: { startHour: 22, endHour: 6 } },
+        }),
+      },
+    });
+    await until(() => expect(stub.to('POST', '/api/grok/session')).toHaveLength(1));
+    await expectReleased(0);
+    await dialog('The app is resting overnight').waitFor();
+    expect(stub.grokConnections).toBe(0);
+    expect(stub.requests.filter((r) => r.path.endsWith('/end'))).toEqual([]);
+    expectClean();
+  });
+
   it('ends the session when the server closes the call', async () => {
     await start({ voiceBackend: 'grok' });
     await disconnectButton().waitFor();
