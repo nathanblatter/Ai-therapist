@@ -52,7 +52,7 @@ export default function StudyStatusScreen({ status }: StudyStatusScreenProps) {
 
           <p className="text-sm text-gray-700 mb-4">{BODY[status]}</p>
 
-          <div className="bg-red-50 rounded-xl p-4 mb-3">
+          <div className="bg-red-50 rounded-xl p-4 mb-3" data-crisis-numbers="status_screen">
             <p className="text-sm font-semibold text-red-900 mb-2">
               If you need support right now, these are available 24/7:
             </p>

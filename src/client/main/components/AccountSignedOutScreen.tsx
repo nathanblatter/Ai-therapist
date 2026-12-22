@@ -49,7 +49,11 @@ export default function AccountSignedOutScreen({
           {notice.message}
         </p>
         <p className="mt-2 text-sm text-gray-600">If you have questions, contact the study team.</p>
-        <p className="mt-2 text-sm text-gray-600" data-testid="signed-out-crisis-help">
+        <p
+          className="mt-2 text-sm text-gray-600"
+          data-testid="signed-out-crisis-help"
+          data-crisis-numbers="status_screen"
+        >
           If you need support right now, call or text{' '}
           <a className="font-semibold underline" href="tel:988">
             988
