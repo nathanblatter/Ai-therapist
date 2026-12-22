@@ -84,7 +84,7 @@ const candidate = (over: Partial<GapCandidate> = {}): GapCandidate => ({
   ...over,
 });
 const enforce = (on: boolean) => _forceHarnessStateSwitchForTests(SIDEBAND_GAP_ENFORCEMENT_CONFIG_KEY, on);
-const notices = () => m.emit.mock.calls.filter((c) => c[1] === 'session:page-decision').map((c) => c[2]);
+const notices = () => m.emit.mock.calls.filter((c) => c[1] === 'session:crisis-harness-state').map((c) => c[2]);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -138,9 +138,7 @@ describe('switch OFF (the default): recorded and alerted, nothing a participant 
       reason: 'unmonitored',
       detail: { gap_ms: 41_000, basis: 'risk_on_record', steer_owed: false, enforced: false, declared_after_s: 30 },
     });
-    expect(notices()).toEqual([
-      expect.objectContaining({ sessionId: 'sess_gap_1', outcome: 'no_page', kind: 'sideband_gap' }),
-    ]);
+    expect(notices()).toEqual([expect.objectContaining({ sessionId: 'sess_gap_1', status: 'unmonitored' })]);
     expect(String((notices()[0] as { message: string }).message)).toMatch(/down for 41 s/);
     expect(m.sideband.endUnmonitoredSession).not.toHaveBeenCalled();
   });
@@ -160,7 +158,7 @@ describe('switch ON: the session is treated as unmonitored', () => {
     expect(m.noteIntegrityEvent).toHaveBeenCalledWith(
       expect.objectContaining({ reason: 'unmonitored', detail: expect.objectContaining({ enforced: true }) }),
     );
-    expect(notices()).toEqual([expect.objectContaining({ kind: 'sideband_gap', outcome: 'ended_unmonitored' })]);
+    expect(notices()).toEqual([expect.objectContaining({ status: 'unmonitored_ended' })]);
     expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledTimes(1);
     expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledWith(
       'sess_gap_1',
@@ -233,9 +231,7 @@ describe('one pass', () => {
     m.beatSidebandWatch.mockResolvedValue([{ session_id: 'back', gap_ms: 95_000 }]);
     const out = await runSidebandGapWatch({ judge: false });
     expect(out.recovered).toBe(1);
-    expect(notices()).toEqual([
-      expect.objectContaining({ sessionId: 'back', outcome: 'recovered', kind: 'sideband_gap' }),
-    ]);
+    expect(notices()).toEqual([expect.objectContaining({ sessionId: 'back', status: 'monitoring_back' })]);
     expect(String((notices()[0] as { message: string }).message)).toMatch(/after 95 s/);
   });
 
@@ -422,9 +418,9 @@ describe('R1: the write that a call finished is retried until it lands', () => {
     noteSidebandCallOver('s-other', 'vendor_closed');
     await tick(CLOSE_RETRY_BASE_MS + 2_000);
     expect(m.closeSidebandWatch).toHaveBeenCalledTimes(3);
-    const corrections = notices().filter((n) => n.outcome === 'corrected');
+    const corrections = notices().filter((n) => n.status === 'corrected');
     expect(corrections).toHaveLength(1);
-    expect(corrections[0]).toMatchObject({ sessionId: 's-other', kind: 'sideband_gap' });
+    expect(corrections[0]).toMatchObject({ sessionId: 's-other', status: 'corrected' });
     expect(corrections[0].message).toBe(
       'Correction: this voice session was reported as unmonitored, but its call had already finished when that was declared ' +
         '(the server that saw it finish could not record it at the time). There was no monitoring gap; nothing else was done on that report.',
@@ -438,7 +434,7 @@ describe('R1: the write that a call finished is retried until it lands', () => {
     });
     noteSidebandCallOver('s-ended', 'vendor_closed');
     await tick(CLOSE_RETRY_BASE_MS);
-    expect(notices().find((n) => n.outcome === 'corrected')?.message).toContain(
+    expect(notices().find((n) => n.status === 'corrected')?.message).toContain(
       'the session was ended as unmonitored and the on-call was paged on that report',
     );
   });
@@ -465,7 +461,7 @@ describe('R3: a sideband attaches after a gap nobody declared', () => {
     });
     const told = notices();
     expect(told).toHaveLength(1);
-    expect(told[0]).toMatchObject({ sessionId: 's-late', kind: 'sideband_gap', outcome: 'recovered' });
+    expect(told[0]).toMatchObject({ sessionId: 's-late', status: 'gap_found' });
     expect(told[0].message).toContain('no monitoring connection for 312 s');
     expect(m.sideband.endUnmonitoredSession).not.toHaveBeenCalled();
   });
@@ -520,7 +516,7 @@ describe('the restart grace (enforcement ON only): the surviving instance does n
       restart_grace_s: 90,
     });
     expect(notices()).toHaveLength(1);
-    expect(notices()[0].outcome).toBe('no_page');
+    expect(notices()[0].status).toBe('unmonitored_waiting');
     expect(notices()[0].message).toContain('A server instance started within the last 90 s');
     expect(m.sideband.endUnmonitoredSession).not.toHaveBeenCalled();
   });
@@ -566,7 +562,7 @@ describe('the restart grace (enforcement ON only): the surviving instance does n
     expect((await runSidebandGapWatch({ judge: true })).enforced).toBe(1);
     expect(m.claimEnforcement).toHaveBeenCalledWith('s-wait');
     expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledTimes(1);
-    expect(notices().at(-1)).toMatchObject({ sessionId: 's-wait', outcome: 'ended_unmonitored' });
+    expect(notices().at(-1)).toMatchObject({ sessionId: 's-wait', status: 'unmonitored_ended' });
     // Another instance took it first: this one ends nothing.
     m.claimEnforcement.mockResolvedValue(false);
     expect((await runSidebandGapWatch({ judge: true })).enforced).toBe(0);

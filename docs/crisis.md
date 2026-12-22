@@ -944,6 +944,22 @@ process that does not run the watch, such as the harness's child server, writes 
 heartbeat older than 2 hours (`GAP_MAX_AGE_SECONDS`), which also bounds the health reading:
 a session nobody ends does not keep the pill degraded.
 
+- **The staff notices have their own event and their own list.** Every Live Monitoring
+  notice in this section (unmonitored, waiting for the restart grace, ended as unmonitored,
+  monitoring back, a gap found at attach, "Correction", a steer never injected, a ladder
+  incomplete past its window / after the cap / at the end) is sent as
+  `session:crisis-harness-state` (`src/shared/harnessStateNotice.ts`,
+  `services/harnessStateNotice.ts`) with a `status` code, never as `session:page-decision`:
+  the paging notice is one sticky line and must not be replaced by any of these. Only
+  `crisisPaging.service.ts` sends `session:page-decision` (a test holds that). On the
+  dashboard they are a list (`src/client/admin/utils/harnessStateNotices.ts`), one notice
+  per session and topic (monitoring, steer, ladder), each dismissed on its own. A later
+  notice on the same topic replaces the earlier one, so a "Correction" or "monitoring is
+  back" takes the place of the "unmonitored" notice it is about and a notice about another
+  session or topic replaces nothing. The event is safety-critical by its name: when the
+  session's organisation is not known in time, every researcher gets the status and a fixed
+  line for it (`staffFeedOperationalLine`), and the late full copy is ordered per session
+  and topic (`staffFeedOrder.ts`), so it cannot put "unmonitored" back over a correction.
 - **Always:** the integrity event `sideband_gap` / `unmonitored` with `gap_ms` (which sets
   the session's `sideband_gap` flag and puts the gap and its length on the session trace), a
   persistent notice on Live Monitoring, and the health strip's Voice vendor pill reads

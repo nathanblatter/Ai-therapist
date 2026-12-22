@@ -174,8 +174,7 @@ async function aMinuteLater() {
   return out;
 }
 const gapEvents = () => m.noteIntegrityEvent.mock.calls.filter((c) => c[0].kind === 'sideband_gap');
-const gapNotices = () =>
-  m.emit.mock.calls.filter((c) => c[1] === 'session:page-decision' && c[2].kind === 'sideband_gap');
+const gapNotices = () => m.emit.mock.calls.filter((c) => c[1] === 'session:crisis-harness-state');
 
 beforeEach(() => {
   // A booted server runs the watch. Started on the real clock, so its own
@@ -507,7 +506,7 @@ describe('R1: the write that the call finished FAILS', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(watch().get(id)).toMatchObject({ unmonitored: false, closed: 'vendor_closed' });
     expect(db.corrected).toEqual([id]);
-    const corrections = gapNotices().filter((c) => c[2].outcome === 'corrected');
+    const corrections = gapNotices().filter((c) => c[2].status === 'corrected');
     expect(corrections).toHaveLength(1);
     expect(corrections[0][2].message).toContain('its call had already finished when that was declared');
     await runSidebandGapWatch({ judge: true });

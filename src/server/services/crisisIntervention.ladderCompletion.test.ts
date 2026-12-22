@@ -70,7 +70,7 @@ const fresh = () => `sess_ladder_${++n}`;
 const step = (name: string, risk_band = 'moderate') => ({ step: name, risk_band });
 const enforce = (on: boolean) => _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, on);
 const injectedTexts = () => m.sideband.tryInject.mock.calls.map((c) => c[2] as string);
-const notices = () => m.emit.mock.calls.filter((c) => c[1] === 'session:page-decision').map((c) => c[2]);
+const notices = () => m.emit.mock.calls.filter((c) => c[1] === 'session:crisis-harness-state').map((c) => c[2]);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -164,9 +164,7 @@ describe('switch OFF: the requirement is decided exactly as before', () => {
         detail: expect.objectContaining({ ladder: 'incomplete', next: 'plan', enforced: false }),
       }),
     );
-    expect(notices()).toEqual([
-      expect.objectContaining({ sessionId: id, kind: 'ladder_incomplete', outcome: 'no_page' }),
-    ]);
+    expect(notices()).toEqual([expect.objectContaining({ sessionId: id, status: 'ladder_incomplete' })]);
     // Once per requirement, not once per calm turn.
     await maybeRequireRiskCheck(id, 5, 'none', 'realtime');
     await _settleBackgroundForTests();
@@ -430,9 +428,7 @@ describe('switch ON: the repeat is capped, then it is a person who is told', () 
       reason: 'ladder_incomplete_after_cap',
       detail: { channel: 'realtime', ladder: 'incomplete', next: 'plan', steps_logged: 1, requirements: 3 },
     });
-    expect(notices()).toEqual([
-      expect.objectContaining({ sessionId: id, kind: 'ladder_incomplete', outcome: 'no_page' }),
-    ]);
+    expect(notices()).toEqual([expect.objectContaining({ sessionId: id, status: 'ladder_incomplete_after_cap' })]);
     expect(String((notices()[0] as { message: string }).message)).toMatch(/asked 3 times.*not asked again/);
 
     // Later turns, calm or risky: nothing more to the model, no second flag.

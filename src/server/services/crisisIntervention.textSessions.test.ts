@@ -162,7 +162,7 @@ const neverInjectedRecords = (sessionId: string) => ({
     (c) => c[0] === sessionId && (c[2] as { neverInjected?: unknown; delivered?: unknown }).delivered === false,
   ),
   integrity: m.noteIntegrityEvent.mock.calls.filter((c) => c[0].sessionId === sessionId),
-  notices: m.emit.mock.calls.filter((c) => c[1] === 'session:page-decision' && c[2].sessionId === sessionId),
+  notices: m.emit.mock.calls.filter((c) => c[1] === 'session:crisis-harness-state' && c[2].sessionId === sessionId),
 });
 const sixMinutesLater = async () => {
   vi.advanceTimersByTime(owed.OWED_STEER_MAX_AGE_MS + 60_000);

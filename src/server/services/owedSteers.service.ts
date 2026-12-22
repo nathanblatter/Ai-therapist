@@ -34,7 +34,7 @@
 // 'unavailable' and the callers keep the in-memory behaviour they had.
 import os from 'node:os';
 import { trackBackground } from '../utils/backgroundWork.js';
-import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
+import { emitHarnessStateNotice } from './harnessStateNotice.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import {
   claimOwedSteer,
@@ -262,23 +262,14 @@ async function recordNeverInjected(row: DroppedOwedSteer, why: 'call_ended' | 'e
   const noticeWorthy = row.kind !== 'risk_steering' || severity === 'medium' || severity === 'high';
   if (!noticeWorthy || !global.io) return;
   try {
-    void broadcastAdminEventForSession(
-      global.io,
-      'session:page-decision',
-      {
-        sessionId,
-        outcome: 'no_page',
-        kind: 'steer_never_injected',
-        level: null,
-        riskScore: riskScore ?? null,
-        message:
-          `Not paged: ${KIND_LABEL[row.kind]} this session's risk asked for never reached the voice model ` +
-          `(${why === 'call_ended' ? 'the call ended before a monitoring connection could deliver it' : 'no monitoring connection could deliver it in time'}). ` +
-          'Review the transcript.',
-        at: new Date(),
-      },
+    emitHarnessStateNotice(
       sessionId,
-    ).catch((err: unknown) => console.error('[owed-steer] admin broadcast failed:', err));
+      'steer_never_injected',
+      `Not paged: ${KIND_LABEL[row.kind]} this session's risk asked for never reached the voice model ` +
+        `(${why === 'call_ended' ? 'the call ended before a monitoring connection could deliver it' : 'no monitoring connection could deliver it in time'}). ` +
+        'Review the transcript.',
+      { riskScore: riskScore ?? null },
+    );
   } catch (err) {
     console.error('[owed-steer] admin broadcast failed:', err);
   }

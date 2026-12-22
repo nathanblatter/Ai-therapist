@@ -91,12 +91,8 @@ describe('the call ended with its required ladder incomplete', () => {
       detail: { ladder: 'incomplete', next: 'means', steps_logged: 2, requirement_delivered: true, enforced: false },
     });
     expect(m.emit).toHaveBeenCalledTimes(1);
-    expect(m.emit.mock.calls[0][1]).toBe('session:page-decision');
-    expect(m.emit.mock.calls[0][2]).toMatchObject({
-      sessionId: 'owing',
-      outcome: 'no_page',
-      kind: 'ladder_incomplete',
-    });
+    expect(m.emit.mock.calls[0][1]).toBe('session:crisis-harness-state');
+    expect(m.emit.mock.calls[0][2]).toMatchObject({ sessionId: 'owing', status: 'ladder_incomplete_at_end' });
     expect(String(m.emit.mock.calls[0][2].message)).toMatch(/incomplete \(next question owed: means\)/);
   });
 

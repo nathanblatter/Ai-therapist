@@ -22,7 +22,7 @@
 // never left out as if nothing were owed; the closing work itself carries on
 // in the background.
 import { createLogger } from '../utils/logger.js';
-import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
+import { emitHarnessStateNotice } from './harnessStateNotice.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { getSteerDebt, insertIntegrityEventOnce } from '../db/harnessState.queries.js';
 import { closeOwedSteersAtEnd } from './owedSteers.service.js';
@@ -90,23 +90,13 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
     );
     try {
       if (global.io) {
-        void broadcastAdminEventForSession(
-          global.io,
-          'session:page-decision',
-          {
-            sessionId,
-            outcome: 'no_page',
-            kind: 'ladder_incomplete',
-            level: null,
-            riskScore: null,
-            message:
-              `Not paged: this session ended with the structured risk check it required ` +
-              `${judgement.status === 'not_started' ? 'not started' : 'incomplete'}` +
-              `${judgement.next ? ` (next question owed: ${judgement.next})` : ''}. Review the session.`,
-            at: new Date(),
-          },
+        emitHarnessStateNotice(
           sessionId,
-        ).catch((err: unknown) => log.error({ err }, 'ladder notice broadcast failed'));
+          'ladder_incomplete_at_end',
+          `Not paged: this session ended with the structured risk check it required ` +
+            `${judgement.status === 'not_started' ? 'not started' : 'incomplete'}` +
+            `${judgement.next ? ` (next question owed: ${judgement.next})` : ''}. Review the session.`,
+        );
       }
     } catch (err) {
       log.error({ err }, 'ladder notice broadcast failed');

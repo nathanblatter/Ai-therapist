@@ -51,8 +51,10 @@
 //     - an integrity event `sideband_gap` / `unmonitored` with the length of
 //       the gap, which puts it on the session trace and sets the session's
 //       sideband_gap flag;
-//     - a dashboard notice through the existing page-decision event (a
-//       persistent notice on Live Monitoring, the one used for "not paged");
+//     - a dashboard notice on the harness-state event
+//       (shared/harnessStateNotice.ts): its own dismissible list on Live
+//       Monitoring, one notice per session and topic, never the paging
+//       notice ('session:page-decision'), which it must not replace;
 //     - the health strip's vendor component reads degraded with how many
 //       sessions and the longest gap (vendorHealth noteSidebandGapSessions),
 //       which raises the component's one staff alert.
@@ -104,7 +106,8 @@
 // not.
 import os from 'node:os';
 import { createLogger } from '../utils/logger.js';
-import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
+import { emitHarnessStateNotice } from './harnessStateNotice.js';
+import type { HarnessStateStatus } from '../../shared/harnessStateNotice.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import { sidebandGapEnforcementOn } from './harnessStateSwitches.js';
 import { noteSidebandGapSessions } from './vendorHealth.service.js';
@@ -174,18 +177,9 @@ const closesWritten = new Set<string>();
 
 type Sideband = typeof import('./sidebandManager.service.js').sidebandManager;
 
-function staffNotice(sessionId: string, kind: string, message: string, outcome = 'no_page'): void {
-  try {
-    if (!global.io) return;
-    void broadcastAdminEventForSession(
-      global.io,
-      'session:page-decision',
-      { sessionId, outcome, kind, level: null, riskScore: null, message, at: new Date() },
-      sessionId,
-    ).catch((err: unknown) => log.error({ err }, '[gap-watch] admin broadcast failed'));
-  } catch (err) {
-    log.error({ err }, '[gap-watch] admin broadcast failed');
-  }
+/** The dashboards' harness-state notice (never the paging notice). Never throws. */
+function staffNotice(sessionId: string, status: HarnessStateStatus, message: string): void {
+  emitHarnessStateNotice(sessionId, status, message);
 }
 
 /** Did this instance see the session's vendor call finish? False when unknown. Never throws. */
@@ -232,10 +226,9 @@ async function enforceWaitingGaps(sideband: Sideband): Promise<number> {
       );
       staffNotice(
         sessionId,
-        'sideband_gap',
+        'unmonitored_ended',
         `Unmonitored session: the monitoring connection to this live voice session has been down for ${gapSeconds} s and did not come back ` +
           'after a server restart. It is being ended as an unmonitored session and the on-call is paged.',
-        'ended_unmonitored',
       );
       await sideband.endUnmonitoredSession(
         sessionId,
@@ -316,21 +309,20 @@ export async function declareUnmonitored(candidate: GapCandidate, sideband: Side
     if (waiting) {
       staffNotice(
         sessionId,
-        'sideband_gap',
+        'unmonitored_waiting',
         `Not paged yet: ${what} A server instance started within the last ${RESTART_GRACE_S} s and may be re-attaching to this call. ` +
           'If monitoring is not back when that time is up, the session is ended as unmonitored and the on-call is paged.',
       );
       return true;
     }
     if (!enforce) {
-      staffNotice(sessionId, 'sideband_gap', `Not paged: ${what} The call is still running.`);
+      staffNotice(sessionId, 'unmonitored', `Not paged: ${what} The call is still running.`);
       return true;
     }
     staffNotice(
       sessionId,
-      'sideband_gap',
+      'unmonitored_ended',
       `Unmonitored session: ${what} It is being ended as an unmonitored session and the on-call is paged.`,
-      'ended_unmonitored',
     );
     await sideband.endUnmonitoredSession(
       sessionId,
@@ -373,10 +365,9 @@ export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promi
       );
       staffNotice(
         r.session_id,
-        'sideband_gap',
+        'monitoring_back',
         `Monitoring is back: this voice session has a monitoring connection again after ${Math.round(r.gap_ms / 1000)} s without one. ` +
           'Nothing said in the gap was transcribed or scored.',
-        'recovered',
       );
     }
 
@@ -469,11 +460,10 @@ function recordAttachGap(gap: {
     if (!metRule) return;
     staffNotice(
       gap.session_id,
-      'sideband_gap',
+      'gap_found',
       `Monitoring is back: this voice session had no monitoring connection for ${seconds} s and the gap was not declared while it was open ` +
         `(no server instance was judging it). The session has ${gap.risk_on_record ? 'medium or high risk on record' : 'a safety steer that could not be delivered'}. ` +
         'Nothing said in the gap was transcribed or scored.',
-      'recovered',
     );
   } catch (err) {
     log.error({ err }, '[gap-watch] could not record the gap before an attach');
@@ -497,13 +487,12 @@ function noteCorrectedDeclaration(sessionId: string, c: { gapMs: number | null; 
     );
     staffNotice(
       sessionId,
-      'sideband_gap',
+      'corrected',
       'Correction: this voice session was reported as unmonitored, but its call had already finished when that was declared ' +
         '(the server that saw it finish could not record it at the time). There was no monitoring gap' +
         (c.enforced
           ? '; the session was ended as unmonitored and the on-call was paged on that report.'
           : '; nothing else was done on that report.'),
-      'corrected',
     );
   } catch (err) {
     log.error({ err }, '[gap-watch] could not tell staff about the corrected declaration');

@@ -3,6 +3,7 @@ import { logInterventionAction, type AcuteStage, type CrisisSubject } from './cr
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
+import { emitHarnessStateNotice } from './harnessStateNotice.js';
 import { emitCrisisResources, clearCrisisResourceState } from './crisisResources.js';
 import { noteHighRiskMade } from './highRiskResponseRecord.js';
 import {
@@ -220,23 +221,13 @@ function flagLadderCapReached(sessionId: string, judgement: LadderJudgement, cha
       `${LADDER_REQUIREMENT_MAX} requirements; not asking the model again (next rung: ${judgement.next ?? 'none'})`,
   );
   if (global.io) {
-    void broadcastAdminEventForSession(
-      global.io,
-      'session:page-decision',
-      {
-        sessionId,
-        outcome: 'no_page',
-        kind: 'ladder_incomplete',
-        level: null,
-        riskScore: null,
-        message:
-          `Not paged: the structured risk check this session required is still ${judgement.status === 'not_started' ? 'not started' : 'incomplete'} ` +
-          `after the model was asked ${LADDER_REQUIREMENT_MAX} times` +
-          `${judgement.next ? ` (next question owed: ${judgement.next})` : ''}. The model is not asked again. Review the session.`,
-        at: new Date(),
-      },
+    emitHarnessStateNotice(
       sessionId,
-    ).catch((err: unknown) => console.error('[crisis] ladder notice broadcast failed:', err));
+      'ladder_incomplete_after_cap',
+      `Not paged: the structured risk check this session required is still ${judgement.status === 'not_started' ? 'not started' : 'incomplete'} ` +
+        `after the model was asked ${LADDER_REQUIREMENT_MAX} times` +
+        `${judgement.next ? ` (next question owed: ${judgement.next})` : ''}. The model is not asked again. Review the session.`,
+    );
   }
 }
 
@@ -296,23 +287,13 @@ function flagLadderPastWindow(sessionId: string, judgement: LadderJudgement, cha
       `${RISK_CHECK_RETRY_MS / 60_000} min after it was required (next rung: ${judgement.next ?? 'none'})`,
   );
   if (global.io) {
-    void broadcastAdminEventForSession(
-      global.io,
-      'session:page-decision',
-      {
-        sessionId,
-        outcome: 'no_page',
-        kind: 'ladder_incomplete',
-        level: null,
-        riskScore: null,
-        message:
-          `Not paged: the structured risk check this session required is ${judgement.status === 'not_started' ? 'not started' : 'incomplete'} ` +
-          `${RISK_CHECK_RETRY_MS / 60_000} minutes after it was required` +
-          `${judgement.next ? ` (next question owed: ${judgement.next})` : ''}. Review the session.`,
-        at: new Date(),
-      },
+    emitHarnessStateNotice(
       sessionId,
-    ).catch((err: unknown) => console.error('[crisis] ladder notice broadcast failed:', err));
+      'ladder_incomplete',
+      `Not paged: the structured risk check this session required is ${judgement.status === 'not_started' ? 'not started' : 'incomplete'} ` +
+        `${RISK_CHECK_RETRY_MS / 60_000} minutes after it was required` +
+        `${judgement.next ? ` (next question owed: ${judgement.next})` : ''}. Review the session.`,
+    );
   }
 }
 

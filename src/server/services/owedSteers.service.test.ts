@@ -374,8 +374,8 @@ describe('failure paths', () => {
     );
     expect(m.emit).toHaveBeenCalledWith(
       expect.anything(),
-      'session:page-decision',
-      expect.objectContaining({ sessionId: id, outcome: 'no_page', kind: 'steer_never_injected' }),
+      'session:crisis-harness-state',
+      expect.objectContaining({ sessionId: id, status: 'steer_never_injected' }),
       id,
     );
   });
