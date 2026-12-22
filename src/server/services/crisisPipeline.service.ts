@@ -44,6 +44,7 @@ import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { enqueueWorkItem } from './workQueue.service.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { withReadDeadline } from '../utils/readDeadline.js';
+import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
 import { knownDemoAccountSession } from '../utils/sessionAccounts.js';
 import { recentTurns, rememberedCheckin } from '../utils/recentTurns.js';
 import {
@@ -846,6 +847,9 @@ export async function runCrisisPipeline(
           (fromCheckin ? 'Source: pre-session check-in text - ' : '') +
           `Factors: ${risk.factors.join(', ')}`;
         const attemptedAt = Date.now();
+        // Known to the end_session guard from here, whether or not the write
+        // below lands (ai-therapist-487).
+        noteCrisisRaised(turn.sessionId);
         try {
           await flagSessionCrisis(
             turn.sessionId,

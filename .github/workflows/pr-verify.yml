@@ -23,6 +23,7 @@ name: PR verify
 #     src/server/services/sessionRedaction.live.test.ts       REDACTION_SQL_DATABASE_URL
 #     src/server/config/db.pool.live.test.ts                  DB_POOL_LIVE_DATABASE_URL
 #     src/server/services/harnessRunner.schedule.live.test.ts HARNESS_SQL_DATABASE_URL
+#     src/server/db/safetyToolAnomaly.live.test.ts            PAGING_SQL_DATABASE_URL
 #     src/server/db/orgScope.live.test.ts                     ORG_SCOPE_SQL_DATABASE_URL
 #   To add another file that follows the same pattern (skipped unless its
 #   *_DATABASE_URL variable names a throwaway database, no model call): add
@@ -192,6 +193,7 @@ jobs:
             src/server/services/sessionRedaction.live.test.ts
             src/server/config/db.pool.live.test.ts
             src/server/services/harnessRunner.schedule.live.test.ts
+            src/server/db/safetyToolAnomaly.live.test.ts
             src/server/db/orgScope.live.test.ts
         run: |
           set -o pipefail

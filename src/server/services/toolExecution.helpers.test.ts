@@ -37,6 +37,30 @@ afterEach(() => {
 });
 
 describe('executeLoggedToolCall', () => {
+  // ai-therapist-497
+  it('hands the registry the offered tool names and a parse error, and nothing when neither is given', async () => {
+    executeToolMock.mockResolvedValue({ ok: true });
+    await executeLoggedToolCall('sess_1', 'log_mood', {}, 'call_o', 'chat', {
+      offeredTools: ['log_mood', 'run_risk_check'],
+      argumentsParseError: 'Unexpected token',
+    });
+    expect(executeToolMock).toHaveBeenLastCalledWith(
+      'log_mood',
+      {},
+      {
+        sessionId: 'sess_1',
+        channel: 'chat',
+        offeredTools: ['log_mood', 'run_risk_check'],
+        argumentsParseError: 'Unexpected token',
+      },
+    );
+    await executeLoggedToolCall('sess_1', 'log_mood', {}, 'call_p');
+    const ctx = executeToolMock.mock.calls[executeToolMock.mock.calls.length - 1][2] as Record<string, unknown>;
+    expect(ctx.offeredTools).toBeUndefined();
+    expect('argumentsParseError' in ctx).toBe(false);
+    await settle();
+  });
+
   it('logs tool_call then tool_response, records a successful invocation, and broadcasts both phases', async () => {
     executeToolMock.mockResolvedValueOnce({ mood: 'ok' });
     const r = await executeLoggedToolCall('sess_1', 'log_mood', { mood: 'ok' }, 'call_1');

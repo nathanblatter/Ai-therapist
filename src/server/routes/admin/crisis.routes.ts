@@ -39,6 +39,7 @@ import {
 import type { RiskCheckLadder } from '../../db/index.js';
 
 import { createLogger } from '../../utils/logger.js';
+import { clearCrisisRaised, noteCrisisRaised } from '../../utils/modelEndAuthorization.js';
 
 const log = createLogger('crisisRoutes');
 
@@ -93,6 +94,7 @@ export default function crisisRoutes(): Router {
         const riskScoreMap: Record<string, number> = { low: 25, medium: 50, high: 85 };
         const riskScore = riskScoreMap[severity];
 
+        noteCrisisRaised(sessionId);
         await flagSessionCrisis(
           sessionId,
           severity,
@@ -218,6 +220,9 @@ export default function crisisRoutes(): Router {
         }
 
         await unflagSessionCrisis(sessionId, req.session.username!, notes || 'Manually unflagged by admin');
+        // The end_session guard's in-memory crisis knowledge follows the flag
+        // (ai-therapist-487): staff cleared it, so it no longer stands.
+        clearCrisisRaised(sessionId);
 
         void broadcastAdminEventForSession(
           global.io,

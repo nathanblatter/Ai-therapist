@@ -123,6 +123,9 @@ const SAFETY_CRITICAL_EVENTS: ReadonlySet<string> = new Set([
   'sideband:error',
   'sideband:disconnected',
   'session:eligibility-violation',
+  // A safety tool (escalate_to_human, the crisis card, the risk check) the
+  // model called outside what it was offered, or unreadably (ai-therapist-497).
+  'session:safety-tool-anomaly',
 ]);
 
 /**

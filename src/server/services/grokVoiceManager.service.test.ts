@@ -563,7 +563,8 @@ describe('tool execution', () => {
     expect(executeToolMock).toHaveBeenCalledWith(
       'find_worksheet',
       { topic: 'anxiety' },
-      { sessionId: SESSION, channel: 'realtime' },
+      // The offered set is what this session's config carried (ai-therapist-497).
+      { sessionId: SESSION, channel: 'realtime', offeredTools: [] },
     );
     const events = sent(upstream);
     const outputIdx = events.findIndex(
@@ -598,6 +599,63 @@ describe('tool execution', () => {
     const out = sent(upstream).find((e) => e.item?.type === 'function_call_output');
     expect(JSON.parse(out!.item.output)).toEqual({ error: 'boom', success: false });
     expect(insertToolInvocationMock).toHaveBeenCalledWith(SESSION, 'run_risk_check', null, false);
+  });
+
+  // ai-therapist-497
+  it("hands the registry the tool names this session's config offered", async () => {
+    grokVoiceManager.registerPending(SESSION, {
+      model: 'grok-voice-latest',
+      apiKey: 'xai-test',
+      sessionConfig: {
+        ...SESSION_CONFIG,
+        tools: [{ type: 'function', name: 'log_mood' }, { type: 'function', name: 'escalate_to_human' }, { bad: 1 }],
+      },
+      openingPrompt: null,
+    });
+    const client = new FakeWs();
+    await grokVoiceManager.attachClient(SESSION, client as unknown as import('ws').default);
+    const upstream = upstreams[upstreams.length - 1];
+    fire(upstream, {
+      type: 'response.function_call_arguments.done',
+      call_id: 'c9',
+      name: 'end_session',
+      arguments: '{}',
+    });
+    await flush();
+    expect(executeToolMock).toHaveBeenCalledWith(
+      'end_session',
+      {},
+      { sessionId: SESSION, channel: 'realtime', offeredTools: ['log_mood', 'escalate_to_human'] },
+    );
+  });
+
+  it('unparseable arguments: an ordinary tool never reaches the registry, a safety tool does', async () => {
+    const { upstream } = await bringUp();
+    fire(upstream, {
+      type: 'response.function_call_arguments.done',
+      call_id: 'p1',
+      name: 'log_mood',
+      arguments: '{no',
+    });
+    await flush();
+    expect(executeToolMock).not.toHaveBeenCalled();
+
+    executeToolMock.mockResolvedValueOnce({ success: true });
+    fire(upstream, {
+      type: 'response.function_call_arguments.done',
+      call_id: 'p2',
+      name: 'escalate_to_human',
+      arguments: '{"urgency": "hi',
+    });
+    await flush();
+    expect(executeToolMock).toHaveBeenCalledTimes(1);
+    expect(executeToolMock).toHaveBeenCalledWith(
+      'escalate_to_human',
+      {},
+      expect.objectContaining({ sessionId: SESSION, argumentsParseError: expect.any(String) }),
+    );
+    const outputs = sent(upstream).filter((e) => e.item?.type === 'function_call_output');
+    expect(JSON.parse(outputs[outputs.length - 1].item.output)).toEqual({ success: true });
   });
 });
 
