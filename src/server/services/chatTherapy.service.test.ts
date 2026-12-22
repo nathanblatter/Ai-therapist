@@ -404,7 +404,7 @@ describe('chat tool calling (ai-therapist-118)', () => {
     endChatSession(sid);
   });
 
-  it('treats arguments that parse to something other than an object as a parse error too', async () => {
+  it('treats arguments that parse to something other than an object as no arguments (the registry names what is missing)', async () => {
     const sid = 'chat_badargs_2';
     initializeChatSession(sid, 'SYSTEM');
     createMock
@@ -417,7 +417,7 @@ describe('chat tool calling (ai-therapist-118)', () => {
     await sendMessage(sid, 'hi');
     expect(executeLoggedToolCallMock).toHaveBeenCalledWith(sid, 'show_resource_card', {}, 'call_y', 'chat', {
       offeredTools: ['show_resource_card'],
-      argumentsParseError: 'arguments are not a JSON object',
+      argumentsParseError: undefined,
     });
     endChatSession(sid);
   });

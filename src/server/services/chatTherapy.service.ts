@@ -347,10 +347,11 @@ function offeredToolNames(tools: Array<Record<string, unknown>>): string[] {
 }
 
 /**
- * A model tool call's arguments. Arguments that are not a JSON object are NOT
+ * A model tool call's arguments. Arguments that are not valid JSON are NOT
  * replaced by {} and run (ai-therapist-497): the parse error travels with the
  * call and the registry answers with a tool error, so the model can call
- * again (a safety tool still runs: toolRegistry SAFETY_TOOLS).
+ * again (a safety tool, and a tool that takes no arguments, still run:
+ * toolRegistry SAFETY_TOOLS, toolArgs.ts).
  */
 function parseToolArguments(
   name: string,
@@ -361,8 +362,9 @@ function parseToolArguments(
     if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return { args: parsed as Record<string, unknown> };
     }
-    console.error(`[ChatTherapy] Arguments for ${name} are not a JSON object; returning a tool error`);
-    return { args: {}, argumentsParseError: 'arguments are not a JSON object' };
+    // Valid JSON that is not an object (null, "", a list): "no arguments".
+    // The registry then names any required property that is missing.
+    return { args: {} };
   } catch (err) {
     console.error(`[ChatTherapy] Unparseable arguments for ${name}; returning a tool error`);
     return { args: {}, argumentsParseError: err instanceof Error ? err.message : String(err) };

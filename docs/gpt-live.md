@@ -864,8 +864,9 @@ Every call and result is written to `messages` as a `tool_call` /
 `insertToolInvocation`.
 
 Since 2026-12-22 (ai-therapist-497) the registry runs a call only when the
-tool was minted for this session, the kill switch could be read, and the
-arguments match the tool's schema; the safety tools are the exception
+tool was minted for this session, the kill switch is known (a fresh read, or
+the last config the process read), and the arguments match the tool's schema
+after harmless spellings are tidied; the safety tools are the exception
 (`docs/crisis.md`, "The model's tool calls fail closed"). The sideband reads
 the minted list from `session_configurations.tools` on the first tool call of
 each attachment (`sidebandManager.resolveOfferedTools`), so a re-attached session after a restart

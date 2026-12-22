@@ -185,6 +185,28 @@ export async function getLatestParticipantTurns(sessionId: string, limit = 2): P
   return result.rows.map((r) => r.content ?? '');
 }
 
+/** intervention_actions.action_type of a safety tool call the registry let
+ *  through although it was not offered or could not be read (migration 142). */
+export const SAFETY_TOOL_ANOMALY_ACTION = 'safety_tool_call_anomaly';
+
+/**
+ * Record a safety tool call anomaly (ai-therapist-497). THROWS when the row
+ * is not written, unlike crisisDetection's logInterventionAction, which
+ * swallows the error: a database whose action_type CHECK predates migration
+ * 142 rejects this INSERT, and the caller must know so it can fall back to a
+ * loud log and a live admin event instead of believing a record exists.
+ */
+export async function insertSafetyToolAnomaly(
+  sessionId: string,
+  details: { tool: string; kind: 'not_offered' | 'malformed'; problem: string },
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO intervention_actions (session_id, action_type, action_details)
+     VALUES ($1, $2, $3)`,
+    [sessionId, SAFETY_TOOL_ANOMALY_ACTION, JSON.stringify(details)],
+  );
+}
+
 /**
  * Who each automatic HIGH flag of a session was about, oldest first: the
  * `subject` the crisis pipeline wrote on its 'auto_flag' row ('third_party',

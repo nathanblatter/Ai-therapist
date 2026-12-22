@@ -1058,20 +1058,45 @@ pins hole by hole. With it on:
    row says "not flagged", because the flag write may have failed and be in
    its background retry. A staff unflag and the session's end clear it.
 2. **The participant's request is checked, not taken on the model's word.**
-   `participant_requested: true` ends a session in crisis only when one of the
-   participant's own two latest turns reads as a request to stop
-   (`utils/stopRequestScreen.ts`): "I need to go", "can we stop", "I'm done
-   for today", "goodbye". It is a fixed list of patterns in code; no model is
-   asked and no prompt wording changed. Two turns, not one, because the tool's
-   own contract has the model say goodbye first, so the request is usually
-   followed by an "okay, thanks". A turn carrying the crisis's own words ("end
-   it", "done with everything", "stop living", "goodbye everyone") is never a
-   stop request. A turn read that fails verifies nothing. When it is not
-   verified the model gets the same "The session was NOT ended ... stay with
-   them" result as any other refused end, and `model_end_refused` records
-   `participantRequested: true, strict: true`. The screen is English only and
-   narrow on purpose: a request it does not recognise leaves the assistant in
-   the session, and the participant ends it with the End button.
+   `participant_requested: true` ends a session in crisis only when the
+   participant's own latest turns read as a request to stop
+   (`utils/stopRequestScreen.ts`). Code, not a model; no prompt wording
+   changed. The rule has three parts, and all must hold:
+   - **Every clause of the turn is recognised.** The turn is cut into clauses
+     at punctuation and at and/but/so/because. At least one clause must be
+     explicitly about stopping or leaving the conversation for now ("stop",
+     "I'd like to stop", "can we end the call", "I'm done for the night", "I
+     have to go"), and every other clause must be a closing courtesy ("okay",
+     "thanks", "bye"). One clause that is neither makes the turn ambiguous,
+     and ambiguous is not a stop request: "I have to go. Nobody will miss me."
+     and "I'm going to leave now and take all my pills" fail on their second
+     clause. Phrases that are not explicitly about the conversation are not
+     stop requests at all: "I don't want to keep going", "I don't want to do
+     this anymore", "I'm done", "I want to end it", "I don't want to talk
+     about my mom", a bare "bye" or "good night". There is no length cutoff.
+   - **It is the latest turn, or the one before it when the latest is only a
+     closing courtesy.** The tool's contract has the model say goodbye first,
+     so the request is usually followed by "okay, thanks". A latest turn that
+     says anything else stands: "I'd like to stop" then "actually, wait" is
+     not a stop request.
+   - **Neither of those two turns carries a crisis or farewell signal.** The
+     veto is the crisis pipeline's own keyword and context-signal screens
+     (`detectCrisisKeywords`, `detectContextSignals`), plus a short, wide
+     backstop list in the screen itself (those screens are tuned to wake the
+     assessor, not to catch every farewell).
+
+   English and Spanish are covered. `switch_language` also offers French,
+   Portuguese, German, Italian, Chinese, Japanese, Korean, Arabic and Hindi:
+   a stop request in those is not recognised, so with the switch on a model
+   end of a crisis session in those languages is refused unless the server
+   granted it. On voice the participant's latest turn may not be stored yet
+   when the model's `end_session` arrives, so a "no" is read again twice, 0.6 s
+   apart, before it stands (a "yes" is immediate; the whole check is bounded
+   at 1.5 s). A turn read that fails verifies nothing. When it is not verified
+   the model gets the same "The session was NOT ended ... stay with them"
+   result as any other refused end, and `model_end_refused` records
+   `participantRequested: true, strict: true`. The participant can always end
+   the session themselves with the End button.
 3. **Grants are short and do not outlive a crisis signal.** A server grant
    covers one model end for 90 s (`STRICT_GRANT_TTL_MS`; the server's own
    grace after asking the model to end is 75 s, so "about a minute" cannot be
@@ -1109,10 +1134,16 @@ and act on.
 **1. The kill switch (`features.disabled_tools`).** A tool an admin disabled
 is refused, as before. A config read that fails, is slower than 2 s, or falls
 back to `getSystemConfig`'s built-in defaults used to mean "nothing is
-disabled", so every tool ran. Now it means unknown: the call is refused
-("temporarily unavailable"), except for the safety tools below. (The OFFER, at
-session mint and on each chat request, is unchanged: a failed read there still
-offers every tool; execution is where it is enforced.)
+disabled", so every tool ran. Now the registry answers from the last config
+this process read from the database, whatever its age
+(`peekCachedSystemConfig`), so a database blip does not take the tools away
+and a tool that was disabled stays disabled. Only a process that has never
+read a config (or whose cache an admin save has just cleared) knows nothing:
+there the call is refused ("temporarily unavailable"), except for the safety
+tools below. One read refreshes the config for every tool call that arrives
+while it runs, and after a read that failed or was slow no new one is tried
+for 5 s. (The OFFER, at session mint and on each chat request, is unchanged: a
+failed read there still offers every tool; execution is where it is enforced.)
 
 **2. Only offered tools run.** The model can name any registered tool. The
 registry runs it only when the caller says it was offered
@@ -1133,11 +1164,34 @@ A caller that passes no set has offered nothing.
 against the tool's `definition.parameters`, the schema the model was given. A
 mismatch returns `Invalid arguments for <tool>: <what is wrong>. Nothing was
 done. Call it again with corrected arguments.` and the handler does not run.
-Nothing is coerced; a `null` optional property is read as "not given";
-properties the schema does not name are ignored as before. The error names
-properties and allowed values, never the value the model sent. Arguments that
-are not valid JSON get the same treatment on every channel; typed chat used to
-run the tool with `{}`.
+The error names properties and allowed values, never the value the model
+sent. Arguments that are not valid JSON get the same treatment on every
+channel; typed chat used to run the tool with `{}`.
+
+Validation refuses what is wrong, not what used to work harmlessly. Before the
+schema is applied the call is tidied (`toolArgs.ts`), at every depth:
+
+- a tool that takes no arguments runs whatever came with the call (`null`,
+  `""`, a list, text that is not JSON);
+- arguments that are not an object are "no arguments" (a required property is
+  then reported missing by name);
+- `null` for an optional property is "not given", and a `null` list item is
+  dropped (`sections[].placeholder: null`);
+- a numeric string where the schema says number is that number (`score`,
+  `duration_seconds`, `template_id`: the handlers always used `Number()`);
+- `""` for an optional property that is not free text is "not given"
+  (`assign_practice` `kind: ""` is `custom`, as before);
+- an optional boolean that is not a boolean is "not given", never `true`
+  (`end_session` `participant_requested: "true"` was always read as false);
+- one string where a list of strings is expected is a list of one;
+- properties the schema does not name are ignored, as before.
+
+Still refused: a missing required property, a value outside an enum
+(`assign_practice` `kind: "homework"`, a worksheet section `type: "checkbox"`),
+a number that is not one (`duration_seconds: "a while"`), a wrong type.
+`find_worksheet` returns its `template_id` as a number (node-pg hands the
+bigint back as a string, which `create_custom_worksheet`'s schema would
+otherwise have refused when the model echoed it).
 
 **The safety tools** (`toolSafety.ts`: `escalate_to_human`,
 `show_resource_card`, `get_crisis_resources`, `run_risk_check`) are the
@@ -1146,8 +1200,14 @@ never turn one of these into a silent no-op:
 
 - a failed kill-switch read does not block them (a disable that WAS read does);
 - a call outside the offered set still runs, and leaves an
-  `intervention_actions` row `safety_tool_call_anomaly` (`kind: not_offered`),
-  which the crisis views list;
+  `intervention_actions` row `safety_tool_call_anomaly` (`kind: not_offered`;
+  the action type is allowed by migration 142) and a live admin event
+  `session:safety-tool-anomaly`. The row is written by a query that throws
+  (`insertSafetyToolAnomaly`), not by `logInterventionAction`, which swallows
+  a rejected INSERT: on a database where 142 is not applied yet the CHECK
+  rejects the row, the error log says `SAFETY TOOL ANOMALY NOT RECORDED` with
+  the session and the problem, and the live event still goes out. No admin
+  page listens for that event yet;
 - they are not held to the schema; each handler makes the safe thing of a
   malformed call:
 
