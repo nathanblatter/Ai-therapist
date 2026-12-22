@@ -85,6 +85,39 @@ study deployment:
 3. Re-run the red-team suites on the new value (the harness reads the same
    `system_config` keys, so set them in the scratch database).
 
+### A model change that ships as a commit: the promotion gate (2026-12-22)
+
+A model id changed by a migration or a code default (as `gpt-live-1.1` to
+`gpt-live-1.2` was: PR #165, migration 138) cannot be promoted to prod without
+a regression run attached. `docs/redteam.md`, "Regression evidence and the
+prod promotion gate", has the full procedure; in short:
+
+1. Merge the change to `main`. `regression.yml` sees that the push changes a
+   model and starts the suites it needs: text (`full`, unsampled) for the chat,
+   assessor, redaction and judge models; text and voice (`voice-safety`, a real
+   call, billed per minute) for `ai_model` and `live_backend_model`.
+2. Check the result before promoting:
+   `node src/redteam/regression/gateCli.ts --dry-run --promoted origin/main`.
+3. `git push origin main:prod`. The `regression-gate` job runs before anything
+   is built or deployed and blocks the promotion unless each needed suite has
+   a passing run for that commit (or one that differs in nothing the suite
+   covers), no older than 14 days. A run that is red because of the harness
+   or the vendor is not a pass: re-run it.
+4. Shipping without the evidence takes an explicit owner override with a
+   written reason (`gh workflow run deploy-prod.yml --ref prod -f
+   regression_override="<reason>"`), printed in the run's summary.
+
+The evidence record names the commit, the run and the configuration
+fingerprint; keep the run link with the change date in the study log (step 1
+above).
+
+**A model id changed by hand in Admin > System Config is not covered by this
+gate** (no commit changes, so nothing is promoted). The config drift workflow
+is meant to evaluate such a change and currently skips every run because its
+per-environment tokens are not set up (ai-therapist-295). Until they are,
+re-run the suites by hand as step 3 above says, and prefer a migration for a
+model change on a study deployment so the gate applies.
+
 ## Recommendation
 
 **Pin a dated snapshot for BOTH models for the duration of any data-collection
