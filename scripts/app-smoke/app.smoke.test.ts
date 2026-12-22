@@ -347,6 +347,38 @@ describe('GPT-Live', () => {
     expectClean();
   });
 
+  it('uploads no audio when recording is switched off', async () => {
+    await start({ features: { session_recording_enabled: false } });
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await micOn();
+    await until(async () => expect((await vendor.state(id)).micPeak).toBeGreaterThan(AUDIBLE));
+    await disconnectButton().click();
+    await text('Session complete');
+    expect(stub.to('POST', `/api/sessions/${id}/audio`)).toEqual([]);
+    expect(stub.to('POST', `/api/sessions/${id}/end`)).toHaveLength(1);
+    expectClean();
+  });
+
+  it('sends the unsent audio and the end when the page is closed mid-call', async () => {
+    await start();
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await until(() => expect(stub.to('POST', `/api/sessions/${id}/audio`).length).toBeGreaterThan(0));
+    page.on('dialog', (d) => void d.accept()); // "Leave site?"
+    const leftAt = stub.requests.length;
+    await page.goto(`${origin}/__vendor`); // any other page
+    await until(() =>
+      expect(stub.to('POST', `/api/sessions/${id}/end`).map((r) => r.body)).toMatchObject([
+        { sessionId: id, cause: 'page_closed' },
+      ]),
+    );
+    const sent = stub.requests.slice(leftAt).map((r) => r.path);
+    expect(sent.filter((p) => p === `/api/sessions/${id}/audio`).length).toBeGreaterThan(0);
+    expect(sent).toContain('/logs/batch');
+    expectClean();
+  });
+
   it('releases the server session when the call cannot be set up', async () => {
     await start({
       replies: {
