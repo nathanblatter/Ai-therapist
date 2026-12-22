@@ -230,12 +230,15 @@ work-queue and user tools.
 
 **Left unscoped, on purpose, and why:**
 
-- Protocol deviations and the study-ops summary (`/admin/api/study-ops/*`).
-  A deviation row has no owner column (many are study-level, with no session),
-  so there is nothing to apply the rule to; scoping it needs an organization
-  column and a decision on whether a practice organization runs study ops at
-  all. Until then a practice-org researcher can read and edit deviations that
-  name irb-study sessions.
+- The study-ops summary (`GET /admin/api/study-ops/summary`): enrolment, arm
+  balance and open-deviation COUNTS for the whole study, no identifier.
+  Protocol deviations themselves are organization-scoped since migration 157
+  (harness audit row 12): every row has an `organization_id` (existing rows
+  were set to irb-study), and the list, create, update and delete routes
+  filter by the caller's organization, 404 for another organization's row. A
+  manual row may name only a session of the caller's own organization. On a
+  database the migration has not reached the study organization is served the
+  table as before and every other organization nothing.
 - Counts with no participant or session identifier: tool usage, cost, pairwise
   and eval aggregates (`/admin/api/analytics/tools|cost|pairwise|evals`), the
   funnel, cost dashboard and client-error counts (`/admin/api/analytics/ops`,
@@ -278,7 +281,12 @@ org (`IRB_STUDY_SLUG` / `getIrbStudyOrgId`); every other org gets 404. Care-team
 surfaces are now organization-scoped**, with the same 404-never-403 and
 anonymous-session (irb-study custody) rules, at most one extra query per
 request, and every org lookup failing closed (a thrown `orgIdFor` -> 500,
-never an all-orgs read):
+never an all-orgs read; since harness audit row 12 an account whose row is
+GONE is refused with 403 `account_not_found` instead of being served as
+irb-study, the live-session, crisis, work-queue and escalation routes answer
+it 404 like any caller without access, and an account whose row has no
+organization is still served as irb-study but the fallback is logged, written
+to `data_access_log` as `organization_fallback` and never cached):
 
 - `GET /admin/api/user-sessions` and `DELETE /admin/api/user-sessions/:sid`:
   `user_sessions.sess` is the express-session jsonb, so both queries

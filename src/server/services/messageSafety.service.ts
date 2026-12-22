@@ -18,6 +18,7 @@
 //
 // Message risk lives on thread_messages (risk_score/risk_severity), NOT in
 // risk_score_history — that table's trajectory logic is session-local.
+import { beginSweepTick, sweepStarted, type SweepName } from '../utils/sweepLiveness.js';
 import { createLogger } from '../utils/logger.js';
 import { analyzeStandaloneRisk } from './crisisDetection.service.js';
 import { pageOnCall, subjectLabel } from './crisisIntervention.service.js';
@@ -251,12 +252,20 @@ export async function scanThreadMessage(message: ThreadMessageRow, thread: Messa
 // participant message goes permanently unscreened. Idempotent: scanThreadMessage
 // reuses an existing crisis_event_id and skips re-paging already-recorded rows.
 
-const SWEEP_INTERVAL_MS = 3 * 60 * 1000;
+export const SWEEP_INTERVAL_MS = 3 * 60 * 1000;
+/** The jobs of the backstop tick that report their liveness (utils/sweepLiveness.ts). */
+export const BACKSTOP_SWEEPS = [
+  'message_safety_scan',
+  'page_retry',
+  'unknown_turn_rescore',
+  'owed_response_backstop',
+] as const satisfies readonly SweepName[];
 const SWEEP_BATCH = 50;
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
 
 /** Re-scan one batch of stranded participant messages. Never throws. */
 export async function sweepStaleScans(): Promise<number> {
+  const tick = beginSweepTick('message_safety_scan');
   try {
     const stale = await claimStaleScanMessages(SWEEP_BATCH);
     if (stale.length === 0) return 0;
@@ -272,8 +281,11 @@ export async function sweepStaleScans(): Promise<number> {
     }
     return stale.length;
   } catch (err) {
+    tick.fail();
     log.error({ err }, '[scan-sweep] sweep pass failed');
     return 0;
+  } finally {
+    tick.end();
   }
 }
 
@@ -335,6 +347,9 @@ export async function runSafetyBackstopPass(): Promise<void> {
  *  and must not take over its checks. */
 export function startMessageScanSweeper(): void {
   if (sweepTimer) return;
+  // Liveness (utils/sweepLiveness.ts): the four jobs of the tick report their
+  // own passes; this says they were started here and how often they run.
+  for (const name of BACKSTOP_SWEEPS) sweepStarted(name, SWEEP_INTERVAL_MS);
   // Boot pass, slightly delayed so migrations/warmup settle.
   setTimeout(() => {
     void runSafetyBackstopPass();

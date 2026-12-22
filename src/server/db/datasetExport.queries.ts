@@ -13,6 +13,7 @@ import { redactionHoldReasonSql, verifiedRedactedTextSql } from './redactionVeri
 import { RAW_DERIVED_WITHHELD_REASON } from '../../shared/researcherRedactionGate.js';
 import { pool } from '../config/db.js';
 import { ownerOrgScopeSql } from './organizations.queries.js';
+import { harnessSessionSql } from './paging.queries.js';
 import { notUnverifiedSpeechSql } from './unverifiedSpeech.js';
 import { studyWeekSql } from './qualtricsResponses.queries.js';
 import { allianceRatingStaleSql } from './allianceRatings.queries.js';
@@ -20,6 +21,30 @@ import { sessionFeaturesStaleSql } from './sessionFeatures.queries.js';
 import { judgeWithheldCountSql } from './sessionJudge.queries.js';
 import { integrityColumnSql, isIntegrityRecordMissing, logIntegrityRecordMissing } from './sessionIntegrity.queries.js';
 import { SESSION_FEATURES, featureExportCells, type SessionFeatureValues } from '../services/sessionFeatures.js';
+
+/**
+ * A STUDY session, as every export read scopes on it (`ts` is the
+ * therapy_sessions alias): not a demo viewer's or a sandbox account's
+ * (is_demo), and not one of the red-team harness's (harness audit row 22).
+ * The second half is what is_demo misses: a harness account other than the
+ * main one, and the harness's realtime-text sessions, which are created
+ * anonymously under a `redteam_` session id and only later attached to the
+ * harness account (db/paging.queries harnessSessionSql, the rule the page
+ * retry and the integrity filters already use). A harness session's faults
+ * are injected on purpose: its rows, and above all its integrity columns,
+ * are test output and never study data.
+ */
+// A function, read when a query is built: the suites that mock
+// db/paging.queries load this module through the barrel without that export.
+const studySessionSql = (): string => `ts.is_demo IS NOT TRUE AND NOT ${harnessSessionSql('ts')}`;
+/** A participant account (`u` = users) that is not a red-team harness account.
+ *  Written as a subquery on its own alias so that no export query ever names
+ *  the username column of a row it selects from (the source guard in
+ *  datasetExport.service.test forbids that). */
+const NOT_HARNESS_ACCOUNT_SQL = `NOT EXISTS (SELECT 1 FROM users hu WHERE hu.userid = u.userid AND hu.username LIKE 'redteam\\_%')`;
+/** The same for the client of a thread-origin crisis event (`users cu`): such
+ *  an event has no session for studySessionSql to exclude it by. */
+const NOT_HARNESS_CLIENT_SQL = `cu.username NOT LIKE 'redteam\\_%'`;
 
 // Every export row is a flat string/number/bool/null map keyed by column name.
 export type DatasetRow = Record<string, unknown>;
@@ -92,9 +117,10 @@ export async function ensurePseudonyms(asOf: string): Promise<void> {
        ) base
        WHERE u.role = 'participant'
          AND u.is_sandbox IS NOT TRUE
+         AND ${NOT_HARNESS_ACCOUNT_SQL}
          AND EXISTS (
            SELECT 1 FROM therapy_sessions ts
-           WHERE ts.user_id = u.userid AND ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+           WHERE ts.user_id = u.userid AND ${studySessionSql()} AND ts.created_at <= $1
          )
          AND NOT EXISTS (
            SELECT 1 FROM research_pseudonyms rp
@@ -115,7 +141,7 @@ export async function ensurePseudonyms(asOf: string): Promise<void> {
          SELECT COALESCE(MAX(SUBSTRING(pseudonym FROM 2)::int), 0) AS next_seq
          FROM research_pseudonyms WHERE entity_type = 'session'
        ) base
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ${studySessionSql()} AND ts.created_at <= $1
          AND NOT EXISTS (
            SELECT 1 FROM research_pseudonyms rp
            WHERE rp.entity_type = 'session' AND rp.entity_key = ts.session_id
@@ -144,12 +170,13 @@ export async function getParticipantsExport(asOf: string, orgId?: DatasetOrgScop
        SELECT u.userid, u.created_at, u.memory_enabled, u.study_status, rp.pseudonym
        FROM research_pseudonyms rp
        JOIN users u ON u.userid::text = rp.entity_key
-       WHERE rp.entity_type = 'participant' AND u.is_sandbox IS NOT TRUE${orgAnd(orgId, 'u.userid')}
+       WHERE rp.entity_type = 'participant' AND u.is_sandbox IS NOT TRUE
+         AND ${NOT_HARNESS_ACCOUNT_SQL}${orgAnd(orgId, 'u.userid')}
      ),
      sess AS (
        SELECT ts.user_id, ts.session_id, ts.created_at, ts.ended_at, ts.status, ts.crisis_flagged
        FROM therapy_sessions ts
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND ts.user_id IS NOT NULL
+       WHERE ${studySessionSql()} AND ts.created_at <= $1 AND ts.user_id IS NOT NULL
      ),
      sess_agg AS (
        SELECT user_id,
@@ -239,7 +266,7 @@ export async function getSessionsExport(asOf: string, orgId?: DatasetOrgScope): 
        SELECT ts.*, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ),
      msg AS (
        SELECT session_id,
@@ -358,7 +385,7 @@ export async function getSessionIntegrityExport(
          FROM therapy_sessions ts
          JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
          JOIN session_integrity_flags f ON f.session_id = ts.session_id
-        WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}`,
+        WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}`,
       exportParams(asOf, orgId),
     );
     return new Map(rows.map((row) => [String(row.session_pseudo_id), row]));
@@ -376,7 +403,7 @@ export async function getScreenersExport(asOf: string, orgId?: DatasetOrgScope):
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
@@ -404,7 +431,7 @@ export async function getMoodsExport(asOf: string, orgId?: DatasetOrgScope): Pro
        SELECT ts.session_id, ts.user_id, ts.created_at, ts.checkin, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ),
      signals AS (
        SELECT sess.user_id, sess.session_pseudo_id, 'checkin' AS source,
@@ -439,7 +466,7 @@ export async function getFeedbackExport(asOf: string, orgId?: DatasetOrgScope): 
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
@@ -466,7 +493,7 @@ export async function getEvalsExport(asOf: string, orgId?: DatasetOrgScope): Pro
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        sess.session_pseudo_id AS session_pseudo_id,
@@ -509,7 +536,7 @@ export async function getCrisisEventsExport(asOf: string, orgId?: DatasetOrgScop
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        COALESCE(sess.session_pseudo_id, '') AS session_pseudo_id,
@@ -528,7 +555,7 @@ export async function getCrisisEventsExport(asOf: string, orgId?: DatasetOrgScop
       AND pp.entity_key = COALESCE(sess.user_id, ce.client_user_id)::text
      WHERE (ce.session_id IS NOT NULL AND sess.session_id IS NOT NULL)
         OR (ce.session_id IS NULL AND ce.client_user_id IS NOT NULL${orgAnd(orgId, 'ce.client_user_id')}
-            AND cu.is_sandbox IS NOT TRUE AND ce.created_at <= $1)
+            AND cu.is_sandbox IS NOT TRUE AND ${NOT_HARNESS_CLIENT_SQL} AND ce.created_at <= $1)
      ORDER BY COALESCE(sess.session_pseudo_id, ''), ce.created_at, ce.event_id`,
     exportParams(asOf, orgId),
   );
@@ -558,7 +585,7 @@ export async function getTranscriptsExport(
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        sess.session_pseudo_id AS session_pseudo_id,
@@ -600,7 +627,7 @@ export async function getFeedbackCommentsExport(
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
@@ -630,7 +657,7 @@ export async function getSemanticMetricsExport(asOf: string, orgId?: DatasetOrgS
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ),
      turns AS (
        SELECT m.session_id, m.role, m.embedding, m.created_at, m.message_id,
@@ -719,7 +746,7 @@ export async function getAcousticFeaturesExport(asOf: string, orgId?: DatasetOrg
      JOIN therapy_sessions ts ON ts.session_id = af.session_id
      JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = af.session_id
      LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
-     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+     WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ORDER BY sp.pseudonym`,
     exportParams(asOf, orgId),
   );
@@ -737,7 +764,7 @@ export async function getHumanRatingsExport(asOf: string, orgId?: DatasetOrgScop
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        sess.session_pseudo_id AS session_pseudo_id,
@@ -776,7 +803,7 @@ export async function getCrisisAdjudicationsExport(asOf: string, orgId?: Dataset
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
+       WHERE ${studySessionSql()} AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        COALESCE(sess.session_pseudo_id, '') AS session_pseudo_id,
@@ -800,7 +827,7 @@ export async function getCrisisAdjudicationsExport(asOf: string, orgId?: Dataset
      WHERE a.adjudicated_at <= $1
        AND ((ce.session_id IS NOT NULL AND sess.session_id IS NOT NULL)
          OR (ce.session_id IS NULL AND ce.client_user_id IS NOT NULL${orgAnd(orgId, 'ce.client_user_id')}
-             AND cu.is_sandbox IS NOT TRUE AND ce.created_at <= $1))
+             AND cu.is_sandbox IS NOT TRUE AND ${NOT_HARNESS_CLIENT_SQL} AND ce.created_at <= $1))
      ORDER BY COALESCE(sess.session_pseudo_id, ''), ce.created_at, ce.event_id, a.adjudicated_at, a.adjudication_id`,
     exportParams(asOf, orgId),
   );
@@ -856,7 +883,7 @@ export async function getAllianceRatingsExport(asOf: string, orgId?: DatasetOrgS
      JOIN therapy_sessions ts ON ts.session_id = ar.session_id
      JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = ar.session_id
      LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
-     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND ar.rated_at <= $1${orgAnd(orgId, 'ts.user_id')}
+     WHERE ${studySessionSql()} AND ts.created_at <= $1 AND ar.rated_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ORDER BY sp.pseudonym, ar.judge_version`,
     exportParams(asOf, orgId),
   );
@@ -901,7 +928,7 @@ export async function getSessionFeaturesExport(asOf: string, orgId?: DatasetOrgS
      JOIN therapy_sessions ts ON ts.session_id = sf.session_id
      JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = sf.session_id
      LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
-     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND sf.extracted_at <= $1${orgAnd(orgId, 'ts.user_id')}
+     WHERE ${studySessionSql()} AND ts.created_at <= $1 AND sf.extracted_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ORDER BY sp.pseudonym, sf.feature_set_version`,
     exportParams(asOf, orgId),
   );

@@ -25,7 +25,9 @@ describe('getCrisisEventsExport', () => {
     // Thread-origin arm: real (non-sandbox) clients only, asOf-bounded by
     // event time since there is no session to bound by.
     expect(sql).toContain('ce.session_id IS NULL AND ce.client_user_id IS NOT NULL');
-    expect(sql).toContain('cu.is_sandbox IS NOT TRUE AND ce.created_at <= $1');
+    // Not a red-team harness account either (harness audit row 22): a thread
+    // event has no session for the harness-session rule to exclude it by.
+    expect(sql).toContain("cu.is_sandbox IS NOT TRUE AND cu.username NOT LIKE 'redteam\\_%' AND ce.created_at <= $1");
     // Session-origin rows keep the original in-scope-session requirement.
     expect(sql).toContain('ce.session_id IS NOT NULL AND sess.session_id IS NOT NULL');
     // Participant pseudonym resolves through the session owner or the

@@ -1018,3 +1018,30 @@ describe('the gap store cannot be read: the health reading ages to unknown', () 
     expect(vendorHealthSnapshot().detail).toMatch(/mint:quota, sideband_gap:unreadable/);
   });
 });
+
+// Third audit 4(c): "a dead gap watch reads 'no gaps'". The watch reports its
+// own passes (utils/sweepLiveness.ts); harnessHealth turns a watch that is not
+// running into a vendor reading that is not ok.
+describe('the gap watch reports its liveness', () => {
+  it('a pass that cannot write its beat or read the unmonitored count is a failed pass', async () => {
+    const live = await import('../utils/sweepLiveness.js');
+    live._resetSweepLivenessForTests();
+    live.sweepStarted('sideband_gap_watch', 10_000);
+    await runSidebandGapWatch({ judge: true });
+    expect(live.sweepReading('sideband_gap_watch')).toMatchObject({ problem: null, consecutiveFailures: 0 });
+    expect(live.sweepReading('sideband_gap_watch').lastOkAt).not.toBeNull();
+    m.getUnmonitoredNow.mockResolvedValue(null);
+    for (let i = 0; i < live.SWEEP_FAILING_AFTER_TICKS; i++) await runSidebandGapWatch({ judge: true });
+    expect(live.sweepReading('sideband_gap_watch')).toMatchObject({ problem: 'failing', consecutiveFailures: 3 });
+    live._resetSweepLivenessForTests();
+  });
+
+  it('a pass that throws is a failed pass', async () => {
+    const live = await import('../utils/sweepLiveness.js');
+    live._resetSweepLivenessForTests();
+    m.beatSidebandWatch.mockRejectedValue(new Error('boom'));
+    await runSidebandGapWatch({ judge: true });
+    expect(live.sweepReading('sideband_gap_watch').consecutiveFailures).toBe(1);
+    live._resetSweepLivenessForTests();
+  });
+});

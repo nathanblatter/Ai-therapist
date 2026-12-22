@@ -1,4 +1,4 @@
-// The health strip's snapshot (PRD S3, wave 3): eight components in one shape, each
+// The health strip's snapshot (PRD S3, waves 3 and 4): nine components in one shape, each
 // read from its own tracker. Unknown is never folded into ok, the assessor and
 // redaction keep their own single alert (no second one from here), and no
 // reading carries anything but a status, a time and an error class.
@@ -46,6 +46,18 @@ import {
 } from './redactionHealth.service.js';
 import { noteVendorSuccess, _resetVendorHealthForTests } from './vendorHealth.service.js';
 import { _resetHealthAlertsForTests } from './healthAlert.service.js';
+import {
+  SWEEP_FAILING_AFTER_TICKS,
+  SWEEP_START_GRACE_MS,
+  beginSweepTick,
+  requireSweeps,
+  sweepStarted,
+  _resetSweepLivenessForTests,
+} from '../utils/sweepLiveness.js';
+import { noteOutputScreenOutcome, _resetOutputGuardHealthForTests } from './outputGuardHealth.js';
+import { takeOutputScreenSlot, _resetOutputScreenBudgetForTests } from './outputScreenBudget.js';
+import { _setOutputGuardForTests, _setOutputGuardShadowForTests } from '../utils/outputGuardSwitch.js';
+import { noteSidebandGapSessions } from './vendorHealth.service.js';
 import type { OpenAIErrorInfo } from '../utils/openaiErrors.js';
 
 const emitMock = vi.fn();
@@ -83,6 +95,11 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  _resetSweepLivenessForTests();
+  _resetOutputGuardHealthForTests();
+  _resetOutputScreenBudgetForTests();
+  _setOutputGuardForTests(null);
+  _setOutputGuardShadowForTests(null);
   _resetHarnessHealthForTests();
   _resetSafetyWriteLossForTests();
   // A server's environment, not the unit suite's (NODE_ENV=test,
@@ -106,7 +123,7 @@ beforeEach(() => {
 });
 
 describe('harness health snapshot', () => {
-  it('always reports the eight components, in a fixed order, in one shape', async () => {
+  it('always reports the nine components, in a fixed order, in one shape', async () => {
     const snapshot = await getHarnessHealth();
     expect(snapshot.components.map((c) => c.component)).toEqual([
       'risk_assessor',
@@ -117,6 +134,7 @@ describe('harness health snapshot', () => {
       'safety_switches',
       'safety_writes',
       'safety_jobs',
+      'output_guard',
     ]);
     for (const c of snapshot.components) {
       expect(Object.keys(c).sort()).toEqual(['component', 'detail', 'since', 'source', 'status']);
@@ -140,6 +158,8 @@ describe('harness health snapshot', () => {
       // Exact for this process: nothing has been lost, no job is switched off.
       safety_writes: 'ok',
       safety_jobs: 'ok',
+      // Both guard switches are off: not in use is ok, never degraded.
+      output_guard: 'ok',
     });
     expect(snapshot.status).toBe('unknown');
     for (const c of snapshot.components.filter((x) => x.status === 'unknown' && x.component !== 'safety_switches')) {
@@ -149,7 +169,7 @@ describe('harness health snapshot', () => {
     expect(await reading('safety_switches')).toMatchObject({ detail: 'not_started' });
   });
 
-  it('is ok only when all eight are ok; degraded outranks unknown', async () => {
+  it('is ok only when all nine are ok; degraded outranks unknown', async () => {
     await switchesRead();
     noteAssessorSuccess();
     versionRecordMock.mockReturnValue({ status: 'ok', since: '2026-12-22T17:00:00.000Z', detail: null });
@@ -193,7 +213,7 @@ describe('harness health snapshot', () => {
   it('a component whose reading throws is unknown, and the others are still reported', async () => {
     pagingMock.mockRejectedValue(new Error('boom'));
     const snapshot = await getHarnessHealth();
-    expect(snapshot.components).toHaveLength(8);
+    expect(snapshot.components).toHaveLength(9);
     expect(await reading('paging')).toMatchObject({ status: 'unknown', detail: 'health_read_failed' });
   });
 });
@@ -387,5 +407,259 @@ describe('redaction reading', () => {
     noteRedactionSuccess();
     await getHarnessHealth();
     expect(backlogMock).not.toHaveBeenCalled();
+  });
+});
+
+// ---- wave 4, package X0: silent outages become visible -----------------------
+
+describe('background sweep liveness on the strip (third audit 4(c))', () => {
+  beforeEach(() => vi.useFakeTimers({ now: new Date('2026-12-22T10:00:00.000Z') }));
+
+  it('a sweep the server should run and never started is degraded, by name, with one alert', async () => {
+    requireSweeps(['sideband_gap_watch']);
+    expect(await reading('safety_jobs')).toMatchObject({ status: 'ok' });
+    vi.advanceTimersByTime(SWEEP_START_GRACE_MS + 1);
+    const s = await reading('safety_jobs');
+    expect(s).toMatchObject({
+      status: 'degraded',
+      source: 'process',
+      detail: 'sweep_not_started: sideband_gap_watch',
+      since: '2026-12-22T10:00:00.000Z',
+    });
+    for (let i = 0; i < 3; i++) await getHarnessHealth();
+    const alerts = events('system:health-degraded').filter((c) => c[1].component === 'safety_jobs');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0][1].message).toBe(
+      'Background safety jobs degraded: a background safety sweep is not running as it should (sweep_not_started: sideband_gap_watch)',
+    );
+  });
+
+  it.each([
+    'message_safety_scan',
+    'page_retry',
+    'unknown_turn_rescore',
+    'owed_response_backstop',
+    'sideband_gap_watch',
+    'owed_steer_sweep',
+    'card_delivery_sweep',
+    'switch_refresh',
+  ] as const)('%s: stops ticking -> degraded and named; ticks again -> ok', async (name) => {
+    sweepStarted(name, 10_000);
+    beginSweepTick(name).end();
+    expect((await reading('safety_jobs')).status).toBe('ok');
+    vi.advanceTimersByTime(30_001);
+    expect(await reading('safety_jobs')).toMatchObject({ status: 'degraded', detail: `sweep_stalled: ${name}` });
+    beginSweepTick(name).end();
+    expect(await reading('safety_jobs')).toMatchObject({ status: 'ok', detail: null });
+    expect(events('system:health-restored').filter((c) => c[1].component === 'safety_jobs')).toHaveLength(1);
+  });
+
+  it('a sweep that fails every pass is degraded and named, though its timer still fires', async () => {
+    sweepStarted('page_retry', 180_000);
+    for (let i = 0; i < SWEEP_FAILING_AFTER_TICKS; i++) {
+      const tick = beginSweepTick('page_retry');
+      tick.fail();
+      tick.end();
+      vi.advanceTimersByTime(1_000);
+    }
+    expect(await reading('safety_jobs')).toMatchObject({ status: 'degraded', detail: 'sweep_failing: page_retry' });
+  });
+
+  it('environment and liveness are both named, and the source says config', async () => {
+    _setSafetyJobsEnvForTests({ SIDEBAND_ENABLED: 'false' } as NodeJS.ProcessEnv);
+    requireSweeps(['page_retry']);
+    vi.advanceTimersByTime(SWEEP_START_GRACE_MS + 1);
+    const s = await reading('safety_jobs');
+    expect(s.source).toBe('config');
+    expect(s.detail).toMatch(/^sweep_not_started: page_retry; SIDEBAND_ENABLED=false: /);
+  });
+
+  describe('a dead gap watch must not read "no gaps"', () => {
+    it('vendor is ok while the watch runs and finds no gap', async () => {
+      noteVendorSuccess('mint');
+      sweepStarted('sideband_gap_watch', 10_000);
+      beginSweepTick('sideband_gap_watch').end();
+      expect(await reading('vendor')).toMatchObject({ status: 'ok', detail: null });
+    });
+
+    it('the watch stops: vendor is unknown (not ok), and says the watch is not running', async () => {
+      noteVendorSuccess('mint');
+      sweepStarted('sideband_gap_watch', 10_000);
+      beginSweepTick('sideband_gap_watch').end();
+      vi.advanceTimersByTime(30_001);
+      expect(await reading('vendor')).toMatchObject({
+        status: 'unknown',
+        detail: 'sideband_gap_watch_not_running',
+        since: '2026-12-22T10:00:00.000Z',
+      });
+      expect((await getHarnessHealth()).status).toBe('degraded');
+    });
+
+    it('the watch was never started on a server that should run it: vendor is unknown', async () => {
+      noteVendorSuccess('mint');
+      requireSweeps(['sideband_gap_watch']);
+      vi.advanceTimersByTime(SWEEP_START_GRACE_MS + 1);
+      expect(await reading('vendor')).toMatchObject({ status: 'unknown', detail: 'sideband_gap_watch_not_running' });
+    });
+
+    it('a gap the watch found before it died stays degraded, with the note added', async () => {
+      noteVendorSuccess('mint');
+      sweepStarted('sideband_gap_watch', 10_000);
+      noteSidebandGapSessions({ sessions: 1, longestGapMs: 45_000, since: new Date('2026-12-22T09:59:00.000Z') });
+      vi.advanceTimersByTime(30_001);
+      const s = await reading('vendor');
+      expect(s.status).toBe('degraded');
+      expect(s.detail).toMatch(/^sideband_gap:1_unmonitored:45s, sideband_gap_watch_not_running$/);
+    });
+
+    it('a process that does not run the watch at all (a unit test, a harness child) is unaffected', async () => {
+      noteVendorSuccess('mint');
+      expect(await reading('vendor')).toMatchObject({ status: 'ok', detail: null });
+    });
+  });
+});
+
+describe('output content guard screener on the strip (third audit 4(c))', () => {
+  beforeEach(() => vi.useFakeTimers({ now: new Date('2026-12-22T10:00:00.000Z') }));
+
+  it('both switches off: not in use, ok, never degraded, whatever the screener last did', async () => {
+    noteOutputScreenOutcome('timeout');
+    noteOutputScreenOutcome('timeout');
+    noteOutputScreenOutcome('timeout');
+    expect(await reading('output_guard')).toMatchObject({ status: 'ok', detail: 'not_in_use', source: 'process' });
+    expect(events('system:health-degraded').filter((c) => c[1].component === 'output_guard')).toHaveLength(0);
+  });
+
+  it.each([
+    ['the guard', () => _setOutputGuardForTests(true)],
+    ['shadow calls', () => _setOutputGuardShadowForTests(true)],
+  ])(
+    '%s on: unknown until a screen, ok on a score, degraded after two failed screens, ok again on a score',
+    async (_n, on) => {
+      on();
+      expect(await reading('output_guard')).toMatchObject({ status: 'unknown', detail: 'no_screen_since_start' });
+      noteOutputScreenOutcome(null);
+      expect(await reading('output_guard')).toMatchObject({ status: 'ok', detail: null });
+      noteOutputScreenOutcome('timeout');
+      expect((await reading('output_guard')).status).not.toBe('degraded');
+      vi.advanceTimersByTime(5_000);
+      noteOutputScreenOutcome('Rate Limit!');
+      const s = await reading('output_guard');
+      expect(s).toMatchObject({
+        status: 'degraded',
+        detail: 'moderation_failing:rate_limit_',
+        since: '2026-12-22T10:00:00.000Z',
+      });
+      for (let i = 0; i < 3; i++) await getHarnessHealth();
+      const alerts = events('system:health-degraded').filter((c) => c[1].component === 'output_guard');
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0][1].message).toBe(
+        'Output content guard degraded: the output content guard cannot screen what the assistant says ' +
+          '(the moderation check is failing or its budget is backing off) (moderation_failing:rate_limit_)',
+      );
+      noteOutputScreenOutcome(null);
+      expect(await reading('output_guard')).toMatchObject({ status: 'ok', detail: null });
+      expect(events('system:health-restored').filter((c) => c[1].component === 'output_guard')).toHaveLength(1);
+    },
+  );
+
+  it('the budget backing off after a 429 is degraded for the back-off window, then not', async () => {
+    _setOutputGuardForTests(true);
+    noteOutputScreenOutcome(null);
+    const slot = takeOutputScreenSlot('s1');
+    if (!slot.ok) throw new Error('no slot');
+    slot.release('rate_limit');
+    expect(await reading('output_guard')).toMatchObject({
+      status: 'degraded',
+      detail: 'rate_limit_backoff',
+      since: '2026-12-22T10:00:00.000Z',
+    });
+    // Screens dropped by the back-off are the budget's doing, already named.
+    noteOutputScreenOutcome('budget_rate_limit_backoff');
+    expect((await reading('output_guard')).detail).toBe('rate_limit_backoff');
+    vi.advanceTimersByTime(60_001);
+    expect((await reading('output_guard')).status).toBe('ok');
+  });
+
+  it('a screen dropped by the per-session cap, or a text too long to screen, says nothing about the screener', async () => {
+    _setOutputGuardForTests(true);
+    noteOutputScreenOutcome(null);
+    for (let i = 0; i < 5; i++) {
+      noteOutputScreenOutcome('budget_session_rate_cap');
+      noteOutputScreenOutcome('budget_in_flight_cap');
+      noteOutputScreenOutcome('too_long_to_screen');
+    }
+    expect(await reading('output_guard')).toMatchObject({ status: 'ok', detail: null });
+  });
+
+  it('the process-wide cap dropping a screen is degraded for a minute: budget_exhausted', async () => {
+    _setOutputGuardForTests(true);
+    noteOutputScreenOutcome(null);
+    let denied = false;
+    for (let i = 0; i < 200 && !denied; i++) {
+      const slot = takeOutputScreenSlot(`s${i}`);
+      if (slot.ok) slot.release();
+      else denied = slot.reason === 'global_rate_cap';
+    }
+    expect(denied).toBe(true);
+    expect(await reading('output_guard')).toMatchObject({ status: 'degraded', detail: 'budget_exhausted' });
+    vi.advanceTimersByTime(60_001);
+    expect((await reading('output_guard')).status).toBe('ok');
+  });
+});
+
+describe('boot readiness on the Safety switches pill (staff only; the public check says ready and reason, never how)', () => {
+  beforeEach(() => vi.useFakeTimers({ now: new Date('2026-12-22T10:00:00.000Z') }));
+  const bootNow = async () => {
+    const pending = bootSafetySwitches();
+    await vi.advanceTimersByTimeAsync(6_000);
+    return pending;
+  };
+
+  it('never read and nothing restored: the detail ends with not_ready', async () => {
+    _configureSafetySwitchesForTests({
+      loader: vi.fn(async () => {
+        throw new Error('db down');
+      }),
+    });
+    await bootNow();
+    const s = await reading('safety_switches');
+    expect(s.status).toBe('degraded');
+    expect(s.detail).toMatch(/^never_read: .*; not_ready$/);
+  });
+
+  it('read from the database: nothing is added', async () => {
+    await switchesRead();
+    expect(await reading('safety_switches')).toMatchObject({ status: 'ok', detail: null });
+  });
+
+  it('ready by restoring the file, database still down: ready_on_last_known_good', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'health-lkg-'));
+    const stateFile = path.join(dir, 'lkg.json');
+    try {
+      let down = false;
+      const loader = vi.fn(async () => {
+        if (down) throw new Error('db down');
+        return new Map<string, unknown>();
+      });
+      _configureSafetySwitchesForTests({ loader, stateFile });
+      await bootNow();
+      const { _restartSafetySwitchesForTests, _settleSafetySwitchPersistForTests } = await import(
+        '../utils/safetySwitches.js'
+      );
+      await _settleSafetySwitchPersistForTests();
+      _restartSafetySwitchesForTests();
+      down = true;
+      await bootNow();
+      const s = await reading('safety_switches');
+      expect(s.detail).toMatch(/ready_on_last_known_good$/);
+      expect(s.detail).not.toMatch(/not_ready/);
+      await _settleSafetySwitchPersistForTests();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

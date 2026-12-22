@@ -173,7 +173,13 @@ describe('reads tolerate a missing migration 140', () => {
     await getSessionConfigExportRows('2026-12-31T23:59:59Z');
     expect(sql()).toMatch(/is_demo IS NOT TRUE/);
     expect(sql()).toMatch(/research_pseudonyms/);
-    expect(sql()).not.toMatch(/\bts\.session_id AS\b|user_id AS|username/);
+    // Red-team harness output is out of scope too (harness audit row 22).
+    expect(sql()).toContain(
+      'AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE',
+    );
+    expect(sql()).not.toMatch(/\bts\.session_id AS\b|user_id AS/);
+    // No identifier is SELECTED: a username is only read inside that predicate.
+    expect(sql().slice(0, sql().indexOf('FROM therapy_sessions'))).not.toMatch(/username/);
   });
 
   it('prompt wording export: empty without the table', async () => {

@@ -17,8 +17,14 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('../db/index.js', () => mocks);
 
-const integrity = vi.hoisted(() => ({ noteIntegrityEvent: vi.fn() }));
-vi.mock('../services/sessionIntegrity.service.js', () => integrity);
+// The record of an organization-unknown alert is written through the held
+// writer (services/heldIntegrityEvents.ts: kept in memory when the database
+// refuses it; its own tests are heldIntegrityEvents.test.ts).
+const integrity = vi.hoisted(() => ({ noteIntegrityEvent: vi.fn(), flushHeldIntegrityEvents: vi.fn() }));
+vi.mock('../services/heldIntegrityEvents.js', () => ({
+  noteIntegrityEventHeld: integrity.noteIntegrityEvent,
+  flushHeldIntegrityEvents: integrity.flushHeldIntegrityEvents,
+}));
 
 import { STAFF_FEED_WITHHELD_LABELS } from '../../shared/staffFeed.js';
 import {
@@ -177,13 +183,20 @@ describe('a safety-critical event whose organization is unknown', () => {
     const late = lateCopies(sent);
     expect(late.map((s) => s.room)).toEqual(['admin-broadcast']);
     expect(late[0].payload.feed_delivery).toMatchObject({ fallback: 'irb_study' });
-    expect(sent).toHaveLength(4);
-    expect(integrity.noteIntegrityEvent).toHaveBeenCalledTimes(1);
+    // Nothing but those four copies of the alert...
+    expect(sent.filter((s) => s.event === 'session:crisis-detected')).toHaveLength(4);
     expect(integrity.noteIntegrityEvent).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: 'org_unknown_broadcast',
         detail: expect.objectContaining({ full_delivered: false, outcome: 'irb_study_fallback' }),
       }),
+    );
+    // ...and, because the owner never resolved, the care team could not even
+    // be named (harness audit row 12 (i)): that is on record and the study
+    // team is told (adminBroadcast.careTeam.test.ts).
+    expect(integrity.noteIntegrityEvent).toHaveBeenCalledTimes(2);
+    expect(integrity.noteIntegrityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'care_team_not_notified', reason: 'session_owner_unresolved' }),
     );
   });
 

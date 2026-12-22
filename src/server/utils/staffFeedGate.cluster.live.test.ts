@@ -22,6 +22,17 @@
 //       end-on-B (inside a second) sequence, no socket is ever in the
 //       no-withheld room without the content room, and every socket receives
 //       every event at least once.
+//   Harness audit row 14 (v), (vi), (viii), across the two processes:
+//   - each process runs with NODE_ENV=test and WITHOUT VITEST (as the
+//     red-team harness runs the app) and has the gate in force from the real
+//     switch, or it refuses to start;
+//   - a field the event's class does not list is withheld like its words;
+//   - with the session's state UNREADABLE in both processes, ordinary content
+//     reaches only the researcher on duty, and a safety-critical event reaches
+//     in full the sockets whose duty is known (on or off) and with its content
+//     withheld a socket whose duty could never be read, whichever process
+//     holds the socket and whichever sent the event; the first such view is
+//     in the integrity record at once.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { fork, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -50,10 +61,19 @@ interface Proc {
   ask: (cmd: string, extra?: Record<string, unknown>) => Promise<unknown>;
 }
 
+/** The environment of a server process: this one's without the test
+ *  runner's own variables, so the process is not "inside Vitest" (the gate's
+ *  unit-test bypass, and every other one, is keyed on VITEST). */
+function serverEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) if (name.startsWith('VITEST')) delete env[name];
+  return env;
+}
+
 function startProcess(): Promise<Proc> {
   const child = fork(fileURLToPath(new URL('./staffFeedGate.cluster.child.ts', import.meta.url)), [], {
     execArgv: ['--import', 'tsx'],
-    env: { ...process.env, DATABASE_URL: URL_, NODE_ENV: 'test', LOG_LEVEL: 'error' },
+    env: { ...serverEnv(), DATABASE_URL: URL_, NODE_ENV: 'test', LOG_LEVEL: 'error' },
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
   });
   let next = 1;
@@ -88,6 +108,10 @@ interface Viewer {
   socket: ClientSocket;
   /** n -> the copies of event n this socket received: true = with its words. */
   copies: Map<number, boolean[]>;
+  /** The same for the safety-critical event (true = with the model's reason). */
+  critical: Map<number, boolean[]>;
+  /** Fields of a withheld transcript copy that should not have been there. */
+  leaked: string[];
 }
 
 function view(proc: Proc, userId: number): Promise<Viewer> {
@@ -97,10 +121,24 @@ function view(proc: Proc, userId: number): Promise<Viewer> {
       transports: ['websocket'],
     });
     const copies = new Map<number, boolean[]>();
-    socket.on('sideband:transcript', (payload: { n: number; delta?: string }) => {
-      copies.set(payload.n, [...(copies.get(payload.n) ?? []), typeof payload.delta === 'string']);
+    const critical = new Map<number, boolean[]>();
+    const leaked: string[] = [];
+    // The event is known by `itemId`, which the event's class lets every
+    // researcher have. `n` is a field no class lists, so the copy without the
+    // words is also without `n` (classification is by field, row 14 (vi)).
+    socket.on('sideband:transcript', (payload: { itemId: string; n?: number; delta?: string }) => {
+      const id = Number(payload.itemId.replace('item-', ''));
+      const full = typeof payload.delta === 'string';
+      copies.set(id, [...(copies.get(id) ?? []), full]);
+      if (!full && 'n' in payload) leaked.push(`n of event ${id}`);
     });
-    socket.on('connect', () => resolve({ socket, copies }));
+    socket.on('session:escalation-requested', (payload: { urgency: string; reason?: string; message: string }) => {
+      const id = Number(payload.urgency.replace('u', ''));
+      const full = typeof payload.reason === 'string';
+      critical.set(id, [...(critical.get(id) ?? []), full]);
+      if (!full && payload.message.includes('words')) leaked.push(`message of critical event ${id}`);
+    });
+    socket.on('connect', () => resolve({ socket, copies, critical, leaked }));
   });
 }
 
@@ -117,11 +155,14 @@ describe.skipIf(!LIVE)('duty rooms across two server processes, real Postgres ad
   let B: Proc;
   let onDuty = 0; // the researcher who declares and ends duty
   let never = 0; // a researcher who never declares
+  let unread = 0; // a researcher whose duty no process can read (row 14 (v))
   let participant = 0;
   let previousGate: unknown;
   let hadGate = false;
   let n = 0;
   const viewers: Record<string, Viewer> = {};
+  /** Sockets connected by the last test only. */
+  const late: Record<string, Viewer> = {};
 
   /** One numbered transcript event from each process. Returns the two numbers. */
   async function emitFromBoth(): Promise<number[]> {
@@ -146,6 +187,7 @@ describe.skipIf(!LIVE)('duty rooms across two server processes, real Postgres ad
       );
     onDuty = await user('r1', 'researcher');
     never = await user('r2', 'researcher');
+    unread = await user('r3', 'researcher');
     participant = await user('p', 'participant');
     await db.query(
       `INSERT INTO therapy_sessions (session_id, user_id, status, session_type, is_demo)
@@ -177,7 +219,7 @@ describe.skipIf(!LIVE)('duty rooms across two server processes, real Postgres ad
   }, 60_000);
 
   afterAll(async () => {
-    for (const v of Object.values(viewers)) v.socket.close();
+    for (const v of [...Object.values(viewers), ...Object.values(late)]) v.socket.close();
     for (const proc of [A, B]) {
       if (!proc) continue;
       proc.child.removeAllListeners('exit');
@@ -185,7 +227,7 @@ describe.skipIf(!LIVE)('duty rooms across two server processes, real Postgres ad
       proc.child.kill();
     }
     if (db) {
-      const ids = [onDuty, never, participant].filter((id) => id > 0);
+      const ids = [onDuty, never, unread, participant].filter((id) => id > 0);
       await db.query(`DELETE FROM data_access_log WHERE accessed_by = ANY($1::int[])`, [ids]);
       await db.query(`DELETE FROM therapy_sessions WHERE session_id = $1`, [SESSION]);
       await db.query(`DELETE FROM users WHERE userid = ANY($1::int[])`, [ids]);
@@ -205,6 +247,8 @@ describe.skipIf(!LIVE)('duty rooms across two server processes, real Postgres ad
     const sent = await emitFromBoth();
     await sleep(400);
     for (const name of Object.keys(viewers)) for (const id of sent) expect(copiesOf(name, id)).toEqual([false]);
+    // Nor with a field nobody classified (the test's own `n`).
+    for (const name of Object.keys(viewers)) expect(viewers[name].leaked).toEqual([]);
   });
 
   it('G2: declared through process A, the socket on process B has the words before the request is answered', async () => {
@@ -282,5 +326,81 @@ describe.skipIf(!LIVE)('duty rooms across two server processes, real Postgres ad
     const after = await emitFromBoth();
     await sleep(400);
     for (const name of Object.keys(viewers)) for (const id of after) expect(copiesOf(name, id)).toEqual([false]);
+  }, 60_000);
+  // Harness audit row 14 (v). LAST: it fails reads in both processes.
+  it('session state unreadable in both processes: ordinary content to duty only; a safety-critical event in full where duty is known, withheld where it is not', async () => {
+    const all = (cmd: string, extra: Record<string, unknown>) => Promise.all([A.ask(cmd, extra), B.ask(cmd, extra)]);
+    // A researcher whose duty cannot be read by either process, connecting now:
+    // their sockets have never had a reading.
+    await all('failDutyOf', { userId: unread, on: true });
+    late.unreadOnA = await view(A, unread);
+    late.unreadOnB = await view(B, unread);
+    expect((await duty(A, 'POST', onDuty)).status).toBe(200);
+    await sleep(900); // both room steps, on both processes
+
+    // Where each socket sits, as each process sees its own.
+    const roomsOf = async (proc: Proc, userId: number) => ((await proc.ask('rooms', { userId })) as string[][])[0];
+    const KNOWN = [`researchers:duty-known-no-withheld:${ORG_ROOM}`, `researchers:duty-known:${ORG_ROOM}`];
+    const CONTENT = [`researchers:content:${ORG_ROOM}`, `researchers:no-withheld:${ORG_ROOM}`];
+    for (const proc of [A, B]) {
+      expect(await roomsOf(proc, onDuty)).toEqual([...CONTENT, ...KNOWN].sort());
+      expect(await roomsOf(proc, never)).toEqual(KNOWN);
+      expect(await roomsOf(proc, unread)).toEqual([]);
+    }
+
+    await all('failSessionState', { on: true });
+    try {
+      const ordinary = await emitFromBoth();
+      const critical: number[] = [];
+      for (const proc of [A, B]) {
+        critical.push(++n);
+        await proc.ask('emitCritical', { sessionId: SESSION, n });
+      }
+      await sleep(600);
+
+      const everyone = { ...viewers, ...late };
+      for (const id of ordinary) {
+        // Not opened by the unreadable state: duty only, as when it is readable.
+        expect(everyone.dutyOnA.copies.get(id)).toEqual([true]);
+        expect(everyone.dutyOnB.copies.get(id)).toEqual([true]);
+        for (const name of ['neverOnA', 'neverOnB', 'unreadOnA', 'unreadOnB']) {
+          expect(everyone[name].copies.get(id), name).toEqual([false]);
+        }
+      }
+      for (const id of critical) {
+        // Duty known, on or off: the whole alert (the responder-first rule).
+        for (const name of ['dutyOnA', 'dutyOnB', 'neverOnA', 'neverOnB']) {
+          expect(everyone[name].critical.get(id), name).toEqual([true]);
+        }
+        // Duty never read: the alert, once, without the model's words.
+        for (const name of ['unreadOnA', 'unreadOnB']) expect(everyone[name].critical.get(id), name).toEqual([false]);
+      }
+      for (const [name, viewer] of Object.entries(everyone)) expect(viewer.leaked, name).toEqual([]);
+    } finally {
+      await all('failSessionState', { on: false });
+      await all('failDutyOf', { userId: unread, on: false });
+    }
+
+    // The first such view is on the integrity record at once (not at
+    // recovery only), written by a process that is not inside Vitest.
+    let rows: Array<{ reason: string; detail: Record<string, unknown> }> = [];
+    for (let i = 0; i < 50 && rows.length === 0; i++) {
+      await sleep(100);
+      rows = (
+        await db.query(
+          `SELECT reason, detail FROM session_integrity_events
+            WHERE session_id = $1 AND kind = 'gate_state_unknown_view' AND detail->>'phase' = 'first_view'`,
+          [SESSION],
+        )
+      ).rows;
+    }
+    expect(rows.length).toBeGreaterThanOrEqual(1);
+    expect(rows[0]).toMatchObject({ reason: 'state_read_failed', detail: { phase: 'first_view', surface: 'feed' } });
+
+    for (const proc of [A, B]) {
+      const stats = (await proc.ask('stats')) as { violations: number };
+      expect(stats.violations).toBe(0);
+    }
+    expect((await duty(B, 'DELETE', onDuty)).status).toBe(200);
   }, 60_000);
 });

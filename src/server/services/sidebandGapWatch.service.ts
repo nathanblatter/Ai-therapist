@@ -104,6 +104,7 @@
 // would. Both instances share the database the beat is written to, so this
 // needs one instance to be cut off from it for 30 seconds while the other is
 // not.
+import { beginSweepTick, sweepStarted, sweepStopped } from '../utils/sweepLiveness.js';
 import os from 'node:os';
 import { createLogger } from '../utils/logger.js';
 import { emitHarnessStateNotice } from './harnessStateNotice.js';
@@ -501,6 +502,9 @@ export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promi
   const out = { beat: 0, recovered: 0, declared: 0, delivered: 0, enforced: 0, recorded: 0 };
   // Did every read of the gap store this pass needed come back?
   let storeRead = true;
+  // Liveness (utils/sweepLiveness.ts): a pass that could not read the watch
+  // table has failed, so a table that cannot be read is not "no gaps".
+  const tick = beginSweepTick('sideband_gap_watch');
   try {
     const { sidebandManager } = await import('./sidebandManager.service.js');
 
@@ -515,6 +519,7 @@ export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promi
     const mine = sidebandManager.getActiveConnections().filter((id) => sidebandManager.getDelegationMode(id) !== null);
     out.beat = mine.length;
     const recovered = await beatSidebandWatch(mine, INSTANCE);
+    if (recovered === null) tick.fail();
     for (const r of recovered ?? []) {
       out.recovered += 1;
       forgetUnmonitoredEnd(r.session_id);
@@ -571,12 +576,15 @@ export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promi
     //    once and once: nothing is being judged at all.
     const now = await getUnmonitoredNow();
     if (now === null) storeRead = false;
-    //    While it reads unknown, a count that could still be read does not
-    //    put a number back: the judging behind it did not run.
+    if (!storeRead) tick.fail();
     const unknown = noteGapStoreRead(storeRead);
+    // Unreadable for long enough: "not known", not the last value.
     if (now && !unknown) noteSidebandGapSessions(now);
   } catch (err) {
+    tick.fail();
     log.error({ err }, '[gap-watch] pass failed');
+  } finally {
+    tick.end();
   }
   return out;
 }
@@ -768,6 +776,9 @@ export function startSidebandGapWatch(): void {
   if (timer) return;
   startedAt = Date.now();
   bootRecorded = false;
+  // The watch runs the owed-steer sweep inside its pass.
+  sweepStarted('sideband_gap_watch', SIDEBAND_BEAT_MS);
+  sweepStarted('owed_steer_sweep', SIDEBAND_BEAT_MS);
   timer = setInterval(() => {
     if (running) return;
     running = true;
@@ -781,6 +792,8 @@ export function startSidebandGapWatch(): void {
 export function stopSidebandGapWatch(): void {
   if (timer) clearInterval(timer);
   timer = null;
+  sweepStopped('sideband_gap_watch');
+  sweepStopped('owed_steer_sweep');
   for (const p of pendingCloses.values()) if (p.timer) clearTimeout(p.timer);
   pendingCloses.clear();
 }

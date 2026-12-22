@@ -13,7 +13,10 @@ one row per `config_key`, a JSONB `config_value`, a `description`, and
   the row back (retention, evals, drift guard, work queue).
 - **Safety switches** (`src/server/utils/safetySwitches.ts`, harness wave 3):
   one in-memory copy of every registered switch, read before the server
-  accepts traffic and every 5 s after, with a last-known-good file. Every
+  accepts traffic and every 5 s after, with a last-known-good file (on a
+  named volume in both compose files since wave 4; not restored when older
+  than 24 hours; a server that has neither read nor restored its switches
+  answers 503 on `/health/deep`). Every
   safety switch reader answers from it and never waits on the database. See
   "Safety switches: what unknown means" below; that table, not the wording in
   the Keys table, is the rule for what an unreadable switch does.

@@ -36,6 +36,8 @@ export interface StaffSocket {
   join: (room: string) => unknown;
   leave: (room: string) => unknown;
   to: (room: string) => { emit: (event: string, payload: unknown) => unknown };
+  /** Close the socket (socket.io's disconnect). Optional: tests leave it out. */
+  disconnect?: (close?: boolean) => unknown;
 }
 
 export interface StaffRoomOptions {
@@ -56,6 +58,12 @@ export interface StaffRoomOptions {
 export interface StaffRoomState {
   /** The researcher room of the socket user's organization, once known. */
   presenceRoom: string | null;
+}
+
+/** middleware/org.ts AccountGoneError, matched by its code (no import: this
+ *  module stays free of the request layer). */
+function isAccountGone(err: unknown): boolean {
+  return (err as { code?: string } | null)?.code === 'account_not_found';
 }
 
 const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [1000, 5000, 15_000, 30_000];
@@ -122,6 +130,20 @@ export async function joinStaffRooms(socket: StaffSocket, options: StaffRoomOpti
         log.error({ err }, `onResearcherRoom failed for researcher socket ${socket.id}`);
       }
     } catch (err) {
+      if (isAccountGone(err)) {
+        // Not a lookup that failed: the account has no row (deleted while the
+        // socket was open). No retry can succeed, so the socket does not stay
+        // in the unscoped room receiving every organization's minimal alerts:
+        // it is taken out and closed (harness audit row 12).
+        log.error(`Researcher socket ${socket.id} (${socket.username}) belongs to an account with no row; closed`);
+        socket.leave(UNSCOPED_RESEARCHERS_ROOM);
+        try {
+          socket.disconnect?.(true);
+        } catch (closeErr) {
+          log.error({ err: closeErr }, `could not close researcher socket ${socket.id}`);
+        }
+        return;
+      }
       log.error(
         { err },
         `Could not resolve the organization of researcher socket ${socket.id} (${socket.username}); ` +

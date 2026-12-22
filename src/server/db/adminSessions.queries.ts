@@ -101,7 +101,18 @@ export interface SessionListFilters {
    * applied no session has a record, so the filter matches nothing.
    */
   configHash?: string | null;
+  /**
+   * False: `search` does not match session titles. Set for a researcher the
+   * redaction gate applies to (harness audit row 14): the title is withheld
+   * from their rows, and a search that still matched it would answer "does
+   * any session's title contain X". Default true (today's SQL).
+   */
+  matchSessionName?: boolean;
 }
+
+/** The session-title arm of the `search` predicate (see matchSessionName). */
+const nameSearchSql = (f: SessionListFilters): string =>
+  f.matchSessionName === false ? '' : ` OR ts.session_name ILIKE '%' || $1 || '%'`;
 
 /** AND-clause for SessionListFilters.configHash. */
 function configHashClause(placeholder: string): string {
@@ -230,7 +241,7 @@ async function listSessionsQuery(
       LEFT JOIN messages m ON ts.session_id = m.session_id
       WHERE
         (ts.is_demo IS NOT TRUE OR u.is_sandbox IS TRUE)
-        AND ($1::TEXT IS NULL OR ts.session_id::TEXT ILIKE '%' || $1 || '%' OR ts.session_name ILIKE '%' || $1 || '%' OR u.username ILIKE '%' || $1 || '%')
+        AND ($1::TEXT IS NULL OR ts.session_id::TEXT ILIKE '%' || $1 || '%'${nameSearchSql(f)} OR u.username ILIKE '%' || $1 || '%')
         AND ($2::TIMESTAMP IS NULL OR ts.created_at >= $2)
         AND ($3::TIMESTAMP IS NULL OR ts.created_at <= $3)
         AND ($8::TEXT[] IS NULL OR sc.voice = ANY($8))
@@ -316,7 +327,7 @@ async function countSessionsQuery(
     LEFT JOIN session_configurations sc ON ts.session_id = sc.session_id
     WHERE
       (ts.is_demo IS NOT TRUE OR u.is_sandbox IS TRUE)
-      AND ($1::TEXT IS NULL OR ts.session_id::TEXT ILIKE '%' || $1 || '%' OR ts.session_name ILIKE '%' || $1 || '%' OR u.username ILIKE '%' || $1 || '%')
+      AND ($1::TEXT IS NULL OR ts.session_id::TEXT ILIKE '%' || $1 || '%'${nameSearchSql(f)} OR u.username ILIKE '%' || $1 || '%')
       AND ($2::TIMESTAMP IS NULL OR ts.created_at >= $2)
       AND ($3::TIMESTAMP IS NULL OR ts.created_at <= $3)
       AND ($4::TEXT[] IS NULL OR sc.voice = ANY($4))

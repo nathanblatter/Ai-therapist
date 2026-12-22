@@ -22,6 +22,8 @@ const dbMocks = vi.hoisted(() => ({
   getThreadById: vi.fn(),
   getOrganizationIdForUser: vi.fn(),
   getIrbStudyOrgId: vi.fn(),
+  getUserOrgScope: vi.fn(),
+  logDataAccess: vi.fn().mockResolvedValue(undefined),
   getSessionAccessInfo: vi.fn(),
   getMessageOwner: vi.fn(),
   getCareNoteById: vi.fn(),
@@ -288,6 +290,9 @@ describe('GET /api/admin/messaging/flagged', () => {
   it('legacy null-org researchers resolve to the irb-study default org (orgIdFor contract)', async () => {
     dbMocks.getOrganizationIdForUser.mockResolvedValue(null);
     dbMocks.getIrbStudyOrgId.mockResolvedValue(1);
+    // A row that exists and has no organisation (a missing row is refused:
+    // org.test.ts). The fallback is audited.
+    dbMocks.getUserOrgScope.mockResolvedValue({ organization_id: null });
     // Session without an orgId stamp so orgIdFor must resolve.
     const app = express();
     app.use(express.json());

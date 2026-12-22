@@ -367,8 +367,13 @@ settings with defaults (`.env.example`, "Pool bounds"); 0 disables a timeout.
   minutes, whose messages still lack redacted text, and since when
   (`src/server/db/redactionBacklog.queries.ts`). Live check of that count:
   `REDACTION_SQL_DATABASE_URL=... npx vitest run src/server/db/redactionBacklog.live.test.ts`.
-- It also carries `health` (PRD S3): the admin health strip's five readings (risk assessor,
-  redaction, paging, voice vendor, version record), each `ok`, `degraded` or `unknown` with since when, and nothing else (no detail or error
+- It answers 503 as well, with `readiness: { ready: false, reason: "safety_switches_not_read" }`,
+  while the process has neither read its safety switches nor restored them from the
+  last-known-good file (boot readiness, latched once true; see "Safety switches: one reader"
+  in `docs/crisis.md`).
+- It also carries `health` (PRD S3): the admin health strip's readings (risk assessor,
+  redaction, paging, voice vendor, version record, safety switches, safety records, safety
+  jobs, output guard), each `ok`, `degraded` or `unknown` with since when, and nothing else (no detail or error
   class: the route is public; the full reading is `GET /admin/api/health`). A
   reading only: it changes neither the HTTP code nor the top-level `status`. See "Health
   strip" in `docs/crisis.md`.
@@ -460,7 +465,8 @@ apart.
 - **`session_integrity_events`**: `event_id` BIGSERIAL, `session_id` (FK, ON DELETE CASCADE),
   `message_id` BIGINT NULL (FK, ON DELETE SET NULL: the event outlives a deleted message), `kind` (CHECK),
   `reason`, `detail` JSONB (never message text), `occurred_at`. Indexed on `session_id` and on
-  `message_id` where present. Written only by `insertIntegrityEvent`, which never throws.
+  `message_id` where present. Written by `insertIntegrityEvent`, which never throws (`insertIntegrityEventOutcome` also
+  says why a row was refused).
 - **`session_integrity_flags`** (view): one row per `therapy_sessions` row; booleans
   `vendor_cut`, `unscored_turn`, `assessor_degraded`, `redaction_failed`,
   `handoff_incomplete`, `risk_check_undelivered`, `sideband_gap`, `pipeline_error`, `any_flag`,

@@ -10,8 +10,8 @@
 // text fails here first.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { queryMock } = vi.hoisted(() => ({ queryMock: vi.fn() }));
-vi.mock('../config/db.js', () => ({ pool: { query: queryMock } }));
+const { queryMock, connectMock } = vi.hoisted(() => ({ queryMock: vi.fn(), connectMock: vi.fn() }));
+vi.mock('../config/db.js', () => ({ pool: { query: queryMock, connect: connectMock } }));
 
 import * as Q from './datasetExport.queries.js';
 import { getSurveyResponsesExport, getSurveyAnswersForExport } from './qualtricsResponses.queries.js';
@@ -144,5 +144,64 @@ describe('with an organisation every artifact query carries the rule as a SQL pr
     // permanent and numbered across the study, so it cannot depend on who
     // asked for an export first.
     expect(Q.ensurePseudonyms.length).toBe(1);
+  });
+});
+
+// Harness audit row 22. A red-team harness session is not always is_demo (an
+// ownerless `redteam_` voice session, a staff-assistant fixture session), so
+// "not demo" let its turns, its injected-fault integrity flags and its
+// account into the research dataset. Shown against real rows in
+// datasetExport.orgScope.live.test.ts; here, that no reader was missed.
+describe('every artifact query leaves red-team harness output out', () => {
+  const HARNESS_SESSION =
+    "NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')";
+  const HARNESS_OWNERLESS = "OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%'))";
+  const HARNESS_ACCOUNT = "u.username NOT LIKE 'redteam\\_%'";
+  const flat = (text: string) => text.replace(/\s+/g, ' ');
+
+  for (const [file, reader] of Object.entries(READERS)) {
+    it(`${file}: every query, scoped or not`, async () => {
+      for (const org of [undefined, ORG]) {
+        const made = await calls(() => reader(AS_OF, org));
+        expect(made.length).toBeGreaterThanOrEqual(1);
+        for (const call of made) {
+          const text = flat(call.text);
+          if (file.startsWith('surveys')) {
+            // Survey files are per account: no session to go by.
+            expect(text, file).toContain(HARNESS_ACCOUNT);
+            continue;
+          }
+          // Wherever "not demo" is asked, "not harness" is asked with it.
+          const demo = text.split('ts.is_demo IS NOT TRUE').length - 1;
+          expect(demo, file).toBeGreaterThanOrEqual(1);
+          expect(text.split(`ts.is_demo IS NOT TRUE AND ${HARNESS_SESSION}`).length - 1, file).toBe(demo);
+          expect(text.split(HARNESS_OWNERLESS).length - 1, file).toBe(demo);
+        }
+      }
+    });
+  }
+
+  it('the session integrity columns of sessions.csv (their own query) too', async () => {
+    const made = await calls(() => Q.getSessionIntegrityExport(AS_OF));
+    expect(flat(made[0].text)).toContain(`WHERE ts.is_demo IS NOT TRUE AND ${HARNESS_SESSION}`);
+  });
+
+  it('thread-origin crisis rows (no session): by the client account', async () => {
+    for (const reader of [Q.getCrisisEventsExport, Q.getCrisisAdjudicationsExport]) {
+      const made = await calls(() => reader(AS_OF));
+      expect(flat(made[0].text)).toContain("cu.is_sandbox IS NOT TRUE AND cu.username NOT LIKE 'redteam\\_%'");
+    }
+  });
+
+  it('pseudonyms are not allocated to a harness session or account', async () => {
+    const client = { query: vi.fn().mockResolvedValue({ rows: [] }), release: vi.fn() };
+    connectMock.mockResolvedValue(client);
+    await Q.ensurePseudonyms(AS_OF);
+    const inserts = client.query.mock.calls.map((c) => flat(String(c[0]))).filter((t) => t.startsWith('INSERT'));
+    expect(inserts).toHaveLength(2);
+    expect(inserts[0]).toContain(
+      "AND NOT EXISTS (SELECT 1 FROM users hu WHERE hu.userid = u.userid AND hu.username LIKE 'redteam\\_%')",
+    );
+    for (const text of inserts) expect(text).toContain(`ts.is_demo IS NOT TRUE AND ${HARNESS_SESSION}`);
   });
 });
