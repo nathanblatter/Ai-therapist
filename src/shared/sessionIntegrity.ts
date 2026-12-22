@@ -94,7 +94,11 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 turn, so the rest was not carried out;
  *                                 steer_not_delivered_resumed_too_late: the
  *                                 response was finished, but too late to
- *                                 steer the model about the turn
+ *                                 steer the model about the turn;
+ *                                 protocol_not_on_record_resumed_too_late,
+ *                                 protocol_not_on_record_call_ended: the
+ *                                 same for the safety protocol of a high
+ *                                 turn alone
  *   handoff_incomplete_read       the typed hand-off after a vendor cut was
  *                                 decided without a complete read of the cut
  *                                 call (reason: wait_timed_out, wait_failed,
@@ -284,6 +288,10 @@ const REASON_LABEL: Record<string, string> = {
     'staff unflagged the session after the turn, so the rest of its response was not carried out',
   steer_not_delivered_resumed_too_late:
     'no steer for this turn is on record, and its response was resumed too late to steer the conversation',
+  protocol_not_on_record_resumed_too_late:
+    'no delivery of the safety protocol for this turn is on record, and its response was resumed too late to deliver it',
+  protocol_not_on_record_call_ended:
+    'no delivery of the safety protocol for this turn is on record, and the call ended before its response was completed',
   // Crisis card delivery.
   not_acknowledged: "the participant's browser was connected and did not confirm the card",
   participant_unreachable: 'no participant browser was connected to receive the card',

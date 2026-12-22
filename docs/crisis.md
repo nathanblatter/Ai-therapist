@@ -520,7 +520,7 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   | --- | --- | --- |
   | `turn_unscored` | `analyzeMessageRisk` threw (`scorer_exception`), or `runCrisisPipeline` threw before the turn was scored (`pipeline_exception`), on chat or realtime | as named |
   | `score_not_recorded` | The turn was scored and acted on, but its `risk_score_history` insert failed | `insert_failed` |
-  | `pipeline_error_after_scoring` | A step of the response to a scored turn failed (`detail.steps` names them; `unexpected` is a throw outside the guarded steps; `detail.response_owed` says the response is being finished, see "A scored turn whose response did not complete"). With reason `response_never_completed`: the response was abandoned after 5 attempts or 2 hours, and a care-team work item was filed. With reason `response_not_finished_staff_unflagged`: staff unflagged the session after the turn, so the rest of its late response was not carried out | none, `response_never_completed`, `response_not_finished_staff_unflagged` or `steer_not_delivered_resumed_too_late` (the response was finished, but too late to steer the model about the turn, and no steer for it is on record) or `safety_steer_never_injected` (a safety steer the pipeline asked for was closed as never injected; see "State that outlives a process") |
+  | `pipeline_error_after_scoring` | A step of the response to a scored turn failed (`detail.steps` names them; `unexpected` is a throw outside the guarded steps; `detail.response_owed` says the response is being finished, see "A scored turn whose response did not complete"). With reason `response_never_completed`: the response was abandoned after 5 attempts or 2 hours, and a care-team work item was filed. With reason `response_not_finished_staff_unflagged`: staff unflagged the session after the turn, so the rest of its late response was not carried out (`detail.alert_on_record: false`: nothing had alerted staff to that turn) | none, `response_never_completed`, `response_not_finished_staff_unflagged` or `steer_not_delivered_resumed_too_late` (the staff side of the response was finished, but too late to steer the model about the turn, and no steer for it is on record; the response is closed as `steer_not_on_record`), `protocol_not_on_record_resumed_too_late` or `protocol_not_on_record_call_ended` (the same for the safety protocol of a high turn alone; closed as `protocol_not_on_record`) or `safety_steer_never_injected` (a safety steer the pipeline asked for was closed as never injected; see "State that outlives a process") |
   | `turn_never_assessed` (migration 152) | A turn the assessor could not score ended without a score: its 2-hour re-score window closed (`not_rescored_in_time`) or its words are not stored (`words_not_stored`). One event per turn; one care-team work item per session, with the count. See "Every path where a turn can end unscored" | as named |
   | `handoff_incomplete_read` | A voice-cut text hand-off chose its message while the cut call's risk read was incomplete: the wait for in-flight scoring timed out (`wait_timed_out`) or threw (`wait_failed`), the chain risk read failed (`risk_read_failed`), or this server process never held the call, so "nothing pending" was not knowledge (`not_this_process`). Written on both the cut call and the chat | as named |
   | `risk_check_undelivered` | The risk-check requirement could not be injected into the live model (`injection_failed`), deciding it threw (`requirement_error`), it stayed owed until the call ended or it expired (`never_injected`), or the required ladder was left incomplete: still incomplete when its 5-minute window ran out (`ladder_incomplete_past_window`), after the requirement had reached the model 3 times (`ladder_incomplete_after_cap`), or when the session ended (`ladder_incomplete_at_end`) | as named |
@@ -724,9 +724,23 @@ answers "scored" at once only when that participant turn is the last thing store
 (newer than every assistant message). When the assistant has the last stored word, the read
 keeps polling for the whole bound (3 s) and judges a participant turn that appears meanwhile;
 if none has by then, the record is taken as it stands (the assistant speaking last is the
-usual shape of a vendor cut). A cut turn whose transcript row takes longer than the bound to
-be written is still missed by this read; it is scored, and acted on, by the instance that
-writes it.
+usual shape of a vendor cut), **unless the evidence stored at the cut says the participant
+was mid-turn** (`vendor_cut_evidence.participant_mid_turn`, read once at the end of the wait):
+their words were still arriving when the vendor acted and no stored turn holds them, so the
+read answers unknown (harness wave 4). No cut stored for the session, evidence that cannot
+be read, and a cut on speech with no transcript at all are left as they were: the last is the
+screening floor's own evidence kind (`untranscribed_last_turn`), and making it "unknown"
+here would take that cut away from the screening floor. A cut turn whose transcript row
+takes longer than the bound to be written, on a cut whose evidence does not say mid-turn, is
+still missed by this read; it is scored, and acted on, by the instance that writes it.
+
+An unknown turn **whose own row could not be written** is known only to the process that
+tried (`unknownTurnFloor` keeps it in memory and retries the write for the re-score window).
+Until the row lands, a hand-off or paging peak decided by another instance reads the session
+without it, and a restart of that process drops the record, the retry and the turn's
+re-score. What survives is the turn's `turn_unscored` integrity event (if that write landed)
+and the lost-write count on the health strip. Looked at again in wave 4 and left: a second
+store for the mark would be a write to the database that is failing.
 
 **Re-scoring.** Every marked turn, floored or not, is owed a score. The debt is on the turn's
 own row, claimed with one conditional UPDATE (two app instances cannot both re-score a turn),
@@ -952,14 +966,15 @@ a session nobody ends does not keep the pill degraded.
 
 - **The staff notices have their own event and their own list.** Every Live Monitoring
   notice in this section (unmonitored, waiting for the restart grace, ended as unmonitored,
-  monitoring back, a gap found at attach, "Correction", a steer never injected, a ladder
+  monitoring back, a gap found at attach, "Correction", a steer never injected, a response
+  resumed too late to steer or to give the safety protocol, a response withdrawn by an unflag with no alert on record, a ladder
   incomplete past its window / after the cap / at the end) is sent as
   `session:crisis-harness-state` (`src/shared/harnessStateNotice.ts`,
   `services/harnessStateNotice.ts`) with a `status` code, never as `session:page-decision`:
   the paging notice is one sticky line and must not be replaced by any of these. Only
   `crisisPaging.service.ts` sends `session:page-decision` (a test holds that). On the
   dashboard they are a list (`src/client/admin/utils/harnessStateNotices.ts`), one notice
-  per session and topic (monitoring, steer, ladder), each dismissed on its own. A later
+  per session and topic (monitoring, steer, ladder, response, care team, eligibility), each dismissed on its own. A later
   notice on the same topic replaces the earlier one, so a "Correction" or "monitoring is
   back" takes the place of the "unmonitored" notice it is about and a notice about another
   session or topic replaces nothing. The event is safety-critical by its name: when the
@@ -1196,6 +1211,17 @@ With `ladder_completion_enforced` on:
   5-minute window still spaces requirements.
 - Once a requirement's window has run out with the ladder incomplete, it is repeated on the
   next participant turn whatever that turn scored (a change of topic does not retire it).
+  That includes a turn scored **0**: the pipeline's ladder step sits in its "scored above 0"
+  block, so a 0 turn reaches the check on its own when this process knows of a requirement
+  past its window (`ladderRequirementPastWindow`, a synchronous check; every other 0 turn
+  reads nothing). Before harness wave 4 a run of short answers scored 0 never repeated it.
+- **A ladder that cannot be read while a requirement is owed** (this process delivered one,
+  `utils/ladderRequirementMemory`) is not "no requirement this turn": the same continue
+  directive is sent, under the same window and the same cap, and the failed read is recorded
+  (`risk_check_undelivered` / `requirement_error`, `detail.ladder = unreadable`,
+  `detail.sent = continue_guidance`). A failed read for a session this process knows no
+  requirement of (a first turn, or after a restart) is what it was: no requirement, and the
+  event. Whether the model's own `low` band completes the ladder is unchanged.
 - **The cap: 3.** The requirement reaches the model at most 3 times for one ladder
   (`LADDER_REQUIREMENT_MAX`: the first and two repeats, at least 5 minutes apart), counted
   from the stored delivered rows so a restart or the other instance does not start again.
@@ -1263,13 +1289,14 @@ log write, the ladder) skipped every step after it, and what was left was one
    | Step | On record when | If on record |
    | --- | --- | --- |
    | Flag | a `crisis_events` `flagged` row for the turn's message, or the row's own mark `response.flagAt` (below) | not written again; what follows a flag (alert row, work item, graduated response) still runs if missing |
-   | Steer | a delivered `risk_steering` / `safety_protocol` row since the turn | not steered again |
+   | Steer | a delivered `risk_steering` / `safety_protocol` row since the turn, or a delivery debt asked for since the turn (`owed_safety_steers`, still owed or injected late) | not asked for a second time. "Asked for" is not "delivered": for a HIGH turn see the next row |
+   | Safety protocol of a HIGH turn (live voice call) | read by what **became** of it since the turn: `injected` (a `safety_protocol` row not marked undelivered, or its debt in state `injected`), `owed` (its debt is open), `neverInjected` (its debt was dropped as `call_ended` or `expired`). A medium `risk_steering`, delivered or owed, is none of these | injected: nothing. Owed: no second copy; the owed-steer mechanism is asked to deliver it if this instance holds the sideband, and **the response stays open**. Never injected: the response is closed as `steer_never_delivered`, not `done`. Nothing on record: made now if the turn is no more than 60 s old (item 7), otherwise closed as `steer_not_on_record`, or as `protocol_not_on_record` when another steer is on record or the call has ended. Asked for by this process with its debt never stored: waited for until 5 minutes from the turn, then closed the same way (item 7) |
    | Risk-ladder requirement | a delivered `risk_check_required` row since the turn | not required again |
    | `auto_flag` row | one for the turn's message | not written again |
    | High-risk response | a `high_risk_emergency` row since the turn | not run again |
-   | ...its own actions, when that row is missing | its `monitoring_increased` (critical) row since the turn, a delivered steer row, or this process's own memory of having made them seconds ago (`highRiskResponseRecord.ts`) | **step by step** (`executeHighRiskResponse` `resumed`): the card only if none is on record; the safety protocol only if no steer is on record **and** the turn is at most 60 s old **and** the session is live; the dashboard emergency alert, the monitoring change and the timer lift only if not already made; the page only if none is on record (it then says it is late); the missing row is simply written |
+   | ...its own actions, when that row is missing | its `monitoring_increased` (critical) row since the turn, a delivered steer row, or this process's own memory of having made them seconds ago (`highRiskResponseRecord.ts`) | **step by step** (`executeHighRiskResponse` `resumed`): the card only if this turn's HIGH card is not on record; the safety protocol as its own step (the row above), never from inside the response on a live voice call; the dashboard emergency alert, the monitoring change and the timer lift only if not already made; the page only if none is on record (it then says it is late); the missing row is simply written |
    | Page | a risk page row (sent, folded, owed a retry or suppressed) that names the turn: its message id (`paging.turnMessageId`, the page asked for when the turn scored) or its risk row (`paging.responseHistoryId`, a page asked for while finishing) | not asked for again; a second ask would also be folded by the paging layer |
-   | Crisis card | a `crisis_resource_emits` row from 30 s before the turn's row (migration 149) | not sent again; the card's own once-per-session rule holds too |
+   | Crisis card | a `crisis_resource_emits` row from 30 s before the turn's row (migration 149). For a resumed **HIGH** response only this turn's high card counts: reason `high_risk`, severity `high`, with an `emit_key` (the card's own first emit). A medium card, a vendor-stop card and a replay row do not satisfy it, so the high card is sent and its "not shown" alert can arm | not sent again; the card's own once-per-session rule holds too |
    | Work item | (not read) one conditional insert: nothing when an open item exists; a closed item is reopened only if it was closed **before** the turn | an item a person closed after the turn stays closed |
 
    If the record **cannot be read, the pass does nothing** and the row stays `acting` for the
@@ -1287,23 +1314,90 @@ log write, the ladder) skipped every step after it, and what was left was one
    what was known of the session when the turn was said (`sessionFlaggedHigh`); an ordinary
    high turn in a session that was already flagged high, whose response was complete and whose
    "done" mark was lost, is closed with no page and no SMS.
-6. **A person's unflag after the turn ends the debt.** Every resumed pass reads
-   `therapy_sessions.crisis_unflagged_at` against the turn's time, whether or not the turn's
-   flag is on record. If staff unflagged the session after the turn, nothing more is done for
-   it (no alert row, no dashboard alert, no page, no steer, no work item): the row becomes
-   `withdrawn` with reason `staff_unflagged_after_turn`, and the session gets a
-   `pipeline_error_after_scoring` event with reason `response_not_finished_staff_unflagged`.
+6. **A person's unflag after the turn always stands.** Every resumed pass reads
+   `therapy_sessions.crisis_unflagged_at` against the turn's time. If staff unflagged the
+   session after the turn, nothing more is done for it (no flag, no alert row, no dashboard
+   alert, no page, no steer, no monitoring change, no work item): the session gets a
+   `pipeline_error_after_scoring` event with reason `response_not_finished_staff_unflagged`
+   **first**, and then the row becomes `withdrawn` with reason `staff_unflagged_after_turn`.
+   If the event cannot be written the row stays `acting`, the loss is counted
+   (`integrity_event` on the health strip) and the next pass writes it. If the event
+   can never be written (`rejected`: its table or kind is missing here; `parent_missing`: the
+   session or message row was deleted), waiting would not help: the loss is counted and the row
+   is withdrawn. An unflag that lands **while** a resumed pass runs, found when the pass goes
+   to write its flag, ends the same way: nothing after the flag is done, the record is read
+   again, and the row is closed as withdrawn. (A page the pass had already asked for by then
+   stands.)
+   **When nothing had alerted staff to the turn** (none of its flag event, its `auto_flag` row
+   or its page was on record no later than the unflag, `seenBeforeUnflag`), whoever unflagged
+   may not have known of it. The unflag still stands; the event carries
+   `alert_on_record: false` and Live Monitoring gets a persistent notice
+   (`response_withdrawn_no_alert`) that asks for the transcript to be reviewed. With an alert
+   on record there is no notice.
    The record is read first: a response that is in fact fully on record (its flag, its alert
    row and, for a high turn, its high-risk response) is closed as `done` with no such event.
    An unflag from **before** the turn does not count: the turn is a new matter.
-7. **A stale turn is never steered.** A steer tells the model how to answer what was just
-   said. A resumed pass steers, and requires the risk ladder, only within **60 seconds** of
-   the turn (`RESUMED_STEER_MAX_AGE_S`): that covers the 5 s prompt retry and nothing else.
-   The backstop, minutes later, never steers, **including the safety protocol of the high-risk
-   response**; everything for staff (flag, alert row, record row, dashboard alert, page, work
-   item) is still finished however late. When a steer was owed, none is on record and the
-   response is closed without one, the session gets a `pipeline_error_after_scoring` event
-   with reason `steer_not_delivered_resumed_too_late` (once, when the response is closed).
+7. **A resumed pass never originates a steer more than 60 s after its turn; a steer that was
+   stored as an owed debt at the time is delivered by the owed-steer mechanism within its own
+   5-minute limit; nothing else steers late.** A steer tells the model how to answer what was
+   just said. The backstop only takes up a row that has been silent for 3 minutes, so in
+   practice only the prompt retry steers. The age (`RESUMED_STEER_MAX_AGE_S`) is read again at
+   each steer step, not once at the start of the pass, and it bounds the risk-ladder
+   requirement too. The two limits differ because they answer different questions: an owed
+   debt is evidence that the steer did **not** reach the model, while "no steer on record"
+   minutes later may only mean that the row of a delivered steer was lost, and a second
+   safety protocol would then be injected. A steer a resumed pass has to leave owed is dated
+   at its **turn** (`OweSteerInput.askedAt`), so it expires 5 minutes after the turn. A
+   resumed re-score never steers. Everything for staff (flag, alert row, record row, dashboard
+   alert, page, work item) is finished however late.
+   **A resumed HIGH response is done only when its safety protocol reached the model.** While
+   the protocol is only owed the row stays `acting` (the claim goes stale and a later pass
+   reads what became of the debt, counted against the cap). Otherwise the row is closed, not
+   as `done`, with a `reason`:
+   - `steer_never_delivered` / `owed_steer_never_injected`: its debt was closed as never
+     injected. The debt's own close writes the one `safety_steer_never_injected` event and the
+     dashboards' notice; the resumed pass writes that event itself only if it is not there.
+   - `steer_not_on_record` / `resumed_too_late`: past 60 s, no steer on record and no debt. A
+     `pipeline_error_after_scoring` / `steer_not_delivered_resumed_too_late` event is written
+     first, then the dashboards get a notice (`steer_not_on_record`) that says only that no
+     steer for this turn is on record.
+   - `protocol_not_on_record` / `protocol_resumed_too_late`: the same for a high turn that
+     **has** another steer on record (or was given one by this pass) and not its safety
+     protocol. Event `protocol_not_on_record_resumed_too_late`; the notice speaks of the
+     protocol only.
+   - `protocol_not_on_record` / `protocol_call_ended`: the call is over and no delivery and no
+     debt of the protocol is on record. Event `protocol_not_on_record_call_ended` and one
+     notice. The debts are read again first: a debt dropped as `call_ended` has its own event
+     and notice and closes as `steer_never_delivered` with no second one, and one still open is
+     left for the sweep to close. An ended call is never injected into. This includes a turn
+     scored after the vendor closed the call, whose own pass records the protocol as
+     `not_applicable_call_closed`: if its response has to be resumed it is not called `done`.
+
+   If the event cannot be written the row stays `acting` and the loss is counted (closed and
+   counted when the event can never be written, as in item 6).
+   **Owed only in this process's memory.** A protocol whose debt could not be stored is waited
+   for no longer than a stored debt would live (5 minutes from the turn), then closed as
+   `steer_not_on_record`. If the held copy is delivered meanwhile, that is remembered even
+   when its row is lost. **Without migration 154** there is no debt to wait for: a protocol
+   held inside the 60 s closes as `done`, as before this rule, and past them the 60 s rule
+   applies. A demo, sandbox or harness row never waits: its one retry closes it, with no
+   event, notice, page or work item.
+   Residual, on purpose: the turn's **own** pass still marks its response done when the
+   protocol is held rather than injected. That debt's own never-injected event and notice are
+   its trace; the response row is not reopened for it. A medium turn's held risk steer is
+   likewise the owed-steer mechanism's to deliver or record.
+   **A scored turn whose risk row could not be written** has no stored debt, so no backstop
+   can find it. The process that scored it retries its response at 5 s, 30 s and 120 s (the
+   schedule of a crisis record's own retry), counting what each attempt carried out, the
+   safety protocol (sent, or left owed) and the HIGH card (once its emit was accepted, so a card
+   the participant closed is not put up again) included, and reading the record from the turn's own
+   time. A protocol that is still owed gets one more look when its 5 minutes are up. If it is
+   still incomplete it is given up loudly: counted as a lost safety write (`owed_response`),
+   a `pipeline_error_after_scoring` / `response_never_completed` event with
+   `detail.no_risk_row`, and the dashboards' NOT RECORDED notice. A restart loses the retry. Nothing
+   is raised for a demo, sandbox or harness session, known by its `redteam_` id, by the process
+   being a harness one, or by an earlier read in this process; one that is truly unknown is
+   raised.
 8. **The on-call is told the page is late**: "LATE PAGE: the participant said this N ago. It
    was scored then, but the system's response to it did not complete, so this page is late.
    Check the session's current state."
@@ -1315,8 +1409,8 @@ log write, the ladder) skipped every step after it, and what was left was one
    log line.
 
 Never for a demo, sandbox or harness session and never in a pager-blanked harness process
-(the guards of the re-score). `response` states: `acting`, `done`, `withdrawn`, `abandoning`,
-`abandoned`.
+(the guards of the re-score). `response` states: `acting`, `done`, `steer_never_delivered`,
+`steer_not_on_record`, `protocol_not_on_record`, `withdrawn`, `abandoning`, `abandoned`.
 
 **The response to a late score is under the same rules.** A re-scored unknown turn whose late
 score is medium or high is `unknown_turn.rescore = 'acting'` until its response is made. When
@@ -1325,7 +1419,11 @@ as above (5 resumes, 2 hours from the late score, then given up in two phases wi
 event and work item), reads its own record counted **from the late score** (so the floor's
 earlier medium flag and steer are not mistaken for it), never steers, never reopens a work
 item closed after the late score, and is closed without acting if staff unflagged the session
-after the late score (`unknown_turn.actNotMade`).
+after the late score, as in item 6 (the event first, then `unknown_turn.actNotMade`, and the
+same notice when nothing had alerted staff to it). A steer it could not make is recorded
+first and the turn is then closed with `actNotMade = <state>:<reason>` of item 7. The **first**
+pass over a late score does flag a session that staff unflagged between the turn and that
+score: they could not have seen a score that did not exist yet.
 
 **What "a step failed" covers, exactly.** The pipeline keeps a response owed only for a
 failure it can see.
@@ -1376,7 +1474,9 @@ path, what code now enforces for it, and what stays open. `floor` is
 is the number of the session's turns with no assessment on record when it ended (an
 `unscored_*` row, or an unknown-turn mark not yet re-scored): unconditional, staff-facing,
 absent when it could not be counted (never 0 for "not known"). The session trace's ending
-line reads "...; risk not assessed for N turns".
+line reads "...; risk not assessed for N turns", and for a recorded ending with no count
+"...; turns with no risk assessment: not counted" (`detail.riskNotAssessedTurns` is then
+`not_counted`; the trace used to read an absent count as 0).
 
 ### Passive logging
 

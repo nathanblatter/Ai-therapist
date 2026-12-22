@@ -548,6 +548,63 @@ describe('a memory copy for the debts that had none', () => {
   });
 
   // Review of PR 197, bound (i): the stored row was superseded, the copy was not.
+  // With #196 (harness wave 4, audit row 16): a pass that resumes the response
+  // asks this process what became of the protocol.
+  it('the protocol whose injection threw reads as HELD (owed), not as absent and not as delivered; then as delivered, once', async () => {
+    const { highRiskResponseMade } = await import('./highRiskResponseRecord.js');
+    const id = fresh();
+    m.sideband.getActiveConnections.mockReturnValue([id]);
+    m.sideband.injectMessage.mockRejectedValueOnce(new Error('socket is not open'));
+    await executeGraduatedResponse(id, 'high', 92);
+    await _settleBackgroundForTests();
+    expect(highRiskResponseMade(id, 0)).toMatchObject({ steer: true, steerSent: false });
+    await deliverPendingSteer(id, 'sweep');
+    expect(highRiskResponseMade(id, 0)).toMatchObject({ steerSent: true });
+    await deliverPendingSteer(id, 'sweep');
+    expect(m.sideband.tryInject).toHaveBeenCalledTimes(1);
+  });
+
+  it('a resumed pass that injects the protocol itself clears the held copy: the sweep sends no second one', async () => {
+    const { resumeSafetyProtocolSteer } = await import('./crisisIntervention.service.js');
+    const id = fresh();
+    m.sideband.getActiveConnections.mockReturnValue([id]);
+    m.sideband.injectMessage.mockRejectedValueOnce(new Error('socket is not open'));
+    await executeGraduatedResponse(id, 'high', 92);
+    await _settleBackgroundForTests();
+    expect(await resumeSafetyProtocolSteer(id, 92, null, new Date(Date.now() - 20_000))).toBe('sent');
+    expect(sessionsWithHeldSteer()).not.toContain(id);
+    await deliverPendingSteer(id, 'sweep');
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+  });
+
+  it('a late request for the same steer does not move the held copy back in time: its stored row is still the same debt', async () => {
+    const { resumeSafetyProtocolSteer } = await import('./crisisIntervention.service.js');
+    const id = fresh();
+    m.sideband.getActiveConnections.mockReturnValue([id]);
+    m.sideband.injectMessage.mockRejectedValue(new Error('socket is not open'));
+    await executeGraduatedResponse(id, 'high', 92);
+    await _settleBackgroundForTests();
+    const askedFirst = new Date();
+    const turnAt = new Date(Date.now() - 40_000);
+    expect(await resumeSafetyProtocolSteer(id, 92, null, turnAt)).toBe('failed');
+    expect(m.oweSteer.mock.calls.at(-1)![0]).toMatchObject({ kind: 'safety_protocol', askedAt: turnAt });
+    await deliverPendingSteer(id, 'sweep');
+    const { sentFromMemory } = m.deliverOwedSteers.mock.calls.at(-1)![2];
+    expect(sentFromMemory({ kind: 'safety_protocol', requested_at: askedFirst })).toBe(true);
+  });
+
+  it('a protocol for a call this process saw finish is not held as owed', async () => {
+    const { highRiskResponseMade } = await import('./highRiskResponseRecord.js');
+    const id = fresh();
+    m.sideband.callFinished.mockReturnValue(true);
+    m.sideband.getActiveConnections.mockReturnValue([id]);
+    m.sideband.injectMessage.mockRejectedValue(new Error('closing'));
+    await executeGraduatedResponse(id, 'high', 92);
+    await _settleBackgroundForTests();
+    expect(highRiskResponseMade(id, 0)).toMatchObject({ steer: false, steerSent: false });
+    expect(sessionsWithHeldSteer()).not.toContain(id);
+  });
+
   it('a NEWER steer of the same rank that reached the model clears the copy: the old text is not sent after it', async () => {
     const id = fresh();
     m.sideband.injectMessage.mockRejectedValueOnce(new Error('socket is not open'));

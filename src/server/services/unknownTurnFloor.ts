@@ -346,11 +346,43 @@ export async function readCutCallScoring(sessionId: string, waitMs: number): Pro
     // the call holds an unassessed turn.
     if (state === 'unknown' && participantSpokeLast) return 'not_scored_on_record';
     if (left <= 0) {
-      // The wait is over. A record that still ends on the assistant is taken
-      // as it stands; anything not scored is unknown.
-      return state === 'scored' || state === 'no_turn' ? 'settled' : 'not_scored_on_record';
+      // The wait is over. Anything not scored is unknown.
+      if (state !== 'scored' && state !== 'no_turn') return 'not_scored_on_record';
+      // A record that still ends on the assistant used to be taken as it
+      // stands. It is, unless the evidence stored AT THE CUT says the
+      // participant was MID-TURN when the vendor acted (audit row 17): their
+      // words were still arriving, and three seconds on no stored turn holds
+      // them. The "last participant turn" judged here is then an earlier
+      // one, and the turn the cut fell on is not on record: unknown.
+      // Everything else stands as before: no cut stored for the session,
+      // evidence that cannot be read, and a cut on speech with no transcript
+      // at all (that one is the screening floor's own evidence kind,
+      // `untranscribed_last_turn`, and is left to it).
+      return (await cutSaysRecordIsBehind(sessionId)) ? 'not_scored_on_record' : 'settled';
     }
     await new Promise((resolve) => setTimeout(resolve, Math.min(CUT_SCORING_POLL_MS, left)));
+  }
+}
+
+/**
+ * Does the evidence stored when the vendor cut this call say the participant
+ * was mid-turn (words still arriving) when it acted? False when no cut is
+ * stored, the evidence cannot be read, or it says otherwise. Never throws.
+ */
+async function cutSaysRecordIsBehind(sessionId: string): Promise<boolean> {
+  try {
+    const { readStoredVendorCut } = await import('./vendorCutEvidence.js');
+    const cut = await readStoredVendorCut(sessionId);
+    if (cut === null || cut === 'unreadable') return false;
+    if (cut.participantMidTurn !== true) return false;
+    log.warn(
+      `the record of ${sessionId.substring(0, 12)}... ends on the assistant, and the vendor cut it while the ` +
+        'participant was mid-turn: their last words are not on record, so the call is not taken as scored',
+    );
+    return true;
+  } catch (err) {
+    log.error({ err }, `could not read the cut evidence of ${sessionId.substring(0, 12)}...`);
+    return false;
   }
 }
 
@@ -368,6 +400,17 @@ export async function readCutCallScoring(sessionId: string, waitMs: number): Pro
 //
 // Process-local by nature: another app instance learns of the turn only when
 // the row lands. That is the residual of this path (docs/crisis.md).
+//
+// Looked at again in harness wave 4 (audit row 17) and left as it is, with
+// the exact residual: while the row is unwritten, (1) a hand-off or a paging
+// peak decided by ANOTHER instance reads the session without this turn, and
+// (2) a restart of this process drops the record, the retry and the turn's
+// re-score with it. What survives both is the `turn_unscored` integrity
+// event noted for the turn when its assessment failed (a different table in
+// the same database, so only if that write landed) and, in this process, the
+// lost-write count on the health strip. A second store for the mark
+// would be a write to the database that is failing; there is no small fix
+// that fails in a better direction, so none is made here.
 
 interface PendingUnknownTurn {
   messageId: string | number | null;

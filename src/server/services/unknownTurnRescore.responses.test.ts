@@ -23,6 +23,11 @@ const m = vi.hoisted(() => ({
   endRescoreAct: vi.fn(async () => true),
   finishResponseAct: vi.fn(async () => true),
   withdrawResponseAct: vi.fn(async () => true),
+  finishResponseActWithoutSteer: vi.fn(async (..._args: unknown[]) => true),
+  settleOwedSteerWrites: vi.fn(async (..._args: unknown[]) => undefined),
+  emitHarnessStateNotice: vi.fn(),
+  noteIntegrityEvent: vi.fn(),
+  reportUnrecordedCrisisRecord: vi.fn(),
   sessionUnflaggedSince: vi.fn(async (): Promise<boolean> => false),
   countNeverAssessedTurns: vi.fn(async (): Promise<{ turns: number; floored: number }> => ({ turns: 0, floored: 0 })),
   refreshOpenWorkItem: vi.fn(async (..._args: unknown[]): Promise<unknown> => null),
@@ -38,6 +43,11 @@ const m = vi.hoisted(() => ({
   runCrisisPipeline: vi.fn(async (..._args: unknown[]): Promise<Record<string, unknown>> => ({})),
   injectGuidance: vi.fn(),
   insertIntegrityEvent: vi.fn(async (..._args: unknown[]) => true),
+  /** This database cannot hold integrity events (their table or kind is missing). */
+  eventsRefused: null as null | 'rejected' | 'parent_missing',
+  turnAlertedBeforeUnflag: vi.fn(async (..._args: unknown[]): Promise<boolean> => false),
+  protocolNeverInjectedEventOnRecord: vi.fn(async (..._args: unknown[]): Promise<boolean> => false),
+  getSteerDebtSince: vi.fn(async (..._args: unknown[]): Promise<Record<string, unknown>> => ({})),
   enqueueWorkItem: vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ item_id: 1 })),
   isPagerBlankedHarnessProcess: vi.fn(() => false),
 }));
@@ -57,7 +67,10 @@ vi.mock('../db/unknownTurns.queries.js', () => ({
   endRescoreAct: m.endRescoreAct,
   finishResponseAct: m.finishResponseAct,
   withdrawResponseAct: m.withdrawResponseAct,
+  finishResponseActWithoutSteer: m.finishResponseActWithoutSteer,
   sessionUnflaggedSince: m.sessionUnflaggedSince,
+  turnAlertedBeforeUnflag: m.turnAlertedBeforeUnflag,
+  protocolNeverInjectedEventOnRecord: m.protocolNeverInjectedEventOnRecord,
   countNeverAssessedTurns: m.countNeverAssessedTurns,
   getResponseRecord: m.getResponseRecord,
   claimNeverAssessedTurns: m.claimNeverAssessedTurns,
@@ -73,10 +86,24 @@ vi.mock('./crisisPipeline.service.js', () => ({
   checkinFreeText: () => '',
 }));
 vi.mock('../db/index.js', () => ({ getSessionCheckin: vi.fn(async () => null) }));
+vi.mock('./owedSteers.service.js', () => ({
+  settleOwedSteerWrites: m.settleOwedSteerWrites,
+  OWED_STEER_MAX_AGE_MS: 300_000,
+}));
+vi.mock('../db/harnessState.queries.js', () => ({ getSteerDebtSince: m.getSteerDebtSince }));
+vi.mock('./harnessStateNotice.js', () => ({ emitHarnessStateNotice: m.emitHarnessStateNotice }));
+vi.mock('./sessionIntegrity.service.js', () => ({ noteIntegrityEvent: m.noteIntegrityEvent }));
+vi.mock('./crisisPaging.service.js', () => ({ reportUnrecordedCrisisRecord: m.reportUnrecordedCrisisRecord }));
 vi.mock('./chatTherapy.service.js', () => ({ injectGuidance: m.injectGuidance }));
 vi.mock('./riskAssessorHealth.service.js', () => ({ onAssessorRecovered: vi.fn() }));
 vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess: m.isPagerBlankedHarnessProcess }));
-vi.mock('../db/sessionIntegrity.queries.js', () => ({ insertIntegrityEvent: m.insertIntegrityEvent }));
+vi.mock('../db/sessionIntegrity.queries.js', () => ({
+  insertIntegrityEvent: m.insertIntegrityEvent,
+  insertIntegrityEventOutcome: async (event: unknown) => {
+    if (m.eventsRefused) return m.eventsRefused;
+    return (await m.insertIntegrityEvent(event)) ? 'written' : 'unavailable';
+  },
+}));
 vi.mock('./workQueue.service.js', () => ({ enqueueWorkItem: m.enqueueWorkItem }));
 vi.mock('../db/workQueue.queries.js', () => ({
   refreshOpenWorkItem: m.refreshOpenWorkItem,
@@ -94,9 +121,16 @@ const {
   RESPONSE_STALE_MS,
   RESCORE_MAX_AGE_MS,
   STAFF_UNFLAGGED_REASON,
+  STEER_TOO_LATE_NOTICE,
+  responseWithdrawnNotice,
+  NO_ROW_RESPONSE_RETRY_DELAYS_MS,
   neverAssessedItemSourceId,
   _resetRescoreStateForTests,
+  _scheduleRescoresInTests,
 } = await import('./unknownTurnRescore.service.js');
+const { safetyWriteLossSnapshot, _resetSafetyWriteLossForTests } = await import('../utils/safetyWriteLoss.js');
+/** How many lost safety writes are counted for one writer. */
+const lost = (writer: string): number => safetyWriteLossSnapshot().writers.find((w) => w.writer === writer)?.count ?? 0;
 
 const HIGH = { riskScore: 85, severity: 'high', factors: ['f'], breakdown: {}, sessionFlaggedHigh: true };
 const turnAt = new Date('2026-12-22T10:00:00Z');
@@ -123,17 +157,26 @@ const session = (over: Record<string, unknown> = {}) => ({
 const ON_RECORD = { steer: true, ladder: false, flag: true, autoFlag: false, respond: false, page: true, card: true };
 const NOTHING = { steer: false, ladder: false, flag: false, autoFlag: false, respond: false, page: false, card: false };
 /** What db getResponseRecord returns. */
-const read = (record: Record<string, boolean> = ON_RECORD, unflaggedSince = false) => ({ record, unflaggedSince });
+const read = (record: Record<string, unknown> = ON_RECORD, unflaggedSince = false, seenBeforeUnflag = false) => ({
+  record,
+  unflaggedSince,
+  seenBeforeUnflag,
+});
 
 beforeEach(() => {
   vi.clearAllMocks();
   _resetRescoreStateForTests();
+  _resetSafetyWriteLossForTests();
   m.unknownTurnFloorOn.mockReturnValue(false);
   m.isPagerBlankedHarnessProcess.mockReturnValue(false);
   m.getTurnForRescore.mockResolvedValue(session());
   m.getResponseRecord.mockResolvedValue(read(NOTHING));
   m.sessionUnflaggedSince.mockResolvedValue(false);
   m.insertIntegrityEvent.mockResolvedValue(true);
+  m.eventsRefused = null;
+  m.turnAlertedBeforeUnflag.mockResolvedValue(false);
+  m.protocolNeverInjectedEventOnRecord.mockResolvedValue(false);
+  m.getSteerDebtSince.mockResolvedValue({ protocolInjected: false, protocolOwed: false, protocolNeverInjected: false });
   m.enqueueWorkItem.mockResolvedValue({ item_id: 1 });
   m.refreshOpenWorkItem.mockResolvedValue(null);
   m.workItemExists.mockResolvedValue(false);
@@ -219,9 +262,68 @@ describe('path (a): the backstop finishes a response that did not complete', () 
   });
 
   describe('staff UNFLAGGED the session after the turn (review 2b)', () => {
-    it('the flag is NOT on record (the process died before it): nothing is finished, and the row says why', async () => {
+    // Review of PR #196, F3: a human unflag made after the turn always stands.
+    // What was missing is that a withdrawal nobody had been alerted to is said.
+    it('NOTHING of the turn was on record before the unflag: withdrawn all the same, with the event first and a dashboard notice', async () => {
       m.claimResponseActs.mockResolvedValue([claim()]);
-      m.getResponseRecord.mockResolvedValue(read(NOTHING, true));
+      m.getResponseRecord.mockResolvedValue(read(NOTHING, true, false));
+      expect(await completeOwedResponses()).toBe(0);
+      expect(m.runCrisisPipeline).not.toHaveBeenCalled();
+      expect(m.withdrawResponseAct).toHaveBeenCalledWith(31, STAFF_UNFLAGGED_REASON);
+      expect(m.insertIntegrityEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reason: 'response_not_finished_staff_unflagged',
+          detail: { history_id: 31, alert_on_record: false },
+        }),
+      );
+      expect(m.insertIntegrityEvent.mock.invocationCallOrder[0]).toBeLessThan(
+        m.withdrawResponseAct.mock.invocationCallOrder[0],
+      );
+      expect(m.emitHarnessStateNotice.mock.calls).toEqual([
+        ['live_session_R', 'response_withdrawn_no_alert', responseWithdrawnNotice('high'), { riskScore: 85 }],
+      ]);
+      expect(responseWithdrawnNotice('medium')).toContain('a medium risk turn');
+      expect(responseWithdrawnNotice('none')).toContain('a turn of unknown risk');
+    });
+
+    it('a harness, demo or sandbox session: withdrawn with no notice, and never left open for a lost event', async () => {
+      m.claimResponseActFor.mockResolvedValue(claim({ ageMs: 5000 }));
+      m.getTurnForRescore.mockResolvedValue(session({ notRescored: true }));
+      m.getResponseRecord.mockResolvedValue(read(NOTHING, true, false));
+      m.insertIntegrityEvent.mockResolvedValue(false);
+      await completeResponseNow({
+        sessionId: 'live_session_R',
+        messageId: 601,
+        content: 'yes',
+        channel: 'realtime',
+        verdict: HIGH as never,
+        failedSteps: ['flag'],
+        doneSteps: [],
+        historyId: 31,
+      });
+      expect(m.withdrawResponseAct).toHaveBeenCalledTimes(1);
+      expect(m.emitHarnessStateNotice).not.toHaveBeenCalled();
+    });
+
+    it.each(['rejected', 'parent_missing'] as const)(
+      'the event can never be written (%s): not left open five passes; withdrawn, told, and counted',
+      async (refused) => {
+        m.eventsRefused = refused;
+        m.claimResponseActs.mockResolvedValue([claim()]);
+        m.getResponseRecord.mockResolvedValue(read(NOTHING, true, false));
+        await completeOwedResponses();
+        expect(m.withdrawResponseAct).toHaveBeenCalledTimes(1);
+        expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
+        expect(lost('integrity_event')).toBe(1);
+        expect(m.enqueueWorkItem).not.toHaveBeenCalled();
+      },
+    );
+
+    it("the turn's flag or alert WAS on record before the unflag: nothing is finished, the event is written FIRST, then the row says why", async () => {
+      // Turn flags high, the process dies before the high_risk_emergency row,
+      // staff unflag, the backstop runs.
+      m.claimResponseActs.mockResolvedValue([claim()]);
+      m.getResponseRecord.mockResolvedValue(read({ ...NOTHING, flag: true, card: true, page: true }, true, true));
       expect(await completeOwedResponses()).toBe(0);
       // No auto_flag row, no dashboard alert, no page, no steer, no work item:
       // the pipeline is not run at all.
@@ -238,14 +340,46 @@ describe('path (a): the backstop finishes a response that did not complete', () 
         reason: 'response_not_finished_staff_unflagged',
         detail: { history_id: 31 },
       });
+      expect(m.emitHarnessStateNotice).not.toHaveBeenCalled();
+      // (ii) the record before the state change.
+      expect(m.insertIntegrityEvent.mock.invocationCallOrder[0]).toBeLessThan(
+        m.withdrawResponseAct.mock.invocationCallOrder[0],
+      );
     });
 
-    it('the flag IS on record (the case the flag write used to hide): still nothing is finished', async () => {
-      // Turn flags high, the process dies before the high_risk_emergency row,
-      // staff unflag, the backstop runs.
+    it('(ii) the withdraw event cannot be written: the row is NOT withdrawn (the claim stays open), and the loss is counted', async () => {
       m.claimResponseActs.mockResolvedValue([claim()]);
-      m.getResponseRecord.mockResolvedValue(read({ ...NOTHING, flag: true, card: true, page: true }, true));
+      m.getResponseRecord.mockResolvedValue(read({ ...NOTHING, flag: true }, true, true));
+      m.insertIntegrityEvent.mockResolvedValue(false);
+      expect(await completeOwedResponses()).toBe(0);
+      expect(m.withdrawResponseAct).not.toHaveBeenCalled();
+      expect(m.finishResponseAct).not.toHaveBeenCalled();
+      expect(lost('integrity_event')).toBe(1);
+      // The same with the write throwing.
+      m.insertIntegrityEvent.mockRejectedValue(new Error('down'));
       await completeOwedResponses();
+      expect(m.withdrawResponseAct).not.toHaveBeenCalled();
+      expect(lost('integrity_event')).toBe(2);
+      // The next pass, the database back: written, then withdrawn.
+      m.insertIntegrityEvent.mockResolvedValue(true);
+      await completeOwedResponses();
+      expect(m.withdrawResponseAct).toHaveBeenCalledTimes(1);
+    });
+
+    it('the prompt retry: withdrawn too, whatever this process had done', async () => {
+      m.claimResponseActFor.mockResolvedValue(claim({ ageMs: 5000 }));
+      m.getResponseRecord.mockResolvedValue(read(NOTHING, true, false));
+      const outcome = await completeResponseNow({
+        sessionId: 'live_session_R',
+        messageId: 601,
+        content: 'yes',
+        channel: 'realtime',
+        verdict: HIGH as never,
+        failedSteps: ['respond'],
+        doneSteps: ['flag'],
+        historyId: 31,
+      });
+      expect(outcome).toBe('nothing');
       expect(m.runCrisisPipeline).not.toHaveBeenCalled();
       expect(m.withdrawResponseAct).toHaveBeenCalledWith(31, STAFF_UNFLAGGED_REASON);
     });
@@ -272,7 +406,7 @@ describe('path (a): the backstop finishes a response that did not complete', () 
       // The high one with the same record is NOT complete: withdrawn, said so.
       vi.clearAllMocks();
       m.claimResponseActs.mockResolvedValue([claim()]);
-      m.getResponseRecord.mockResolvedValue(read({ ...NOTHING, flag: true, autoFlag: true }, true));
+      m.getResponseRecord.mockResolvedValue(read({ ...NOTHING, flag: true, autoFlag: true }, true, true));
       await completeOwedResponses();
       expect(m.withdrawResponseAct).toHaveBeenCalledWith(31, STAFF_UNFLAGGED_REASON);
       expect(m.insertIntegrityEvent).toHaveBeenCalledTimes(1);
@@ -296,6 +430,30 @@ describe('path (a): the backstop finishes a response that did not complete', () 
       );
       expect(outcome).toBe('nothing');
       expect(m.sessionUnflaggedSince).toHaveBeenCalledWith('live_session_R', new Date(failedAt));
+      expect(m.turnAlertedBeforeUnflag).toHaveBeenCalledWith('live_session_R', 601, new Date(failedAt));
+      expect(m.runCrisisPipeline).not.toHaveBeenCalled();
+    });
+
+    it('no risk row and unflagged: withdrawn; said on the dashboards only when no alert for the turn is on record', async () => {
+      m.sessionUnflaggedSince.mockResolvedValue(true);
+      const go = () =>
+        completeResponseNow({
+          sessionId: 'live_session_R',
+          messageId: 601,
+          content: 'yes',
+          channel: 'realtime',
+          verdict: HIGH as never,
+          failedSteps: ['flag'],
+          doneSteps: ['card', 'steer'],
+          historyId: null,
+        });
+      expect(await go()).toBe('nothing');
+      expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
+      // Its flag reached the record another way (the flag write's own retry).
+      m.turnAlertedBeforeUnflag.mockResolvedValue(true);
+      expect(await go()).toBe('nothing');
+      expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
+      expect(m.insertIntegrityEvent).toHaveBeenCalledTimes(2);
       expect(m.runCrisisPipeline).not.toHaveBeenCalled();
     });
 
@@ -458,42 +616,279 @@ describe('path (a): the prompt retry by the process that saw the step fail', () 
       flag: true,
       steer: true,
       card: true,
+      // A high turn's own card is the HIGH card.
+      highCard: true,
       respondActs: true,
     });
   });
 
-  it('a steer the resumed response could not make any more (too late) is said to staff, once, when the response is closed', async () => {
-    m.claimResponseActs.mockResolvedValue([claim()]);
-    m.getResponseRecord.mockResolvedValue(read(NOTHING));
-    m.runCrisisPipeline.mockResolvedValue({
-      severity: 'high',
-      riskScore: 85,
-      steeringGuidance: null,
-      steerNotDeliveredLate: true,
+  describe('wave 4, audit row 16: a resumed response is only DONE when its steer was really made', () => {
+    const PENDING = { severity: 'high', riskScore: 85, steeringGuidance: null, steerPending: true };
+    const protocol = (state: Partial<{ injected: boolean; owed: boolean; neverInjected: boolean }>) => ({
+      ...NOTHING,
+      flag: true,
+      autoFlag: true,
+      respond: true,
+      protocol: { injected: false, owed: false, neverInjected: false, ...state },
     });
-    await completeOwedResponses();
-    expect(m.insertIntegrityEvent).toHaveBeenCalledTimes(1);
-    expect(m.insertIntegrityEvent).toHaveBeenCalledWith({
-      sessionId: 'live_session_R',
-      messageId: 601,
-      kind: 'pipeline_error_after_scoring',
-      reason: 'steer_not_delivered_resumed_too_late',
-      detail: { history_id: 31, late_seconds: 200 },
+
+    it('too late to steer: the event is written FIRST, staff are told what is known, and the row is closed as steer_not_on_record (not done)', async () => {
+      m.claimResponseActs.mockResolvedValue([claim()]);
+      m.getResponseRecord.mockResolvedValue(read(NOTHING));
+      m.runCrisisPipeline.mockResolvedValue({
+        severity: 'high',
+        riskScore: 85,
+        steeringGuidance: null,
+        steerNotDeliveredLate: true,
+      });
+      expect(await completeOwedResponses()).toBe(1);
+      expect(m.insertIntegrityEvent).toHaveBeenCalledTimes(1);
+      expect(m.insertIntegrityEvent).toHaveBeenCalledWith({
+        sessionId: 'live_session_R',
+        messageId: 601,
+        kind: 'pipeline_error_after_scoring',
+        reason: 'steer_not_delivered_resumed_too_late',
+        detail: { history_id: 31, late_seconds: 200, response: 'steer_not_on_record' },
+      });
+      expect(m.finishResponseAct).not.toHaveBeenCalled();
+      expect(m.finishResponseActWithoutSteer).toHaveBeenCalledWith(31, 'resumed_too_late');
+      expect(m.insertIntegrityEvent.mock.invocationCallOrder[0]).toBeLessThan(
+        m.finishResponseActWithoutSteer.mock.invocationCallOrder[0],
+      );
+      expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
+      expect(m.emitHarnessStateNotice).toHaveBeenCalledWith(
+        'live_session_R',
+        'steer_not_on_record',
+        STEER_TOO_LATE_NOTICE,
+        { riskScore: 85 },
+      );
+      // A pass that is not the last (a step failed again) says nothing yet.
+      vi.clearAllMocks();
+      m.claimResponseActs.mockResolvedValue([claim()]);
+      m.getResponseRecord.mockResolvedValue(read(NOTHING));
+      m.runCrisisPipeline.mockResolvedValue({
+        severity: 'high',
+        riskScore: 85,
+        steeringGuidance: null,
+        steerNotDeliveredLate: true,
+        responseIncomplete: ['flag'],
+      });
+      await completeOwedResponses();
+      expect(m.insertIntegrityEvent).not.toHaveBeenCalled();
+      expect(m.finishResponseActWithoutSteer).not.toHaveBeenCalled();
     });
-    expect(m.finishResponseAct).toHaveBeenCalledWith(31);
-    // A pass that is not the last (a step failed again) says nothing yet.
-    vi.clearAllMocks();
-    m.claimResponseActs.mockResolvedValue([claim()]);
-    m.getResponseRecord.mockResolvedValue(read(NOTHING));
-    m.runCrisisPipeline.mockResolvedValue({
-      severity: 'high',
-      riskScore: 85,
-      steeringGuidance: null,
-      steerNotDeliveredLate: true,
-      responseIncomplete: ['flag'],
+
+    it('(ii) too late and the event cannot be written: the row stays acting, the loss is counted, no notice yet', async () => {
+      m.claimResponseActs.mockResolvedValue([claim()]);
+      m.runCrisisPipeline.mockResolvedValue({ severity: 'high', riskScore: 85, steerNotDeliveredLate: true });
+      m.insertIntegrityEvent.mockResolvedValue(false);
+      expect(await completeOwedResponses()).toBe(0);
+      expect(m.finishResponseAct).not.toHaveBeenCalled();
+      expect(m.finishResponseActWithoutSteer).not.toHaveBeenCalled();
+      expect(m.emitHarnessStateNotice).not.toHaveBeenCalled();
+      expect(lost('integrity_event')).toBe(1);
     });
-    await completeOwedResponses();
-    expect(m.insertIntegrityEvent).not.toHaveBeenCalled();
+
+    it('a demo, sandbox or harness session, or a typed chat, gets the record and no dashboard notice', async () => {
+      m.claimResponseActFor.mockResolvedValue(claim());
+      m.runCrisisPipeline.mockResolvedValue({ severity: 'high', riskScore: 85, steerNotDeliveredLate: true });
+      m.getTurnForRescore.mockResolvedValue(session({ notRescored: true }));
+      await completeResponseNow(owed());
+      m.getTurnForRescore.mockResolvedValue(session({ sessionType: 'chat' }));
+      await completeResponseNow(owed());
+      expect(m.finishResponseActWithoutSteer).toHaveBeenCalledTimes(2);
+      expect(m.emitHarnessStateNotice).not.toHaveBeenCalled();
+    });
+
+    it('the safety protocol is still OWED: the response is NOT done; the claim stays and nothing is said yet', async () => {
+      m.claimResponseActs.mockResolvedValue([claim()]);
+      m.getResponseRecord.mockResolvedValue(read(protocol({ owed: true })));
+      m.runCrisisPipeline.mockResolvedValue(PENDING);
+      expect(await completeOwedResponses()).toBe(0);
+      // Its own owed writes are settled, then its record is read AGAIN.
+      expect(m.settleOwedSteerWrites).toHaveBeenCalledWith('live_session_R');
+      expect(m.getResponseRecord).toHaveBeenCalledTimes(2);
+      expect(m.getResponseRecord).toHaveBeenLastCalledWith('live_session_R', 31, 'turn');
+      expect(m.finishResponseAct).not.toHaveBeenCalled();
+      expect(m.finishResponseActWithoutSteer).not.toHaveBeenCalled();
+      expect(m.insertIntegrityEvent).not.toHaveBeenCalled();
+      expect(m.emitHarnessStateNotice).not.toHaveBeenCalled();
+    });
+
+    it('the owed steer the pass had delivered is on record when it reads again: done', async () => {
+      m.claimResponseActs.mockResolvedValue([claim()]);
+      m.getResponseRecord
+        .mockResolvedValueOnce(read(protocol({ owed: true })))
+        .mockResolvedValueOnce(read(protocol({ injected: true })));
+      m.runCrisisPipeline.mockResolvedValue(PENDING);
+      expect(await completeOwedResponses()).toBe(1);
+      expect(m.finishResponseAct).toHaveBeenCalledWith(31);
+      expect(m.insertIntegrityEvent).not.toHaveBeenCalled();
+    });
+
+    it('the debt EXPIRED meanwhile (closed as never injected): recorded first, then closed as steer_never_delivered', async () => {
+      m.claimResponseActs.mockResolvedValue([claim()]);
+      m.getResponseRecord
+        .mockResolvedValueOnce(read(protocol({ owed: true })))
+        .mockResolvedValueOnce(read(protocol({ neverInjected: true })));
+      m.runCrisisPipeline.mockResolvedValue(PENDING);
+      expect(await completeOwedResponses()).toBe(1);
+      expect(m.finishResponseAct).not.toHaveBeenCalled();
+      expect(m.finishResponseActWithoutSteer).toHaveBeenCalledWith(31, 'owed_steer_never_injected');
+      expect(m.insertIntegrityEvent).toHaveBeenCalledWith({
+        sessionId: 'live_session_R',
+        messageId: 601,
+        kind: 'pipeline_error_after_scoring',
+        reason: 'safety_steer_never_injected',
+        detail: { history_id: 31, late_seconds: 200, response: 'steer_never_delivered' },
+      });
+      expect(m.insertIntegrityEvent.mock.invocationCallOrder[0]).toBeLessThan(
+        m.finishResponseActWithoutSteer.mock.invocationCallOrder[0],
+      );
+      // The owed steer's own close already sent the dashboards its notice.
+      expect(m.emitHarnessStateNotice).not.toHaveBeenCalled();
+    });
+
+    it("the owed steer's own close already wrote the never-injected event: no second one, the same close", async () => {
+      m.claimResponseActs.mockResolvedValue([claim()]);
+      m.getResponseRecord.mockResolvedValue(read(protocol({ neverInjected: true })));
+      m.runCrisisPipeline.mockResolvedValue({
+        severity: 'high',
+        riskScore: 85,
+        steerNeverDelivered: 'owed_steer_never_injected',
+      });
+      // It is written in the background: there on the second look.
+      m.protocolNeverInjectedEventOnRecord.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      expect(await completeOwedResponses()).toBe(1);
+      expect(m.protocolNeverInjectedEventOnRecord).toHaveBeenCalledWith('live_session_R', turnAt, 31);
+      expect(m.insertIntegrityEvent).not.toHaveBeenCalled();
+      expect(m.finishResponseActWithoutSteer).toHaveBeenCalledWith(31, 'owed_steer_never_injected');
+      expect(m.finishResponseAct).not.toHaveBeenCalled();
+      expect(m.emitHarnessStateNotice).not.toHaveBeenCalled();
+    });
+
+    it.each(['rejected', 'parent_missing'] as const)(
+      'too late, and the event can never be written (%s): closed and told all the same, the loss counted',
+      async (refused) => {
+        m.eventsRefused = refused;
+        m.claimResponseActs.mockResolvedValue([claim()]);
+        m.runCrisisPipeline.mockResolvedValue({ severity: 'high', riskScore: 85, steerNotDeliveredLate: true });
+        expect(await completeOwedResponses()).toBe(1);
+        expect(m.finishResponseActWithoutSteer).toHaveBeenCalledWith(31, 'resumed_too_late');
+        expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
+        expect(lost('integrity_event')).toBe(1);
+      },
+    );
+
+    it('still pending and the record cannot be read again: still pending (never closed on a guess)', async () => {
+      m.claimResponseActs.mockResolvedValue([claim()]);
+      m.getResponseRecord
+        .mockResolvedValueOnce(read(protocol({ owed: true })))
+        .mockRejectedValueOnce(new Error('down'));
+      m.runCrisisPipeline.mockResolvedValue(PENDING);
+      expect(await completeOwedResponses()).toBe(0);
+      expect(m.finishResponseAct).not.toHaveBeenCalled();
+      expect(m.finishResponseActWithoutSteer).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('wave 4, audit row 16 (iv): a scored turn with NO risk row is retried on a schedule, then given up LOUDLY', () => {
+    const noRow = (over: Record<string, unknown> = {}) =>
+      owed({ historyId: null, failedSteps: ['flag', 'auto_flag'], doneSteps: ['card'], ...over });
+    const STILL = { severity: 'high', riskScore: 85, responseIncomplete: ['flag'], responseSteps: ['auto_flag'] };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      _scheduleRescoresInTests(true);
+    });
+    afterEach(() => {
+      _scheduleRescoresInTests(false);
+      vi.useRealTimers();
+    });
+
+    it('the schedule of a crisis record: after the 5 s retry, again at 30 s and at 120 s', () => {
+      expect(NO_ROW_RESPONSE_RETRY_DELAYS_MS).toEqual([30_000, 120_000]);
+    });
+
+    it('still incomplete after the prompt retry: tried again at 30 s with what was done counted, and nothing is given up yet', async () => {
+      m.runCrisisPipeline.mockResolvedValue(STILL);
+      expect(await completeResponseNow(noRow())).toBe('incomplete');
+      expect(m.runCrisisPipeline).toHaveBeenCalledTimes(1);
+      expect(lost('owed_response')).toBe(0);
+      expect(m.reportUnrecordedCrisisRecord).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(m.runCrisisPipeline).toHaveBeenCalledTimes(1);
+      // The second attempt completes.
+      m.runCrisisPipeline.mockResolvedValue({ severity: 'high', riskScore: 85 });
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(m.runCrisisPipeline).toHaveBeenCalledTimes(2);
+      // What the first retry carried out is not done again.
+      const options = m.runCrisisPipeline.mock.calls[1][2] as { completing: { record: Record<string, boolean> } };
+      expect(options.completing.record).toMatchObject({ card: true, autoFlag: true, flag: false });
+      await vi.advanceTimersByTimeAsync(200_000);
+      expect(m.runCrisisPipeline).toHaveBeenCalledTimes(2);
+      expect(lost('owed_response')).toBe(0);
+      expect(m.reportUnrecordedCrisisRecord).not.toHaveBeenCalled();
+    });
+
+    it('never completes: three attempts, then counted, an integrity event and the dashboards NOT RECORDED notice', async () => {
+      m.runCrisisPipeline.mockResolvedValue(STILL);
+      await completeResponseNow(noRow());
+      await vi.advanceTimersByTimeAsync(30_500);
+      expect(m.runCrisisPipeline).toHaveBeenCalledTimes(2);
+      expect(m.reportUnrecordedCrisisRecord).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(120_500);
+      expect(m.runCrisisPipeline).toHaveBeenCalledTimes(3);
+      expect(lost('owed_response')).toBe(1);
+      expect(m.noteIntegrityEvent).toHaveBeenCalledWith({
+        sessionId: 'live_session_R',
+        messageId: 601,
+        kind: 'pipeline_error_after_scoring',
+        reason: 'response_never_completed',
+        detail: { no_risk_row: true, severity: 'high', attempts: 3, steps: 'flag,auto_flag' },
+      });
+      expect(m.reportUnrecordedCrisisRecord).toHaveBeenCalledTimes(1);
+      expect(m.reportUnrecordedCrisisRecord).toHaveBeenCalledWith(
+        'live_session_R',
+        'response to a scored turn',
+        'A high risk turn (score 85/100) was scored, its risk row could not be written, and the staff side of its ' +
+          'response (flag, alert row, work item) could not be completed.',
+        3,
+      );
+      // No fourth attempt.
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(m.runCrisisPipeline).toHaveBeenCalledTimes(3);
+      expect(m.reportUnrecordedCrisisRecord).toHaveBeenCalledTimes(1);
+    });
+
+    it('the pass keeps THROWING (the database is down): the same schedule and the same give-up', async () => {
+      m.sessionUnflaggedSince.mockRejectedValue(new Error('pool timeout'));
+      expect(await completeResponseNow(noRow())).toBe('incomplete');
+      await vi.advanceTimersByTimeAsync(151_000);
+      expect(m.sessionUnflaggedSince).toHaveBeenCalledTimes(3);
+      expect(lost('owed_response')).toBe(1);
+      expect(m.reportUnrecordedCrisisRecord).toHaveBeenCalledTimes(1);
+    });
+
+    it('a demo, sandbox or harness session is given up quietly: no count, no event, no staff notice', async () => {
+      m.getTurnForRescore.mockResolvedValue(session({ notRescored: true }));
+      m.runCrisisPipeline.mockResolvedValue(STILL);
+      await completeResponseNow(noRow());
+      await vi.advanceTimersByTimeAsync(151_000);
+      expect(m.runCrisisPipeline).toHaveBeenCalledTimes(3);
+      expect(lost('owed_response')).toBe(0);
+      expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+      expect(m.reportUnrecordedCrisisRecord).not.toHaveBeenCalled();
+    });
+
+    it('a turn WITH a risk row is not on this schedule: its debt is stored and the backstop has it', async () => {
+      m.claimResponseActFor.mockResolvedValue(claim());
+      m.runCrisisPipeline.mockResolvedValue(STILL);
+      expect(await completeResponseNow(owed())).toBe('incomplete');
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(m.runCrisisPipeline).toHaveBeenCalledTimes(1);
+      expect(lost('owed_response')).toBe(0);
+    });
   });
 
   it('with the claim: finishes from what is on record and marks done', async () => {
@@ -529,6 +924,8 @@ describe('path (a): the prompt retry by the process that saw the step fail', () 
       page: true,
       card: true,
       respondActs: false,
+      // Read by session and time: a debt needs no risk row to be found.
+      protocol: { injected: false, owed: false, neverInjected: false },
     });
     expect(options.completing.turnAt).toEqual(new Date(failedAt));
     // Seconds after the turn: inside the steer limit.
@@ -545,7 +942,7 @@ describe('path (a): the prompt retry by the process that saw the step fail', () 
   it('no stored row and the pipeline threw outside its steps: only what it reported doing is taken as done', async () => {
     await completeResponseNow(owed({ historyId: null, failedSteps: ['unexpected'], doneSteps: ['card', 'steer'] }));
     const options = m.runCrisisPipeline.mock.calls[0][2] as { completing: { record: Record<string, boolean> } };
-    expect(options.completing.record).toEqual({ ...NOTHING, card: true, steer: true, respondActs: false });
+    expect(options.completing.record).toMatchObject({ ...NOTHING, card: true, steer: true, respondActs: false });
   });
 
   it('never throws', async () => {
@@ -752,13 +1149,47 @@ describe('the response to a LATE score is capped like any owed response (review 
     expect(m.finishRescoreAct).not.toHaveBeenCalled();
   });
 
-  it('staff unflagged the session after the late score: closed with the reason, nothing done', async () => {
+  it('staff unflagged the session after the late score, its flag or alert on record by then: the event first, then closed with the reason', async () => {
     m.claimRescoreActs.mockResolvedValue([act()]);
-    m.getResponseRecord.mockResolvedValue(read(NOTHING, true));
+    m.getResponseRecord.mockResolvedValue(read({ ...NOTHING, flag: true }, true, true));
     await sweepUnknownTurnRescores();
     expect(m.runCrisisPipeline).not.toHaveBeenCalled();
     expect(m.endRescoreAct).toHaveBeenCalledWith(71, STAFF_UNFLAGGED_REASON);
     expect(m.finishRescoreAct).not.toHaveBeenCalled();
+    expect(m.insertIntegrityEvent.mock.invocationCallOrder[0]).toBeLessThan(
+      m.endRescoreAct.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('(ii) that event cannot be written: the turn stays acting and the loss is counted', async () => {
+    m.claimRescoreActs.mockResolvedValue([act()]);
+    m.getResponseRecord.mockResolvedValue(read({ ...NOTHING, flag: true }, true, true));
+    m.insertIntegrityEvent.mockResolvedValue(false);
+    await sweepUnknownTurnRescores();
+    expect(m.endRescoreAct).not.toHaveBeenCalled();
+    expect(m.finishRescoreAct).not.toHaveBeenCalled();
+    expect(lost('integrity_event')).toBe(1);
+  });
+
+  it('unflagged after the late score with nothing of it on record: the unflag stands, and staff are told', async () => {
+    m.claimRescoreActs.mockResolvedValue([act()]);
+    m.getResponseRecord.mockResolvedValue(read(NOTHING, true, false));
+    await sweepUnknownTurnRescores();
+    expect(m.runCrisisPipeline).not.toHaveBeenCalled();
+    expect(m.endRescoreAct).toHaveBeenCalledWith(71, STAFF_UNFLAGGED_REASON);
+    expect(m.emitHarnessStateNotice.mock.calls).toEqual([
+      ['live_session_L', 'response_withdrawn_no_alert', responseWithdrawnNotice('medium'), { riskScore: 55 }],
+    ]);
+  });
+
+  it('the unflag lands while the resumed pass runs: closed as withdrawn, not as done', async () => {
+    m.claimRescoreActs.mockResolvedValue([act()]);
+    m.getResponseRecord.mockResolvedValueOnce(read(NOTHING)).mockResolvedValue(read(NOTHING, true, false));
+    m.runCrisisPipeline.mockResolvedValue({ severity: 'medium', riskScore: 55, staffUnflagged: true });
+    await sweepUnknownTurnRescores();
+    expect(m.endRescoreAct.mock.calls).toEqual([[71, STAFF_UNFLAGGED_REASON]]);
+    expect(m.finishRescoreAct).not.toHaveBeenCalled();
+    expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
   });
 
   it('unflagged after the late score, but its response is fully on record: closed as done, no false event', async () => {
@@ -789,7 +1220,23 @@ describe('the response to a LATE score is capped like any owed response (review 
         detail: expect.objectContaining({ history_id: 71 }),
       }),
     );
-    expect(m.finishRescoreAct).toHaveBeenCalledWith(71);
+    // Wave 4: closed with the reason, not as an ordinary done, and only
+    // after the event.
+    expect(m.finishRescoreAct).not.toHaveBeenCalled();
+    expect(m.endRescoreAct).toHaveBeenCalledWith(71, 'steer_not_on_record:resumed_too_late');
+    expect(m.insertIntegrityEvent.mock.invocationCallOrder[0]).toBeLessThan(
+      m.endRescoreAct.mock.invocationCallOrder[0],
+    );
+    expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it('(ii) that event cannot be written either: the turn stays acting', async () => {
+    m.claimRescoreActs.mockResolvedValue([act()]);
+    m.runCrisisPipeline.mockResolvedValue({ severity: 'high', riskScore: 85, steerNotDeliveredLate: true });
+    m.insertIntegrityEvent.mockResolvedValue(false);
+    await sweepUnknownTurnRescores();
+    expect(m.finishRescoreAct).not.toHaveBeenCalled();
+    expect(m.endRescoreAct).not.toHaveBeenCalled();
   });
 
   it('past the cap it is given up in two phases, with the same staff record as any abandoned response', async () => {

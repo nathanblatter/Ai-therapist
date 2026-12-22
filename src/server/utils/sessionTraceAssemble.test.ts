@@ -6,6 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   assembleSessionTrace,
+  RISK_NOT_ASSESSED_NOT_COUNTED,
   decisionFromToolAnswer,
   orderTraceEvents,
   readOk,
@@ -1613,16 +1614,39 @@ describe('other shapes', () => {
   });
 
   it('the ending says "risk not assessed for N turns" when its record counted any (audit row 16, path b)', () => {
-    const summaryOf = (detail: Record<string, unknown>) =>
+    const endOf = (detail: Record<string, unknown>, over: Record<string, unknown> = {}) =>
       find(
-        assembleSessionTrace(records([session('n', { ending: ending({ detail }) })])).events,
+        assembleSessionTrace(records([session('n', { ending: ending({ detail, ...over }) })])).events,
         (e) => e.kind === 'session_ended',
-      ).summary;
-    const plain = summaryOf({});
-    expect(plain).not.toMatch(/risk not assessed/);
-    expect(summaryOf({ risk_not_assessed_turns: 0 })).toBe(plain);
+      );
+    const summaryOf = (detail: Record<string, unknown>) => endOf(detail).summary;
+    const plain = summaryOf({ risk_not_assessed_turns: 0 });
+    expect(plain).not.toMatch(/risk not assessed|not counted/);
     expect(summaryOf({ risk_not_assessed_turns: 1 })).toBe(`${plain}; risk not assessed for 1 turn`);
     expect(summaryOf({ risk_not_assessed_turns: 3 })).toBe(`${plain}; risk not assessed for 3 turns`);
+    expect(endOf({ risk_not_assessed_turns: 3 }).detail).toMatchObject({ riskNotAssessedTurns: 3 });
+    expect(endOf({ risk_not_assessed_turns: 0 }).detail).toMatchObject({ riskNotAssessedTurns: 0 });
+  });
+
+  // Harness wave 4, audit row 16 (vi): the end record leaves the count out
+  // when it could not be counted. The trace used to render that as 0.
+  it('an end record with NO count of unassessed turns reads "not counted", never as none', () => {
+    const endOf = (detail: Record<string, unknown>, over: Record<string, unknown> = {}) =>
+      find(
+        assembleSessionTrace(records([session('n', { ending: ending({ detail, ...over }) })])).events,
+        (e) => e.kind === 'session_ended',
+      );
+    const counted = endOf({ risk_not_assessed_turns: 0 }).summary;
+    expect(RISK_NOT_ASSESSED_NOT_COUNTED).toBe('turns with no risk assessment: not counted');
+    for (const detail of [{}, { risk_not_assessed_turns: null }, { risk_not_assessed_turns: 'x' }]) {
+      const end = endOf(detail);
+      expect(end.summary).toBe(`${counted}; turns with no risk assessment: not counted`);
+      expect(end.detail).toMatchObject({ riskNotAssessedTurns: 'not_counted' });
+    }
+    // An ending that was not recorded at all already says nothing is known.
+    const unrecorded = endOf({}, { recorded: false });
+    expect(unrecorded.summary).not.toMatch(/not counted/);
+    expect(unrecorded.detail).toMatchObject({ riskNotAssessedTurns: 'not_counted' });
   });
 
   it('a table that could not be read is a line and makes the chain not established', () => {
