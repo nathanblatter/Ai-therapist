@@ -119,7 +119,9 @@ describe('per-channel results are recorded on the page row', () => {
     expect(notices()[0]).toMatch(/^Page NOT delivered: .*Every paging channel failed/);
   });
 
-  it('nothing configured (the harness): the row says why no channel was attempted, and no failure is raised', async () => {
+  // Until ai-therapist-499 this raised nothing: an environment with no paging
+  // channel (prod, ai-therapist-147) skipped the page with a log warning only.
+  it('nothing configured: the row says why no channel was attempted, and the dashboards are told once', async () => {
     pager.mockResolvedValue({ delivered: false, skipped: 'not_configured', channels: [] });
     await pageHighRisk('s1', 82);
     expect(paging(rows[0])).toMatchObject({
@@ -128,7 +130,8 @@ describe('per-channel results are recorded on the page row', () => {
       channels: [],
       channelsSkipped: 'not_configured',
     });
-    expect(broadcastMock).not.toHaveBeenCalled();
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]).toMatch(/^Page NOT delivered: .*ON-CALL PAGING IS NOT CONFIGURED.*nobody was texted/);
   });
 
   it('the row never holds a phone number or the message text', async () => {

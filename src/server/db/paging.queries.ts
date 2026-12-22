@@ -11,7 +11,9 @@
 // No new table and no migration. The one piece of state that is UPDATED rather
 // than appended is the silence check of a vendor cut that was not paged
 // (action_details.paging.silenceCheck on the cut's own row): pending, then
-// claimed by exactly one app instance, then done. See the end of this file.
+// claimed by exactly one app instance, then done; and, in the same shape, the
+// retry of a page no channel accepted (action_details.paging.retry on the
+// page's own row, ai-therapist-499). See the end of this file.
 //
 // Deliberately imported directly by the service, not re-exported from
 // db/index.js: the many tests that mock db/index.js with a partial factory
@@ -466,4 +468,279 @@ export async function finishSilenceCheck(
     [actionId, JSON.stringify(result), state],
   );
   return (updated.rowCount ?? 0) > 0;
+}
+
+// ---- retry of a page no channel accepted (ai-therapist-499) ----------------
+//
+// A page that no paging channel accepted is still owed to the on-call. The
+// debt lives on the page's own 'crisis_sms_alert' row (decision
+// 'not_delivered'), under action_details.paging.retry, in the same shape as
+// the silence check above and for the same reasons (any instance can find it
+// after a restart; two instances cannot both send it):
+//   { state: 'pending', attempts: 0 }              written with the row
+//   { state: 'running', claimedAt, claimedBy }     one instance is sending it
+//   { state: 'pending', attempts: n, nextAttemptAt, log: [...] }
+//                                                  an attempt failed; owed again
+//   { state: 'delivered' | 'superseded' | 'acknowledged' | 'capped'
+//          | 'suppressed' | 'disabled', ... }      terminal, never sent again
+//   { state: 'not_retried', reason }               written with the row when
+//                                                  no retry is owed at all
+// Rows written before this existed carry no `retry` and are never selected,
+// so a deploy does not send a burst of old pages. No migration: it is JSON on
+// a row that already exists. The first attempt is due `firstDelaySeconds`
+// after the row; every later one at `nextAttemptAt`, both by the DATABASE
+// clock.
+
+const PAGE_RETRY_ROW_SQL = `ia.action_type = 'crisis_sms_alert'
+        AND ia.action_details #>> '{paging,decision}' = 'not_delivered'`;
+
+/** Pending, or claimed longer ago than `$<staleParam>` seconds. */
+const pageRetryOpenSql = (staleParam: number): string =>
+  `(ia.action_details #>> '{paging,retry,state}' = 'pending'
+             OR (ia.action_details #>> '{paging,retry,state}' = 'running'
+                 AND (ia.action_details #>> '{paging,retry,claimedAt}')::timestamptz
+                     < now() - make_interval(secs => $${staleParam}::double precision)))`;
+
+/** When the next attempt is due. */
+const pageRetryDueAtSql = (firstDelayParam: number): string =>
+  `COALESCE((ia.action_details #>> '{paging,retry,nextAttemptAt}')::timestamptz,
+            ia.performed_at + make_interval(secs => $${firstDelayParam}::double precision))`;
+
+export interface OpenPageRetryRow {
+  action_id: number;
+  session_id: string;
+  /** Age of the page by the database clock. */
+  age_ms: number;
+  /** Time until the next attempt is due; zero or negative when it is due. */
+  due_in_ms: number;
+  /** Retries already made (the first send is not counted). */
+  attempts: number;
+}
+
+/**
+ * Undelivered pages whose retry is still owed: pending, or claimed more than
+ * `staleClaimSeconds` ago by an instance that never reported back. The most
+ * serious first and, within a level, the newest first: when the pager comes
+ * back the page that says the most goes out first and covers the rest.
+ * Harness and demo sessions are left out, as for the silence check.
+ */
+export async function getOpenPageRetries(
+  lookbackSeconds: number,
+  staleClaimSeconds: number,
+  firstDelaySeconds: number,
+): Promise<OpenPageRetryRow[]> {
+  const result = await pool.query<{
+    action_id: number | string;
+    session_id: string;
+    age_ms: number | string;
+    due_in_ms: number | string;
+    attempts: number | string | null;
+  }>(
+    `SELECT ia.action_id, ia.session_id,
+            EXTRACT(EPOCH FROM (now() - ia.performed_at)) * 1000 AS age_ms,
+            EXTRACT(EPOCH FROM (${pageRetryDueAtSql(3)} - now())) * 1000 AS due_in_ms,
+            COALESCE((ia.action_details #>> '{paging,retry,attempts}')::int, 0) AS attempts
+       FROM intervention_actions ia
+       JOIN therapy_sessions ts ON ts.session_id = ia.session_id
+      WHERE ${PAGE_RETRY_ROW_SQL}
+        AND ia.performed_at >= now() - make_interval(secs => $1::double precision)
+        AND ts.is_demo IS NOT TRUE
+        AND ${pageRetryOpenSql(2)}
+      ORDER BY COALESCE((ia.action_details #>> '{paging,level}')::int, 0) DESC, ia.performed_at DESC
+      LIMIT 200`,
+    [lookbackSeconds, staleClaimSeconds, firstDelaySeconds],
+  );
+  return result.rows.map((row) => ({
+    action_id: Number(row.action_id),
+    session_id: row.session_id,
+    age_ms: Number(row.age_ms),
+    due_in_ms: Number(row.due_in_ms),
+    attempts: Number(row.attempts ?? 0),
+  }));
+}
+
+export interface ClaimedPageRetry {
+  sessionId: string;
+  /** When the page was first attempted (the row's own time). */
+  firstAt: Date;
+  /** Age of the page by the database clock. */
+  ageMs: number;
+  /** The row's action_details.paging payload as stored. */
+  paging: Record<string, unknown>;
+  attempts: number;
+  isDemo: boolean;
+  /** Staff removed the session's crisis flag after the page was attempted. */
+  unflaggedSince: boolean;
+  /** An escalation for the session was acknowledged or resolved after it. */
+  escalationHandledSince: boolean;
+}
+
+/**
+ * Take an undelivered page's retry, atomically: one UPDATE that matches only
+ * while the retry is pending (or its claim is stale) AND due. Of two
+ * instances, or a timer and the sweep, exactly one gets the row back; and an
+ * instance whose timer fires just after another's attempt was handed back
+ * finds it not due. `slackSeconds` forgives a timer that fires a moment
+ * early. Also returns what the caller must check before sending: whether the
+ * session is a demo one and whether staff have dealt with it since.
+ */
+export async function claimPageRetry(
+  actionId: number,
+  claimedBy: string,
+  staleClaimSeconds: number,
+  firstDelaySeconds: number,
+  slackSeconds = 1,
+): Promise<ClaimedPageRetry | null> {
+  const result = await pool.query<{
+    session_id: string;
+    performed_at: Date;
+    age_ms: number | string;
+    action_details: unknown;
+    attempts: number | string | null;
+    is_demo: boolean | null;
+    unflagged_since: boolean | null;
+    escalation_handled: boolean | null;
+  }>(
+    `UPDATE intervention_actions ia
+        SET action_details = jsonb_set(
+              ia.action_details,
+              '{paging,retry}',
+              COALESCE(ia.action_details #> '{paging,retry}', '{}'::jsonb)
+                || jsonb_build_object('state', 'running', 'claimedAt', now(), 'claimedBy', $3::text))
+      WHERE ia.action_id = $1
+        AND ${PAGE_RETRY_ROW_SQL}
+        AND ${pageRetryOpenSql(2)}
+        AND ${pageRetryDueAtSql(4)} <= now() + make_interval(secs => $5::double precision)
+      RETURNING ia.session_id, ia.performed_at, ia.action_details,
+                EXTRACT(EPOCH FROM (now() - ia.performed_at)) * 1000 AS age_ms,
+                COALESCE((ia.action_details #>> '{paging,retry,attempts}')::int, 0) AS attempts,
+                (SELECT ts.is_demo FROM therapy_sessions ts WHERE ts.session_id = ia.session_id) AS is_demo,
+                (SELECT ts.crisis_unflagged_at > ia.performed_at
+                   FROM therapy_sessions ts WHERE ts.session_id = ia.session_id) AS unflagged_since,
+                EXISTS (SELECT 1 FROM escalations e
+                         WHERE e.session_id = ia.session_id
+                           AND (e.acknowledged_at > ia.performed_at OR e.resolved_at > ia.performed_at)
+                       ) AS escalation_handled`,
+    [actionId, staleClaimSeconds, claimedBy, firstDelaySeconds, slackSeconds],
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  const details =
+    typeof row.action_details === 'string' ? (JSON.parse(row.action_details) as unknown) : row.action_details;
+  const paging = (details as { paging?: unknown } | null)?.paging;
+  return {
+    sessionId: row.session_id,
+    firstAt: new Date(row.performed_at),
+    ageMs: Number(row.age_ms),
+    paging: paging !== null && typeof paging === 'object' ? (paging as Record<string, unknown>) : {},
+    attempts: Number(row.attempts ?? 0),
+    isDemo: row.is_demo === true,
+    unflaggedSince: row.unflagged_since === true,
+    escalationHandledSince: row.escalation_handled === true,
+  };
+}
+
+/**
+ * Hand a claimed retry back as still owed after an attempt no channel
+ * accepted: the attempt is counted and appended to the retry's log, and the
+ * next one is due `delaySeconds` from now. Returns whether this call did it.
+ */
+export async function releasePageRetry(
+  actionId: number,
+  attempts: number,
+  delaySeconds: number,
+  logEntry: Record<string, unknown>,
+): Promise<boolean> {
+  const updated = await pool.query(
+    `UPDATE intervention_actions ia
+        SET action_details = jsonb_set(
+              ia.action_details,
+              '{paging,retry}',
+              ((ia.action_details #> '{paging,retry}') - 'claimedAt' - 'claimedBy')
+                || jsonb_build_object(
+                     'state', 'pending',
+                     'attempts', $2::int,
+                     'lastAttemptAt', now(),
+                     'nextAttemptAt', now() + make_interval(secs => $3::double precision),
+                     'log', COALESCE(ia.action_details #> '{paging,retry,log}', '[]'::jsonb) || $4::jsonb))
+      WHERE ia.action_id = $1
+        AND ia.action_details #>> '{paging,retry,state}' = 'running'`,
+    [actionId, attempts, delaySeconds, JSON.stringify([logEntry])],
+  );
+  return (updated.rowCount ?? 0) > 0;
+}
+
+export type PageRetryEndState = 'delivered' | 'superseded' | 'acknowledged' | 'capped' | 'suppressed' | 'disabled';
+
+/**
+ * Record how a retry ended. Terminal: a finished retry is never selected or
+ * claimed again. `result` is stored beside the state, and `logEntry` (the
+ * last attempt, when there was one) is appended to the retry's log. Returns
+ * whether this call was the one that finished it.
+ */
+export async function finishPageRetry(
+  actionId: number,
+  state: PageRetryEndState,
+  result: Record<string, unknown>,
+  logEntry: Record<string, unknown> | null = null,
+): Promise<boolean> {
+  const updated = await pool.query(
+    `UPDATE intervention_actions ia
+        SET action_details = jsonb_set(
+              ia.action_details,
+              '{paging,retry}',
+              COALESCE(ia.action_details #> '{paging,retry}', '{}'::jsonb)
+                || $2::jsonb
+                || jsonb_build_object(
+                     'state', $3::text,
+                     'finishedAt', now(),
+                     'log', COALESCE(ia.action_details #> '{paging,retry,log}', '[]'::jsonb) || $4::jsonb))
+      WHERE ia.action_id = $1
+        AND ia.action_details #>> '{paging,retry,state}' IN ('pending', 'running')`,
+    [actionId, JSON.stringify(result), state, JSON.stringify(logEntry ? [logEntry] : [])],
+  );
+  return (updated.rowCount ?? 0) > 0;
+}
+
+export interface PageRetryCounts {
+  /** Undelivered pages still being retried (pending or being sent now). */
+  retrying: number;
+  /** Age of the oldest of those, or null when there are none. */
+  oldestRetryingMs: number | null;
+  /** Pages that reached the cap undelivered: the on-call was never told. */
+  gaveUp: number;
+  /** Pages a retry delivered, late. */
+  deliveredLate: number;
+}
+
+/** Undelivered pages of real sessions in the last `lookbackSeconds`, by how
+ *  their retry stands. For the admin health strip; one indexed range scan. */
+export async function getPageRetryCounts(lookbackSeconds: number): Promise<PageRetryCounts> {
+  const result = await pool.query<{
+    retrying: number | string;
+    oldest_retrying_ms: number | string | null;
+    gave_up: number | string;
+    delivered_late: number | string;
+  }>(
+    `SELECT COUNT(*) FILTER (WHERE s.state IN ('pending', 'running')) AS retrying,
+            MAX(s.age_ms) FILTER (WHERE s.state IN ('pending', 'running')) AS oldest_retrying_ms,
+            COUNT(*) FILTER (WHERE s.state = 'capped') AS gave_up,
+            COUNT(*) FILTER (WHERE s.state = 'delivered') AS delivered_late
+       FROM (SELECT ia.action_details #>> '{paging,retry,state}' AS state,
+                    EXTRACT(EPOCH FROM (now() - ia.performed_at)) * 1000 AS age_ms
+               FROM intervention_actions ia
+               JOIN therapy_sessions ts ON ts.session_id = ia.session_id
+              WHERE ${PAGE_RETRY_ROW_SQL}
+                AND ia.performed_at >= now() - make_interval(secs => $1::double precision)
+                AND ts.is_demo IS NOT TRUE) s`,
+    [lookbackSeconds],
+  );
+  const row = result.rows[0];
+  return {
+    retrying: Number(row?.retrying ?? 0),
+    oldestRetryingMs:
+      row?.oldest_retrying_ms === null || row?.oldest_retrying_ms === undefined ? null : Number(row.oldest_retrying_ms),
+    gaveUp: Number(row?.gave_up ?? 0),
+    deliveredLate: Number(row?.delivered_late ?? 0),
+  };
 }

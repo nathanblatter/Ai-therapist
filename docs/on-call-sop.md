@@ -92,6 +92,15 @@ NOT run", and nobody is texted for it. If the check's text could not be sent,
 it is tried again every few minutes until the same 15-minute limit; after that
 the dashboard says "Silence check page NOT DELIVERED".
 
+A text that starts **"DELAYED 21 min: "** is a page that could not be sent
+when it happened (the paging channels were failing) and has now got through on
+a retry. Its second line says when it was first attempted. Everything else in
+it is as it was at that time, so open the session and check where things stand
+now. A page that cannot be sent is retried for up to 2 hours; it is dropped
+earlier if staff clear the session's flag or a newer page about the same
+participant reaches you. If it is never delivered the dashboard says "Page NOT
+DELIVERED after n retries ... On-call has NOT been told."
+
 A participant's first high-risk statement in a **recovery session** (the
 session the app opens after a vendor cut) pages like any other and is on the
 record as a crisis flag of its own, with its score; if the incident had no

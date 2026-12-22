@@ -280,12 +280,16 @@ export async function sweepStaleScans(): Promise<number> {
 /**
  * One pass of the safety backstop: everything that is held in process memory
  * between "recorded" and "done" and would otherwise be lost to a deploy or a
- * crash. Two jobs share the tick, each with its own error handling:
+ * crash. Three jobs share the tick, each with its own error handling:
  *   - stranded participant message scans (above);
  *   - the silence check owed by a vendor cut that was not paged
  *     (crisisPaging.service sweepSilenceChecks, ai-therapist-362): a restart
  *     inside the 3 minutes used to drop it while the stored row went on
- *     saying the on-call would be paged.
+ *     saying the on-call would be paged;
+ *   - the retry owed by a page no channel accepted (crisisPaging.service
+ *     sweepPageRetries, ai-therapist-499): its backoff timer lives in the
+ *     process that made the last attempt, and the stored row is what a
+ *     restarted or second instance picks it up from.
  * Never throws.
  */
 export async function runSafetyBackstopPass(): Promise<void> {
@@ -301,6 +305,14 @@ export async function runSafetyBackstopPass(): Promise<void> {
         await sweepSilenceChecks();
       } catch (err) {
         log.error({ err }, '[scan-sweep] silence-check sweep failed');
+      }
+    })(),
+    (async () => {
+      try {
+        const { sweepPageRetries } = await import('./crisisPaging.service.js');
+        await sweepPageRetries();
+      } catch (err) {
+        log.error({ err }, '[scan-sweep] page-retry sweep failed');
       }
     })(),
   ]);
