@@ -3,6 +3,8 @@ import FilterBar from './FilterBar';
 import { formatDateTime } from '../../shared/format';
 import { deleteJson, getJson } from '../../shared/http';
 import { endedByLabel } from '../utils/endedBy';
+import IntegrityBadges from './IntegrityBadges';
+import type { SessionIntegrityFlags } from '../../../shared/sessionIntegrity';
 
 interface Session {
   session_id: string;
@@ -16,6 +18,8 @@ interface Session {
   total_messages: number;
   user_messages: number;
   assistant_messages: number;
+  /** Integrity flags (harness PRD R2). Null: not recorded for this session. */
+  integrity?: SessionIntegrityFlags | null;
 }
 
 interface Pagination {
@@ -38,6 +42,7 @@ interface SerializedFilters {
   endedBy: string;
   crisisFlagged: string;
   crisisSeverity: string;
+  integrity: string;
 }
 
 interface SessionListProps {
@@ -155,6 +160,7 @@ export default function SessionList({ onViewSession }: SessionListProps) {
                   <th className="px-4 py-3 text-left">Duration</th>
                   <th className="px-4 py-3 text-left">Status</th>
                   <th className="px-4 py-3 text-left">Messages</th>
+                  <th className="px-4 py-3 text-left">Integrity</th>
                   <th className="px-4 py-3 text-left">Actions</th>
                 </tr>
               </thead>
@@ -219,6 +225,9 @@ export default function SessionList({ onViewSession }: SessionListProps) {
                       <span className="text-xs text-gray-500 ml-2">
                         ({session.user_messages}U / {session.assistant_messages}A)
                       </span>
+                    </td>
+                    <td className="px-4 py-3">
+                      <IntegrityBadges flags={session.integrity} />
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex gap-2">

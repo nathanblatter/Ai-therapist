@@ -300,11 +300,17 @@ export async function handleConfirmedMinor(opts: HandleConfirmedMinorOpts): Prom
 async function endSessionNow(sessionId: string): Promise<void> {
   const { updateSessionStatus } = await import('../db/index.js');
   await updateSessionStatus(sessionId, 'ended', 'system');
+  // Why it ended, for the end screen and for staff (harness PRD P3). Never
+  // throws; started now and awaited after the in-memory cleanup below.
+  const endingRecorded = import('./sessionEnding.service.js')
+    .then((m) => m.recordServerEnding(sessionId, 'eligibility_minor_end', { endedBy: 'system' }))
+    .catch((err) => log.error({ err, sessionId }, 'could not record how the session ended'));
 
   const { endChatSession } = await import('./chatTherapy.service.js');
   endChatSession(sessionId);
   const { clearSteeringState } = await import('./crisisIntervention.service.js');
   clearSteeringState(sessionId);
+  await endingRecorded;
 
   const endedAt = new Date();
   if (global.io) {

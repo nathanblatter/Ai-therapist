@@ -7,9 +7,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 
-const { getSessionMock, updateSessionStatusMock, sidebandMocks } = vi.hoisted(() => ({
+const { getSessionMock, updateSessionStatusMock, sidebandMocks, recordServerEndingMock } = vi.hoisted(() => ({
   getSessionMock: vi.fn(),
   updateSessionStatusMock: vi.fn(),
+  recordServerEndingMock: vi.fn(async () => undefined),
   sidebandMocks: {
     disconnect: vi.fn(),
     triggerTool: vi.fn(),
@@ -35,6 +36,8 @@ vi.mock('../../db/index.js', () => ({
   logDataAccess: vi.fn(),
   projectSafeMetadata: vi.fn(),
 }));
+// Why the session ended is recorded for the end screen and for staff (harness PRD P3).
+vi.mock('../../services/sessionEnding.service.js', () => ({ recordServerEnding: recordServerEndingMock }));
 vi.mock('../../db/recording.queries.js', () => ({ getSessionRecording: vi.fn() }));
 vi.mock('../../db/acousticFeatures.queries.js', () => ({ getParticipantRecordingForSession: vi.fn() }));
 vi.mock('../../config/objectStorage.js', () => ({ headObject: vi.fn(), getObjectStream: vi.fn() }));
@@ -102,5 +105,7 @@ describe('POST /admin/api/sessions/:sessionId/end on a recovery session', () => 
     expect(sidebandMocks.updateSession).not.toHaveBeenCalled();
     expect(sidebandMocks.updateDelegation).not.toHaveBeenCalled();
     expect(sidebandMocks.createResponse).not.toHaveBeenCalled();
+    // The ending is recorded as the study team's, by name (harness PRD P3).
+    expect(recordServerEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'admin_ended', { endedBy: 'tester' });
   });
 });

@@ -74,6 +74,7 @@ import telemetryRoutes from './routes/admin/telemetry.routes.js';
 import opsRoutes from './routes/admin/ops.routes.js';
 import adminHealthRoutes from './routes/admin/health.routes.js';
 import consentRoutes from './routes/public/consent.routes.js';
+import participantExperienceRoutes from './routes/public/participantExperience.routes.js';
 import progressRoutes from './routes/public/progress.routes.js';
 import adminConsentRoutes from './routes/admin/consent.routes.js';
 import caseloadRoutes from './routes/admin/caseload.routes.js';
@@ -741,6 +742,9 @@ app.use(usersRoutes());
 
 // Participant consent screen (accept/status) -> routes/public/consent.routes.ts.
 app.use(consentRoutes());
+// Participant-experience switches, the opening contract and how a session
+// ended (harness PRD P1-P3) -> routes/public/participantExperience.routes.ts.
+app.use(participantExperienceRoutes());
 
 // Participant progress home (/api/me/*) -> routes/public/progress.routes.ts.
 app.use(progressRoutes());

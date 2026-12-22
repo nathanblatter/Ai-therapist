@@ -31,6 +31,11 @@ declare module 'express-session' {
     consentVersion?: string;
     /** When consent was accepted (ISO string). */
     consentAcceptedAt?: string;
+    /** Wording version of the opening contract this browser session
+     *  acknowledged (harness PRD P1; services/openingContract.service.ts). */
+    openingContractVersion?: string;
+    /** When it was acknowledged (ISO string). */
+    openingContractAckAt?: string;
     /** In-flight Squawk authorization (auth-service-33): PKCE verifier and
      *  state, written by /api/auth/squawk/start, consumed by the callback. */
     squawkAuth?: { state: string; verifier: string; startedAt: number };

@@ -989,9 +989,21 @@ export default function chatRoutes(): Router {
         return res.status(403).json({ error: 'Unauthorized: You do not own this session' });
       }
 
+      // Why the browser is ending it (harness PRD P3; see the same note in
+      // sessions.routes.ts). Bounded and never throws.
+      const noteEnding = async () => {
+        try {
+          const { recordClientEnding } = await import('../../services/sessionEnding.service.js');
+          await recordClientEnding(sessionId, (req.body as { cause?: unknown } | undefined)?.cause);
+        } catch (e) {
+          log.error({ err: e }, 'could not record how the chat session ended');
+        }
+      };
+
       // Idempotent end.
       if (session.status === 'ended') {
         log.info(`Chat session ${sessionId} already ended, returning existing data (idempotent)`);
+        await noteEnding();
         return res.status(200).json({ ...session, alreadyEnded: true, message: 'Session was already ended' });
       }
 
@@ -1008,6 +1020,8 @@ export default function chatRoutes(): Router {
       clearHandoffState(sessionId);
 
       const updatedSession = await updateSessionStatus(sessionId, 'ended', 'user');
+      // Started now, awaited before the answer (as in sessions.routes.ts).
+      const endingNoted = noteEnding();
 
       // Redact the whole session in one batched job (fire-and-forget), THEN
       // auto-name from the redacted transcript — naming must run after redaction
@@ -1033,6 +1047,7 @@ export default function chatRoutes(): Router {
 
       log.info(`Chat session ${sessionId.substring(0, 12)}... ended by user`);
 
+      await endingNoted;
       res.json({ success: true, message: 'Chat session ended', session: updatedSession });
     } catch (error: unknown) {
       log.error({ err: error }, 'Failed to end chat session');

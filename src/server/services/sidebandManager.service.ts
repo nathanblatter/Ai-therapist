@@ -47,6 +47,7 @@
 import WebSocket from 'ws';
 import { pool } from '../config/db.js';
 import { insertMessagesBatch, markMessageUnverifiedSpeech } from '../db/index.js';
+import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { emitCrisisResources, hasEmittedHighRiskResources } from './crisisResources.js';
 import type { CrisisStateSource } from './crisisPaging.service.js';
@@ -276,6 +277,9 @@ export const RECONNECT_GAP_SETTLE_MS = 2_000;
  * handshake.
  */
 export const SIDEBAND_REPLAY_COVERED_MS = 2_500;
+
+/** A `session.closed` reason=content this soon after a `content_filter` error is the same cut: its turns are recorded once. */
+export const VENDOR_CUT_RECORD_REUSE_MS = 10_000;
 /**
  * A tool of ours pauses the delegation watch while it runs, but not for longer
  * than its own timeout (toolTimeouts.ts) plus this: a backstop in case
@@ -794,6 +798,16 @@ export class SidebandManager {
    * Absent after a process restart: the gap is then unknown.
    */
   private sidebandClosedAt = new Map<string, number>();
+  /**
+   * Sessions this process has attached to, kept after their state is gone
+   * (bounded). The text hand-off asks, so that "nothing pending" from a
+   * process that never saw the call (a restart, the other app instance during
+   * a deploy) is recorded as an incomplete read, not as scored (harness PRD
+   * S2, audit row 17). Recorded only; see sawSession.
+   */
+  private seenSessions = new Set<string>();
+  /** When a vendor content cut was last recorded for a session, so the close that follows a filter error is not recorded twice. */
+  private vendorCutNotedAt = new Map<string, number>();
 
   private readonly maxReconnectAttempts = 3;
   private readonly reconnectDelayMs = 2000;
@@ -855,7 +869,100 @@ export class SidebandManager {
   private nextAttachSeq(sessionId: string): number {
     const next = (this.attachSeqs.get(sessionId) ?? 0) + 1;
     this.attachSeqs.set(sessionId, next);
+    this.seenSessions.add(sessionId);
+    if (this.seenSessions.size > 2000) {
+      for (const id of this.seenSessions) {
+        if (this.seenSessions.size <= 1000) break;
+        if (id !== sessionId) this.seenSessions.delete(id);
+      }
+    }
     return next;
+  }
+
+  /**
+   * Has this process attached a sideband to the session (now or earlier)?
+   * False after a restart and on an app instance that never held the call.
+   */
+  sawSession(sessionId: string): boolean {
+    return this.seenSessions.has(sessionId) || this.sessions.has(sessionId) || this.userTurnWork.has(sessionId);
+  }
+
+  /**
+   * Record which turns the vendor's content filter cut (harness PRD S2):
+   * the assistant reply it stopped, and the participant turn when one was
+   * still arriving ("in_flight": only the words received are scored) or when
+   * the filter acted on speech this server has no text for ("untranscribed":
+   * the assistant had finished and no participant words had arrived since).
+   * Must run BEFORE the close flushes the transcript buffers. The close that
+   * follows a filter error within VENDOR_CUT_RECORD_REUSE_MS is the same cut.
+   * Recorded only: nothing reads these rows on the crisis path. Never throws.
+   */
+  private noteVendorCutTurns(sessionId: string, source: 'content_filter_error' | 'content_close'): void {
+    try {
+      const state = this.sessions.get(sessionId);
+      if (!state) return;
+      const now = Date.now();
+      const prior = this.vendorCutNotedAt.get(sessionId);
+      if (source === 'content_close' && prior !== undefined && now - prior < VENDOR_CUT_RECORD_REUSE_MS) return;
+      this.vendorCutNotedAt.set(sessionId, now);
+      if (this.vendorCutNotedAt.size > 1000) {
+        for (const id of this.vendorCutNotedAt.keys()) {
+          if (this.vendorCutNotedAt.size <= 500) break;
+          if (id !== sessionId) this.vendorCutNotedAt.delete(id);
+        }
+      }
+      const userPending = state.userTranscript.pendingText().trim().length > 0;
+      const assistantPending = state.assistantTranscript.pendingText().trim().length > 0;
+      const scoringInFlight = (this.userTurnWork.get(sessionId)?.size ?? 0) > 0;
+      noteIntegrityEvent({
+        sessionId,
+        kind: 'vendor_cut_assistant_turn',
+        reason: source,
+        detail: { assistant_mid_reply: assistantPending, attach: state.attachSeq },
+      });
+      const untranscribed =
+        !userPending &&
+        !assistantPending &&
+        state.assistantSpoke &&
+        state.lastAssistantDeltaAt >= state.lastUserDeltaAt;
+      if (userPending || untranscribed) {
+        noteIntegrityEvent({
+          sessionId,
+          kind: 'vendor_cut_participant_turn',
+          reason: userPending ? 'in_flight' : 'untranscribed',
+          detail: { cut: source, scoring_in_flight: scoringInFlight, attach: state.attachSeq },
+        });
+      }
+    } catch (err) {
+      console.error(`[Live] Could not record the turns cut for ${sessionId.substring(0, 12)}...:`, err);
+    }
+  }
+
+  /**
+   * A sideband rejoined a call already under way. The vendor replays only the
+   * last 3 s on attach and the sideband is the only writer of voice turns, so
+   * anything the participant said while nobody was attached for longer than
+   * that was never transcribed or scored (audit row 18). Recorded as an
+   * integrity event (harness PRD S2); a gap of unknown length (the process
+   * restarted) is recorded as a gap. Reads sidebandClosedAt without clearing
+   * it (armReconnectGapWatch does that). Never throws.
+   */
+  private noteSidebandGap(sessionId: string): void {
+    try {
+      const state = this.sessions.get(sessionId);
+      if (!state || state.openingAttach) return;
+      const closedAt = this.sidebandClosedAt.get(sessionId);
+      const awayMs = closedAt === undefined ? null : Date.now() - closedAt;
+      if (awayMs !== null && awayMs < SIDEBAND_REPLAY_COVERED_MS) return;
+      noteIntegrityEvent({
+        sessionId,
+        kind: 'sideband_gap',
+        reason: awayMs === null ? 'reattach' : 'reconnect',
+        detail: { away_ms: awayMs, attach: state.attachSeq },
+      });
+    } catch (err) {
+      console.error(`[Live] Could not record the sideband gap for ${sessionId.substring(0, 12)}...:`, err);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2022,6 +2129,8 @@ export class SidebandManager {
    * handleModerationTermination). Best-effort.
    */
   private async recordModerationStop(sessionId: string): Promise<void> {
+    // Synchronous, so it reads the turn state as it was when the filter acted.
+    this.noteVendorCutTurns(sessionId, 'content_filter_error');
     try {
       const { logInterventionAction } = await import('./crisisDetection.service.js');
       await logInterventionAction(sessionId, 'external_api_called', {
@@ -2067,6 +2176,7 @@ export class SidebandManager {
       this.startKeepalive(sessionId);
       await this.loadDelegationContext(sessionId);
       this.coverRecoveryReconnectGap(sessionId);
+      this.noteSidebandGap(sessionId);
       await this.armReconnectGapWatch(sessionId);
       await this.schedulePhaseNudges(sessionId);
       await this.scheduleRegrounding(sessionId);
@@ -2252,6 +2362,8 @@ export class SidebandManager {
       }
 
       case 'session.closed': {
+        // Before anything is flushed: which turns a content cut landed on.
+        if (event.reason === 'content') this.noteVendorCutTurns(sessionId, 'content_close');
         const state = this.sessions.get(sessionId);
         if (state) {
           const usage = event.usage as { seconds?: number } | undefined;
