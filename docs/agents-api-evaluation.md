@@ -202,8 +202,9 @@ caller-identity scoping and the audit row are shared code.
   model to say "about" and never back-calculate. A call to any other tool is refused without
   executing and is audited with row count 0, just as on the stateless path.
   `study_overview` is gated exactly like its screen
-  (`GET /admin/api/qualtrics/data`): researcher only, study-wide, not
-  organisation-scoped on either.
+  (`GET /admin/api/qualtrics/data`): researcher only, and since
+  ai-therapist-498 scoped to the caller's organisation on both (when this
+  evaluation was written neither was organisation-scoped).
 - Limits: one 40 s deadline covers everything before the answer (creating
   the session, the stream, running tools, posting their results); when it
   passes the turn fails. Nothing after it is waited for: the audit row is one

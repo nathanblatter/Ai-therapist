@@ -205,7 +205,10 @@ describe('both channels configured', () => {
       ['imessage', false, 'error'],
       ['aws_sms', false, 'ThrottlingException'],
     ]);
-    expect(emit).toHaveBeenCalledTimes(1);
+    // One copy per researcher room (irb-study, other organizations, and
+    // researchers whose organization is unresolved): every researcher, once.
+    expect(emit).toHaveBeenCalledTimes(3);
+    expect(new Set(emit.mock.calls.map((call) => call[1])).size).toBe(1);
     const [event, payload] = emit.mock.calls[0] as [string, { delivered: boolean; message: string }];
     expect(event).toBe('system:on-call-paging-failed');
     expect(payload.delivered).toBe(false);

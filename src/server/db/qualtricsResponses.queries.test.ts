@@ -120,40 +120,63 @@ describe('getFinishedResponsesForUser', () => {
 });
 
 describe('getLinkedSurveyRows', () => {
-  it('requires finished and linked, inner-joins users, oldest first', async () => {
-    await getLinkedSurveyRows();
+  it('requires finished and linked, inner-joins users, oldest first, in ONE organization', async () => {
+    await getLinkedSurveyRows(5);
     const [sql, params] = lastCall();
     expect(sql).toContain('JOIN users u ON u.userid = qr.user_id');
-    expect(sql).toContain('WHERE qr.finished AND qr.user_id IS NOT NULL');
+    expect(sql).toContain('WHERE qr.finished AND qr.user_id IS NOT NULL AND u.organization_id = $1');
     expect(sql).toContain('ORDER BY qr.recorded_at ASC');
     expect(sql).toContain('qr.answers');
-    expect(params).toBeUndefined();
+    expect(params).toEqual([5]);
   });
 });
 
 describe('getEnrolledParticipants', () => {
-  it('groups signups per linked user with their earliest registration', async () => {
-    await getEnrolledParticipants();
-    const [sql] = lastCall();
+  it('groups signups per linked user with their earliest registration, in ONE organization', async () => {
+    await getEnrolledParticipants(5);
+    const [sql, params] = lastCall();
     expect(sql).toContain('min(qs.registered_at) AS "enrolledAt"');
     expect(sql).toContain('JOIN users u ON u.userid = qs.user_id');
-    expect(sql).toContain('WHERE qs.user_id IS NOT NULL');
+    expect(sql).toContain('WHERE qs.user_id IS NOT NULL AND u.organization_id = $1');
     expect(sql).toMatch(/GROUP BY qs\.user_id, u\.username\s+ORDER BY min\(qs\.registered_at\) ASC/);
+    expect(params).toEqual([5]);
+  });
+
+  it("is unscoped only when the caller says 'all-organizations' (the reminder sweep)", async () => {
+    await getEnrolledParticipants('all-organizations');
+    const [sql, params] = lastCall();
+    expect(sql).toContain('WHERE qs.user_id IS NOT NULL\n');
+    expect(sql).not.toContain('organization_id');
+    expect(params).toEqual([]);
   });
 });
 
 describe('getEnrollmentFunnel', () => {
   it('coerces the three bigint counts to numbers', async () => {
     queryMock.mockResolvedValue({ rows: [{ baseline: '12', accounts: '9', unlinked: '2' }] });
-    await expect(getEnrollmentFunnel()).resolves.toEqual({
+    await expect(getEnrollmentFunnel(5)).resolves.toEqual({
       baselineFinished: 12,
       accountsCreated: 9,
       unlinkedFinished: 2,
     });
-    const [sql] = lastCall();
-    expect(sql).toContain("WHERE survey_role = 'baseline' AND finished) AS baseline");
-    expect(sql).toContain('WHERE registered_at IS NOT NULL) AS accounts');
-    expect(sql).toContain("WHERE finished AND user_id IS NULL AND survey_role <> 'baseline') AS unlinked");
+  });
+
+  it('scopes every count to one organization; rows linked to nobody count for the irb-study organization only', async () => {
+    queryMock.mockResolvedValue({ rows: [{ baseline: '0', accounts: '0', unlinked: '0' }] });
+    await getEnrollmentFunnel(5);
+    const [sql, params] = lastCall();
+    expect(params).toEqual([5]);
+    const ownerScope = (expr: string) =>
+      `(EXISTS (SELECT 1 FROM users ou WHERE ou.userid = ${expr} AND ou.organization_id = $1) ` +
+      `OR (${expr} IS NULL AND $1 = (SELECT org_id FROM organizations WHERE slug = 'irb-study')))`;
+    expect(sql).toContain(
+      `qr.survey_role = 'baseline' AND qr.finished\n          AND ${ownerScope('qr.user_id')}) AS baseline`,
+    );
+    expect(sql).toContain(`qs.registered_at IS NOT NULL\n          AND ${ownerScope('qs.user_id')}) AS accounts`);
+    expect(sql).toContain(
+      "qr.finished AND qr.user_id IS NULL AND qr.survey_role <> 'baseline'\n" +
+        "          AND $1 = (SELECT org_id FROM organizations WHERE slug = 'irb-study')) AS unlinked",
+    );
   });
 });
 

@@ -9,6 +9,97 @@ findings, all fixed). Owner: Nathan (review); built by agent fleet.
 > therapist-only model and remain accurate for therapists; this update layers
 > the care-team model on top. Full spec: `docs/caseworker-portal.md`.
 
+## 2026-12-22: organization rooms, staff on participant routes, survey data (ai-therapist-498)
+
+Three places still let staff of one organization reach another's data. All
+three now apply the rule the by-id gates apply (a researcher: the
+participant's organization must be their own, an ownerless session is
+IRB-study custody; a therapist: the participant must be on their caseload).
+
+**1. Live events are routed by the participant's organization**
+(`src/server/utils/adminBroadcast.ts`, joins in
+`src/server/utils/staffSocketRooms.ts`). Before, every researcher socket sat
+in `admin-broadcast` and every participant-linked event went there, including
+raw tool arguments (`sideband:tool-call`, `session:tool-event`) and
+notable-moment reasons.
+
+| Room | Who is in it | What it carries |
+|---|---|---|
+| `admin-broadcast` | researchers of the **irb-study** organization | events of irb-study participants and of ownerless (anonymous) sessions; `system:*` health alerts |
+| `researchers:org:<id>` | researchers of any other organization `<id>` | events of that organization's participants |
+| `researchers:other-orgs` | every researcher not in `admin-broadcast` | only the two "every researcher" cases below |
+| `researchers:unscoped` | a researcher whose own organization has not resolved (lookup pending or failing; retried while connected) | safety-critical events only |
+| `therapist:<id>`, `caseworker:<id>` | unchanged | unchanged (caseload; caseworkers summary tier only) |
+
+`admin-broadcast` keeps its name on purpose: a deployment whose only
+researchers are the IRB study team has the same room, members and events as
+before, the red-team harness and the health services that address it by name
+keep working, and two releases running side by side in a blue-green overlap
+agree on it. A researcher socket is in exactly one of `admin-broadcast`,
+`researchers:other-orgs` and `researchers:unscoped`.
+
+Routing of one event (`broadcastAdminEvent` / `broadcastAdminEventForSession`):
+
+| The event's participant | Ordinary event | Safety-critical event |
+|---|---|---|
+| in organization X (not sandbox) | X's researcher room + caseload | the same, + `researchers:unscoped` |
+| none: anonymous session, or a study-level notice | `admin-broadcast` | `admin-broadcast` + `researchers:unscoped` |
+| a sandbox participant (C13, unchanged) | caseload only | caseload only |
+| **unknown** (session or user lookup failed, session row missing, user has no organization, irb-study org unreadable) | **no researcher**; caseload if the participant is known | **every researcher** (all three rooms), then the lookup is retried (250 ms, 1 s) so the caseload is reached too |
+
+Safety-critical (`isSafetyCriticalEvent`): every `session:crisis-*` and
+`message:crisis-*` event, `session:page-decision`,
+`session:escalation-requested`, `session:risk-check-required`,
+`session:risk-assessment-degraded`, `session:moderation-terminated`,
+`session:text-handoff`, `sideband:unmonitored`, `sideband:attach-failed`,
+`sideband:transcript-unverified`. The rule is deliberate: an isolation failure
+must never silence a crisis alert. The price is that, only when the
+organization cannot be determined, another organization's researchers see the
+alert payload (they still cannot open the session). The old sandbox-lookup
+failure path (an event of unknown sandbox status kept going to all
+researchers) is gone: that lookup is now the organization lookup, and its
+failure follows the table above.
+
+`system:on-call-paging-failed` (no participant data) goes to every researcher
+socket through `broadcastSystemAlert`. The other `system:*` health alerts
+(`riskAssessorHealth`, `redactionHealth`) still address `admin-broadcast` by
+name, so they reach the irb-study researchers only. A test
+(`staffSocketRooms.test.ts`) fails if anything other than a `system:*` alert
+is emitted straight to `admin-broadcast`.
+
+Work items: `participant_withdrawal` notifies the researchers of the item's
+organization (it used to notify every researcher account), and a work item's
+researcher socket event goes to that organization's room.
+
+Blue-green: organization rooms are ordinary rooms, so the Postgres adapter
+carries them between two containers of the same release. During the ONE
+deploy that ships this, the old container still emits everything to
+`admin-broadcast`: irb-study researchers on either container miss nothing; a
+researcher of another organization connected to the new container does not
+receive the old container's emits until it stops.
+
+**2. `mayAccessSession` (participant routes).** `canAccessSession`
+(`src/server/utils/sessionOwnership.ts`) admitted any therapist or researcher
+to any session on the participant routes (chat, sessions, logs/batch, the Grok
+voice upgrade, `continued_from` transcript seeding, voice return). It is now
+`mayAccessSession`, asynchronous: the owner (cookie or `user_id`) passes as
+before; staff who are not the owner pass only under `canAdminAccessSessionLive`
+(researcher: owner in their organization, anonymous session irb-study only;
+therapist: owner on caseload; caseworker: never). A lookup that throws denies.
+The name changed so that a call written for the synchronous function fails to
+compile instead of treating a pending promise as "allowed".
+
+**3. Survey data.** `getEnrolledParticipants`, `getLinkedSurveyRows` and
+`getEnrollmentFunnel` take the organization to read. `GET
+/admin/api/qualtrics/data` and the assistant's `study_overview` and
+`survey_completion` tools pass the caller's (`orgIdFor`; a caller with no
+organization fails closed). Funnel rows linked to no participant are IRB-study
+custody. `POST /admin/api/qualtrics/participants/:userId/delete-survey-data`
+is behind `requireClientAccess`. Only the reminder sweep, a system job, reads
+every organization (`'all-organizations'`). Not changed: `GET
+/admin/api/qualtrics/status` and `POST /admin/api/qualtrics/sync` (study-level
+operations) are still open to any researcher.
+
 ## 2026-10-22: researcher organization rule on by-id gates (ai-therapist-269)
 
 Researchers are organization-scoped on every by-id gate in
@@ -130,7 +221,7 @@ Therapist/caseworker branches of every query are byte-identical to before.
   `middleware/messaging.ts` (`requireThreadParticipant`,
   `requireThreadClinician`, `messagingRateLimit`).
 - **Sockets**: caseworker sockets join `caseworker:<id>` (summary-tier
-  events only; never `admin-broadcast`, never `therapist:<id>`).
+  events only; never a researcher room, never `therapist:<id>`).
   `broadcastAdminEvent` gained a `tier: 'full'|'summary'='full'` param —
   default fail-closed; `'summary'` additionally fans out to caseworker
   rooms. Every authenticated socket (incl. participants) also joins
@@ -178,9 +269,10 @@ the client invite flow is gap #2 and ships here too.
   explicit assignments only (via researcher UI or the invite flow).
 - **Live monitoring (Socket.io)**: therapists may only join
   `session:<id>` rooms for assigned clients' sessions; therapist sockets
-  never join `admin-broadcast` — participant-linked events fan out through
+  never join a researcher room — participant-linked events fan out through
   `broadcastAdminEvent(ForSession)` to `therapist:<id>` rooms of assigned
-  therapists only. (Researcher sockets unchanged.)
+  therapists only. (Researcher sockets: one room per organization since
+  ai-therapist-498, see the top of this file.)
 - **Revocation**: unassigning a client immediately kicks the therapist's
   live sockets out of that client's `session:<id>` rooms
   (`revokeTherapistSessionRooms`); event fan-out re-resolves the caseload

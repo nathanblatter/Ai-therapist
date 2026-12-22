@@ -112,6 +112,30 @@ export async function getOrganizationIdForUser(userId: number): Promise<number |
   return result.rows[0].organization_id ?? null;
 }
 
+export interface UserOrgScope {
+  organization_id: number | null;
+  is_sandbox: boolean;
+}
+
+/**
+ * A participant's organization and sandbox flag in one read, for routing a
+ * live staff event to the right organization's researchers
+ * (utils/adminBroadcast.ts). Null when the user row does not exist. Throws on
+ * a database error: the caller must treat that as "organization unknown",
+ * never as "no organization".
+ */
+export async function getUserOrgScope(userId: number): Promise<UserOrgScope | null> {
+  const result = await pool.query<{ organization_id: number | null; is_sandbox: boolean | null }>(
+    'SELECT organization_id, is_sandbox FROM users WHERE userid = $1',
+    [userId],
+  );
+  if (result.rows.length === 0) return null;
+  return {
+    organization_id: result.rows[0].organization_id ?? null,
+    is_sandbox: result.rows[0].is_sandbox === true,
+  };
+}
+
 /** All organizations, newest first (researcher admin surface). */
 export async function listOrganizations(): Promise<OrganizationRow[]> {
   const result = await pool.query<OrganizationRow>(

@@ -53,8 +53,8 @@ tool registry — each tool wraps an EXISTING query module and receives
 
 | Tool | Wraps | researcher | therapist | caseworker |
 |---|---|---|---|---|
-| `study_overview` | qualtrics surveys_scored aggregates, enrollment funnel | ✓ | — | — |
-| `survey_completion` | per-participant completion matrix (ids + weeks, no free text) | ✓ | caseload only | — |
+| `study_overview` | qualtrics surveys_scored aggregates, enrollment funnel, for the caller's organization only (ai-therapist-498) | ✓ | — | — |
+| `survey_completion` | per-participant completion matrix (ids + weeks, no free text), the caller's organization only (ai-therapist-498) | ✓ | caseload only | — |
 | `instrument_scores` | PHQ-2/GAD-2/WAI-SR aggregates by week | ✓ | caseload only | — |
 | `session_stats` | sessions metadata: counts, durations, last-session-at | ✓ | caseload only | caseload only |
 | `crisis_events` | crisis event rows (severity, timestamps, status — no content) | ✓ | caseload only | caseload only |

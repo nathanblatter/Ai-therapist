@@ -42,7 +42,7 @@ vi.mock('../../utils/sessionHelpers.js', () => ({
 }));
 vi.mock('../../utils/sessionOwnership.js', () => ({
   recordSessionOwnership: vi.fn(),
-  canAccessSession: (_req: unknown, row: { user_id: number | null }) => row.user_id === 7,
+  mayAccessSession: async (_req: unknown, row: { user_id: number | null }) => row.user_id === 7,
 }));
 vi.mock('../../services/textHandoff.service.js', () => ({
   verifyVoiceReturn: mocks.verifyVoiceReturn,
@@ -151,8 +151,8 @@ describe('POST /api/live/session with resume_from (return to voice)', () => {
       row: { user_id: number | null },
       id: string,
     ) => boolean;
-    expect(canAccess({ user_id: 7 }, 'chat_handoff_1')).toBe(true);
-    expect(canAccess({ user_id: 8 }, 'chat_handoff_1')).toBe(false);
+    await expect(Promise.resolve(canAccess({ user_id: 7 }, 'chat_handoff_1'))).resolves.toBe(true);
+    await expect(Promise.resolve(canAccess({ user_id: 8 }, 'chat_handoff_1'))).resolves.toBe(false);
   });
 
   it('risk check not cleared: no exemption, so the ordinary limit applies and nothing is minted', async () => {

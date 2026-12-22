@@ -19,7 +19,7 @@ import {
   getSessionAccessInfo,
 } from '../../db/index.js';
 import { generateSessionNameAsync } from '../../services/sessionName.service.js';
-import { canAccessSession } from '../../utils/sessionOwnership.js';
+import { mayAccessSession } from '../../utils/sessionOwnership.js';
 import { getSystemConfig } from '../../utils/sessionHelpers.js';
 import { dropIfWithdrawn, refuseIfWithdrawn } from '../../middleware/studyStatus.js';
 import { broadcastAdminEventForSession } from '../../utils/adminBroadcast.js';
@@ -107,7 +107,7 @@ export default function sessionsRoutes(): Router {
     // cookie was lost fall back to the user_id check.
     if (!(req.session?.ownedSessions ?? []).includes(sessionId)) {
       const access = await getSessionAccessInfo(sessionId);
-      if (!access || !canAccessSession(req, access, sessionId)) {
+      if (!access || !(await mayAccessSession(req, access, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
     }
@@ -174,7 +174,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
       const { getVoiceToolOutcome } = await import('../../services/toolOverlays.js');
@@ -207,7 +207,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -296,7 +296,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -362,7 +362,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -429,7 +429,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -463,7 +463,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
       const { sidebandManager } = await import('../../services/sidebandManager.service.js');
@@ -492,7 +492,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -562,7 +562,7 @@ export default function sessionsRoutes(): Router {
       if (!session) {
         return res.status(404).json({ error: 'Session not found' });
       }
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -585,7 +585,7 @@ export default function sessionsRoutes(): Router {
       if (!session) {
         return res.status(404).json({ error: 'Session not found' });
       }
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 

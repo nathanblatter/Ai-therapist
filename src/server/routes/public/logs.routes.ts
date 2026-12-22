@@ -14,7 +14,7 @@ import {
   type InsertMessageInput,
 } from '../../db/index.js';
 import { getSystemPrompt } from '../../utils/sessionHelpers.js';
-import { canAccessSession, recordSessionOwnership } from '../../utils/sessionOwnership.js';
+import { mayAccessSession, recordSessionOwnership } from '../../utils/sessionOwnership.js';
 import { rememberSessionAccount } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart, rememberTurn } from '../../utils/recentTurns.js';
 import { stripServerOnlySpeechKeys } from '../../db/unverifiedSpeech.js';
@@ -86,7 +86,7 @@ export default function logsRoutes(): Router {
       for (const sessionId of sessionIds) {
         const existingSession = await getSession(sessionId);
         if (existingSession) {
-          if (!canAccessSession(req, existingSession, sessionId)) {
+          if (!(await mayAccessSession(req, existingSession, sessionId))) {
             log.warn(`Rejected batch write to session ${sessionId.substring(0, 12)}... (not owner)`);
             return res.status(403).json({ error: 'Access denied' });
           }

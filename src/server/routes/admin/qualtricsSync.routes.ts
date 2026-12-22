@@ -9,6 +9,8 @@
 // All 503 when the integration is not configured (env-gated like /join-study).
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
+import { requireClientAccess } from '../../middleware/caseload.js';
+import { orgIdFor } from '../../middleware/org.js';
 import { getQualtricsSyncConfig, getSyncRunStatus, runSync } from '../../services/qualtricsSync.service.js';
 import { getSurveyDataOverview } from '../../services/surveyData.service.js';
 import { getQualtricsLinkageStats, getUnlinkedFinishedResponses } from '../../db/index.js';
@@ -78,6 +80,10 @@ export default function qualtricsSyncRoutes(): Router {
   router.post(
     '/admin/api/qualtrics/participants/:userId/delete-survey-data',
     requireRole('researcher'),
+    // The participant must be in the caller's organization (404 otherwise):
+    // without this a researcher could delete another organization's
+    // participant's survey data by id (ai-therapist-498).
+    requireClientAccess('userId'),
     async (req, res) => {
       if (!getQualtricsSyncConfig()) {
         return res.status(503).json({
@@ -97,14 +103,19 @@ export default function qualtricsSyncRoutes(): Router {
     },
   );
 
-  router.get('/admin/api/qualtrics/data', requireRole('researcher'), async (_req, res) => {
+  // Organization-scoped (ai-therapist-498): the caller's organization's
+  // enrolled participants only. A failed organization lookup is a 500, never
+  // an all-organizations read.
+  router.get('/admin/api/qualtrics/data', requireRole('researcher'), async (req, res) => {
     if (!getQualtricsSyncConfig()) {
       return res.status(503).json({
         error: 'Qualtrics integration is not configured (QUALTRICS_API_TOKEN + survey ids).',
       });
     }
     try {
-      res.json(await getSurveyDataOverview());
+      const orgId = await orgIdFor(req);
+      if (orgId === null) return res.status(401).json({ error: 'Authentication required' });
+      res.json(await getSurveyDataOverview(orgId));
     } catch (error) {
       log.error({ err: error }, 'data overview failed');
       res.status(500).json({ error: 'Survey data unavailable' });

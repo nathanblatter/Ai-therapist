@@ -21,7 +21,6 @@ import {
   getIrbStudyOrgId,
   getOrgTherapistIds,
   getOrgResearcherIds,
-  getResearcherIds,
   listScreenerTrendReadings,
   expireScreenerTrendItems,
   type ScreenerTrendReadingRow,
@@ -30,7 +29,7 @@ import {
   type WorkItemSeverity,
 } from '../db/index.js';
 import type { CareTeamRole, StaffCommsRole } from '../../shared/roles.js';
-import { therapistRoom, caseworkerRoom, ADMIN_BROADCAST_ROOM } from '../utils/adminBroadcast.js';
+import { therapistRoom, caseworkerRoom, researcherRoomForOrg } from '../utils/adminBroadcast.js';
 import { denverDateStamp } from '../utils/timezoneHelpers.js';
 import { notifyWorkItem, runDigestSweep, type NotificationRecipient } from './notification.service.js';
 import { createLogger } from '../utils/logger.js';
@@ -90,11 +89,11 @@ async function resolveRecipients(
   // Study-team fan-out: participant_withdrawal is a study-coordination item,
   // and research participants typically have no assignee and no care team —
   // without this every withdrawal notification silently went to nobody.
-  // Recipient set mirrors the researcher 'admin-broadcast' room (unscoped,
-  // all researcher accounts).
+  // The recipients are the researchers of the ITEM's organization (the
+  // participant's own), never another organization's (ai-therapist-498).
   if (item.item_type === 'participant_withdrawal') {
     const seen = new Set(recipients.map((r) => r.userId));
-    for (const researcherId of await getResearcherIds()) {
+    for (const researcherId of await getOrgResearcherIds(item.org_id)) {
       if (!seen.has(researcherId)) {
         recipients.push({ userId: researcherId, role: 'researcher' });
       }
@@ -112,23 +111,26 @@ async function resolveRecipients(
   return recipients;
 }
 
-function emitToRecipients(event: string, item: WorkItemRow, recipients: NotificationRecipient[]): void {
+async function emitToRecipients(event: string, item: WorkItemRow, recipients: NotificationRecipient[]): Promise<void> {
   const io = global.io;
   if (!io) return;
   // Payload is the work_items row: transcript-free by construction (spec s5).
-  // Researcher recipients share the one 'admin-broadcast' room (like live
-  // crisis events), so the room set is deduped to avoid double emits.
+  // Researcher recipients share one room, the researcher room of the item's
+  // organization (like live crisis events), so the room set is deduped to
+  // avoid double emits. If that room cannot be resolved the researchers are
+  // skipped (the item is still in their queue and notified), never widened
+  // to another organization's room.
   const rooms = new Set<string>();
   for (const recipient of recipients) {
-    const room =
-      recipient.role === 'caseworker'
-        ? caseworkerRoom(recipient.userId)
-        : recipient.role === 'therapist'
-          ? therapistRoom(recipient.userId)
-          : recipient.role === 'researcher'
-            ? ADMIN_BROADCAST_ROOM
-            : null;
-    if (room) rooms.add(room);
+    if (recipient.role === 'caseworker') rooms.add(caseworkerRoom(recipient.userId));
+    else if (recipient.role === 'therapist') rooms.add(therapistRoom(recipient.userId));
+  }
+  if (recipients.some((recipient) => recipient.role === 'researcher')) {
+    try {
+      rooms.add(await researcherRoomForOrg(item.org_id));
+    } catch (err) {
+      log.error({ err, itemId: item.item_id }, `[queue] researcher room unresolved; ${event} not sent to researchers`);
+    }
   }
   for (const room of rooms) io.to(room).emit(event, item);
 }
@@ -187,7 +189,7 @@ export async function enqueueWorkItem(opts: EnqueueWorkItemOptions): Promise<Wor
         }
       }
     }
-    emitToRecipients('work_item:new', item, recipients);
+    await emitToRecipients('work_item:new', item, recipients);
     await notifyWorkItem(item, recipients);
     return item;
   } catch (err) {
@@ -203,7 +205,7 @@ export async function enqueueWorkItem(opts: EnqueueWorkItemOptions): Promise<Wor
 export async function emitWorkItemUpdated(item: WorkItemRow): Promise<void> {
   try {
     const recipients = await resolveRecipients(item, item.assignee_role);
-    emitToRecipients('work_item:updated', item, recipients);
+    await emitToRecipients('work_item:updated', item, recipients);
   } catch (err) {
     log.error({ err, itemId: item.item_id }, '[queue] emitWorkItemUpdated failed');
   }

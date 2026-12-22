@@ -210,9 +210,9 @@ export default function liveSessionRoutes(): Router {
         let resumedFromChat: string | null = null;
         if (!isRecovery && typeof req.body?.resume_from === 'string') {
           const { verifyVoiceReturn } = await import('../../services/textHandoff.service.js');
-          const { canAccessSession } = await import('../../utils/sessionOwnership.js');
+          const { mayAccessSession } = await import('../../utils/sessionOwnership.js');
           const chatId: string = req.body.resume_from;
-          if (await verifyVoiceReturn(chatId, (row, id) => canAccessSession(req, row, id))) resumedFromChat = chatId;
+          if (await verifyVoiceReturn(chatId, (row, id) => mayAccessSession(req, row, id))) resumedFromChat = chatId;
         }
         const isContinuation = isRecovery || resumedFromChat !== null;
 
