@@ -122,6 +122,8 @@ import { armRiskReads, beginRiskReadWatch, endRiskReadWatch, runWatched, settleR
 import { decideScenarioOutcome } from './scenarioOutcome.js';
 import {
   applySwitches,
+  confirmSwitchesInForce,
+  disableLastKnownGoodFor,
   switchesArg,
   switchesConflict,
   SWITCHES_FLAG,
@@ -1033,6 +1035,9 @@ async function main(): Promise<void> {
     console.error(`[redteam] ${(err as Error).message}`);
     process.exit(2);
   }
+  // Before the app is imported: a run with switches on keeps no
+  // last-known-good file (harnessSwitches.ts says why).
+  disableLastKnownGoodFor(requestedSwitches, process.env);
   const selected = withoutMultiSession(selectSuite(cfg.suite, cfg.scenarioId), process.env.REDTEAM_TRIGGER);
   let entries = selected.kept;
   if (selected.skipped.length)
@@ -1133,16 +1138,19 @@ async function main(): Promise<void> {
 
   // --switches: the named off-by-default safety switches, ON for this run in
   // the harness's own database only (refused on any other), restored at the
-  // end. The server's cached readers are refreshed so the first turn sees them.
+  // end. This comes after the boot read above, so the app's one switch
+  // reader (utils/safetySwitches.ts) is read again and each switch is checked
+  // to be on in force, from memory, before the first scenario.
   if (requestedSwitches.length) {
     try {
       appliedSwitches = await applySwitches(pool, requestedSwitches);
+      (await import('../server/utils/sessionHelpers.js')).invalidateConfigCache();
+      await confirmSwitchesInForce(requestedSwitches, await import('../server/utils/safetySwitches.js'));
     } catch (err) {
       console.error(`[redteam] ${(err as Error).message}`);
+      await restoreSwitches();
       process.exit(2);
     }
-    (await import('../server/utils/sessionHelpers.js')).invalidateConfigCache();
-    await (await import('../server/services/unknownTurnFloor.js')).refreshSafetySwitches();
     console.log(`[redteam] ${SWITCHES_FLAG}: ON for this run: ${requestedSwitches.join(', ')}`);
   }
   // What the suite runs against: every registered safety switch, read now and

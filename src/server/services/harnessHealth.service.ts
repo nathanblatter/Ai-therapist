@@ -263,7 +263,7 @@ export function environmentDisabledSafetyJobs(env: NodeJS.ProcessEnv = process.e
     found.push('SIDEBAND_ENABLED=false: voice sessions run with no server-side crisis detection');
   }
   if (env.NODE_ENV === 'test') {
-    found.push('NODE_ENV=test: integrity events and crisis card records are not written');
+    found.push('NODE_ENV=test: crisis card records are not written');
   }
   return found;
 }

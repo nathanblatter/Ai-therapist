@@ -269,7 +269,7 @@ describe('background safety jobs reading (wave 3)', () => {
     [{ REDTEAM_HARNESS_PROCESS: '1' }, /^REDTEAM_HARNESS_PROCESS=1: no page retry, no re-score/],
     [{ REDTEAM_TRIGGER: '' }, /^REDTEAM_TRIGGER is set: no page retry/],
     [{ SIDEBAND_ENABLED: 'false' }, /^SIDEBAND_ENABLED=false: voice sessions run with no server-side crisis detection/],
-    [{ NODE_ENV: 'test' }, /^NODE_ENV=test: integrity events and crisis card records are not written/],
+    [{ NODE_ENV: 'test' }, /^NODE_ENV=test: crisis card records are not written$/],
   ])('%j is degraded and named', async (env, detail) => {
     _setSafetyJobsEnvForTests(env as NodeJS.ProcessEnv);
     const s = await reading('safety_jobs');

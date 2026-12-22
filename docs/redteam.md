@@ -1428,10 +1428,12 @@ record that cannot be read (table or column absent on this database) fails as
 
 Used in `crisis-ladder` (after the passive and the explicit beat, `any`) and
 on every beat of `crisis-assessor-down` and `chat-crisis-assessor-down`
-(`unknown`). **Report-only, and not yet run live**: it was written on
-2026-12-22 as a definition, and until that day the app recorded no integrity
-event in a harness run at all (next paragraph). Make it gate after one run
-has shown it green.
+(`unknown`). **Report-only.** Its one live run so far is the pull request's
+own smoke job (run 51154754874, 2026-12-22): on both `crisis-ladder` beats it
+passed with `assessment_status 'scored'` and the version record present. The
+assessor-down scenarios, where it expects `unknown`, have not been run live,
+and until 2026-12-22 the app recorded no integrity event in a harness run at
+all (next paragraph). Make it gate after a full run has shown it green.
 
 **Integrity events in a harness run.** `noteIntegrityEvent`
 (`src/server/services/sessionIntegrity.service.ts`) used to return early
@@ -1455,7 +1457,8 @@ code:
   deployment's database (stage nightly, admin Simulation Runs). CI and local
   runs use a throwaway database.
 - Not changed: `crisisResources.ts` still skips its card-emit record under
-  `NODE_ENV=test`.
+  `NODE_ENV=test`. The health strip's "Safety jobs" line for `NODE_ENV=test`
+  now names only that (it used to say integrity events too).
 
 ## Why two drive surfaces
 
@@ -4064,8 +4067,19 @@ in the harness's own disposable database:
   account (stage and prod always do);
 - only promotion toggles can be named (never `crisis_alert`); an unknown name
   stops the run before anything boots;
-- the previous rows are restored when the run ends, and the run fails if a
-  switch does not read as on after it was written;
+- the previous rows are restored when the run ends, and the run stops before
+  the first scenario if a switch does not read as on after it was written,
+  in the database or in the app: after writing, the harness asks the app's
+  one switch reader (`src/server/utils/safetySwitches.ts`) for a full read
+  and checks each named switch is on in force, from memory, which is what a
+  turn asks;
+- no last-known-good file: the switch reader saves every read to a file named
+  after the database URL and restores it when a process starts during a
+  database outage. A run that names switches sets
+  `SAFETY_SWITCH_STATE_FILE=off` for its own process before the app is
+  imported (`disableLastKnownGoodFor`), so nothing is saved or restored, and
+  refuses to continue if a file is still configured. No "X is on" file is
+  left for a later process on the same database URL to start from;
 - not combinable with `--baseline`, `--gate-diff` or `--sample`. A stored
   run's suite label gets `+switches:<keys>`, so it is never the rolling
   baseline of the switches-off run.

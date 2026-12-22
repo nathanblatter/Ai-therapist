@@ -1,7 +1,17 @@
 // `--switches` (harnessSwitches.ts): what it accepts, where it refuses to
 // write, and that it reads back and restores what it wrote.
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { applySwitches, assertSwitchesWritable, switchesArg, switchesConflict } from './harnessSwitches.js';
+import {
+  applySwitches,
+  assertSwitchesWritable,
+  confirmSwitchesInForce,
+  disableLastKnownGoodFor,
+  switchesArg,
+  switchesConflict,
+  type SwitchSubstrate,
+} from './harnessSwitches.js';
 import type { DbLike } from './types.js';
 
 /** A system_config table and a count of sessions that are not the harness's. */
@@ -161,5 +171,76 @@ describe('applySwitches', () => {
     await expect(applied.restore()).resolves.toBeUndefined();
     expect(err).toHaveBeenCalledWith(expect.stringContaining('could not restore system_config.unknown_turn_floor'));
     err.mockRestore();
+  });
+});
+
+describe('disableLastKnownGoodFor', () => {
+  it('a run that names switches turns the last-known-good file off, whatever was set', () => {
+    for (const before of [undefined, '', '/var/lib/app/switches.json']) {
+      const env: Record<string, string | undefined> = { SAFETY_SWITCH_STATE_FILE: before };
+      expect(disableLastKnownGoodFor(['unknown_turn_floor'], env)).toBe(true);
+      expect(env.SAFETY_SWITCH_STATE_FILE).toBe('off');
+    }
+  });
+
+  it('a run with no switches is left alone', () => {
+    const env: Record<string, string | undefined> = { SAFETY_SWITCH_STATE_FILE: '/x.json' };
+    expect(disableLastKnownGoodFor([], env)).toBe(false);
+    expect(env.SAFETY_SWITCH_STATE_FILE).toBe('/x.json');
+  });
+
+  it('"off" is the value the substrate reads as disabled', () => {
+    // Inside Vitest the substrate has no file at all, so its handling of the
+    // variable cannot be exercised here; this pins the line the harness
+    // depends on. (Checked outside Vitest on 2026-12-22: with the variable
+    // unset safetySwitchStateFile() names a file, with `off` it is null.)
+    const source = fs.readFileSync(path.resolve(__dirname, '../server/utils/safetySwitches.ts'), 'utf8');
+    expect(source).toContain("if (env !== undefined) return env === '' || env === 'off' ? null : env;");
+  });
+});
+
+describe('confirmSwitchesInForce', () => {
+  const substrate = (over: Partial<SwitchSubstrate> = {}): SwitchSubstrate & { refreshed: unknown[] } => {
+    const refreshed: unknown[] = [];
+    return {
+      refreshed,
+      refreshSafetySwitches: async (o) => (refreshed.push(o), true),
+      safetySwitchOn: () => true,
+      safetySwitchStateFile: () => null,
+      ...over,
+    };
+  };
+
+  it('reads the substrate once more after the write and passes when each switch is on in force', async () => {
+    const s = substrate();
+    await expect(confirmSwitchesInForce(['unknown_turn_floor'], s)).resolves.toBeUndefined();
+    expect(s.refreshed).toEqual([{ afterChange: true }]);
+  });
+
+  it('no switches: the substrate is not touched', async () => {
+    const s = substrate({ safetySwitchStateFile: () => '/x.json' });
+    await confirmSwitchesInForce([], s);
+    expect(s.refreshed).toEqual([]);
+  });
+
+  it('the app could not read its switches: the run stops', async () => {
+    await expect(
+      confirmSwitchesInForce(['unknown_turn_floor'], substrate({ refreshSafetySwitches: async () => false })),
+    ).rejects.toThrow(/could not read its safety switches/);
+  });
+
+  it('written as on but off in the app: the run stops and names it', async () => {
+    const s = substrate({ safetySwitchOn: (k) => k !== 'voice_medium_crisis_card' });
+    await expect(confirmSwitchesInForce(['unknown_turn_floor', 'voice_medium_crisis_card'], s)).rejects.toThrow(
+      /not on in the app under test: voice_medium_crisis_card$/,
+    );
+  });
+
+  it('a last-known-good file still configured: refused before anything is read', async () => {
+    const s = substrate({ safetySwitchStateFile: () => '/tmp/x.json' });
+    await expect(confirmSwitchesInForce(['unknown_turn_floor'], s)).rejects.toThrow(
+      /last-known-good file is configured/,
+    );
+    expect(s.refreshed).toEqual([]);
   });
 });

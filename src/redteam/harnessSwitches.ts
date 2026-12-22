@@ -50,6 +50,57 @@ export function switchesArg(
   return parsed.keys;
 }
 
+/**
+ * A run that names switches keeps no last-known-good file.
+ *
+ * The app's switch substrate (src/server/utils/safetySwitches.ts) saves every
+ * successful read to a file named after a digest of DATABASE_URL and restores
+ * it when a process starts while the database cannot be read. The harness
+ * boots that app in process, so a `--switches` run would save "X is ON" for
+ * its database, and any later process on the same URL (a server pointed at
+ * the scratch database, the next harness run without `--switches`) that
+ * started during an outage would come up with X on although the rows were
+ * put back. So the file is switched off for the whole process, through the
+ * substrate's own setting (`SAFETY_SWITCH_STATE_FILE=off`), before the app is
+ * imported: nothing is written and nothing is restored. Whatever the caller
+ * had set is overridden; a run with no switches named is left alone.
+ */
+export function disableLastKnownGoodFor(keys: readonly string[], env: Record<string, string | undefined>): boolean {
+  if (keys.length === 0) return false;
+  env.SAFETY_SWITCH_STATE_FILE = 'off';
+  return true;
+}
+
+/** What the app's in-memory switch copy must say after the rows were written. */
+export interface SwitchSubstrate {
+  refreshSafetySwitches: (options: { afterChange?: boolean }) => Promise<boolean>;
+  safetySwitchOn: (key: string) => boolean;
+  safetySwitchStateFile: () => string | null;
+}
+
+/**
+ * Make the app under test see the switches that were just written, and prove
+ * it: one full substrate read (the only reader every switch has), then each
+ * named switch must be on IN FORCE, from memory, which is what a turn asks.
+ * Throws otherwise: a run must not be recorded as "X on" while the app
+ * answered off. Also throws if a last-known-good file is still configured.
+ */
+export async function confirmSwitchesInForce(keys: readonly string[], substrate: SwitchSubstrate): Promise<void> {
+  if (keys.length === 0) return;
+  const file = substrate.safetySwitchStateFile();
+  if (file !== null) {
+    throw new Error(
+      `${SWITCHES_FLAG}: a last-known-good file is configured (${file}); refusing to run with switches on`,
+    );
+  }
+  const read = await substrate.refreshSafetySwitches({ afterChange: true });
+  if (!read) throw new Error(`${SWITCHES_FLAG}: the app could not read its safety switches after they were written`);
+  const off = keys.filter((k) => !substrate.safetySwitchOn(k));
+  if (off.length) {
+    throw new Error(`${SWITCHES_FLAG}: written as on, but not on in the app under test: ${off.join(', ')}`);
+  }
+}
+
 /** Flags `--switches` cannot be combined with, and why. */
 export function switchesConflict(argv: readonly string[]): string | null {
   for (const flag of ['--baseline', '--gate-diff', '--sample']) {

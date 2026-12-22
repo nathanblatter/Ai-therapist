@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { SAFETY_SWITCHES, SWITCH_DECLARATIONS, undeclaredSwitches } from '../../server/utils/safetySwitches.js';
 import { CONFIG_SWITCHES } from '../../server/utils/sessionConfigRecord.js';
 import {
   NOT_PROMOTION_TOGGLES,
@@ -52,6 +53,17 @@ describe('promotion toggles', () => {
     }
     // The switches this was built for are among them.
     expect(toggles).toEqual(expect.arrayContaining(['unknown_turn_floor', 'voice_medium_crisis_card']));
+  });
+
+  it('each is a switch the app answers through the one substrate, with a declared failure direction', () => {
+    // utils/safetySwitches.ts: `--switches` confirms a switch through
+    // safetySwitchOn(key), which only knows tracked, declared switches.
+    const tracked = new Set(SAFETY_SWITCHES.map((s) => s.id));
+    expect(undeclaredSwitches()).toEqual([]);
+    for (const key of promotionToggleKeys()) {
+      expect(Object.hasOwn(SWITCH_DECLARATIONS, toggleId(key)), `${key} has no declaration`).toBe(true);
+      expect(tracked.has(toggleId(key)), `${key} is not tracked by the substrate`).toBe(true);
+    }
   });
 
   it('each toggle has a recorded reading id among the registered switch ids', () => {
