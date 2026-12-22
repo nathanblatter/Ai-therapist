@@ -34,6 +34,11 @@ const unrecordedNotices = () =>
       event === 'session:page-decision' && (payload as { outcome?: string })?.outcome === 'unrecorded',
   );
 
+// The notice is one payload, sent to each researcher room in turn (with the
+// fake pool the session's organization cannot be read, so it goes to every
+// researcher: utils/adminBroadcast.ts). Count notices, not room copies.
+const distinctUnrecordedNotices = () => new Set(unrecordedNotices().map((call) => call[1])).size;
+
 /** Let real I/O (a dynamic import) finish between fake-clock steps. */
 const realTurn = (): Promise<void> => new Promise((r) => setImmediate(r));
 async function advance(ms: number): Promise<void> {
@@ -99,13 +104,13 @@ describe('the record of a page', () => {
     expect(unrecordedNotices()).toHaveLength(0);
     await advance(2_000);
     expect(pageRecordAttempts()).toBe(1 + paging.RECORD_RETRY_DELAYS_MS.length);
-    expect(unrecordedNotices()).toHaveLength(1);
+    expect(distinctUnrecordedNotices()).toBe(1);
     const notice = unrecordedNotices()[0][1] as { sessionId: string; message: string };
     expect(notice.sessionId).toBe(SESSION);
     expect(notice.message).toMatch(/NOT RECORDED: the page record/);
     expect(notice.message).toMatch(/high risk flag, score 90\/100/);
     await advance(300_000);
-    expect(unrecordedNotices()).toHaveLength(1);
+    expect(distinctUnrecordedNotices()).toBe(1);
   });
 
   it('a later page for the same participant still folds into it while its record is pending', async () => {

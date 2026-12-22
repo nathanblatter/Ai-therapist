@@ -20,6 +20,7 @@
 // Alerts carry the component, since when, and a short error class. Never
 // transcript text, never a session id, never a provider's error message.
 import { createLogger } from '../utils/logger.js';
+import { broadcastSystemAlert } from '../utils/researcherRooms.js';
 
 const log = createLogger('healthAlert');
 
@@ -62,7 +63,7 @@ export function raiseComponentDegraded(
       `[health] ${LABEL[component].toUpperCase()} DEGRADED: ${input.message}`,
     );
     if (global.io) {
-      global.io.to('admin-broadcast').emit('system:health-degraded', {
+      broadcastSystemAlert(global.io, 'system:health-degraded', {
         component,
         since: input.since,
         detail: input.detail,
@@ -85,7 +86,7 @@ export function clearComponentDegraded(component: AlertingComponent): boolean {
     open.delete(component);
     log.warn({ component, since: incident.since }, `[health] ${LABEL[component]} restored`);
     if (global.io) {
-      global.io.to('admin-broadcast').emit('system:health-restored', {
+      broadcastSystemAlert(global.io, 'system:health-restored', {
         component,
         since: incident.since,
         restoredAt: new Date().toISOString(),

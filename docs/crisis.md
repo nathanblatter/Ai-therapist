@@ -694,7 +694,8 @@ The mood number is not scored, and the age-eligibility gate does not read the ch
 Responses are tiered by severity/score:
 
 - **High severity**: emit `session:crisis-emergency` to the session room and to
-  `admin-broadcast` (all monitoring researchers), set monitoring frequency to `critical`,
+  `admin-broadcast` (the researchers of the participant's organization: `docs/caseload-rbac.md`,
+  organization rooms), set monitoring frequency to `critical`,
   page the on-call researcher by SMS (when paging is configured), and inject the safety
   protocol steering (below). The session-room copy (which opens the participant's crisis
   resource card) goes out FIRST, from the pipeline the moment the turn scores high and
@@ -1691,6 +1692,12 @@ Post-incident reviews. Columns: `review_id`, `session_id`, `risk_score`, `review
 ---
 
 ## Socket.io Events
+
+Where an event below says `admin-broadcast`, read "the researcher room of the
+participant's organization" (`admin-broadcast` is the irb-study organization's
+room; others are `researchers:org:<id>`), plus the participant's caseload
+rooms. A crisis event whose organization cannot be determined goes to every
+researcher. The rules are in `docs/caseload-rbac.md` (2026-12-22).
 
 ### Emitted by server on auto-detection
 

@@ -72,6 +72,9 @@ vi.mock('../db/index.js', () => ({
   // Transitive imports of utils/adminBroadcast.js:
   getTherapistIdsForClient: vi.fn(async () => []),
   getCaseworkerIdsForClient: vi.fn(async () => []),
+  // The participant is in the irb-study organization (org 1).
+  getUserOrgScope: vi.fn(async () => ({ organization_id: 1, is_sandbox: false })),
+  getIrbStudyOrgId: vi.fn(async () => 1),
 }));
 vi.mock('./workQueue.service.js', () => ({ enqueueWorkItem: enqueueWorkItemMock }));
 // The real level rule and constants (riskPageLevel, PAGE_LEVEL,

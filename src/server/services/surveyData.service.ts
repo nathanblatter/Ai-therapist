@@ -176,11 +176,17 @@ export function buildSurveyDataOverview(
   return { participants, weeklyAggregates, instrumentAggregates };
 }
 
-export async function getSurveyDataOverview(now: Date = new Date()): Promise<SurveyDataOverview> {
+/**
+ * The survey overview of ONE organization's participants. `orgId` is the
+ * caller's organization (orgIdFor): enrolled participants, their responses
+ * and the funnel are all scoped to it, so a member of staff never reads
+ * another organization's survey data (ai-therapist-498).
+ */
+export async function getSurveyDataOverview(orgId: number, now: Date = new Date()): Promise<SurveyDataOverview> {
   const [enrolled, rows, funnel] = await Promise.all([
-    getEnrolledParticipants(),
-    getLinkedSurveyRows(),
-    getEnrollmentFunnel(),
+    getEnrolledParticipants(orgId),
+    getLinkedSurveyRows(orgId),
+    getEnrollmentFunnel(orgId),
   ]);
   return { ...buildSurveyDataOverview(enrolled, rows, now), funnel };
 }

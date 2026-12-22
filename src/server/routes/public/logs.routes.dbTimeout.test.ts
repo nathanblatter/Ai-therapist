@@ -15,7 +15,7 @@ const dbMocks = vi.hoisted(() => ({
   getSessionMessageCount: vi.fn(),
 }));
 const pipelineMocks = vi.hoisted(() => ({ runCrisisPipeline: vi.fn() }));
-const ownershipMocks = vi.hoisted(() => ({ canAccessSession: vi.fn(), recordSessionOwnership: vi.fn() }));
+const ownershipMocks = vi.hoisted(() => ({ mayAccessSession: vi.fn(), recordSessionOwnership: vi.fn() }));
 
 vi.mock('../../db/index.js', () => dbMocks);
 vi.mock('../../utils/sessionHelpers.js', () => ({ getSystemPrompt: vi.fn(async () => 'prompt') }));
@@ -44,7 +44,7 @@ const records = [
 beforeEach(() => {
   vi.clearAllMocks();
   dbMocks.getSession.mockResolvedValue({ session_id: 'rt_1', user_id: 7 });
-  ownershipMocks.canAccessSession.mockReturnValue(true);
+  ownershipMocks.mayAccessSession.mockResolvedValue(true);
   pipelineMocks.runCrisisPipeline.mockResolvedValue({ steeringGuidance: null });
 });
 

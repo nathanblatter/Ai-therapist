@@ -10,7 +10,7 @@
 // an error here answers "off", never a 500 the browser has to interpret.
 import { Router } from 'express';
 import { getSessionAccessInfo } from '../../db/index.js';
-import { canAccessSession } from '../../utils/sessionOwnership.js';
+import { isSessionOwner, mayAccessSession } from '../../utils/sessionOwnership.js';
 import { getParticipantExperienceFlags, openingContractEnabled } from '../../services/participantExperience.service.js';
 import { acknowledgeOpeningContract, getOpeningContractStatus } from '../../services/openingContract.service.js';
 import { getSessionEndingView, recordEndScreen } from '../../services/sessionEnding.service.js';
@@ -87,15 +87,15 @@ export default function participantExperienceRoutes(): Router {
   });
 
   // GET /api/sessions/:sessionId/ending - how this session ended, as the
-  // server classifies it, with the facts the end screen may state (owner
-  // only). Internal data, not behind the honest_endings switch: with the
+  // server classifies it, with the facts the end screen may state (the owner,
+  // and staff under the organization / caseload rule). Internal data, not behind the honest_endings switch: with the
   // switch off the browser simply does not ask.
   router.get('/api/sessions/:sessionId/ending', async (req, res) => {
     try {
       const { sessionId } = req.params;
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) return res.status(403).json({ error: 'Access denied' });
+      if (!(await mayAccessSession(req, session, sessionId))) return res.status(403).json({ error: 'Access denied' });
       const view = await getSessionEndingView(sessionId);
       if (!view) return res.status(404).json({ error: 'Session not found' });
       res.json(view);
@@ -113,7 +113,8 @@ export default function participantExperienceRoutes(): Router {
       const { sessionId } = req.params;
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) return res.status(403).json({ error: 'Access denied' });
+      // Owner only, staff included: this row says what the participant saw.
+      if (!isSessionOwner(req, session, sessionId)) return res.status(403).json({ error: 'Access denied' });
       const recorded = await recordEndScreen(sessionId, (req.body as { screen?: unknown } | undefined)?.screen);
       res.json({ recorded });
     } catch (err) {

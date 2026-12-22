@@ -8,7 +8,9 @@ import {
 } from './healthAlert.service.js';
 
 const emitMock = vi.fn();
-const toMock = vi.fn(() => ({ emit: emitMock }));
+// A system alert goes to each researcher room in turn (utils/researcherRooms.ts);
+// these tests count alerts, so they watch one room, the irb-study one.
+const toMock = vi.fn((room: string) => ({ emit: room === 'admin-broadcast' ? emitMock : vi.fn() }));
 const input = { since: '2026-12-22T10:00:00.000Z', detail: 'no_channel_configured', message: 'every page is skipped' };
 
 beforeEach(() => {
@@ -26,6 +28,12 @@ describe('component alerts', () => {
     for (let i = 0; i < 20; i++) expect(raiseComponentDegraded('paging', input)).toBe(false);
     expect(emitMock).toHaveBeenCalledTimes(1);
     expect(toMock).toHaveBeenCalledWith('admin-broadcast');
+    // Every researcher socket, including one whose organization is unresolved.
+    expect(toMock.mock.calls.map((call) => call[0])).toEqual([
+      'admin-broadcast',
+      'researchers:other-orgs',
+      'researchers:unscoped',
+    ]);
     expect(emitMock).toHaveBeenCalledWith('system:health-degraded', {
       component: 'paging',
       since: input.since,

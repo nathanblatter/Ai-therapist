@@ -9,21 +9,23 @@ const mocks = vi.hoisted(() => ({
   getTherapistIdsForClient: vi.fn(),
   getCaseworkerIdsForClient: vi.fn(),
   getSessionAccessInfo: vi.fn(),
-  isSandboxAccount: vi.fn(),
+  getUserOrgScope: vi.fn(),
+  getIrbStudyOrgId: vi.fn(),
 }));
 
 vi.mock('../db/index.js', () => ({
   getTherapistIdsForClient: mocks.getTherapistIdsForClient,
   getCaseworkerIdsForClient: mocks.getCaseworkerIdsForClient,
   getSessionAccessInfo: mocks.getSessionAccessInfo,
-  isSandboxAccount: mocks.isSandboxAccount,
+  getUserOrgScope: mocks.getUserOrgScope,
+  getIrbStudyOrgId: mocks.getIrbStudyOrgId,
 }));
 
 import {
   broadcastAdminEvent,
   broadcastAdminEventForSession,
   clearSessionUserCache,
-  clearSandboxUserCache,
+  clearUserScopeCache,
   caseworkerRoom,
   therapistRoom,
   type AdminBroadcastIo,
@@ -38,10 +40,13 @@ function makeIo() {
 beforeEach(() => {
   vi.clearAllMocks();
   clearSessionUserCache();
-  clearSandboxUserCache();
+  clearUserScopeCache();
   mocks.getTherapistIdsForClient.mockResolvedValue([7]);
   mocks.getCaseworkerIdsForClient.mockResolvedValue([21]);
-  mocks.isSandboxAccount.mockResolvedValue(false);
+  // The participant is in the irb-study organization (org 1), whose
+  // researcher room is 'admin-broadcast'.
+  mocks.getIrbStudyOrgId.mockResolvedValue(1);
+  mocks.getUserOrgScope.mockResolvedValue({ organization_id: 1, is_sandbox: false });
 });
 
 describe('room name helpers', () => {
@@ -90,7 +95,7 @@ describe('broadcastAdminEvent tier routing', () => {
 
   it('sandbox summary events skip admin-broadcast but reach the sandbox care team (C13)', async () => {
     const { io, to } = makeIo();
-    mocks.isSandboxAccount.mockResolvedValue(true);
+    mocks.getUserOrgScope.mockResolvedValue({ organization_id: 9, is_sandbox: true });
     await broadcastAdminEvent(io, 'escalation:created', {}, 42, 'summary');
     expect(to.mock.calls.map((c) => c[0])).toEqual(['therapist:7', 'caseworker:21']);
   });

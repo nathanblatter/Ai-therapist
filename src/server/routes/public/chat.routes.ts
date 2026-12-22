@@ -43,7 +43,7 @@ import {
   buildLeadConversationBlock,
 } from '../../utils/promptContext.js';
 import { generateSessionNameAsync } from '../../services/sessionName.service.js';
-import { canAccessSession, recordSessionOwnership } from '../../utils/sessionOwnership.js';
+import { mayAccessSession, recordSessionOwnership } from '../../utils/sessionOwnership.js';
 import { rememberSessionAccount, rememberSessionParticipant } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart, rememberTurn } from '../../utils/recentTurns.js';
 import {
@@ -158,7 +158,7 @@ export default function chatRoutes(): Router {
    * Null when there was nothing to do (already a hand-off, not theirs, ended).
    */
   async function applyHandoffFallback(
-    req: Parameters<typeof canAccessSession>[0],
+    req: Parameters<typeof mayAccessSession>[0],
     sessionId: string,
     raw: unknown,
   ): Promise<HandoffStartPayload | null> {
@@ -175,7 +175,7 @@ export default function chatRoutes(): Router {
         chatRow,
         continuedFrom: fallback.continued_from,
         reason: fallback.reason === 'expired' ? 'expired' : 'content',
-        canAccess: (row, id) => canAccessSession(req, row, id),
+        canAccess: (row, id) => mayAccessSession(req, row, id),
         crisisContact: cfg.crisis_contact as RecoveryCrisisContact | undefined,
         voiceEnabled: (cfg.features as { voice_enabled?: boolean } | undefined)?.voice_enabled !== false,
       });
@@ -505,7 +505,7 @@ export default function chatRoutes(): Router {
               reason: req.body?.handoff_reason === 'expired' ? 'expired' : 'content',
               // Ownership is required: this seeds one session's transcript into
               // another, so it must never be reachable with someone else's id.
-              canAccess: (row, id) => canAccessSession(req, row, id),
+              canAccess: (row, id) => mayAccessSession(req, row, id),
               crisisContact: cfg.crisis_contact as RecoveryCrisisContact | undefined,
               voiceEnabled: (cfg.features as { voice_enabled?: boolean } | undefined)?.voice_enabled !== false,
             });
@@ -627,7 +627,7 @@ export default function chatRoutes(): Router {
       // Ownership check (cookie ownedSessions for anonymous users, user_id
       // for logged-in ones — the old `user_id !== req.sessionID` comparison
       // could never match for anonymous sessions).
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Unauthorized: You do not own this session' });
       }
 
@@ -985,7 +985,7 @@ export default function chatRoutes(): Router {
       }
 
       // Ownership check.
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Unauthorized: You do not own this session' });
       }
 
@@ -1069,7 +1069,7 @@ export default function chatRoutes(): Router {
     }
     try {
       const session = await getSessionAccessInfo(sessionId);
-      if (!session || !canAccessSession(req, session, sessionId)) {
+      if (!session || !(await mayAccessSession(req, session, sessionId))) {
         return res.status(404).json({ error: 'Session not found' });
       }
       const payload = await applyHandoffFallback(req, sessionId, req.body);
@@ -1102,7 +1102,7 @@ export default function chatRoutes(): Router {
         if (getQuietHoursStatus().active) return res.json({ allowed: false });
       }
       const { verifyVoiceReturn } = await import('../../services/textHandoff.service.js');
-      const allowed = await verifyVoiceReturn(sessionId, (row, id) => canAccessSession(req, row, id));
+      const allowed = await verifyVoiceReturn(sessionId, (row, id) => mayAccessSession(req, row, id));
       res.json({ allowed });
     } catch (error: unknown) {
       log.error({ err: error }, 'Failed to check voice return');

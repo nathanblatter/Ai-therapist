@@ -78,6 +78,13 @@ describe('sweepSurveyReminders', () => {
     vi.stubEnv('QUALTRICS_REMINDER_MESSAGE_ID', 'MS_1');
   }
 
+  it('reads every enrolled participant, whatever their organization (a system job, not a read for a caller)', async () => {
+    configureEnv();
+    enrolledMock.mockResolvedValue([]);
+    await sweepSurveyReminders();
+    expect(enrolledMock.mock.calls).toEqual([['all-organizations']]);
+  });
+
   it('sends an invite for a due weekly survey and records the distribution', async () => {
     configureEnv();
     enrolledMock.mockResolvedValue([{ userId: 42, username: 'p42', enrolledAt: new Date() }]);

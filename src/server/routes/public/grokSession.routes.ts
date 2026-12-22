@@ -18,7 +18,7 @@
 
 import { Router } from 'express';
 import { getSessionAccessInfo } from '../../db/index.js';
-import { canAccessSession } from '../../utils/sessionOwnership.js';
+import { mayAccessSession } from '../../utils/sessionOwnership.js';
 import { randomUUID } from 'node:crypto';
 import { getXaiKey, hasXaiKey } from '../../config/secrets.js';
 import {
@@ -371,7 +371,7 @@ export default function grokSessionRoutes(): Router {
       if (!text) return res.status(400).json({ error: 'text is required' });
 
       const access = await getSessionAccessInfo(sessionId);
-      if (!access || !canAccessSession(req, access, sessionId)) {
+      if (!access || !(await mayAccessSession(req, access, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
       if (access.status !== 'active') return res.status(409).json({ error: 'session_not_active' });
