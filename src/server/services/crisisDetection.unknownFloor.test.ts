@@ -359,6 +359,34 @@ describe('switch OFF (absent, seeded false, malformed, unreadable): nothing is m
     expect(storedFactors()).not.toHaveProperty('unknown_turn');
   });
 
+  // Audit row 16, path (b): the sweep-only mark is part of the switch. With
+  // it off a failed sweep is stored exactly as it always was.
+  it.each(OFF)('%s: a failed periodic sweep is stored with no marker', async (_n, value) => {
+    await bootWithFloor(value);
+    createMock.mockRejectedValue(OVERLOADED());
+    const sessionId = `sess-floor-off-sweep-${++seq}`;
+    const results = [];
+    for (let i = 0; i < SWEEP_EVERY + 2; i++) {
+      results.push(
+        await settle(
+          analyzeMessageRisk(
+            { content: `we talked about my week, part ${i}`, session_id: sessionId, message_id: i },
+            [],
+          ),
+        ),
+      );
+    }
+    // The sweep did come due and fail...
+    expect(results.some((r) => r.assessmentStatus !== 'scored')).toBe(true);
+    // ...and nothing is marked, on the result or on the row.
+    for (const r of results) expect(r).not.toHaveProperty('unknownTurn');
+    for (const insert of riskInserts()) {
+      const stored = JSON.parse(insert[1][4] as string) as Record<string, unknown>;
+      expect(stored).not.toHaveProperty('unknown_turn');
+      expect(stored).not.toHaveProperty('response');
+    }
+  });
+
   it.each(OFF)('%s: a scorer exception is the bare 0 / none and the integrity event, as before', async (_n, value) => {
     await bootWithFloor(value);
     const r = await settle(
