@@ -1,4 +1,4 @@
-This is the read-only harness enforcement audit for ai-therapist-484, taken at origin/main `bdae204` on 2026-12-22 and committed here verbatim below this paragraph. Every file and line reference refers to that commit, not to the current tree. The fixes for its findings are tracked as ai-therapist-485 to ai-therapist-499 and by the PRD "The delightful harness".
+This is the read-only harness enforcement audit for ai-therapist-484, taken at origin/main `bdae204` on 2026-12-22 and committed here verbatim below this paragraph. Every file and line reference refers to that commit, not to the current tree. The fixes for its findings are tracked as ai-therapist-485 to ai-therapist-499 and by the PRD "The delightful harness". The re-grade after those fixes is in [harness-audit-2026-12-recount.md](harness-audit-2026-12-recount.md).
 
 # ai-therapist-484: harness enforcement audit (read-only)
 
