@@ -35,16 +35,40 @@
 //   - a safety-critical event (isSafetyCriticalEvent: a crisis flag, a page
 //     decision, a monitoring failure) goes to EVERY researcher at once, so
 //     nobody who must act is blinded, but as a MINIMAL payload
-//     (utils/staffEventClasses.ts minimalPayload): which session, how severe,
-//     which component and when, with a `redaction_withheld` marker
-//     (reason 'organization_unknown'). No username, no session name, no
-//     transcript text, no factors, no free text. The lookup is then retried
-//     (bounded: `criticalRetryDelaysMs` then `orgUnknownFollowUpDelaysMs`),
-//     and when it resolves the FULL event is delivered to the owning
-//     organization's researchers and the participant's care team. Each such
-//     broadcast is recorded as an `org_unknown_broadcast` integrity event on
-//     the session, saying whether the full event was delivered. An event never
-//     waits on a slow or failing lookup for more than a moment
+//     (utils/staffEventClasses.ts minimalPayload): every operational fact is
+//     kept (which session, the outcome of a paging decision, severity, score,
+//     level, times) and `message` says what happened and what to do in fixed
+//     words built from those fields, so "page NOT delivered" and "NOT
+//     RECORDED: enter it by hand" still reach whoever must act. Identity and
+//     content are removed (usernames, user ids, transcript text, factors,
+//     free text), and the alert is marked UNCONFIRMED (`redaction_withheld`,
+//     reason 'organization_unknown', with an `alertId`). The lookup is then
+//     retried (bounded: `criticalRetryDelaysMs` then
+//     `orgUnknownFollowUpDelaysMs`) and the alert ends in exactly one of
+//     three ways, recorded as an `org_unknown_broadcast` integrity event on
+//     the session:
+//       delivered            the organization resolved: the FULL event goes to
+//                            its researchers and the participant's care team,
+//                            as a late copy (`feed_delivery`: which alert it
+//                            completes and how old the event is, so a
+//                            receiver does not let it overwrite newer state);
+//       sandbox_retracted    the participant is a sandbox account, whose
+//                            events are never streamed: every researcher is
+//                            sent 'staff:alert-retracted' for that `alertId`
+//                            and the admin client removes the alert;
+//       irb_study_fallback   nothing resolved after the last attempt: the FULL
+//                            event goes to the irb-study researchers, so that
+//                            somebody holds the whole alert. The study team is
+//                            the fallback because it already has custody of
+//                            every session with no owner, operates the
+//                            platform (it receives the system alerts and
+//                            carries the on-call pager), and is the one
+//                            organization every deployment has. The cost is
+//                            that the study team may see the content of one
+//                            safety-critical event of another organization's
+//                            participant during a database outage; the
+//                            alternative is that nobody does.
+//     An event never waits on a slow or failing lookup for more than a moment
 //     (`criticalWaitMs`), and a participant already seen keeps their last
 //     known organization while lookups fail (see the cache below; a cached
 //     "sandbox" answer is not kept the same way). An isolation failure must
@@ -60,6 +84,7 @@
 // of that session now; otherwise the same event arrives with its content
 // fields removed and a `redaction_withheld` marker. No event is ever dropped
 // by the gate, and therapist and caseworker rooms are never touched by it.
+import { randomBytes } from 'node:crypto';
 import type { Server as SocketIOServer } from 'socket.io';
 import {
   getSessionAccessInfo,
@@ -71,7 +96,14 @@ import {
 
 import { createLogger } from './logger.js';
 import { noteIntegrityEvent } from '../services/sessionIntegrity.service.js';
-import { isContentBearingEvent, minimalPayload, withheldPayload } from './staffEventClasses.js';
+import {
+  isContentBearingEvent,
+  lateCopy,
+  minimalPayload,
+  withheldPayload,
+  type MinimalAlert,
+} from './staffEventClasses.js';
+import { STAFF_ALERT_RETRACTED_EVENT, type StaffAlertRetraction } from '../../shared/staffFeed.js';
 import {
   FEED_STATE_READ_TIMEOUT_MS,
   contentRoom,
@@ -403,9 +435,22 @@ interface ResearcherEmitOptions {
    *  not apply to this emit (switch off, no session, no content fields), and
    *  the event is sent exactly as it was before the gate existed. */
   plan: FeedPlan | null;
+  /** Names the organization-unknown alert this emit is (when the audience is
+   *  unknown) or follows. */
+  alert?: MinimalAlert | null;
   /** This is the full event following a minimal one: if the organization is
-   *  still unknown, do not send the minimal payload a second time. */
+   *  still unknown, do not send the minimal payload a second time, and do not
+   *  send researchers with no organization of their own a second copy. */
   afterMinimal?: boolean;
+}
+
+// Names an organization-unknown alert across every process: this process's
+// boot nonce and a counter (the sequence within the process).
+const ALERT_BOOT = randomBytes(4).toString('hex');
+let alertSeq = 0;
+function newAlert(): MinimalAlert {
+  alertSeq += 1;
+  return { alertId: `${ALERT_BOOT}-${alertSeq}`, at: Date.now() };
 }
 
 /** The slice of socket.io's BroadcastOperator a gated emit uses. */
@@ -418,7 +463,14 @@ interface ExceptEmitter {
  * received the event before still receives it; who gets the content is
  * decided by `plan` and, for 'duty', by the duty rooms.
  */
-function emitGated(io: AdminBroadcastIo, event: string, payload: unknown, room: string, plan: FeedPlan): void {
+function emitGated(
+  io: AdminBroadcastIo,
+  event: string,
+  payload: unknown,
+  room: string,
+  plan: FeedPlan,
+  afterMinimal: boolean,
+): void {
   const withheld = withheldPayload(event, payload);
   if (plan === 'open') {
     io.to(room).emit(event, payload);
@@ -434,7 +486,10 @@ function emitGated(io: AdminBroadcastIo, event: string, payload: unknown, room: 
   // A researcher whose own organization has not resolved: the minimal
   // payload, as without the gate (nothing says they belong to this
   // organization, and the by-id gates would not let them open the session).
-  if (isSafetyCriticalEvent(event)) io.to(UNSCOPED_RESEARCHERS_ROOM).emit(event, minimalPayload(event, payload));
+  // (After a minimal alert they already hold their copy of this event.)
+  if (isSafetyCriticalEvent(event) && !afterMinimal) {
+    io.to(UNSCOPED_RESEARCHERS_ROOM).emit(event, minimalPayload(event, payload));
+  }
 }
 
 function emitToResearchers(
@@ -449,14 +504,17 @@ function emitToResearchers(
   const critical = isSafetyCriticalEvent(event);
   if (audience.kind === 'room') {
     if (options.plan !== null) {
-      emitGated(io, event, payload, audience.room, options.plan);
+      emitGated(io, event, payload, audience.room, options.plan, options.afterMinimal === true);
       return;
     }
     io.to(audience.room).emit(event, payload);
     // A researcher whose own organization has not resolved is in no
     // organization room; they still get every safety-critical event, as the
-    // minimal payload: nothing says they belong to this organization.
-    if (critical) io.to(UNSCOPED_RESEARCHERS_ROOM).emit(event, minimalPayload(event, payload));
+    // minimal payload: nothing says they belong to this organization. (After
+    // a minimal alert they already hold their copy of this event.)
+    if (critical && !options.afterMinimal) {
+      io.to(UNSCOPED_RESEARCHERS_ROOM).emit(event, minimalPayload(event, payload));
+    }
     return;
   }
   if (critical) {
@@ -471,7 +529,7 @@ function emitToResearchers(
       `Safety-critical event ${event} for ${subject} has no resolvable organization (${audience.reason}); ` +
         'sent to every researcher with identifying and content fields removed',
     );
-    const minimal = minimalPayload(event, payload);
+    const minimal = minimalPayload(event, payload, options.alert ?? newAlert());
     for (const room of ALL_RESEARCHER_ROOMS) io.to(room).emit(event, minimal);
     return;
   }
@@ -497,24 +555,77 @@ function orgUnknownReason(reason: string): string {
 }
 
 /**
- * Record that a safety-critical event went to every organization as a minimal
- * payload (harness audit row 12). Written once the follow-up has finished, so
- * the row says whether the owning organization received the full event. Only
- * an event that names a session can be recorded (the table is per session);
- * every case is in the error log.
+ * How an organization-unknown alert ended (see the file header). 'abandoned'
+ * is a test hook clearing the caches under a follow-up: nothing more is done.
  */
-function recordOrgUnknownBroadcast(
-  sessionId: string | undefined,
+type FollowOutcome = 'delivered' | 'sandbox' | 'unresolved' | 'abandoned';
+
+/**
+ * Close an organization-unknown alert (harness audit row 12): withdraw it if
+ * it was about a sandbox account, send the full event to the irb-study
+ * researchers if nothing resolved, and record what happened as an
+ * `org_unknown_broadcast` integrity event. Only an event that names a session
+ * can be recorded (the table is per session); every case is in the error log.
+ * Never throws.
+ */
+async function finishOrgUnknown(
+  io: AdminBroadcastIo,
   event: string,
+  payload: unknown,
+  alert: MinimalAlert,
+  outcome: FollowOutcome,
   reason: string,
-  fullDelivered: boolean,
-): void {
+  subject: string,
+  sessionId: string | undefined,
+): Promise<void> {
+  if (outcome === 'abandoned') return;
+  try {
+    if (outcome === 'sandbox') {
+      // Never streamed to researchers (C13), and every one of them was just
+      // shown an alert about it: take it back.
+      const retraction: StaffAlertRetraction = {
+        alertId: alert.alertId,
+        event,
+        ...(sessionId ? { sessionId } : {}),
+        reason: 'sandbox_account',
+        at: new Date().toISOString(),
+      };
+      for (const room of ALL_RESEARCHER_ROOMS) io.to(room).emit(STAFF_ALERT_RETRACTED_EVENT, retraction);
+      log.warn(
+        `Unconfirmed alert ${event} for ${subject} was about a sandbox account; withdrawn from every researcher`,
+      );
+    } else if (outcome === 'unresolved') {
+      log.error(
+        `Safety-critical event ${event} for ${subject}: the organization did not resolve; ` +
+          'the full event goes to the irb-study researchers',
+      );
+      const plan = await gatePlan(event, sessionId, true);
+      emitToResearchers(
+        io,
+        event,
+        lateCopy(payload, alert, 'irb_study'),
+        { kind: 'room', room: ADMIN_BROADCAST_ROOM },
+        subject,
+        { plan, alert, afterMinimal: true },
+      );
+    }
+  } catch (err) {
+    log.error({ err }, `Could not close the organization-unknown alert ${event} for ${subject}`);
+  }
   if (!sessionId) return;
   noteIntegrityEvent({
     sessionId,
     kind: 'org_unknown_broadcast',
     reason: orgUnknownReason(reason),
-    detail: { event, full_delivered: fullDelivered },
+    detail: {
+      event,
+      alert_id: alert.alertId,
+      // The owning organization received the full event. False for a sandbox
+      // account (nothing is owed) and for the irb-study fallback.
+      full_delivered: outcome === 'delivered',
+      outcome:
+        outcome === 'delivered' ? 'delivered' : outcome === 'sandbox' ? 'sandbox_retracted' : 'irb_study_fallback',
+    },
   });
 }
 
@@ -567,17 +678,14 @@ async function emitToCareTeam(
 /** The gate's session half for this event; null when the gate does not apply. */
 async function gatePlan(event: string, sessionId: string | undefined, critical: boolean): Promise<FeedPlan | null> {
   if (sessionId === undefined || !staffFeedGateOn() || !isContentBearingEvent(event)) return null;
-  // A crisis event changes what the route would serve: read the state again.
-  if (critical) noteCrisisSignalForFeed(sessionId);
-  return feedPlanForSession(sessionId, critical ? timing.criticalWaitMs : FEED_STATE_READ_TIMEOUT_MS);
+  return feedPlanForSession(sessionId, critical ? timing.criticalWaitMs : FEED_STATE_READ_TIMEOUT_MS, critical);
 }
 
 /**
  * A safety-critical event went to every organization as a minimal payload
  * because the participant's organization was unknown. Keep looking (bounded)
- * and deliver the full event to the owning organization's researchers when it
- * resolves. Returns true when it was delivered (or the participant turned out
- * to be a sandbox account, which is never streamed).
+ * and deliver the full event, as a late copy, to the owning organization's
+ * researchers when it resolves.
  */
 async function followUpUserAudience(
   io: AdminBroadcastIo,
@@ -586,27 +694,32 @@ async function followUpUserAudience(
   userId: number,
   subject: string,
   sessionId: string | undefined,
-): Promise<boolean> {
+  alert: MinimalAlert,
+): Promise<FollowOutcome> {
   const delays = [0, ...timing.criticalRetryDelaysMs, ...timing.orgUnknownFollowUpDelaysMs];
   const startedIn = cacheEpoch;
   for (const delay of delays) {
     if (delay > 0) await sleep(delay);
-    if (startedIn !== cacheEpoch) return false;
+    if (startedIn !== cacheEpoch) return 'abandoned';
     const cached = userScopeCache.get(userId);
     const audience: ResearcherAudience =
       cached && Date.now() - cached.fetchedAt <= USER_SCOPE_TTL_MS ? cached.audience : await fetchUserAudience(userId);
+    if (startedIn !== cacheEpoch) return 'abandoned';
     if (audience.kind === 'unknown') continue;
-    const plan = audience.kind === 'room' ? await gatePlan(event, sessionId, true) : null;
-    emitToResearchers(io, event, payload, audience, subject, { plan, afterMinimal: true });
-    return true;
+    if (audience.kind === 'none') return 'sandbox';
+    const plan = await gatePlan(event, sessionId, true);
+    emitToResearchers(io, event, lateCopy(payload, alert), audience, subject, { plan, alert, afterMinimal: true });
+    return 'delivered';
   }
-  log.error(
-    `Safety-critical event ${event} for ${subject}: the organization did not resolve; ` +
-      'researchers have the minimal alert only',
-  );
-  return false;
+  return 'unresolved';
 }
 
+/**
+ * Send one event to its researchers and care team. `prior` names the
+ * organization-unknown alert this delivery follows (the caller sent the
+ * minimal payload and closes the alert with the outcome returned here);
+ * without it, an alert opened here is closed here, in the background.
+ */
 async function deliver(
   io: AdminBroadcastIo,
   event: string,
@@ -615,31 +728,39 @@ async function deliver(
   tier: BroadcastTier,
   subject: string,
   sessionId?: string,
-  afterMinimal = false,
-): Promise<boolean> {
+  prior: MinimalAlert | null = null,
+): Promise<FollowOutcome> {
   const critical = isSafetyCriticalEvent(event);
   const audience = await resolveResearcherAudience(owner, critical);
+  // What is sent now: the payload itself, or (after a minimal alert) a late
+  // copy that says so.
+  const out = prior ? lateCopy(payload, prior) : payload;
   // Read from memory, never awaited: with the gate off there is no await
   // here and the emit below is the one this function always made.
   const gated =
     audience.kind === 'room' && sessionId !== undefined && staffFeedGateOn() && isContentBearingEvent(event);
   const plan = gated ? await gatePlan(event, sessionId, critical) : null;
-  emitToResearchers(io, event, payload, audience, subject, { plan, afterMinimal });
+  const alert = prior ?? (audience.kind === 'unknown' && critical ? newAlert() : null);
+  emitToResearchers(io, event, out, audience, subject, { plan, alert, afterMinimal: prior !== null });
   // Researchers everywhere have the minimal alert (sent just now, or by the
-  // caller when afterMinimal): keep looking for the owning organization. The
-  // care team below is not held up by it.
-  const followUp =
-    audience.kind === 'unknown' && critical && owner.kind === 'user'
-      ? followUpUserAudience(io, event, payload, owner.userId, subject, sessionId)
+  // caller): keep looking for the owning organization. The care team below is
+  // not held up by it.
+  const followUp: Promise<FollowOutcome> | null =
+    audience.kind === 'unknown' && critical && alert
+      ? owner.kind === 'user'
+        ? followUpUserAudience(io, event, payload, owner.userId, subject, sessionId, alert)
+        : Promise.resolve<FollowOutcome>('unresolved')
       : null;
-  if (owner.kind === 'user') await emitToCareTeam(io, event, payload, owner.userId, tier);
-  if (!followUp) return audience.kind !== 'unknown';
-  if (afterMinimal) return followUp;
+  if (owner.kind === 'user') await emitToCareTeam(io, event, out, owner.userId, tier);
+  if (!followUp || !alert) {
+    return audience.kind === 'room' ? 'delivered' : audience.kind === 'none' ? 'sandbox' : 'unresolved';
+  }
+  if (prior) return followUp;
   const reason = audience.kind === 'unknown' ? audience.reason : '';
   void followUp
-    .then((delivered) => recordOrgUnknownBroadcast(sessionId, event, reason, delivered))
+    .then((outcome) => finishOrgUnknown(io, event, payload, alert, outcome, reason, subject, sessionId))
     .catch((err: unknown) => log.error({ err }, `Follow-up of ${event} for ${subject} failed`));
-  return false;
+  return 'unresolved';
 }
 
 function ownerFromUserId(participantUserId: number | null | undefined): EventOwner {
@@ -796,8 +917,14 @@ export async function broadcastAdminEventForSession(
   tier: BroadcastTier = 'full',
 ): Promise<void> {
   const subject = `session ${sessionId.substring(0, 12)}`;
+  const critical = isSafetyCriticalEvent(event);
+  // A crisis event changes what the gate would serve of this session
+  // (flagged, unflagged, a new detection): the feed's reading of its state is
+  // stale from now, whether or not THIS event carries content, in this process
+  // and (for the crisis events) the others. Memory only; nothing is awaited.
+  if (critical && staffFeedGateOn()) noteCrisisSignalForFeed(sessionId, event.startsWith('session:crisis-'));
   const pending = resolveSessionOwner(sessionId, event);
-  if (!isSafetyCriticalEvent(event)) {
+  if (!critical) {
     await deliver(io, event, payload, await pending, tier, subject, sessionId);
     return;
   }
@@ -810,10 +937,11 @@ export async function broadcastAdminEventForSession(
     return;
   }
   // Safety-critical, owner unknown: every researcher now, without waiting,
-  // with identifying and content fields removed (the session may belong to
-  // any organization).
+  // with identity and content removed (the session may belong to any
+  // organization).
   const unknownReason = owner.reason;
-  emitToResearchers(io, event, payload, owner, subject);
+  const alert = newAlert();
+  emitToResearchers(io, event, payload, owner, subject, { plan: null, alert });
   owner = await pending;
   for (const delay of timing.criticalRetryDelaysMs) {
     if (owner.kind !== 'unknown') break;
@@ -823,8 +951,8 @@ export async function broadcastAdminEventForSession(
   // Resolved: the full event to the owning organization's researchers and to
   // the care team.
   if (owner.kind !== 'unknown') {
-    const fullDelivered = await deliver(io, event, payload, owner, tier, subject, sessionId, true);
-    recordOrgUnknownBroadcast(sessionId, event, unknownReason, fullDelivered);
+    const outcome = await deliver(io, event, payload, owner, tier, subject, sessionId, alert);
+    await finishOrgUnknown(io, event, payload, alert, outcome, unknownReason, subject, sessionId);
     return;
   }
   // Still unknown. The caller is not held any longer (it never was, beyond
@@ -838,16 +966,12 @@ export async function broadcastAdminEventForSession(
       late = cachedSessionOwner(sessionId) ?? (await readSessionOwner(sessionId, event));
       if (late.kind !== 'unknown') break;
     }
-    let fullDelivered = false;
-    if (late.kind !== 'unknown') {
-      fullDelivered = await deliver(io, event, payload, late, tier, subject, sessionId, true);
-    } else {
-      log.error(
-        `Safety-critical event ${event} for ${subject}: the session owner did not resolve (${late.reason}); ` +
-          'researchers have the minimal alert only and the care team was not reached',
-      );
-    }
-    recordOrgUnknownBroadcast(sessionId, event, unknownReason, fullDelivered);
+    if (startedIn !== cacheEpoch) return;
+    // The session owner never resolved: the care team cannot be named either
+    // (finishOrgUnknown sends the full event to the irb-study researchers).
+    const outcome: FollowOutcome =
+      late.kind !== 'unknown' ? await deliver(io, event, payload, late, tier, subject, sessionId, alert) : 'unresolved';
+    await finishOrgUnknown(io, event, payload, alert, outcome, unknownReason, subject, sessionId);
   })().catch((err: unknown) => log.error({ err }, `Follow-up of ${event} for ${subject} failed`));
 }
 

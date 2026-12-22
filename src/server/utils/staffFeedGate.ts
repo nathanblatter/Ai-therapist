@@ -4,7 +4,12 @@
 // this module it never consulted the gate, so with the gate ON live transcript
 // text, raw tool arguments and crisis factors still reached every in-org
 // researcher. This module is the three things the broadcast needs to close
-// that, and nothing here runs or changes delivery while the gate is OFF.
+// that. While the gate is OFF delivery is what it was: no emit is altered and
+// no duty room is joined. What still RUNS with the gate off, so that switching
+// it on takes effect without a restart: the background re-read of the switch
+// (at most one `system_config` read per GATE_REFRESH_MS, started by an emit),
+// and one timer per connected researcher socket that reads the switch every
+// DUTY_RECHECK_MS (15 s) and, finding it off, does nothing else (no duty read).
 //
 // 1. THE SWITCH, READ FROM MEMORY (staffFeedGateOn). An emit never awaits a
 //    switch read: a crisis alert is behind it. The value is the last one
@@ -32,11 +37,18 @@
 //    The state is read with getSessionGateStates, the query the route uses,
 //    cached FEED_STATE_TTL_MS per session (a transcript stream must not put a
 //    query per fragment on the pool) and re-read at once when a crisis event
-//    for the session passes through. A safety-critical event waits for that
-//    read no longer than the broadcast's `criticalWaitMs`; when it does not
-//    arrive in time the event goes out on the last reading this process has,
-//    used in the one direction the route uses it (a flag it saw still stands;
-//    "not flagged" a moment ago is "unknown").
+//    for the session passes through (in every server process: the crisis
+//    events are announced to the others, see 4). A safety-critical event waits
+//    for that read no longer than the broadcast's `criticalWaitMs`; when it
+//    does not arrive in time the event goes out on the last reading this
+//    process has, used in the one direction the route uses it (a flag it saw
+//    still stands; "not flagged" a moment ago is "unknown"). An unreadable
+//    state never takes a safety-critical event's content away from a
+//    researcher ON DUTY: the plan is then at least 'duty', and for a session
+//    that is live as far as anything says (it was active at the last reading,
+//    or there is no reading at all: the event itself comes from a live
+//    session) it is the route's responder-first rule, `state_unknown`: 'open'
+//    inside the bounded allowance, 'duty' after it.
 //
 // 3. THE RESEARCHER HALF: DUTY ROOMS (DutyMembership). A researcher socket on
 //    declared duty sits in two rooms beside its organisation's room R:
@@ -71,15 +83,36 @@
 //      host and the database that computed the lapse time, and than a late
 //      timer; expireDueMemberships() also runs before every gated emit of
 //      this process, so a timer that is late cannot outlive the next event.
-//    - ENDING duty (DELETE /admin/api/monitoring-duty) removes the account's
-//      sockets from X and then C in every process BEFORE the end is recorded,
-//      and again after it (endDutyMemberships), so a re-check that raced the
-//      end cannot leave a socket in.
+//    - ENDING duty (DELETE /admin/api/monitoring-duty) takes the account's
+//      sockets out of X and then C in every process BEFORE the end is
+//      recorded (endDutyMemberships). Each process does it to its OWN sockets,
+//      through their memberships, on being asked (see 4): a process never
+//      removes another's sockets from a room over the adapter, because the
+//      owning process's pending "join X" timer would not know and could put
+//      the socket in X just as C was taken away (found by the two-process
+//      test). A membership that was asked to end is BLOCKED from re-entering
+//      until the route announces that the end is on record (or
+//      END_BLOCK_MS), so a re-check that raced the end cannot put it back.
 //    - A duty read that FAILS is "not on duty" (the reader's rule): the socket
 //      comes out. It keeps receiving every event, with content withheld.
-//    - Each socket's duty is re-read every DUTY_RECHECK_MS, which is also how
-//      a declaration made in another process, or the gate being switched on,
-//      reaches it (a declaration made in this process applies at once).
+//    - Each socket's duty is re-read every DUTY_RECHECK_MS, which is how the
+//      gate being switched on reaches it, and the fallback for a declaration
+//      made in another process when the announcement below does not arrive.
+//
+// 4. BETWEEN SERVER PROCESSES (registerFeedClusterSync). A declaration is
+//    recorded by whichever process served the request; the researcher's
+//    sockets may be on another. The declaring process announces it with the
+//    socket.io adapter's serverSideEmit ('feed:duty-changed', the account id)
+//    and waits, bounded, for every other process to answer that it has put
+//    that account's sockets where the duty says (announceDutyChange), before
+//    the request is answered. Ending duty asks first ('feed:duty-ending') and
+//    waits for every process to answer that the account's sockets are out of
+//    both rooms. A process that does not answer inside
+//    DUTY_ANNOUNCE_TIMEOUT_MS is not waited for: its sockets follow at its
+//    next re-check, within DUTY_RECHECK_MS. A crisis event announces
+//    'feed:crisis-signal' the same way (not waited for), so every process
+//    reads that session's state again. With one process, or no cluster
+//    adapter, nothing is sent.
 //    When a socket comes off duty, lapses, or the gate is found on while it
 //    is not on duty, it also leaves every `session:<id>` room (the raw
 //    `messages:new` stream) whose session is not open for crisis response.
@@ -179,11 +212,26 @@ export function clearStaffFeedStateForTest(): void {
   feedReads.clear();
 }
 
-/** A crisis event for this session is passing through: read its state again. */
-export function noteCrisisSignalForFeed(sessionId: string): void {
+function markFeedStateStale(sessionId: string): void {
   const hit = feedStates.get(sessionId);
   // Keep the reading (it may be needed as the fallback) but make it stale.
   if (hit) hit.at = Math.min(hit.at, Date.now() - FEED_STATE_TTL_MS - 1);
+}
+
+/**
+ * A safety-critical event for this session is passing through: read its state
+ * again before the next gated emit. `announce`: tell the other server
+ * processes too (the crisis events: a flag set or cleared, a detection).
+ * Memory and one fire-and-forget message; never throws.
+ */
+export function noteCrisisSignalForFeed(sessionId: string, announce = false): void {
+  markFeedStateStale(sessionId);
+  if (!announce || !clusterIo) return;
+  try {
+    clusterIo.serverSideEmit(CRISIS_SIGNAL_EVENT, sessionId);
+  } catch (err) {
+    log.error({ err }, 'could not announce a crisis signal to the other server processes');
+  }
 }
 
 function readFeedState(sessionId: string): Promise<FeedReading | 'failed'> {
@@ -220,14 +268,27 @@ function planFromState(state: SessionGateState | null): FeedPlan {
   return state.recentHighRisk === true ? 'open' : 'duty';
 }
 
-/** The plan when the state could not be read now (failed or too slow). */
-function planFromMemory(sessionId: string): FeedPlan {
+/**
+ * The plan when the state could not be read now (failed or too slow).
+ * `critical`: the event is safety-critical, so an unreadable state must not
+ * take its content away from a researcher on duty (see the file header).
+ */
+function planFromMemory(sessionId: string, critical: boolean): FeedPlan {
   const hit = feedStates.get(sessionId);
-  if (!hit || !hit.state || Date.now() - hit.at > FEED_STATE_MAX_AGE_MS) return 'closed';
-  // A flag this process saw still stands; anything else it saw is unknown now.
-  if (hit.state.crisisFlagged === true) return 'open';
-  if (hit.state.status !== 'active') return 'closed';
-  // Active, crisis state unknown: the bounded state_unknown exception.
+  const known = hit && Date.now() - hit.at <= FEED_STATE_MAX_AGE_MS ? hit : null;
+  if (known) {
+    // The last read worked and found no such session.
+    if (!known.state) return critical ? 'duty' : 'closed';
+    // A flag this process saw still stands; anything else it saw is unknown now.
+    if (known.state.crisisFlagged === true) return 'open';
+    if (known.state.status !== 'active') return critical ? 'duty' : 'closed';
+  } else if (!critical) {
+    // Nothing is known about the session and nothing says it is live.
+    return 'closed';
+  }
+  // Live as far as anything says (active at the last reading, or a
+  // safety-critical event with no reading), crisis state unknown: the
+  // route's responder-first rule, bounded (services/gateStateOutage.ts).
   return allowStateUnknownView(FEED_VIEWER, sessionId) ? 'open' : 'duty';
 }
 
@@ -235,7 +296,7 @@ function planFromMemory(sessionId: string): FeedPlan {
  * The session half of the gate decision for one event (see the file header).
  * Never throws. `maxWaitMs` bounds how long the caller waits for a state read.
  */
-export async function feedPlanForSession(sessionId: string, maxWaitMs: number): Promise<FeedPlan> {
+export async function feedPlanForSession(sessionId: string, maxWaitMs: number, critical = false): Promise<FeedPlan> {
   const hit = feedStates.get(sessionId);
   if (hit && Date.now() - hit.at <= FEED_STATE_TTL_MS) return planFromState(hit.state);
   const pending = readFeedState(sessionId);
@@ -251,9 +312,9 @@ export async function feedPlanForSession(sessionId: string, maxWaitMs: number): 
     // The read goes on and fills the cache for the next event. Too slow for
     // this one is treated like a failure: the state is unknown now.
     noteGateStateReadFailed();
-    return planFromMemory(sessionId);
+    return planFromMemory(sessionId, critical);
   }
-  if (result === 'failed') return planFromMemory(sessionId);
+  if (result === 'failed') return planFromMemory(sessionId, critical);
   return planFromState(result.state);
 }
 
@@ -275,7 +336,7 @@ const dutyTiming = {
   roomStepMs: 500,
   /** A socket leaves the content room this long before its duty lapses. */
   lapseMarginMs: 5_000,
-  /** How often each researcher socket's duty is read again. */
+  /** How often each researcher socket's duty is read again (DUTY_RECHECK_MS). */
   recheckMs: 15_000,
 };
 const DEFAULT_DUTY_TIMING = { ...dutyTiming };
@@ -317,6 +378,8 @@ export class DutyMembership {
   private recheckTimer: ReturnType<typeof setTimeout> | null = null;
   /** When this socket last left X (ms); 0 when it never has. */
   private xLeftAt = 0;
+  /** Not to re-enter before this time: duty is being ended (see block). */
+  private blockedUntil = 0;
   private stopped = false;
 
   constructor(
@@ -346,6 +409,21 @@ export class DutyMembership {
     if (this.deadline <= 0 || now < this.deadline) return;
     if (now >= this.deadline + dutyTiming.lapseMarginMs) this.leaveNow('duty lapsed');
     else this.leaveInSteps('duty lapsed');
+  }
+
+  /**
+   * Duty is being ended for this account: out, in two steps, and no re-entry
+   * until unblock() (the end is on record) or END_BLOCK_MS has passed (the
+   * record was not written: the researcher is still on duty and the socket
+   * comes back at a later re-check).
+   */
+  block(): void {
+    this.blockedUntil = Date.now() + END_BLOCK_MS;
+    this.leaveInSteps('duty ended');
+  }
+
+  unblock(): void {
+    this.blockedUntil = 0;
   }
 
   /** Leave X, remembering when: C may not be left for one step after it. */
@@ -450,6 +528,8 @@ export class DutyMembership {
       const lapseAt = await this.readLapse();
       if (generation !== this.generation || this.stopped) return;
       const now = Date.now();
+      // Being ended: stay out whatever was read (the end may not be on record yet).
+      if (now < this.blockedUntil) return;
       if (lapseAt === null || lapseAt - dutyTiming.lapseMarginMs - dutyTiming.roomStepMs <= now) {
         this.leaveInSteps(lapseAt === null ? 'not on duty' : 'duty about to lapse');
         // Not on duty with the gate on: no gated session room either, however
@@ -568,15 +648,12 @@ export function expireDueMemberships(): void {
   for (const membership of memberships.values()) membership.expireIfDue(now);
 }
 
-/** Duty was declared or renewed in this process: apply it to the account's
- *  sockets here at once (other processes pick it up at their next re-check). */
+/** Put this account's sockets IN THIS PROCESS where its duty says, now.
+ *  Called when a duty change is on record: lifts the block of an ending. */
 export async function refreshDutyMemberships(userId: number): Promise<void> {
-  await Promise.all([...memberships.values()].filter((m) => m.userId === userId).map((m) => m.refresh()));
-}
-
-/** The slice of a socket.io Server ending duty needs. */
-export interface DutyRoomsIo {
-  in: (room: string) => { socketsLeave: (rooms: string | string[]) => void };
+  const mine = [...memberships.values()].filter((m) => m.userId === userId);
+  for (const m of mine) m.unblock();
+  await Promise.all(mine.map((m) => m.refresh()));
 }
 
 function sleep(ms: number): Promise<void> {
@@ -585,43 +662,132 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-/**
- * Take every socket of this account out of the duty rooms, in every server
- * process: X first, C one step later (never the state that receives no copy).
- * Resolves when both steps are done here and issued to the other processes.
- * The monitoring-duty route calls it before it records the end of a
- * declaration and again after. `orgRooms` is the account's organisation room
- * (the rooms of sockets in other processes are named from it); the rooms of
- * this process's own sockets are always included.
- */
-export async function endDutyMemberships(
-  io: DutyRoomsIo | null | undefined,
-  userId: number,
-  orgRooms: readonly string[] = [],
-): Promise<void> {
-  const local = [...memberships.values()].filter((m) => m.userId === userId);
-  // Nothing to leave anywhere this process can reach.
-  if (!io && local.length === 0) return;
-  const xRooms = new Set<string>(orgRooms.map(noWithheldRoom));
-  const cRooms = new Set<string>(orgRooms.map(contentRoom));
-  for (const m of local) {
-    const names = m.roomNames();
-    xRooms.add(names.x);
-    cRooms.add(names.c);
-    m.leaveInSteps('duty ended');
-  }
-  try {
-    if (io && xRooms.size > 0) io.in(`user:${userId}`).socketsLeave([...xRooms]);
-  } catch (err) {
-    log.error({ err }, 'could not remove the duty rooms of an account in other server processes');
-  }
+/** Take this account's sockets IN THIS PROCESS out of the duty rooms: X now,
+ *  C one step later, and no re-entry until the end is announced as recorded. */
+async function endLocalMemberships(userId: number): Promise<void> {
+  const mine = [...memberships.values()].filter((m) => m.userId === userId);
+  if (mine.length === 0) return;
+  for (const m of mine) m.block();
   await sleep(dutyTiming.roomStepMs);
-  for (const m of local) m.leaveNow('duty ended');
+  // (leaveInSteps has its own timer for this; done here too so the caller
+  // can rely on it when this resolves.)
+  for (const m of mine) m.leaveNow('duty ended');
+}
+
+// ---- 4. between server processes -----------------------------------------------
+
+const DUTY_CHANGED_EVENT = 'feed:duty-changed';
+const DUTY_ENDING_EVENT = 'feed:duty-ending';
+const CRISIS_SIGNAL_EVENT = 'feed:crisis-signal';
+/** Longest a request waits for the other processes to answer an announcement. */
+export const DUTY_ANNOUNCE_TIMEOUT_MS = 2_000;
+/** How long a membership asked to end stays out when no "recorded" follows. */
+const END_BLOCK_MS = 10_000;
+
+/** The slice of a socket.io Server the cluster messages use. */
+export interface FeedClusterIo {
+  on: (event: string, listener: (...args: never[]) => void) => unknown;
+  serverSideEmit: (event: string, ...args: unknown[]) => unknown;
+  of: (nsp: string) => { adapter: { serverCount?: () => Promise<number> | number } };
+}
+
+/** How the other server processes answered an announcement. */
+export type AnnounceOutcome = 'single' | 'applied' | 'timeout' | 'failed';
+
+let clusterIo: FeedClusterIo | null = null;
+
+/**
+ * Listen for the other server processes' announcements, and remember `io` to
+ * announce this one's. Called once at socket setup. Idempotent per server.
+ */
+export function registerFeedClusterSync(io: FeedClusterIo): void {
+  if (clusterIo === io) return;
+  clusterIo = io;
+  const forAccount = (what: string, apply: (userId: number) => Promise<void>) =>
+    ((userId: unknown, done?: unknown) => {
+      const answer = typeof done === 'function' ? (done as (reply: string) => void) : null;
+      if (typeof userId !== 'number') {
+        answer?.('ignored');
+        return;
+      }
+      void apply(userId)
+        .catch((err: unknown) => log.error({ err }, `could not apply ${what} announced by another process`))
+        .finally(() => answer?.('applied'));
+    }) as (...args: never[]) => void;
+  io.on(DUTY_CHANGED_EVENT, forAccount('a duty change', refreshDutyMemberships));
+  io.on(DUTY_ENDING_EVENT, forAccount('the end of a duty', endLocalMemberships));
+  io.on(CRISIS_SIGNAL_EVENT, ((sessionId: unknown) => {
+    if (typeof sessionId === 'string') markFeedStateStale(sessionId);
+  }) as (...args: never[]) => void);
+}
+
+/** Test hook: forget the server (a test that builds several). */
+export function clearFeedClusterSyncForTest(): void {
+  clusterIo = null;
+}
+
+/** Ask every OTHER server process to apply `event` for this account, and wait
+ *  (bounded) for all of them to answer. Never throws. */
+async function askOtherProcesses(event: string, userId: number, extraWaitMs = 0): Promise<AnnounceOutcome> {
+  const io = clusterIo;
+  if (!io) return 'single';
   try {
-    if (io && cRooms.size > 0) io.in(`user:${userId}`).socketsLeave([...cRooms]);
+    const count = await io.of('/').adapter.serverCount?.();
+    if (typeof count !== 'number' || count <= 1) return 'single';
+    const outcome = await new Promise<AnnounceOutcome>((resolve) => {
+      // The adapter answers the callback itself when its own (longer) request
+      // timeout passes; this timer is what bounds the wait.
+      const timer = setTimeout(() => resolve('timeout'), DUTY_ANNOUNCE_TIMEOUT_MS + extraWaitMs);
+      timer.unref?.();
+      io.serverSideEmit(event, userId, (err: unknown) => {
+        clearTimeout(timer);
+        resolve(err ? 'timeout' : 'applied');
+      });
+    });
+    if (outcome !== 'applied') {
+      log.warn(
+        `${event} for account ${userId} was not confirmed by every server process; ` +
+          'the others follow at their next duty re-check',
+      );
+    }
+    return outcome;
   } catch (err) {
-    log.error({ err }, 'could not remove the content rooms of an account in other server processes');
+    log.error({ err }, `could not announce ${event} to the other server processes`);
+    return 'failed';
   }
+}
+
+/**
+ * This account's duty changed and the change is ON RECORD (declared, renewed,
+ * ended): put its sockets where the duty says in EVERY server process, and
+ * resolve when all of them have (or DUTY_ANNOUNCE_TIMEOUT_MS has passed: a
+ * process that did not answer catches up at its next re-check, within
+ * DUTY_RECHECK_MS). Returns how the other processes answered. Never throws.
+ */
+export async function announceDutyChange(userId: number): Promise<AnnounceOutcome> {
+  const local = refreshDutyMemberships(userId).catch((err: unknown) =>
+    log.error({ err }, 'could not apply the duty change to live sockets'),
+  );
+  const others = await askOtherProcesses(DUTY_CHANGED_EVENT, userId);
+  await local;
+  return others;
+}
+
+/**
+ * Duty is about to be ended for this account: take every socket of it out of
+ * the duty rooms, in every server process (each its own: see the file
+ * header), X first and C one step later, and keep them out until the end is
+ * announced as recorded (announceDutyChange). Resolves when this process's
+ * are out and every other process has answered that its are (bounded). The
+ * monitoring-duty route calls it BEFORE it records the end. Never throws.
+ */
+export async function endDutyMemberships(userId: number): Promise<AnnounceOutcome> {
+  const local = endLocalMemberships(userId).catch((err: unknown) =>
+    log.error({ err }, 'could not take live sockets out of the duty rooms'),
+  );
+  const others = await askOtherProcesses(DUTY_ENDING_EVENT, userId, dutyTiming.roomStepMs);
+  await local;
+  return others;
 }
 
 /** Test hook: forget every membership. */

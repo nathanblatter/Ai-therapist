@@ -563,18 +563,25 @@ Found in review of the gate and fixed unconditionally:
   carries its payload to every organization** (harness audit row 12). When
   the session or organization lookup fails or takes longer than 250 ms, every
   researcher of every organization is still alerted at once, with a minimal
-  payload: which session, the severity, score and time, a fixed line saying
-  the organization could not be determined, and the marker
-  `redaction_withheld.reason = organization_unknown`. No username, no session
-  name, no transcript text, no factors. The lookup is retried (250 ms and 1 s
-  while the caller waits, then 5 s and 15 s in the background); when it
-  resolves, the full event goes to the owning organization's researchers and
-  the participant's care team, and to nobody else. Each occurrence is an
+  alert marked unconfirmed: every operational fact (which session, the
+  outcome of a paging decision, severity, score, level, times) and a fixed
+  line saying what happened and what to do, built from those fields, with the
+  marker `redaction_withheld.reason = organization_unknown`. No username, no
+  session name, no transcript text, no factors, no free text. The lookup is
+  retried (250 ms and 1 s while the caller waits, then 5 s and 15 s in the
+  background) and the alert ends in exactly one way: the full event to the
+  owning organization's researchers and the participant's care team, as a
+  late copy the client will not let overwrite newer state; a retraction to
+  every researcher when the session turns out to be a sandbox account's; or,
+  when nothing resolved, the full event to the irb-study researchers, so that
+  somebody holds the whole alert. Each occurrence is an
   `org_unknown_broadcast` integrity event on the session, saying why and
-  whether the full event was delivered. A researcher socket whose own
-  organization could not be resolved (`researchers:unscoped`) gets the same
-  minimal payload for every safety-critical event. Nothing changes while the
-  lookups answer: `docs/caseload-rbac.md` has the routing table.
+  which of the three happened. A researcher socket whose own organization
+  could not be resolved (`researchers:unscoped`) gets the minimal alert for
+  every safety-critical event, with reason `viewer_organization_unknown`.
+  Nothing changes while the lookups answer: `docs/caseload-rbac.md` has the
+  routing table, the kept and removed fields and the reason for the
+  fallback.
 - **A cached "sandbox participant" answer never suppresses a safety-critical
   event on its own.** The broadcast remembers each participant's organization
   and sandbox status. A known organization is still kept while lookups fail,
@@ -666,14 +673,34 @@ What keeps content from a socket that is not on duty:
   timers, 5 seconds before it. The feed also checks the lapse time of every
   local socket before each gated emit, so a late timer cannot outlive the
   next event.
-- **Ending duty** (`DELETE /admin/api/monitoring-duty`) removes the account's
-  sockets from the duty rooms in every process before the end is recorded,
-  and again after it. With the gate on this request takes about a second.
+- **Ending duty** (`DELETE /admin/api/monitoring-duty`) takes the account's
+  sockets out of the duty rooms in every server process before the end is
+  recorded. Each process removes its own sockets when asked
+  (`feed:duty-ending`) and keeps them out until it is told the end is on
+  record, so a re-check that raced the end cannot put one back. With the gate
+  on this request takes about half a second, and up to 2.5 s when another
+  process does not answer.
 - A duty read that fails is "not on duty": the socket comes out and keeps
   receiving every event with content withheld.
-- Every socket re-reads its duty every 15 seconds, which is also how a
-  declaration made on another server process, or the switch being turned on,
-  reaches it (at most 15 seconds late, in the withholding direction).
+- **Between server processes.** A declaration is announced to the other
+  processes through the socket adapter (`feed:duty-changed`) and the request
+  is answered only when each has put that account's sockets where the duty
+  says, or 2 s have passed. A crisis event is announced the same way
+  (`feed:crisis-signal`, not waited for), so every process reads that
+  session's state again instead of trusting its 2 s cache.
+- Every socket re-reads its duty every 15 seconds. That is how the switch
+  being turned on reaches it, and the fallback when an announcement did not
+  arrive (at most 15 seconds late, in the withholding direction).
+- **A safety-critical event never loses its content for a researcher on duty
+  because the session state could not be read.** When the read fails or is
+  too slow, the plan is at least "duty"; for a session that is live as far as
+  anything says, it is the transcript route's responder-first rule
+  (`state_unknown`: open inside the bounded allowance, duty after it).
+- **With the switch off**, no emit is altered and no duty room is joined.
+  Two things still run so that turning it on needs no restart: at most one
+  background `system_config` read per 5 s (started by an emit), and one timer
+  per connected researcher socket that reads the switch every 15 s and does
+  nothing else while it is off.
 - When a socket comes off duty, by end or by lapse, it also leaves every
   per-session live room whose session is not open for crisis response, and is
   sent `session:join-denied` for each.

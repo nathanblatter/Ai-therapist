@@ -448,7 +448,12 @@ describe('broadcastAdminEvent: organization unknown', () => {
     for (const [index, room] of rooms().entries()) {
       const sent = emit.mock.calls[index][1];
       if (room === 'therapist:7') expect(sent).toEqual(payload);
-      else {
+      else if (sent.feed_delivery) {
+        // Nothing can ever resolve a participant id that is not a number: the
+        // full event goes to the irb-study researchers at once (the fallback).
+        expect(room).toBe('admin-broadcast');
+        expect(sent.feed_delivery).toMatchObject({ late: true, fallback: 'irb_study' });
+      } else {
         expect(sent).toMatchObject({ sessionId: 's1', severity: 'high' });
         expect(sent.redaction_withheld.reason).toBe('organization_unknown');
       }
@@ -597,17 +602,28 @@ describe('broadcastAdminEventForSession', () => {
     // Every researcher first, as the minimal payload (the session could be
     // any organization's). When the database answers: the full event to the
     // owning organization's researchers, and the participant's therapist.
-    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'researchers:org:5', 'researchers:unscoped', 'therapist:9']);
+    // (A researcher with no organization of their own keeps the one minimal
+    // copy: no second one when the full event follows.)
+    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'researchers:org:5', 'therapist:9']);
     const minimal = {
       sessionId: 'sess-crisis',
       severity: 'high',
-      message: expect.stringContaining('organisation could not be determined'),
-      redaction_withheld: { fields: [], reason: 'organization_unknown' },
+      message: expect.stringMatching(
+        /^HIGH risk detected \[UNCONFIRMED: this session's organisation could not be determined/,
+      ),
+      redaction_withheld: {
+        fields: [],
+        reason: 'organization_unknown',
+        alertId: expect.any(String),
+        at: expect.any(String),
+      },
     };
     expect(emit.mock.calls.slice(0, 3)).toEqual(EVERY_RESEARCHER.map(() => ['session:crisis-detected', minimal]));
-    expect(emit.mock.calls[3]).toEqual(['session:crisis-detected', payload]); // researchers:org:5
-    expect(emit.mock.calls[4]).toEqual(['session:crisis-detected', minimal]); // researchers:unscoped
-    expect(emit.mock.calls[5]).toEqual(['session:crisis-detected', payload]); // therapist:9
+    // The full event is a late copy: the payload plus which alert it completes.
+    const late = { ...payload, feed_delivery: expect.objectContaining({ late: true, alertId: expect.any(String) }) };
+    expect(emit.mock.calls[3]).toEqual(['session:crisis-detected', late]); // researchers:org:5
+    expect(emit.mock.calls[4]).toEqual(['session:crisis-detected', late]); // therapist:9
+    expect(payload).toEqual({ sessionId: 'sess-crisis', severity: 'high' }); // the caller's object is untouched
   });
 
   it('CRISIS ALERT, database down throughout: every researcher still receives it, and nothing throws', async () => {
@@ -649,7 +665,7 @@ describe('broadcastAdminEventForSession', () => {
     await broadcastAdminEventForSession(io, 'session:crisis-flagged', {}, 'sess-race-2');
 
     // Minimal to everyone, then the full event to the owner's organization.
-    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'admin-broadcast', 'researchers:unscoped', 'therapist:7']);
+    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'admin-broadcast', 'therapist:7']);
   });
 
   it('CRISIS ALERT never waits on a hanging session lookup: every researcher within the short wait, the care team when it answers', async () => {
@@ -676,7 +692,7 @@ describe('broadcastAdminEventForSession', () => {
     answer({ status: 'active', user_id: 77, session_type: 'voice' });
     await send;
     // Then the full event, to the owning organization only, and the care team.
-    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'researchers:org:5', 'researchers:unscoped', 'therapist:9']);
+    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'researchers:org:5', 'therapist:9']);
   });
 
   it('ORDINARY event, session row not there yet: looks once more shortly, then delivers', async () => {

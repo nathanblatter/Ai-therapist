@@ -6,13 +6,14 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  NOT_YET_SENT,
   ORG_UNKNOWN_SAFE_KEYS,
   STAFF_EVENT_CLASSES,
   isContentBearingEvent,
   minimalPayload,
   withheldPayload,
 } from './staffEventClasses.js';
-import { STAFF_FEED_WITHHELD_LABELS, staffFeedWithheld } from '../../shared/staffFeed.js';
+import { STAFF_FEED_WITHHELD_LABELS, staffFeedOperationalLine, staffFeedWithheld } from '../../shared/staffFeed.js';
 
 const SERVER_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -76,14 +77,43 @@ describe('every event sent through the staff broadcast helpers is classified', (
 
   it('every event name found in the source is in the table', () => {
     const missing = [...found.keys()].filter((name) => !(name in STAFF_EVENT_CLASSES)).sort();
-    expect(missing).toEqual([]);
+    expect(
+      missing,
+      missing.length === 0
+        ? undefined
+        : `\n\nStaff event(s) with no content classification: ${missing.join(', ')}\n` +
+            missing.map((name) => `  ${name}  (sent from ${found.get(name)})`).join('\n') +
+            '\n\nAdd each name to STAFF_EVENT_CLASSES in src/server/utils/staffEventClasses.ts:\n' +
+            "  - fields('a', 'b') naming every payload field that holds, or is written by a model or a person from,\n" +
+            '    what a participant said (transcript text, tool arguments, factors, a model-written reason,\n' +
+            '    a raw vendor object). The researcher redaction gate removes those fields for a researcher\n' +
+            '    who is not on safety-monitoring duty.\n' +
+            '  - NONE when the payload is ids, enums, numbers, times and fixed strings only.\n' +
+            '  - If the event is safety-critical (isSafetyCriticalEvent in adminBroadcast.ts: every\n' +
+            '    session:crisis-* name is), also: wrap it in keeps(..., "field") for any id or code of its own\n' +
+            '    that must survive when the organisation is unknown, and add its fixed-word line to\n' +
+            '    staffFeedOperationalLine in src/shared/staffFeed.ts.\n' +
+            'Then add the name to the list in "the content-bearing events are exactly these" below if it has\n' +
+            'content fields. Until it is classified the event reaches gated researchers reduced to the safe keys.\n',
+    ).toEqual([]);
   });
 
-  it('the table lists nothing that is no longer sent', () => {
+  it('the table lists nothing that is no longer sent (but for names classified ahead of an open pull request)', () => {
     const stale = Object.keys(STAFF_EVENT_CLASSES)
-      .filter((name) => !found.has(name))
+      // 'staff:alert-retracted' is emitted by adminBroadcast.ts itself (the
+      // withdrawal of an organisation-unknown alert), not through a helper call.
+      .filter((name) => !found.has(name) && !NOT_YET_SENT.includes(name) && name !== 'staff:alert-retracted')
       .sort();
     expect(stale).toEqual([]);
+  });
+
+  it('a name classified ahead of its code leaves NOT_YET_SENT when the code lands', () => {
+    const landed = NOT_YET_SENT.filter((name) => found.has(name));
+    expect(
+      landed,
+      `These events are now sent from the source: remove them from NOT_YET_SENT in staffEventClasses.ts: ${landed.join(', ')}`,
+    ).toEqual([]);
+    for (const name of NOT_YET_SENT) expect(STAFF_EVENT_CLASSES).toHaveProperty([name]);
   });
 
   it('the content-bearing events are exactly these', () => {
@@ -96,10 +126,12 @@ describe('every event sent through the staff broadcast helpers is classified', (
       'message:crisis-detected: factors',
       'session:crisis-detected: factors',
       'session:crisis-event-created: factors',
+      'session:crisis-output-guard: patterns, scores',
       'session:eligibility-review: reasoning',
       'session:escalation-requested: reason, message',
       'session:notable-moment: reason',
       'session:openai-update: data',
+      'session:output-guard-shadow: patterns, scores',
       'session:safety-tool-anomaly: problem',
       'sideband:error: error',
       'sideband:status-update: error, detail',
@@ -169,30 +201,305 @@ describe('withheldPayload: the event without its content', () => {
 });
 
 describe('minimalPayload: what crosses an organisation boundary', () => {
-  it('which session, how severe and when; no name, no text, no factors', () => {
-    const out = minimalPayload('session:crisis-detected', {
-      sessionId: 's1',
-      severity: 'high',
-      riskScore: 91,
-      factors: { phrases: ['end it'] },
-      messageId: 5512,
-      username: 'jdoe',
-      sessionName: 'Talking about Maria',
-      detectedAt: new Date('2026-12-22T00:00:00Z'),
-      message: 'HIGH risk detected (score: 91) - about someone else',
-      subject: 'third_party',
-    });
+  const ALERT = { alertId: 'ab12cd34-7', at: Date.parse('2026-12-22T00:00:00Z') };
+
+  it('what happened, how severe and when; no name, no text, no factors', () => {
+    const out = minimalPayload(
+      'session:crisis-detected',
+      {
+        sessionId: 's1',
+        severity: 'high',
+        riskScore: 91,
+        factors: { phrases: ['end it'] },
+        messageId: 5512,
+        username: 'jdoe',
+        sessionName: 'Talking about Maria',
+        detectedAt: new Date('2026-12-22T00:00:00Z'),
+        message: 'HIGH risk detected (score: 91) - about someone else',
+        subject: 'third_party',
+      },
+      ALERT,
+    );
     expect(out).toEqual({
       sessionId: 's1',
       severity: 'high',
       riskScore: 91,
+      messageId: 5512,
+      subject: 'third_party',
       detectedAt: new Date('2026-12-22T00:00:00Z'),
-      message: STAFF_FEED_WITHHELD_LABELS.organization_unknown,
+      message: `HIGH risk detected (score: 91) (about: third_party) [${STAFF_FEED_WITHHELD_LABELS.organization_unknown}]`,
       redaction_withheld: {
-        fields: ['factors', 'message', 'messageId', 'sessionName', 'subject', 'username'],
+        fields: ['factors', 'message', 'sessionName', 'username'],
         reason: 'organization_unknown',
+        alertId: 'ab12cd34-7',
+        at: '2026-12-22T00:00:00.000Z',
       },
     });
+  });
+
+  it("without an alert it is the receiver's own organisation that is unknown", () => {
+    const out = minimalPayload('session:crisis-flagged', { sessionId: 's1', severity: 'high', flaggedBy: 'asmith' });
+    expect(out.redaction_withheld).toEqual({ fields: ['flaggedBy'], reason: 'viewer_organization_unknown' });
+    expect(out.message).toBe(
+      `Session manually flagged as high risk by a member of staff [${STAFF_FEED_WITHHELD_LABELS.viewer_organization_unknown}]`,
+    );
+  });
+
+  // Every safety-critical event, with the payload its call site sends: which
+  // fields are removed (identity and content) and the line that is put in
+  // `message`. Everything not listed as removed is kept as it was sent.
+  const at = new Date('2026-12-22T00:00:00Z');
+  const CASES: Array<[string, Record<string, unknown>, string[], RegExp]> = [
+    [
+      'session:page-decision',
+      {
+        sessionId: 's1',
+        outcome: 'not_delivered',
+        kind: 'vendor_cut',
+        level: null,
+        riskScore: null,
+        foldedIntoSessionId: null,
+        foldedIntoActionId: null,
+        message: 'Silence check: jdoe stayed silent',
+        at,
+      },
+      ['message'],
+      /^On-call page NOT DELIVERED: on-call has NOT been told\. Contact the on-call now\. \(vendor_cut\) \[/,
+    ],
+    [
+      'session:crisis-event-created',
+      { sessionId: 's1', severity: 'medium', riskScore: 55, factors: ['hopeless'], detectedAt: at },
+      ['factors'],
+      /^MEDIUM risk detected \(score: 55\) \[/,
+    ],
+    [
+      'message:crisis-detected',
+      {
+        clientId: 42,
+        threadId: 7,
+        messageId: 99,
+        crisisEventId: 3,
+        severity: 'high',
+        riskScore: 80,
+        factors: ['x'],
+        detectedAt: at,
+      },
+      ['clientId', 'factors'],
+      /^HIGH risk detected in a message to the care team \(score: 80\) \[/,
+    ],
+    [
+      'session:crisis-flagged',
+      {
+        sessionId: 's1',
+        severity: 'high',
+        riskScore: 90,
+        flaggedBy: 'asmith',
+        flaggedAt: at,
+        message: 'Session manually flagged as high risk by asmith',
+      },
+      ['flaggedBy', 'message'],
+      /^Session manually flagged as high risk by a member of staff \[/,
+    ],
+    [
+      'session:crisis-unflagged',
+      { sessionId: 's1', unflaggedBy: 'asmith', unflaggedAt: at, message: 'Crisis flag removed by asmith' },
+      ['message', 'unflaggedBy'],
+      /^Crisis flag removed by a member of staff \[/,
+    ],
+    [
+      'session:crisis-wind-down',
+      { sessionId: 's1', initiatedBy: 'asmith', injected: false, at },
+      ['initiatedBy'],
+      /^Crisis wind-down requested by a member of staff: NOT delivered to the assistant \[/,
+    ],
+    [
+      'session:crisis-emergency',
+      {
+        sessionId: 's1',
+        severity: 'high',
+        riskScore: 95,
+        priority: 'critical',
+        message: 'CRITICAL: High-risk crisis detected - about someone else. Immediate attention required',
+        subject: 'third_party',
+        emergencyAt: at,
+        requiresImmediateIntervention: true,
+      },
+      ['message'],
+      /^CRITICAL: High-risk crisis detected - Immediate attention required \[/,
+    ],
+    [
+      'session:crisis-timer-extended',
+      { sessionId: 's1', previousLimitMinutes: 30, ceilingMinutes: 60, extendedAt: at },
+      [],
+      /^Session time limit lifted for a crisis \(30 -> 60 minutes\) \[/,
+    ],
+    [
+      'session:crisis-output-guard',
+      {
+        sessionId: 's1',
+        component: 'output_content_guard',
+        channel: 'chat',
+        surface: 'reply',
+        outcome: 'withheld',
+        shadow: false,
+        reason: 'pattern',
+        patterns: ['dose_guidance'],
+        scores: { self_harm: 0.9 },
+        message: 'An assistant reply was NOT shown to the participant',
+        at,
+      },
+      ['message', 'patterns', 'scores'],
+      /^Output content guard acted on an assistant reply \(withheld\) \[/,
+    ],
+    [
+      'session:escalation-requested',
+      {
+        sessionId: 's1',
+        urgency: 'high',
+        reason: 'they have pills',
+        requestedAt: at,
+        message: 'AI requested human attention (high): they have pills',
+      },
+      ['message', 'reason'],
+      /^AI requested human attention \(high\) \[/,
+    ],
+    [
+      'session:risk-check-required',
+      { sessionId: 's1', riskScore: 70, severity: 'medium', threshold: 60, delivered: false, requiredAt: at },
+      [],
+      /^Risk check required: NOT delivered to the assistant \(score: 70\) \[/,
+    ],
+    [
+      'session:risk-assessment-degraded',
+      {
+        sessionId: 's1',
+        component: 'risk_assessor',
+        reason: 'timeout',
+        message: 'Risk assessment degraded: assessor unavailable, keyword screen only',
+        at,
+      },
+      ['message'],
+      /^Risk assessment degraded: assessor unavailable, keyword screen only \[/,
+    ],
+    [
+      'session:moderation-terminated',
+      { sessionId: 's1', cause: 'content_filter', crisisFlagged: true, timestamp: at },
+      [],
+      /^Session ended by moderation \(content_filter\) \[/,
+    ],
+    [
+      'session:text-handoff',
+      {
+        sessionId: 'chat1',
+        continuedFrom: 'voice1',
+        reason: 'content',
+        kind: 'vendor_cut',
+        severity: 'medium',
+        participantSeverity: 'none',
+        riskScore: 40,
+        seededFrom: ['voice1', 'voice0'],
+        source: 'server',
+        at,
+      },
+      [],
+      /^Voice session continues as a text chat \(vendor_cut; call risk medium; participant risk none\) \[/,
+    ],
+    [
+      'session:eligibility-violation',
+      { sessionId: 's1', statedAge: 15, channel: 'chat', endedAt: at },
+      ['statedAge'],
+      /^Session ended: eligibility violation \(stated age under the minimum\)\. An adverse-event draft was created\. \[/,
+    ],
+    [
+      'session:safety-tool-anomaly',
+      {
+        sessionId: 's1',
+        tool: 'escalate_to_human',
+        kind: 'not_offered',
+        problem: 'called with {"reason":"pills"}',
+        at,
+      },
+      ['problem'],
+      /^Safety tool anomaly \(not_offered on escalate_to_human\) \[/,
+    ],
+    [
+      'sideband:unmonitored',
+      { sessionId: 's1', reason: 'sideband_closed', endedAt: at },
+      [],
+      /^UNMONITORED: this voice session lost its monitoring connection and was ended automatically\./,
+    ],
+    [
+      'sideband:attach-failed',
+      {
+        sessionId: 's1',
+        liveSessionId: 'sess_abc',
+        error: 'sideband attach failed after 3 attempts within 8000ms: 401 for jdoe',
+        attempts: 3,
+        failedAt: at,
+      },
+      ['error'],
+      /^Monitoring could NOT attach to this voice session after 3 attempts: no crisis detection is running on it \[/,
+    ],
+    [
+      'sideband:transcript-unverified',
+      { sessionId: 's1', itemId: 'item_1', messageId: 12, reason: 'mic_muted' },
+      [],
+      /^A voice turn could not be verified \(mic_muted\) \[/,
+    ],
+    [
+      'sideband:error',
+      { sessionId: 's1', error: { message: 'refused: "I am Maria"' }, statusCode: 500 },
+      ['error'],
+      /^Monitoring connection error \(status 500\) \[/,
+    ],
+    [
+      'sideband:disconnected',
+      { sessionId: 's1', code: 1006, reason: 'abnormal closure while jdoe spoke', disconnectedAt: at },
+      ['reason'],
+      /^Monitoring connection closed \(code 1006\) \[/,
+    ],
+  ];
+
+  it.each(CASES)('%s: operational facts kept, identity and content removed', (event, payload, removed, line) => {
+    const out = minimalPayload(event, payload, ALERT);
+    expect((out.redaction_withheld as { fields: string[] }).fields).toEqual(removed);
+    for (const [key, value] of Object.entries(payload)) {
+      if (removed.includes(key)) {
+        if (key !== 'message') expect(out).not.toHaveProperty(key);
+      } else expect(out[key]).toEqual(value);
+    }
+    expect(String(out.message)).toMatch(line);
+    expect(String(out.message)).toContain('UNCONFIRMED');
+    const text = JSON.stringify(out);
+    for (const secret of ['jdoe', 'asmith', 'Maria', 'pills', 'hopeless']) expect(text).not.toContain(secret);
+  });
+
+  it('those are all the safety-critical events in the table', () => {
+    // isSafetyCriticalEvent (adminBroadcast.ts): every session:crisis-* and
+    // message:crisis-* name, and its listed set.
+    const LISTED = [
+      'session:page-decision',
+      'session:escalation-requested',
+      'session:risk-check-required',
+      'session:risk-assessment-degraded',
+      'session:moderation-terminated',
+      'session:text-handoff',
+      'sideband:unmonitored',
+      'sideband:attach-failed',
+      'sideband:transcript-unverified',
+      'sideband:error',
+      'sideband:disconnected',
+      'session:eligibility-violation',
+      'session:safety-tool-anomaly',
+    ];
+    const critical = Object.keys(STAFF_EVENT_CLASSES).filter(
+      (e) => e.startsWith('session:crisis-') || e.startsWith('message:crisis-') || LISTED.includes(e),
+    );
+    // session:crisis-detected is the first test of this block.
+    expect([...CASES.map(([event]) => event), 'session:crisis-detected'].sort()).toEqual(critical.sort());
+    // And each has its own line, not the default.
+    for (const event of critical) expect(staffFeedOperationalLine(event, {})).not.toBe('Safety event on this session');
+    expect(staffFeedOperationalLine('session:crisis-something-new', {})).toBe('Safety event on this session');
   });
 
   it('a sentence under a safe key does not pass', () => {

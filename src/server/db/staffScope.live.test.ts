@@ -43,6 +43,7 @@ const { listRerankDecisions } = await import('./rerank.queries.js');
 const { getRateLimitedParticipants } = await import('./rateLimits.queries.js');
 const { getDataDeletionLog } = await import('./dataRetention.queries.js');
 const { getDashboardAnalytics } = await import('./analytics.queries.js');
+const { getSessionsExport } = await import('./datasetExport.queries.js');
 const { _clearIrbStudyOrgIdCache } = await import('./organizations.queries.js');
 const { staffScopeSql } = await import('./staffScope.js');
 const fixtures = await import('../../redteam/assistantFixtures.js');
@@ -233,6 +234,128 @@ describe.skipIf(!LIVE)('staff read scope of bulk reads, against real SQL', () =>
     expect(other.total + irb.total).toBe(all.total);
     expect(other.total).toBeGreaterThan(0);
     expect(mine.total).toBeLessThan(irb.total);
+  });
+
+  // Review finding 4: an account can be hard-deleted (deleteUser). Every owner
+  // column the scoped reads use is a foreign key that then either removes the
+  // row or clears the owner (so the row becomes ownerless: irb-study custody),
+  // EXCEPT data_deletion_log.user_id, which is no foreign key: its rows keep
+  // the id of an account that is gone, matched neither branch of the rule and
+  // vanished for every organization. One orphan of each kind, read by each.
+  describe('a participant of the other organization whose account was hard-deleted', () => {
+    const ORPHAN_SESSION = 'staffscope_orphan';
+    let orphanId = 0;
+    let orphanWorksheet = 0;
+
+    beforeAll(async () => {
+      if (!LIVE) return;
+      orphanId = Number(
+        (
+          await q(
+            `INSERT INTO users (username, password, role, organization_id)
+             VALUES ('staffscope_orphan_pt', 'x', 'participant', $1) RETURNING userid`,
+            [otherOrg],
+          )
+        ).rows[0].userid,
+      );
+      await q(
+        `INSERT INTO therapy_sessions (session_id, user_id, status, session_type, is_demo)
+         VALUES ($1, $2, 'ended', 'realtime', FALSE)`,
+        [ORPHAN_SESSION, orphanId],
+      );
+      orphanWorksheet = Number(
+        (
+          await q(
+            `INSERT INTO worksheet_instances (session_id, title, sections, responses, status, review_status, completed_at)
+             VALUES ($1, 'worksheet orphan', '[]'::jsonb, '{"q":"answer"}'::jsonb, 'completed', 'pending', now())
+             RETURNING instance_id`,
+            [ORPHAN_SESSION],
+          )
+        ).rows[0].instance_id,
+      );
+      await q(
+        `INSERT INTO rag_rerank_decisions (session_id, tool_name, query, candidates, chosen)
+         VALUES ($1, 'retrieve_psychoeducation', 'query orphan', '[]'::jsonb, '[]'::jsonb)`,
+        [ORPHAN_SESSION],
+      );
+      await q(
+        `INSERT INTO data_deletion_log (run_id, artifact_type, artifact_ref, session_id, user_id, reason, policy_snapshot, triggered_by)
+         VALUES (gen_random_uuid(), 'user_account', 'del-orphan', NULL, $1, 'participant_request', '{}'::jsonb, 'manual')`,
+        [orphanId],
+      );
+    });
+
+    it('before the deletion every read gives it to its own organization only', async () => {
+      const other = { orgId: otherOrg };
+      const irb = { orgId: irbOrg };
+      expect((await getDataDeletionLog(50, 0, other)).entries.map((e) => e.artifact_ref)).toContain('del-orphan');
+      expect((await getDataDeletionLog(50, 0, irb)).entries.map((e) => e.artifact_ref)).not.toContain('del-orphan');
+      expect((await listWorksheetInstancesForReview({}, other)).rows.map((r) => r.title)).toContain('worksheet orphan');
+      expect((await listWorksheetInstancesForReview({}, irb)).rows.map((r) => r.title)).not.toContain(
+        'worksheet orphan',
+      );
+      expect((await listRerankDecisions({}, other)).map((r) => r.query)).toContain('query orphan');
+      expect((await listRerankDecisions({}, irb)).map((r) => r.query)).not.toContain('query orphan');
+    });
+
+    it('after it, nothing is lost: each row is ownerless (irb-study) or gone with the account, and the totals still add up', async () => {
+      const other = { orgId: otherOrg };
+      const irb = { orgId: irbOrg };
+      const allBefore = (await getDataDeletionLog(50, 0)).total;
+      await q(`DELETE FROM users WHERE userid = $1`, [orphanId]);
+      // The schema's own rules: the session stays, without an owner.
+      const session = await q(`SELECT user_id FROM therapy_sessions WHERE session_id = $1`, [ORPHAN_SESSION]);
+      expect(session.rows).toEqual([{ user_id: null }]);
+      expect((await q(`SELECT user_id FROM data_deletion_log WHERE artifact_ref = 'del-orphan'`)).rows).toEqual([
+        { user_id: orphanId }, // not a foreign key: the id of an account that is gone
+      ]);
+
+      // Deletion log: the finding. Visible to irb-study, rows and total; to
+      // nobody else; and the unscoped total has not moved.
+      const irbLog = await getDataDeletionLog(50, 0, irb);
+      expect(irbLog.entries.map((e) => e.artifact_ref)).toContain('del-orphan');
+      expect(irbLog.total).toBe(irbLog.entries.length);
+      const otherLog = await getDataDeletionLog(50, 0, other);
+      expect(otherLog.entries.map((e) => e.artifact_ref)).not.toContain('del-orphan');
+      expect(otherLog.total).toBe(otherLog.entries.length);
+      expect((await getDataDeletionLog(50, 0, therapist())).entries.map((e) => e.artifact_ref)).not.toContain(
+        'del-orphan',
+      );
+      expect((await getDataDeletionLog(50, 0)).total).toBe(allBefore);
+      expect(irbLog.total + otherLog.total).toBe(allBefore);
+
+      // Worksheet queue and detail: the session is ownerless now.
+      const irbQueue = await listWorksheetInstancesForReview({}, irb);
+      expect(irbQueue.rows.map((r) => r.title)).toContain('worksheet orphan');
+      expect(irbQueue.total).toBe(irbQueue.rows.length);
+      expect((await listWorksheetInstancesForReview({}, other)).rows.map((r) => r.title)).not.toContain(
+        'worksheet orphan',
+      );
+      expect((await getWorksheetInstanceForReview(orphanWorksheet, irb))?.title).toBe('worksheet orphan');
+      expect(await getWorksheetInstanceForReview(orphanWorksheet, other)).toBeNull();
+
+      // Rerank decisions: the same.
+      expect((await listRerankDecisions({}, irb)).map((r) => r.query)).toContain('query orphan');
+      expect((await listRerankDecisions({}, other)).map((r) => r.query)).not.toContain('query orphan');
+      expect((await listRerankDecisions({}, therapist())).map((r) => r.query)).not.toContain('query orphan');
+
+      // Rate-limited participants: a list of accounts; the account is gone.
+      const since = new Date(Date.now() - 86_400_000);
+      for (const scope of [undefined, irb, other]) {
+        expect((await getRateLimitedParticipants(since, 1, scope)).map((r) => r.username)).not.toContain(
+          'staffscope_orphan_pt',
+        );
+      }
+
+      // Analytics and the dataset export: the session counts with irb-study,
+      // and the two organizations still add up to the whole.
+      const total = async (scope?: Parameters<typeof getDashboardAnalytics>[1]) =>
+        Number(((await getDashboardAnalytics(NO_FILTERS, scope)).metrics as { total_sessions: number }).total_sessions);
+      expect((await total(irb)) + (await total(other))).toBe(await total());
+      const asOf = new Date(Date.now() + 60_000).toISOString();
+      const exported = async (orgId?: number) => (await getSessionsExport(asOf, orgId)).length;
+      expect((await exported(irbOrg)) + (await exported(otherOrg))).toBe(await exported());
+    });
   });
 
   it('staffScopeSql binds one parameter in every form', () => {

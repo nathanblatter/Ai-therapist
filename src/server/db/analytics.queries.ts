@@ -44,8 +44,9 @@ async function getDashboardAnalyticsUnbounded(
   f: AnalyticsFilters,
   scope?: StaffReadScope,
 ): Promise<DashboardAnalyticsRow> {
-  // Every metric below is built from date_filtered_sessions, so scoping that
-  // one CTE scopes the whole dashboard, the per-participant rows of
+  // Every metric below but one is built from date_filtered_sessions, so
+  // scoping that CTE scopes them (the one that reads therapy_sessions itself,
+  // sideband_reliability, carries the same predicate): the whole dashboard, the per-participant rows of
   // user_session_counts included: with a scope (the admin route always passes
   // one) it holds only sessions the caller may read, their organisation's or
   // their caseload's (db/staffScope.ts). Without one the text is unchanged.
@@ -286,10 +287,10 @@ async function getDashboardAnalyticsUnbounded(
             COUNT(*) FILTER (WHERE sideband_connected_at IS NOT NULL) * 100.0 / NULLIF(COUNT(*), 0),
             1
           ) AS attach_success_rate
-        FROM therapy_sessions
+        FROM therapy_sessions${scoped ? ' ts' : ''}
         WHERE is_demo IS NOT TRUE
           AND session_type = 'realtime'
-          AND created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'
+          AND created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'${scoped ? `\n          AND ${scoped.sql}` : ''}
       ),
       turn_taking_ratio AS (
         SELECT

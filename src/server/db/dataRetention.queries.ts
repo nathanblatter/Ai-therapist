@@ -121,6 +121,10 @@ export interface DeletionLogRow {
   error_message: string | null;
 }
 
+/** The owner of a deletion-log entry: its user id while that account still
+ *  exists, NULL (ownerless) once it does not. See getDataDeletionLog. */
+const DELETION_LOG_OWNER_SQL = '(SELECT dlu.userid FROM users dlu WHERE dlu.userid = data_deletion_log.user_id)';
+
 /** Paged deletion-log view for the admin surface. */
 export async function getDataDeletionLog(
   limit = 50,
@@ -129,9 +133,14 @@ export async function getDataDeletionLog(
 ): Promise<{ entries: DeletionLogRow[]; total: number }> {
   // With a scope (the admin route always passes one): only entries about
   // participants the caller may read. An entry with no user id (an anonymous
-  // session's artifact) is ownerless: irb-study researchers only. The rows
-  // and the total use the same predicate.
-  const rowScope = scope ? staffScopeSql(scope, 'data_deletion_log.user_id', '$3') : null;
+  // session's artifact) is ownerless: irb-study researchers only. So is an
+  // entry whose account is GONE: data_deletion_log.user_id is not a foreign
+  // key (the log must outlive the account it records the deletion of) and
+  // deleteUser removes the users row, so the owner is resolved through users
+  // and a missing row reads as "no owner". Without that such an entry would
+  // match neither branch of the rule and vanish for every organization. The
+  // rows and the total use the same predicate.
+  const rowScope = scope ? staffScopeSql(scope, DELETION_LOG_OWNER_SQL, '$3') : null;
   const entries = await pool.query<DeletionLogRow>(
     `SELECT deletion_id, run_id, executed_at, artifact_type, artifact_ref, session_id,
             user_id, reason, triggered_by, triggered_by_user, success, error_message
@@ -145,7 +154,7 @@ export async function getDataDeletionLog(
       LIMIT $1 OFFSET $2`,
     rowScope ? [limit, offset, rowScope.value] : [limit, offset],
   );
-  const countScope = scope ? staffScopeSql(scope, 'data_deletion_log.user_id', '$1') : null;
+  const countScope = scope ? staffScopeSql(scope, DELETION_LOG_OWNER_SQL, '$1') : null;
   const totalRes = countScope
     ? await pool.query<{ count: string }>(`SELECT COUNT(*) AS count FROM data_deletion_log WHERE ${countScope.sql}`, [
         countScope.value,

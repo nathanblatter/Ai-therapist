@@ -17,7 +17,13 @@ import {
 import { canAdminAccessSessionLive } from '../middleware/caseload.js';
 import { orgIdFor } from '../middleware/org.js';
 import { joinStaffRooms, type StaffRoomState } from '../utils/staffSocketRooms.js';
-import { primeStaffFeedGate, stopDutyMembership, trackDutyMembership } from '../utils/staffFeedGate.js';
+import {
+  primeStaffFeedGate,
+  registerFeedClusterSync,
+  stopDutyMembership,
+  trackDutyMembership,
+  type FeedClusterIo,
+} from '../utils/staffFeedGate.js';
 import { researcherViewOfSession } from '../services/researcherRedactionGate.service.js';
 import { noteParticipantJoined } from '../services/crisisResources.js';
 import { replayVideoGrantBlock } from '../services/videoPrototype.service.js';
@@ -79,6 +85,9 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
   // The staff live feed reads the researcher redaction gate from memory
   // (utils/staffFeedGate.ts): start its first read now, before any event.
   void primeStaffFeedGate();
+  // Duty changes and crisis signals are announced between server processes
+  // (the Postgres adapter's serverSideEmit); nothing is sent with one process.
+  registerFeedClusterSync(io as unknown as FeedClusterIo);
 
   // Authentication: load the express session from the handshake cookie.
   io.use((socket: AuthSocket, next) => {

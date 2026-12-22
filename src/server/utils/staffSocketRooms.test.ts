@@ -335,9 +335,9 @@ describe('who receives what: two organizations, the real broadcast code', () => 
     await broadcastAdminEventForSession(io, 'session:crisis-detected', {}, 'sess-practice');
     expect(receivers('session:crisis-detected')).toEqual(['R1', 'R5', 'U', 'T5']);
     // Every researcher got the minimal alert while the organization was
-    // unknown; the owning organization (R5) then got the full event, and the
-    // unscoped researcher its minimal copy of that one too.
-    expect(copies('session:crisis-detected')).toMatchObject({ R1: 1, R5: 2, U: 2, T5: 1, T1: 0 });
+    // unknown; the owning organization (R5) then got the full event. The
+    // unscoped researcher keeps the one minimal copy.
+    expect(copies('session:crisis-detected')).toMatchObject({ R1: 1, R5: 2, U: 1, T5: 1, T1: 0 });
   });
 
   it('a system alert reaches every researcher exactly once, and no care-team or participant socket', async () => {

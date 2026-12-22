@@ -20,6 +20,7 @@ vi.mock('../db/index.js', () => mocks);
 const integrity = vi.hoisted(() => ({ noteIntegrityEvent: vi.fn() }));
 vi.mock('../services/sessionIntegrity.service.js', () => integrity);
 
+import { STAFF_FEED_WITHHELD_LABELS } from '../../shared/staffFeed.js';
 import {
   USER_SCOPE_MAX_AGE_MS,
   broadcastAdminEvent,
@@ -91,6 +92,21 @@ describe('lookups answer: nothing here changes anything', () => {
   });
 });
 
+/** The late full copies: rooms, and that each is the event plus `feed_delivery`. */
+function lateCopies(
+  sent: Array<{ room: string; event: string; payload: Record<string, unknown> }>,
+  of: Record<string, unknown> = ALERT,
+) {
+  const late = sent.filter((s) => s.payload.feed_delivery !== undefined && s.payload.redaction_withheld === undefined);
+  for (const s of late) {
+    const { feed_delivery: delivery, ...rest } = s.payload;
+    expect(rest).toEqual(of);
+    expect(delivery).toMatchObject({ late: true, alertId: expect.any(String), at: expect.any(String) });
+    expect((delivery as { ageMs: number }).ageMs).toBeGreaterThanOrEqual(0);
+  }
+  return late;
+}
+
 describe('a safety-critical event whose organization is unknown', () => {
   it('session lookup fails, then recovers: minimal to every organization, then the full event to the owner, recorded', async () => {
     const { io, sent } = makeIo();
@@ -102,45 +118,86 @@ describe('a safety-critical event whose organization is unknown', () => {
 
     const minimal = sent.slice(0, 3);
     expect(minimal.map((s) => s.room)).toEqual(EVERY_RESEARCHER);
+    const marker = minimal[0].payload.redaction_withheld as { alertId: string; at: string };
     for (const s of minimal) {
       expect(s.payload).toMatchObject({ sessionId: 'sess-x', severity: 'high', riskScore: 90 });
       expect(s.payload.redaction_withheld).toEqual({
         fields: ['factors', 'message', 'username'],
         reason: 'organization_unknown',
+        alertId: expect.stringMatching(/^[0-9a-f]{8}-\d+$/),
+        at: expect.any(String),
       });
+      // What happened, in fixed words built from the structured fields, and
+      // that the alert is unconfirmed.
+      expect(s.payload.message).toBe(
+        `HIGH risk detected (score: 90) [${STAFF_FEED_WITHHELD_LABELS.organization_unknown}]`,
+      );
+      expect(String(s.payload.message)).toContain('UNCONFIRMED');
       expect(JSON.stringify(s.payload)).not.toContain('jdoe');
       expect(JSON.stringify(s.payload)).not.toContain('end it');
     }
-    // The full event: the owning organization's room and the care team only.
-    const full = sent.filter((s) => s.payload === ALERT).map((s) => s.room);
-    expect(full).toEqual(['researchers:org:5', 'therapist:9']);
+    // The full event, as a late copy that names the alert it completes: the
+    // owning organization's room and the care team only. The caller's payload
+    // object is not changed.
+    const late = lateCopies(sent);
+    expect(late.map((s) => s.room)).toEqual(['researchers:org:5', 'therapist:9']);
+    for (const s of late) expect((s.payload.feed_delivery as { alertId: string }).alertId).toBe(marker.alertId);
+    expect(ALERT).not.toHaveProperty('feed_delivery');
+    // Nobody got the event twice in the same form, and researchers with no
+    // organization of their own keep their one (minimal) copy.
     expect(sent.filter((s) => s.room === 'researchers:other-orgs')).toHaveLength(1);
     expect(sent.filter((s) => s.room === 'admin-broadcast')).toHaveLength(1);
+    expect(sent.filter((s) => s.room === 'researchers:unscoped')).toHaveLength(1);
     expect(integrity.noteIntegrityEvent).toHaveBeenCalledWith({
       sessionId: 'sess-x',
       kind: 'org_unknown_broadcast',
       reason: 'session_lookup_failed',
-      detail: { event: 'session:crisis-detected', full_delivered: true },
+      detail: {
+        event: 'session:crisis-detected',
+        alert_id: marker.alertId,
+        full_delivered: true,
+        outcome: 'delivered',
+      },
     });
   });
 
-  it('never resolves: everyone keeps the minimal alert, the attempts are bounded, and the record says so', async () => {
+  it('never resolves: the attempts are bounded, then the FULL event goes to the irb-study researchers, and the record says so', async () => {
     const { io, sent } = makeIo();
     mocks.getSessionAccessInfo.mockRejectedValue(new Error('db down'));
 
     await broadcastAdminEventForSession(io, 'session:crisis-detected', ALERT, 'sess-x');
     await tick(60);
 
-    expect(sent.map((s) => s.room)).toEqual(EVERY_RESEARCHER);
+    expect(sent.slice(0, 3).map((s) => s.room)).toEqual(EVERY_RESEARCHER);
     // 1 + criticalRetryDelaysMs (2) + orgUnknownFollowUpDelaysMs (2), then it stops.
     expect(mocks.getSessionAccessInfo).toHaveBeenCalledTimes(5);
     await tick(60);
     expect(mocks.getSessionAccessInfo).toHaveBeenCalledTimes(5);
+    // Somebody holds the whole alert: the study team, once, marked as the fallback.
+    const late = lateCopies(sent);
+    expect(late.map((s) => s.room)).toEqual(['admin-broadcast']);
+    expect(late[0].payload.feed_delivery).toMatchObject({ fallback: 'irb_study' });
+    expect(sent).toHaveLength(4);
     expect(integrity.noteIntegrityEvent).toHaveBeenCalledTimes(1);
     expect(integrity.noteIntegrityEvent).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: 'org_unknown_broadcast',
-        detail: expect.objectContaining({ full_delivered: false }),
+        detail: expect.objectContaining({ full_delivered: false, outcome: 'irb_study_fallback' }),
+      }),
+    );
+  });
+
+  it("the participant's organization never resolves either: the care team has the event at once, the study team the full copy at the end", async () => {
+    const { io, sent } = makeIo();
+    mocks.getUserOrgScope.mockRejectedValue(new Error('pool exhausted'));
+    await broadcastAdminEventForSession(io, 'session:crisis-detected', ALERT, 'sess-x');
+    await tick(60);
+    expect(sent.filter((s) => s.payload === ALERT).map((s) => s.room)).toEqual(['therapist:9']);
+    expect(lateCopies(sent).map((s) => s.room)).toEqual(['admin-broadcast']);
+    expect(integrity.noteIntegrityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reason: 'organization_lookup_failed',
+        detail: expect.objectContaining({ full_delivered: false, outcome: 'irb_study_fallback' }),
       }),
     );
   });
@@ -157,7 +214,10 @@ describe('a safety-critical event whose organization is unknown', () => {
     await broadcastAdminEventForSession(io, 'session:crisis-detected', ALERT, 'sess-x');
     expect(sent.map((s) => s.room)).toEqual(EVERY_RESEARCHER); // returned with the follow-up still owed
     await tick(120);
-    expect(sent.filter((s) => s.payload === ALERT).map((s) => s.room)).toEqual(['researchers:org:5', 'therapist:9']);
+    const late = lateCopies(sent);
+    expect(late.map((s) => s.room)).toEqual(['researchers:org:5', 'therapist:9']);
+    // How old the event was when the full copy went out, by the server's clock.
+    expect((late[0].payload.feed_delivery as { ageMs: number }).ageMs).toBeGreaterThanOrEqual(30);
   });
 
   it("the participant's organization lookup fails, then recovers: the same, and the care team is not held up", async () => {
@@ -172,17 +232,15 @@ describe('a safety-critical event whose organization is unknown', () => {
 
     expect(sent.slice(0, 3).map((s) => s.room)).toEqual(EVERY_RESEARCHER);
     for (const s of sent.slice(0, 3)) expect(s.payload.redaction_withheld).toBeDefined();
-    expect(
-      sent
-        .filter((s) => s.payload === ALERT)
-        .map((s) => s.room)
-        .sort(),
-    ).toEqual(['researchers:org:5', 'therapist:9']);
+    // The care team was sent the event when it happened (the payload itself);
+    // the owning organization gets the late copy.
+    expect(sent.filter((s) => s.payload === ALERT).map((s) => s.room)).toEqual(['therapist:9']);
+    expect(lateCopies(sent).map((s) => s.room)).toEqual(['researchers:org:5']);
     expect(integrity.noteIntegrityEvent).toHaveBeenCalledWith({
       sessionId: 'sess-x',
       kind: 'org_unknown_broadcast',
       reason: 'organization_lookup_failed',
-      detail: { event: 'session:crisis-detected', full_delivered: true },
+      detail: expect.objectContaining({ event: 'session:crisis-detected', full_delivered: true, outcome: 'delivered' }),
     });
   });
 
@@ -199,9 +257,162 @@ describe('a safety-critical event whose organization is unknown', () => {
     const { io, sent } = makeIo();
     await broadcastAdminEventForSession(io, 'session:crisis-detected', ALERT, 'sess-x');
     const unscoped = sent.find((s) => s.room === 'researchers:unscoped')!;
-    expect(unscoped.payload.redaction_withheld).toMatchObject({ reason: 'organization_unknown' });
+    // It is the VIEWER's organization that is unknown: no alert id, nothing follows.
+    expect(unscoped.payload.redaction_withheld).toEqual({
+      fields: ['factors', 'message', 'username'],
+      reason: 'viewer_organization_unknown',
+    });
+    expect(unscoped.payload.message).toBe(
+      `HIGH risk detected (score: 90) [${STAFF_FEED_WITHHELD_LABELS.viewer_organization_unknown}]`,
+    );
     expect(unscoped.payload).not.toHaveProperty('factors');
     expect(unscoped.payload).not.toHaveProperty('username');
+  });
+});
+
+// The review finding this closes: the minimal payload replaced `message` with
+// one fixed "details withheld" line, so during a database outage every
+// researcher saw that where main showed "NOT RECORDED ... enter it by hand".
+describe('the minimal alert keeps what happened and what to do', () => {
+  async function minimalOf(event: string, payload: Record<string, unknown>) {
+    const { io, sent } = makeIo();
+    mocks.getSessionAccessInfo.mockRejectedValue(new Error('db down'));
+    setBroadcastTimingForTest({ criticalRetryDelaysMs: [], orgUnknownFollowUpDelaysMs: [], criticalWaitMs: 50 });
+    await broadcastAdminEventForSession(io, event, payload, 'sess-x');
+    await tick();
+    return { minimal: sent[0].payload, sent };
+  }
+
+  it('a crisis record that could not be written: NOT RECORDED, enter it by hand', async () => {
+    const full = {
+      sessionId: 'sess-x',
+      outcome: 'unrecorded',
+      kind: null,
+      level: null,
+      riskScore: null,
+      message:
+        'NOT RECORDED: the page record for this session could not be saved after 4 attempts (database unavailable). ' +
+        'High risk page for jdoe. It is missing from the study record and the IRB counts: enter it by hand.',
+      at: new Date('2026-12-22T10:00:00Z'),
+    };
+    const { minimal, sent } = await minimalOf('session:page-decision', full);
+    expect(minimal).toMatchObject({ sessionId: 'sess-x', outcome: 'unrecorded', at: full.at });
+    expect(String(minimal.message)).toMatch(/^NOT RECORDED: a crisis record for this session could not be saved/);
+    expect(String(minimal.message)).toContain('enter it by hand');
+    expect(String(minimal.message)).not.toContain('jdoe');
+    // Never resolved: the study team still receives the event's own text.
+    const late = lateCopies(sent, full);
+    expect(late.map((s) => s.room)).toEqual(['admin-broadcast']);
+    expect(late[0].payload.message).toBe(full.message);
+  });
+
+  it.each([
+    ['paged', /^On-call page SENT \(risk, level high, score 91\)/],
+    ['not_delivered', /^On-call page NOT DELIVERED: on-call has NOT been told\. Contact the on-call now\./],
+    ['folded', /^No new page sent: folded into an earlier page for the same participant/],
+    ['no_page', /^On-call NOT paged \(recorded only\)\. Review the session\./],
+    ['sandbox', /^No page sent: sandbox session/],
+    ['some_new_outcome', /^Paging decision: some_new_outcome\. Review the session\./],
+  ])('a paging decision, outcome %s', async (outcome, line) => {
+    const { minimal } = await minimalOf('session:page-decision', {
+      sessionId: 'sess-x',
+      outcome,
+      kind: 'risk',
+      level: 'high',
+      riskScore: 91,
+      foldedIntoSessionId: 'sess-earlier',
+      foldedIntoActionId: 12,
+      message: 'High risk: jdoe said they would end it tonight',
+      at: new Date(),
+    });
+    expect(minimal).toMatchObject({
+      outcome,
+      kind: 'risk',
+      level: 'high',
+      riskScore: 91,
+      foldedIntoSessionId: 'sess-earlier',
+      foldedIntoActionId: 12,
+    });
+    expect(String(minimal.message)).toMatch(line);
+    expect(String(minimal.message)).not.toContain('jdoe');
+    expect((minimal.redaction_withheld as { fields: string[] }).fields).toEqual(['message']);
+  });
+
+  it('a value under a kept key is still dropped when it is not a code (a sentence never passes)', async () => {
+    const { minimal } = await minimalOf('session:page-decision', {
+      sessionId: 'sess-x',
+      outcome: 'jdoe said they would end it',
+      kind: 'risk',
+      message: 'x',
+    });
+    expect(minimal).not.toHaveProperty('outcome');
+    expect(String(minimal.message)).toMatch(/^Paging decision: outcome not stated/);
+    expect(JSON.stringify(minimal)).not.toContain('jdoe');
+  });
+});
+
+describe('an unconfirmed alert about a sandbox account is withdrawn', () => {
+  it('stale "sandbox" entry, slow lookup, then the lookup says sandbox: retraction to every researcher, recorded as not delivered', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    mocks.getUserOrgScope.mockResolvedValue({ organization_id: 9, is_sandbox: true });
+    mocks.getSessionAccessInfo.mockResolvedValue({ status: 'active', user_id: 88, session_type: 'voice' });
+    await broadcastAdminEventForSession(makeIo().io, 'session:activity', {}, 'sess-x');
+    vi.setSystemTime(Date.now() + 31_000);
+    // The confirming lookup is slower than the short wait, then answers "sandbox".
+    let answer: (row: { organization_id: number; is_sandbox: boolean }) => void = () => undefined;
+    mocks.getUserOrgScope.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    mocks.getUserOrgScope.mockResolvedValue({ organization_id: 9, is_sandbox: true });
+
+    const { io, sent } = makeIo();
+    await broadcastAdminEventForSession(io, 'session:crisis-detected', ALERT, 'sess-x');
+    const minimal = sent.filter((s) => s.event === 'session:crisis-detected' && s.payload.redaction_withheld);
+    expect(minimal.map((s) => s.room)).toEqual(EVERY_RESEARCHER);
+    expect(String(minimal[0].payload.message)).toContain('UNCONFIRMED');
+    const { alertId } = minimal[0].payload.redaction_withheld as { alertId: string };
+
+    answer({ organization_id: 9, is_sandbox: true });
+    await tick(40);
+
+    const retractions = sent.filter((s) => s.event === 'staff:alert-retracted');
+    expect(retractions.map((s) => s.room)).toEqual(EVERY_RESEARCHER);
+    for (const r of retractions) {
+      expect(r.payload).toEqual({
+        alertId,
+        event: 'session:crisis-detected',
+        sessionId: 'sess-x',
+        reason: 'sandbox_account',
+        at: expect.any(String),
+      });
+    }
+    // No researcher was sent the full event; the care team was, as always.
+    expect(lateCopies(sent)).toEqual([]);
+    expect(sent.filter((s) => s.payload === ALERT).map((s) => s.room)).toEqual(['therapist:9']);
+    expect(integrity.noteIntegrityEvent).toHaveBeenCalledTimes(1);
+    expect(integrity.noteIntegrityEvent).toHaveBeenCalledWith({
+      sessionId: 'sess-x',
+      kind: 'org_unknown_broadcast',
+      reason: 'sandbox_status_unconfirmed',
+      detail: {
+        event: 'session:crisis-detected',
+        alert_id: alertId,
+        full_delivered: false,
+        outcome: 'sandbox_retracted',
+      },
+    });
+  });
+
+  it('the session lookup failed and the owner turns out to be a sandbox account: withdrawn too', async () => {
+    mocks.getSessionAccessInfo
+      .mockRejectedValueOnce(new Error('db down'))
+      .mockResolvedValue({ status: 'active', user_id: 88, session_type: 'voice' });
+    mocks.getUserOrgScope.mockResolvedValue({ organization_id: 9, is_sandbox: true });
+    const { io, sent } = makeIo();
+    await broadcastAdminEventForSession(io, 'session:crisis-detected', ALERT, 'sess-x');
+    await tick();
+    expect(sent.filter((s) => s.event === 'staff:alert-retracted').map((s) => s.room)).toEqual(EVERY_RESEARCHER);
+    expect(integrity.noteIntegrityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ detail: expect.objectContaining({ outcome: 'sandbox_retracted' }) }),
+    );
   });
 });
 

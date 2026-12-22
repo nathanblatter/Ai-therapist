@@ -9,9 +9,17 @@
 //      `redaction_withheld` marker in their place (withheldPayload). An event
 //      with no content fields is sent as it is to everybody.
 //   2. A safety-critical event whose organisation is unknown. Every
-//      organisation is told that it happened, with only the fields in
-//      ORG_UNKNOWN_SAFE_KEYS (minimalPayload): no username, no session name,
-//      no transcript text, no factors, no free text of any kind.
+//      organisation is told WHAT HAPPENED AND WHAT TO DO (minimalPayload):
+//      every operational fact that carries no participant identity and no
+//      content is kept (the outcome of a paging decision, severity, score,
+//      level, times, ids of the session and its records), and `message` is
+//      rebuilt from those structured fields with fixed words
+//      (shared/staffFeed.ts staffFeedOperationalLine), so "page NOT sent" and
+//      "NOT RECORDED: enter it by hand" still reach whoever must act. What is
+//      removed is identity and content: usernames (the participant's and
+//      staff's), user ids, the participant's stated age, transcript text,
+//      factors, and every free-text field (a kept value must be a number, a
+//      boolean, a date or a short code with no spaces).
 //
 // Content-bearing means: the field holds, or is written by a model or a
 // person from, what a participant said (transcript text, tool arguments and
@@ -23,8 +31,8 @@
 // helpers and fails when one is missing. At run time an event that is not in
 // the table is treated as content-bearing and reduced to the safe keys
 // (unknown is not clean).
-import type { StaffFeedWithheldMarker, StaffFeedWithheldReason } from '../../shared/staffFeed.js';
-import { STAFF_FEED_WITHHELD_LABELS } from '../../shared/staffFeed.js';
+import type { StaffFeedDelivery, StaffFeedWithheldMarker, StaffFeedWithheldReason } from '../../shared/staffFeed.js';
+import { STAFF_FEED_WITHHELD_LABELS, staffFeedOperationalLine } from '../../shared/staffFeed.js';
 
 type Payload = Record<string, unknown>;
 
@@ -35,10 +43,15 @@ export interface StaffEventClass {
   /** Fields put back, built only from what is left, so a banner that reads
    *  `message` still has a line to show. */
   replace?: (kept: Payload) => Payload;
+  /** Fields kept in the organisation-unknown form (minimalPayload) beside
+   *  ORG_UNKNOWN_SAFE_KEYS: ids and codes of THIS event that are neither
+   *  identity nor content. The value rule (isCodeValue) still applies. */
+  minimal?: readonly string[];
 }
 
 const NONE: StaffEventClass = { content: [] };
 const fields = (...content: string[]): StaffEventClass => ({ content });
+const keeps = (cls: StaffEventClass, ...minimal: string[]): StaffEventClass => ({ ...cls, minimal });
 
 /**
  * Every event name sent through broadcastAdminEvent,
@@ -56,12 +69,15 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   // The model's sentence about the conversation.
   'session:notable-moment': fields('reason'),
   // The assessor's factors: matched phrases and its reasoning about the turn.
-  'session:crisis-detected': fields('factors'),
-  'session:crisis-event-created': fields('factors'),
+  // `subject` is the assessor's who-is-at-risk code (own, third_party).
+  'session:crisis-detected': keeps(fields('factors'), 'messageId', 'subject'),
+  'session:crisis-event-created': keeps(fields('factors'), 'subject'),
   // Thread-origin (no session): sent through broadcastAdminEvent, which the
   // gate does not alter, like the crisis routes (thread-origin events have no
   // session to decide on). Listed so the org-unknown path removes `factors`.
-  'message:crisis-detected': fields('factors'),
+  // `clientId` is the participant's user id: identity, not kept in the
+  // organisation-unknown form.
+  'message:crisis-detected': keeps(fields('factors'), 'threadId', 'messageId', 'crisisEventId'),
   // The model's reason, and the alert line that quotes it.
   'session:escalation-requested': {
     content: ['reason', 'message'],
@@ -72,7 +88,13 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   // The reviewer model's reasoning about what the participant said of their age.
   'session:eligibility-review': fields('reasoning'),
   // What was wrong with the model's call (can quote its arguments).
-  'session:safety-tool-anomaly': fields('problem'),
+  'session:safety-tool-anomaly': keeps(fields('problem'), 'tool'),
+  // The output content guard (PR #191, harness wave 3 w5; listed in
+  // NOT_YET_SENT below until that PR is merged). `patterns` and `scores`
+  // describe what the assistant's reply contained; `message` is one of the
+  // guard's fixed sentences and `reason` one of its codes.
+  'session:crisis-output-guard': keeps(fields('patterns', 'scores'), 'surface', 'shadow', 'reason'),
+  'session:output-guard-shadow': fields('patterns', 'scores'),
   // A raw vendor error object, or a refusal line quoting the model's words.
   'sideband:error': fields('error'),
   'sideband:status-update': fields('error', 'detail'),
@@ -96,21 +118,23 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   'session:risk-steering': NONE,
   'session:risk-check-required': NONE,
   'session:risk-check-step': NONE,
-  'session:risk-assessment-degraded': NONE,
+  // `reason` here is the failure class of the assessor call (a code).
+  'session:risk-assessment-degraded': keeps(NONE, 'reason'),
   'session:crisis-flagged': NONE,
   'session:crisis-unflagged': NONE,
-  'session:crisis-wind-down': NONE,
-  'session:crisis-emergency': NONE,
-  'session:crisis-timer-extended': NONE,
+  'session:crisis-wind-down': keeps(NONE, 'injected'),
+  'session:crisis-emergency': keeps(NONE, 'subject'),
+  'session:crisis-timer-extended': keeps(NONE, 'previousLimitMinutes', 'ceilingMinutes'),
   'session:eligibility-violation': NONE,
   'session:moderation-terminated': NONE,
-  'session:page-decision': NONE,
-  'session:text-handoff': NONE,
+  'session:page-decision': keeps(NONE, 'foldedIntoSessionId', 'foldedIntoActionId'),
+  // `continuedFrom` and `seededFrom` are session ids; `reason` and `source` codes.
+  'session:text-handoff': keeps(NONE, 'continuedFrom', 'seededFrom', 'reason', 'source'),
   'sideband:connected': NONE,
   'sideband:disconnected': NONE,
-  'sideband:attach-failed': NONE,
-  'sideband:unmonitored': NONE,
-  'sideband:transcript-unverified': NONE,
+  'sideband:attach-failed': keeps(NONE, 'liveSessionId'),
+  'sideband:unmonitored': keeps(NONE, 'reason'),
+  'sideband:transcript-unverified': keeps(NONE, 'itemId', 'messageId', 'reason'),
   'live:closed': NONE,
   'live:delegation': NONE,
   'live:delegation-fallback': NONE,
@@ -125,6 +149,8 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   'note:signed': NONE,
   'escalation:created': NONE,
   'escalation:updated': NONE,
+  // An organisation-unknown alert withdrawn (adminBroadcast.ts): ids only.
+  'staff:alert-retracted': NONE,
   // System alerts (broadcastSystemAlert): no participant data by contract.
   'system:config-changed': NONE,
   'system:health-degraded': NONE,
@@ -135,6 +161,15 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   'system:risk-assessment-degraded': NONE,
   'system:risk-assessment-restored': NONE,
 };
+
+/**
+ * Names classified ahead of the code that sends them: events added by a pull
+ * request that is open against main at the same time as the one that added
+ * this table. adminBroadcast.classification.test.ts lets exactly these be in
+ * the table without a call site; when the sending code lands, REMOVE THE NAME
+ * FROM THIS LIST (the test says so).
+ */
+export const NOT_YET_SENT: readonly string[] = ['session:crisis-output-guard', 'session:output-guard-shadow'];
 
 /** Is the event's payload altered for a researcher the gate would not serve? */
 export function isContentBearingEvent(event: string): boolean {
@@ -204,18 +239,35 @@ function asPayload(payload: unknown): Payload {
   return payload && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Payload) : {};
 }
 
-function marked(kept: Payload, withheld: string[], reason: StaffFeedWithheldReason): Payload {
-  const marker: StaffFeedWithheldMarker = { fields: withheld.sort(), reason };
+function marked(
+  kept: Payload,
+  withheld: string[],
+  reason: StaffFeedWithheldReason,
+  alert?: { alertId: string; at: number },
+): Payload {
+  const marker: StaffFeedWithheldMarker = {
+    fields: withheld.sort(),
+    reason,
+    ...(alert ? { alertId: alert.alertId, at: new Date(alert.at).toISOString() } : {}),
+  };
   return { ...kept, redaction_withheld: marker };
 }
 
-/** Only the safe keys, with code-like values. */
-function safeProjection(payload: unknown): { kept: Payload; withheld: string[] } {
+/** A code-like value, or a short list of them (ids of related records). */
+function isSafeValue(value: unknown): boolean {
+  if (value === null || isCodeValue(value)) return true;
+  return Array.isArray(value) && value.length <= 20 && value.every(isCodeValue);
+}
+
+/** Only the safe keys (and this event's own `extra` ones), with code-like values. */
+function safeProjection(payload: unknown, extra: readonly string[] = []): { kept: Payload; withheld: string[] } {
   const source = asPayload(payload);
   const kept: Payload = {};
   const withheld: string[] = [];
   for (const [key, value] of Object.entries(source)) {
-    if (ORG_UNKNOWN_SAFE_KEYS.has(key) && (value === null || isCodeValue(value))) kept[key] = value;
+    // The server's own delivery note (lateCopy) is not part of the event.
+    if (key === 'feed_delivery') kept[key] = value;
+    else if ((ORG_UNKNOWN_SAFE_KEYS.has(key) || extra.includes(key)) && isSafeValue(value)) kept[key] = value;
     else if (hasValue(value)) withheld.push(key);
   }
   return { kept, withheld };
@@ -244,15 +296,46 @@ export function withheldPayload(event: string, payload: unknown): Payload {
   return marked({ ...kept, ...(cls.replace ? cls.replace(kept) : {}) }, withheld, 'monitoring_duty_required');
 }
 
+/** What names an organisation-unknown alert (adminBroadcast.ts). */
+export interface MinimalAlert {
+  alertId: string;
+  /** When the event happened (ms). */
+  at: number;
+}
+
 /**
  * The event as every organisation receives it when its own organisation is
- * unknown: the safe keys only, a fixed line in `message`, and the marker.
+ * unknown (`alert` given: reason 'organization_unknown'), and as a researcher
+ * whose OWN organisation has not resolved receives any safety-critical event
+ * (no `alert`: reason 'viewer_organization_unknown'). Every operational fact
+ * is kept and `message` says what happened and what to do, in fixed words
+ * built from the structured fields that were kept; identity and content are
+ * removed (see the file header).
  */
-export function minimalPayload(_event: string, payload: unknown): Payload {
-  const { kept, withheld } = safeProjection(payload);
+export function minimalPayload(event: string, payload: unknown, alert?: MinimalAlert): Payload {
+  const { kept, withheld } = safeProjection(payload, STAFF_EVENT_CLASSES[event]?.minimal);
+  const reason: StaffFeedWithheldReason = alert ? 'organization_unknown' : 'viewer_organization_unknown';
   return marked(
-    { ...kept, message: STAFF_FEED_WITHHELD_LABELS.organization_unknown },
+    { ...kept, message: `${staffFeedOperationalLine(event, kept)} [${STAFF_FEED_WITHHELD_LABELS[reason]}]` },
     withheld,
-    'organization_unknown',
+    reason,
+    alert,
   );
+}
+
+/**
+ * The full event, sent late: the copy that follows an organisation-unknown
+ * alert once the organisation resolved. A new object (the caller's payload is
+ * never changed) with `feed_delivery` saying which alert it completes and how
+ * old the event is, so a receiver does not let it overwrite anything newer.
+ */
+export function lateCopy(payload: unknown, alert: MinimalAlert, fallback?: 'irb_study'): Payload {
+  const delivery: StaffFeedDelivery = {
+    late: true,
+    alertId: alert.alertId,
+    at: new Date(alert.at).toISOString(),
+    ageMs: Math.max(0, Date.now() - alert.at),
+    ...(fallback ? { fallback } : {}),
+  };
+  return { ...asPayload(payload), feed_delivery: delivery };
 }

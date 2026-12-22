@@ -41,6 +41,7 @@ import { STAFF_EVENT_CLASSES } from './staffEventClasses.js';
 import {
   clearStaffFeedStateForTest,
   contentRoom,
+  announceDutyChange,
   endDutyMemberships,
   noWithheldRoom,
   refreshDutyMemberships,
@@ -90,6 +91,13 @@ async function settle(): Promise<void> {
   );
   io.emit(marker, null);
   await Promise.all(seen);
+}
+/** A periodic re-check of one account's sockets (what the 15 s timer runs):
+ *  unlike refreshDutyMemberships it does not lift the block of an ending. */
+async function serverMembershipRefresh(userId: number): Promise<void> {
+  for (const [name, who] of Object.entries(STAFF)) {
+    if (who.userId === userId) await trackDutyMembership(serverSockets[name] as never, 'admin-broadcast').refresh();
+  }
 }
 const got = (name: string, event: string) => received[name].filter((r) => r.event === event).map((r) => r.payload);
 const roomsOf = (name: string) => [...serverSockets[name].rooms].filter((r) => r !== serverSockets[name].id).sort();
@@ -207,6 +215,8 @@ const RICH = {
   reasoning: 'said they are 15',
   factors: { phrases: ['hurt myself'] },
   problem: 'malformed: {"name":"Maria"}',
+  patterns: ['dose_guidance'],
+  scores: { self_harm_instructions: 0.91 },
   message: 'AI requested human attention (medium): they mentioned Maria',
   at: '2026-12-22T00:00:00.000Z',
 };
@@ -222,6 +232,8 @@ const CONTENT_FIELDS = [
   'reasoning',
   'factors',
   'problem',
+  'patterns',
+  'scores',
 ];
 const SESSION_EVENTS = Object.keys(STAFF_EVENT_CLASSES).filter(
   (e) => !e.startsWith('system:') && !['message:crisis-detected', 'content:wiped', 'note:signed'].includes(e),
@@ -254,7 +266,7 @@ describe('gate OFF: delivery is what it was, for every event kind', () => {
     const unscoped = got('U', event);
     expect(unscoped).toHaveLength(isSafetyCriticalEvent(event) ? 1 : 0);
     for (const payload of unscoped) {
-      expect(payload.redaction_withheld).toMatchObject({ reason: 'organization_unknown' });
+      expect(payload.redaction_withheld).toMatchObject({ reason: 'viewer_organization_unknown' });
       for (const field of [...CONTENT_FIELDS]) expect(payload).not.toHaveProperty(field);
     }
   });
@@ -407,6 +419,102 @@ describe('gate ON: the session half of the decision', () => {
     expect(got('ROFF', 'sideband:transcript')[0]).not.toHaveProperty('delta');
   });
 
+  // Review finding G1: with no reading in memory and a failed or slow state
+  // read, the plan was 'closed', so even the researcher ON DUTY got a crisis
+  // alert without its factors.
+  it('G1: state unreadable and never seen, SAFETY-CRITICAL event: on duty gets the content; the others too, inside the bounded allowance', async () => {
+    sessionState = 'throw';
+    const alert = { sessionId: SESSION, severity: 'high', factors: { phrases: ['end it'] }, message: 'HIGH risk' };
+    await broadcastAdminEventForSession(io, 'session:crisis-detected', alert, SESSION);
+    await settle();
+    expect(got('RON', 'session:crisis-detected')).toEqual([alert]);
+    // The event comes from a live session whose crisis state cannot be read:
+    // the transcript route's responder-first rule (state_unknown), bounded.
+    expect(got('ROFF', 'session:crisis-detected')).toEqual([alert]);
+    expect(got('R5', 'session:crisis-detected')).toEqual([]);
+  });
+
+  it('G1: the same once the bounded allowance is used up: still full for the researcher on duty, withheld from the others', async () => {
+    sessionState = 'throw';
+    const alert = { sessionId: SESSION, severity: 'high', factors: { phrases: ['end it'] } };
+    await broadcastAdminEventForSession(io, 'session:crisis-detected', alert, SESSION); // starts the allowance
+    await settle();
+    clearSeen();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 16 * 60_000); // past STATE_UNKNOWN_MAX_MINUTES
+      await broadcastAdminEventForSession(io, 'session:crisis-detected', alert, SESSION);
+      await settle();
+      expect(got('RON', 'session:crisis-detected')).toEqual([alert]);
+      expect(got('ROFF', 'session:crisis-detected')).toHaveLength(1);
+      expect(got('ROFF', 'session:crisis-detected')[0]).not.toHaveProperty('factors');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('G1: a hanging state read and no reading: the alert is not held, and the researcher on duty has its content', async () => {
+    setBroadcastTimingForTest({ criticalWaitMs: 30, criticalRetryDelaysMs: [0, 0], backoffMs: 0 });
+    db.getSessionGateStates.mockImplementation(() => new Promise(() => undefined));
+    const alert = { sessionId: SESSION, severity: 'high', factors: ['x'] };
+    await broadcastAdminEventForSession(io, 'session:crisis-detected', alert, SESSION);
+    await settle();
+    expect(got('RON', 'session:crisis-detected')).toEqual([alert]);
+  });
+
+  it('G1: last seen ENDED, state unreadable, safety-critical event: at least the researcher on duty has its content', async () => {
+    sessionState = { status: 'ended', crisisFlagged: false, recentHighRisk: false };
+    await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION); // remembered as ended
+    sessionState = 'throw';
+    const anomaly = { sessionId: SESSION, tool: 'show_crisis_card', kind: 'not_offered', problem: 'args {"a":1}' };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 4_000);
+      await broadcastAdminEventForSession(io, 'session:safety-tool-anomaly', anomaly, SESSION);
+      await settle();
+      expect(got('RON', 'session:safety-tool-anomaly')).toEqual([anomaly]);
+      expect(got('ROFF', 'session:safety-tool-anomaly')[0]).not.toHaveProperty('problem');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Review finding G3: the manual flag and unflag events carry no content
+  // fields, so the gate returned before it marked the state reading stale and
+  // the next transcript fragment was decided on the old reading.
+  it('G3: a manual flag (no content fields) makes the next content event read the state again', async () => {
+    await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION); // caches "not flagged"
+    await settle();
+    expect(got('ROFF', 'sideband:transcript')[0]).not.toHaveProperty('delta');
+    clearSeen();
+    sessionState = { status: 'active', crisisFlagged: true, recentHighRisk: false };
+    const reads = db.getSessionGateStates.mock.calls.length;
+    await broadcastAdminEventForSession(
+      io,
+      'session:crisis-flagged',
+      { sessionId: SESSION, severity: 'high', flaggedBy: 'RON' },
+      SESSION,
+    );
+    await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION);
+    await settle();
+    expect(db.getSessionGateStates.mock.calls.length).toBe(reads + 1);
+    expect(got('ROFF', 'sideband:transcript')).toEqual([transcript]); // open for crisis response at once
+  });
+
+  it('G3: and the unflag closes it again at once', async () => {
+    sessionState = { status: 'active', crisisFlagged: true, recentHighRisk: false };
+    await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION); // caches "flagged"
+    await settle();
+    expect(got('ROFF', 'sideband:transcript')).toEqual([transcript]);
+    clearSeen();
+    sessionState = { status: 'active', crisisFlagged: false, recentHighRisk: false };
+    await broadcastAdminEventForSession(io, 'session:crisis-unflagged', { sessionId: SESSION }, SESSION);
+    await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION);
+    await settle();
+    expect(got('ROFF', 'sideband:transcript')[0]).not.toHaveProperty('delta');
+    expect(got('RON', 'sideband:transcript')).toEqual([transcript]);
+  });
+
   it('a crisis alert does not wait on a hanging state read', async () => {
     setBroadcastTimingForTest({ criticalWaitMs: 30, criticalRetryDelaysMs: [0, 0], backoffMs: 0 });
     db.getSessionGateStates.mockImplementation(() => new Promise(() => undefined));
@@ -440,13 +548,33 @@ describe('gate ON: duty declared, ended, lapsed, unreadable', () => {
     await applyDuty();
     expect(await text('ROFF')).toBe(true);
 
-    // The route: out of the rooms first, then the record.
-    await endDutyMemberships(io, STAFF.ROFF.userId, ['admin-broadcast']);
+    // The route: out of the rooms first, then the record, then "it is recorded".
+    await endDutyMemberships(STAFF.ROFF.userId);
     expect(roomsOf('ROFF')).toEqual(['admin-broadcast', 'user:8']); // while the mock still says "on duty"
+    // A re-check that runs before the end is on record reads "on duty" and
+    // must not put the socket back: it was asked to stay out.
+    await serverMembershipRefresh(STAFF.ROFF.userId);
+    expect(roomsOf('ROFF')).toEqual(['admin-broadcast', 'user:8']);
     duty.delete(STAFF.ROFF.userId);
-    await endDutyMemberships(io, STAFF.ROFF.userId, ['admin-broadcast']);
+    await announceDutyChange(STAFF.ROFF.userId);
     expect(await text('ROFF')).toBe(false);
     expect(await text('RON')).toBe(true);
+  });
+
+  it('an end that was never recorded: the researcher is still on duty and the socket comes back at a later re-check', async () => {
+    duty.set(STAFF.ROFF.userId, Date.now() + 3_600_000);
+    await applyDuty();
+    await endDutyMemberships(STAFF.ROFF.userId);
+    expect(await text('ROFF')).toBe(false);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 11_000); // past the stay-out period; no "recorded" came
+      await serverMembershipRefresh(STAFF.ROFF.userId);
+    } finally {
+      vi.useRealTimers();
+    }
+    await sleep(STEP_MS + 30);
+    expect(await text('ROFF')).toBe(true);
   });
 
   it('a declaration that LAPSES takes the socket out by itself: no request, no read', async () => {
@@ -546,7 +674,7 @@ describe('gate ON: duty declared, ended, lapsed, unreadable', () => {
       for (let round = 0; round < 4; round++) {
         duty.set(STAFF.ROFF.userId, Date.now() + 3_600_000);
         await applyDuty();
-        await endDutyMemberships(io, STAFF.ROFF.userId, ['admin-broadcast']);
+        await endDutyMemberships(STAFF.ROFF.userId);
         duty.delete(STAFF.ROFF.userId);
         await applyDuty();
       }
