@@ -63,21 +63,11 @@ vi.mock('../utils/adminBroadcast.js', () => ({
 
 import {
   HANDOFF_SCORING_WAIT_MS,
-  isHandoffSession,
   prepareTextHandoff,
-  recordClientHandoffFallback,
-  resolveIncidentChain,
   resolveVoiceReturn,
-  verifyVoiceReturn,
   _resetTextHandoffStateForTests,
 } from './textHandoff.service.js';
-import {
-  HANDOFF_CEILING_FIRST_MESSAGE,
-  HANDOFF_CHECKIN_FIRST_MESSAGE,
-  HANDOFF_CRISIS_FIRST_MESSAGE,
-  HANDOFF_NEUTRAL_FIRST_MESSAGE,
-  HANDOFF_NEUTRAL_FIRST_MESSAGE_NO_VOICE,
-} from '../../shared/textHandoff.js';
+import { HANDOFF_CRISIS_FIRST_MESSAGE, HANDOFF_NEUTRAL_FIRST_MESSAGE } from '../../shared/textHandoff.js';
 
 const USER = 7;
 const row = (id: string, over: Record<string, unknown> = {}) => ({
