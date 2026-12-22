@@ -89,10 +89,16 @@ import {
 import OpeningContractScreen, { HowThisWorksLink } from './OpeningContractScreen';
 import SessionEndingHeader, { StartFailedNotice } from './SessionEndingScreen';
 import { createParticipantSocket } from '../lib/participantSocket';
-import { GrokVoiceClient } from '../lib/grokVoiceClient';
+import {
+  createCaptionRows,
+  createGrokCall,
+  detectVoiceBackend,
+  requestGrokSession,
+  type GrokCall,
+  type GrokHandlers,
+} from '../lib/grokSession';
 import { VoiceOverlayGate, type PendingOverlay } from '../lib/voiceOverlayGate';
 import type { ToolOverlayOutcome } from '../../../shared/toolOverlayPolicy';
-import type { GrokServerMessage } from '../../../shared/grokVoiceProtocol';
 import { getUserSocket, closeUserSocket } from '../lib/userSocket';
 import { onAccountSignedOut, type AccountSignedOutNotice } from '../lib/accountSignedOut';
 import AccountSignedOutScreen from './AccountSignedOutScreen';
@@ -309,11 +315,9 @@ export default function App() {
   // choice decides it at every start. Read by the steer helpers (under Grok the
   // browser cannot steer the model; the server does) and by stopSession.
   const voiceBackendRef = useRef<'live' | 'grok'>('live');
-  const grokClientRef = useRef<GrokVoiceClient | null>(null);
-  const grokMicRef = useRef<MediaStream | null>(null);
-  // Caption rows keyed by role + upstream item id, so streamed assistant deltas
-  // land on one row and the final transcript replaces it.
-  const grokRowsRef = useRef<Map<string, string>>(new Map());
+  const grokCallRef = useRef<GrokCall | null>(null);
+  if (grokCallRef.current === null) grokCallRef.current = createGrokCall();
+  const grokCall = grokCallRef.current;
   // ---- GPT-Live session state --------------------------------------------
   // All of these are refs rather than state because the data-channel handler is
   // attached once, during startRealtimeSession, and would otherwise read the
@@ -936,7 +940,7 @@ export default function App() {
         peerConnection.current?.getSenders().forEach((sender) => {
           if (sender.track) sender.track.enabled = false;
         });
-        grokClientRef.current?.muteMic();
+        grokCall.client()?.muteMic();
         // Failsafe: if neither the model's end_session nor the server's hard
         // end ever reaches us, close locally rather than hanging forever.
         wrapUpFailsafeRef.current = setTimeout(() => {
@@ -1090,14 +1094,7 @@ export default function App() {
     // The session that failed to start is not asked about again.
     cardDelivery.endWatch();
     speakerApi.end(); // a session that never started has no speaker timeline to report
-    if (grokClientRef.current) {
-      grokClientRef.current.stop();
-      grokClientRef.current = null;
-    }
-    if (grokMicRef.current) {
-      grokMicRef.current.getTracks().forEach((t) => t.stop());
-      grokMicRef.current = null;
-    }
+    grokCall.release();
     if (socketRef.current) {
       socketRef.current.disconnect();
       socketRef.current = null;
@@ -2614,92 +2611,42 @@ export default function App() {
   }
 
   // =========================================================================
-  // Grok Voice (xAI) — docs/grok-voice.md
-  //
-  // The parallel voice backend. Selected by the admin's ai_model choice
-  // (a grok-voice-* id) and nothing else. Instead of WebRTC to the vendor, the
-  // browser opens ONE WebSocket to our server, which proxies audio to xAI and
-  // owns everything else: transcripts, crisis scoring, tools, steering, usage.
-  // The browser sends microphone PCM and receives assistant PCM plus a small
-  // set of JSON notices (shared/grokVoiceProtocol.ts). It cannot steer the
-  // model — there is no client-side instructions channel to protect.
+  // Grok Voice (xAI) — docs/grok-voice.md. The call itself, what its messages
+  // mean and the start request are lib/grokSession.ts; here is what they do to
+  // the page.
   // =========================================================================
 
-  /** Which backend to use, from the admin's ai_model choice. */
-  async function detectVoiceBackend(): Promise<'live' | 'grok'> {
-    try {
-      const res = await fetch('/api/config/ai-model', { credentials: 'include' });
-      if (res.ok) {
-        const data = (await res.json()) as { voice_backend?: string };
-        if (data.voice_backend === 'grok') return 'grok';
-      }
-    } catch (err) {
-      console.warn('[Voice] Could not read the voice backend; assuming GPT-Live:', err);
-    }
-    return 'live';
-  }
-
-  /** Upsert the caption row for one Grok transcript notice. */
-  function applyGrokTranscript(msg: Extract<GrokServerMessage, { type: 'transcript' }>) {
-    if (!msg.text) return;
-    const key = `${msg.role}:${msg.itemId}`;
-    const rows = grokRowsRef.current;
-    const existing = rows.get(key);
-    if (existing) {
-      // Participant text arrives cumulative (replace); assistant text streams
-      // as deltas (append) until the final transcript replaces the row.
-      const replace = msg.final || msg.role === 'user';
-      setMessages((prev) =>
-        prev.map((m) => (m.id === existing ? { ...m, text: replace ? msg.text : m.text + msg.text } : m)),
-      );
-      return;
-    }
-    const id = crypto.randomUUID();
-    rows.set(key, id);
-    setMessages((prev) => [...prev, { id, role: msg.role, text: msg.text }]);
-  }
-
-  /**
-   * UI-only notice of a tool the SERVER is executing. An overlay tool goes
-   * through the gate: the crisis-resource card opens now, anything else on the
-   * `tool_outcome` that follows (same as GPT-Live). Other tools (end_session)
-   * are handled here as before.
-   */
-  async function handleGrokToolCall(msg: Extract<GrokServerMessage, { type: 'tool_call' }>) {
-    if (handledToolCallsRef.current.has(msg.callId)) return;
-    handledToolCallsRef.current.add(msg.callId);
-    if (voiceOverlayGateRef.current?.onModelCall(msg.callId, msg.name, msg.args ?? {})) return;
-    const fn = (fns as Record<string, ((args: unknown) => Promise<unknown>) | undefined>)[msg.name];
-    if (fn === undefined) return;
-    const result = await fn(msg.args);
-    logConversation({
-      sessionId: liveSessionIdRef.current,
-      role: 'system',
-      type: 'function_call',
-      message: `Function ${msg.name} called`,
-      extras: { args: msg.args, result },
-    });
-  }
-
-  function handleGrokMessage(msg: GrokServerMessage) {
-    switch (msg.type) {
-      case 'transcript':
-        applyGrokTranscript(msg);
-        return; // several a second; not worth an events-panel entry
-      case 'tool_call':
-        void handleGrokToolCall(msg);
-        break;
-      case 'tool_outcome':
-        voiceOverlayGateRef.current?.onOutcome(msg);
-        break;
-      case 'error':
+  /** Page side of one Grok call, captured by the render that starts it. */
+  function grokHandlers(): GrokHandlers {
+    const captionChange = createCaptionRows();
+    return {
+      onTranscript: (msg) => {
+        const change = captionChange(msg);
+        if (change) setMessages(change);
+      },
+      // An overlay tool goes through the gate: the crisis-resource card opens
+      // now, anything else on the `tool_outcome` that follows (same as
+      // GPT-Live). Other tools (end_session) run here.
+      onToolCall: async (msg) => {
+        if (handledToolCallsRef.current.has(msg.callId)) return;
+        handledToolCallsRef.current.add(msg.callId);
+        if (voiceOverlayGateRef.current?.onModelCall(msg.callId, msg.name, msg.args ?? {})) return;
+        const fn = (fns as Record<string, ((args: unknown) => Promise<unknown>) | undefined>)[msg.name];
+        if (fn === undefined) return;
+        const result = await fn(msg.args);
+        logConversation({
+          sessionId: liveSessionIdRef.current,
+          role: 'system',
+          type: 'function_call',
+          message: `Function ${msg.name} called`,
+          extras: { args: msg.args, result },
+        });
+      },
+      onToolOutcome: (msg) => voiceOverlayGateRef.current?.onOutcome(msg),
+      onApiError: (msg) => {
         reportClientEvent(
           'data_channel_error',
-          {
-            stage: 'grok_error',
-            code: msg.code ?? null,
-            message: msg.message.slice(0, 200),
-          },
+          { stage: 'grok_error', code: msg.code ?? null, message: msg.message.slice(0, 200) },
           liveSessionIdRef.current,
         );
         logConversation({
@@ -2709,35 +2656,31 @@ export default function App() {
           message: `Grok API error: ${msg.message}`,
           extras: { code: msg.code ?? null },
         });
-        break;
-      case 'closed':
-        // The server ended the session (participant end, time limit, model
-        // end_session, admin, or an upstream loss). Run the normal teardown via
-        // the latest-ref unless a stopSession() is already doing it.
+      },
+      onSocketError: (message) => {
+        reportClientEvent('data_channel_error', { stage: 'grok_socket_error', message }, liveSessionIdRef.current);
+      },
+      onLink: (state) => {
+        setVoiceReconnecting(state === 'reconnecting');
+        reportClientEvent('webrtc_disconnected', { stage: `grok_link_${state}` }, liveSessionIdRef.current);
+      },
+      onFinalized: () => {
         liveFinalizedRef.current = true;
-        setVoiceReconnecting(false);
-        if (!isTearingDownRef.current) {
-          if (msg.reason !== 'ended') {
-            legacyEndToast(
-              'error',
-              'The connection to your session was lost. The session has ended — you can start a new one whenever you are ready.',
-            );
-            reportClientEvent(
-              'webrtc_disconnected',
-              { stage: 'grok_closed', reason: msg.reason },
-              liveSessionIdRef.current,
-            );
-          }
-          // 'ended' is the server closing the session itself (its record says
-          // why); anything else is the voice link failing.
-          endCauseRef.current.note(msg.reason === 'ended' ? 'server_ended' : 'connection_lost');
-          void stopSessionRef.current();
+      },
+      onLinkGone: () => setVoiceReconnecting(false),
+      isTearingDown: () => isTearingDownRef.current,
+      onEnd: ({ cause, lost }) => {
+        if (lost) {
+          legacyEndToast('error', lost.notice);
+          reportClientEvent('webrtc_disconnected', lost.detail, liveSessionIdRef.current);
         }
-        break;
-      default:
-        break;
-    }
-    setEvents((prev) => [{ ...msg, timestamp: new Date().toLocaleTimeString() }, ...prev].slice(0, 200));
+        endCauseRef.current.note(cause);
+        // The latest-ref: this closure is as old as the call.
+        void stopSessionRef.current();
+      },
+      onNotice: (msg) =>
+        setEvents((prev) => [{ ...msg, timestamp: new Date().toLocaleTimeString() }, ...prev].slice(0, 200)),
+    };
   }
 
   async function startGrokSession(checkin: CheckinData | null = null) {
@@ -2752,7 +2695,6 @@ export default function App() {
     handledToolCallsRef.current = new Set();
     voiceOverlayGateRef.current?.reset();
     applyToolSlot(dropHeld(toolSlotRef.current));
-    grokRowsRef.current = new Map();
     captionRowsRef.current = { user: [], assistant: [] };
     moderationHandledRef.current = false;
     moderationTakeoverRef.current = false;
@@ -2761,82 +2703,54 @@ export default function App() {
     crisisActiveRef.current = false;
 
     // Microphone first: a denied permission must never create a session.
-    const ms = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
-    grokMicRef.current = ms;
+    const ms = await grokCall.openMic();
     setLocalStream(ms);
 
     const abortStart = () => {
-      ms.getTracks().forEach((t) => t.stop());
-      grokMicRef.current = null;
+      grokCall.release();
       setLocalStream(null);
       setIsConnecting(false);
     };
 
-    // Our server runs the study's gates and creates the session; nothing about
-    // xAI comes back — just the id and the path of the proxy socket.
-    const response = await fetch('/api/grok/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ voice: sessionSettings.voice, language: sessionSettings.language, checkin }),
+    const answer = await requestGrokSession({
+      voice: sessionSettings.voice,
+      language: sessionSettings.language,
+      checkin,
     });
-
-    if (response.status === 429) {
-      const errorData = await response.json().catch(() => null);
-      showSessionLimit(errorData);
-      abortStart();
-      return;
-    }
-    if (response.status === 403) {
-      const errorData = await response.json().catch(() => null);
-      if (errorData?.error === 'quiet_hours') {
-        setQuietHours({ blocksYou: true, ...errorData.quietHours });
-        abortStart();
-        return;
+    if (answer.kind !== 'created') {
+      switch (answer.kind) {
+        case 'session_limit':
+          showSessionLimit(answer.body);
+          break;
+        case 'quiet_hours':
+          setQuietHours({ blocksYou: true, ...answer.quietHours });
+          break;
+        case 'study_status':
+          setStudyStatusBlock(answer.status);
+          break;
+        case 'unavailable':
+          toast.error(
+            answer.message || 'Voice sessions are temporarily unavailable. Please refresh the page and try again.',
+          );
+          break;
+        case 'already_active':
+          toast.warning(
+            answer.message || 'You already have an active session. Please end it before starting a new one.',
+          );
+          break;
       }
-      if (errorData?.error === 'study_status') {
-        setStudyStatusBlock(errorData.studyStatus === 'paused' ? 'paused' : 'withdrawn');
-        abortStart();
-        return;
-      }
-    }
-    if (response.status === 409) {
-      const errorData = await response.json().catch(() => null);
-      toast.error(
-        errorData?.message || 'Voice sessions are temporarily unavailable. Please refresh the page and try again.',
-      );
-      console.warn('Grok backend not active/configured:', errorData);
       abortStart();
       return;
     }
-    if (!response.ok) {
-      const err = new Error(`Grok session request failed with status ${response.status}`);
-      err.name = 'SdpFetchError'; // reported as a session-request failure, not a WebRTC one
-      throw err;
-    }
 
-    const data = await response.json();
-    if (data.session?.exists) {
-      toast.warning(data.message || 'You already have an active session. Please end it before starting a new one.');
-      abortStart();
-      return;
-    }
-    const newSessionId = data.session_id as string | undefined;
-    const wsPath = data.ws_path as string | undefined;
-    if (!newSessionId || !wsPath) {
-      const bad = new Error('Grok session response is missing session_id or ws_path');
-      bad.name = 'SdpFetchError';
-      throw bad;
-    }
-
+    const { sessionId: newSessionId, sessionLimits } = answer;
     liveSessionIdRef.current = newSessionId;
     setSessionId(newSessionId);
     setSessionType('realtime');
     pendingStartSessionRef.current = { id: newSessionId, kind: 'realtime' };
 
-    if (data.session_limits && data.session_limits.max_duration_minutes) {
-      const durationMs = data.session_limits.max_duration_minutes * 60 * 1000;
+    if (sessionLimits?.max_duration_minutes) {
+      const durationMs = sessionLimits.max_duration_minutes * 60 * 1000;
       setSessionEndTime(Date.now() + durationMs);
       setTimeRemaining(durationMs);
     }
@@ -2852,39 +2766,13 @@ export default function App() {
       extras: {
         id: newSessionId,
         backend: 'grok',
-        voice: data.voice ?? sessionSettings.voice,
-        language: data.language ?? sessionSettings.language,
-        session_limits: data.session_limits ?? null,
+        voice: answer.voice ?? sessionSettings.voice,
+        language: answer.language ?? sessionSettings.language,
+        session_limits: sessionLimits,
       },
     });
 
-    const client = new GrokVoiceClient(wsPath, ms, {
-      onMessage: (msg) => handleGrokMessage(msg),
-      onLink: (state) => {
-        // Recoverable: the client retries its socket with backoff, or the
-        // server is re-dialling xAI. A brief banner, no teardown.
-        setVoiceReconnecting(state === 'reconnecting');
-        reportClientEvent('webrtc_disconnected', { stage: `grok_link_${state}` }, liveSessionIdRef.current);
-      },
-      onClose: ({ code, reason, clean }) => {
-        setVoiceReconnecting(false);
-        if (clean || isTearingDownRef.current) return;
-        // Not recovered: the reconnect window ran out, or the server refused
-        // the re-attach (4410: the session was already ended server-side).
-        console.error(`[Grok] Voice socket dropped: ${code} ${reason}`);
-        reportClientEvent('webrtc_disconnected', { stage: 'grok_socket_dropped', code }, liveSessionIdRef.current);
-        legacyEndToast(
-          'error',
-          'The connection to your session was lost. The session has ended. You can start a new one whenever you are ready.',
-        );
-        endCauseRef.current.note('connection_lost');
-        void stopSessionRef.current();
-      },
-      onError: (message) => {
-        reportClientEvent('data_channel_error', { stage: 'grok_socket_error', message }, liveSessionIdRef.current);
-      },
-    });
-    grokClientRef.current = client;
+    const client = grokCall.createClient(answer.wsPath, ms, grokHandlers());
     // Speaker mute: the output gain after the recording tap
     // (grokVoiceClient.ts createPlaybackChain). Grok has no recovery session.
     mutedAtCutRef.current = false;
@@ -2924,7 +2812,7 @@ export default function App() {
 
     // Tell the server first so upstream billing stops immediately; POST /end
     // below runs the rest of the server-side teardown.
-    grokClientRef.current?.end();
+    grokCall.client()?.end();
     reportSpeakerTimeline(endingSessionId);
 
     logConversation({ sessionId: endingSessionId, role: 'system', type: 'session_end', message: 'Session ended' });
@@ -2954,10 +2842,7 @@ export default function App() {
       socketRef.current = null;
     }
 
-    grokClientRef.current?.stop();
-    grokClientRef.current = null;
-    grokMicRef.current?.getTracks().forEach((t) => t.stop());
-    grokMicRef.current = null;
+    grokCall.release();
 
     setVoiceReconnecting(false);
     setIsSessionActive(false);
@@ -4202,7 +4087,7 @@ export default function App() {
     localStream,
     getConnection: () =>
       voiceBackendRef.current === 'grok'
-        ? (grokClientRef.current?.linkState ?? 'unknown')
+        ? (grokCall.client()?.linkState ?? 'unknown')
         : connectionFromPeerState(peerConnection.current?.connectionState),
     // Video prototype only: undefined (no camera state at all) unless this
     // call had video negotiated; then the grant's real track, or null.
