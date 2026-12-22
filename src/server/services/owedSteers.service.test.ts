@@ -27,6 +27,21 @@ const db = vi.hoisted(() => ({
   writeDelayMs: 0,
   missing: false,
   failReads: false,
+  /** How many of the next writes fail (the database refuses them). */
+  failWrites: 0,
+  writeAttempts: 0,
+  /** What is known about whose session it is (default: a participant's). */
+  participation: new Map<string, 'participant' | 'not_participant' | 'unknown'>(),
+  /** What the store holds about a monitoring gap on the sessions read. */
+  gap: null as null | 'declared' | 'short',
+  /** Why the store keeps nothing for a `notOwed` session. */
+  notOwedReason: 'not_voice' as
+    | 'not_voice'
+    | 'not_participant'
+    | 'session_not_active'
+    | 'call_closed'
+    | 'no_session'
+    | 'unknown',
   seq: 0,
 }));
 const m = vi.hoisted(() => ({
@@ -60,114 +75,142 @@ const drop = (r: FakeRow, reason: string) => {
   };
 };
 
-vi.mock('../db/harnessState.queries.js', () => ({
-  upsertOwedSteer: vi.fn(
-    async (input: { sessionId: string; kind: FakeRow['kind']; steerText: string; detail?: FakeRow['detail'] }) => {
-      if (db.missing) return null;
-      if (db.writeDelayMs > 0) await new Promise((r) => setTimeout(r, db.writeDelayMs));
-      if (db.notOwed.has(input.sessionId)) return null;
-      const open = table().find((r) => r.session_id === input.sessionId && r.kind === input.kind && r.state === 'owed');
-      if (open) {
-        open.steer_text = input.steerText;
-        open.detail = input.detail ?? {};
-        open.requested_at = Date.now();
-        return open.owed_id;
-      }
-      const row: FakeRow = {
-        owed_id: String(++db.seq),
-        session_id: input.sessionId,
-        kind: input.kind,
-        steer_text: input.steerText,
-        detail: input.detail ?? {},
-        state: 'owed',
-        outcome_reason: null,
-        attempts: 0,
-        claimed_until: null,
-        requested_at: Date.now(),
-      };
-      table().push(row);
-      return row.owed_id;
-    },
-  ),
-  getOpenOwedSteers: vi.fn(async (sessionId: string) =>
-    db.missing || db.failReads
-      ? null
-      : table()
-          .filter((r) => r.session_id === sessionId && r.state === 'owed')
-          .map(view),
-  ),
-  claimOwedSteer: vi.fn(async (owedId: string, _by: string, seconds: number) => {
-    const r = table().find((x) => x.owed_id === owedId);
-    if (!r || r.state !== 'owed' || (r.claimed_until !== null && r.claimed_until > Date.now())) return false;
-    r.claimed_until = Date.now() + seconds * 1000;
-    r.attempts += 1;
-    return true;
-  }),
-  markOwedSteerInjected: vi.fn(async (owedId: string) => {
-    const r = table().find((x) => x.owed_id === owedId);
-    if (!r || r.state !== 'owed') return false;
-    r.state = 'injected';
-    r.claimed_until = null;
-    return true;
-  }),
-  markOwedSteersInjected: vi.fn(async (sessionId: string, kinds: string[]) => {
-    const rows = table().filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed');
-    for (const r of rows) {
+// upsertOwedSteerDetailed over the fake upsert below: the store's answer with
+// its reason (db/harnessState.queries OwedSteerWrite). `db.failWrites` makes
+// that many writes fail; `db.notOwedReason` is why the store kept nothing.
+const withDetailedUpsert = vi.hoisted(
+  () =>
+    <T extends { upsertOwedSteer: (input: never) => Promise<string | null> }>(fake: T) => ({
+      ...fake,
+      sessionParticipation: async (id: string) => db.participation.get(id) ?? 'participant',
+      upsertOwedSteerDetailed: async (input: never) => {
+        if (db.missing) return { outcome: 'missing' as const, id: null };
+        if (db.failWrites > 0) {
+          db.failWrites -= 1;
+          db.writeAttempts += 1;
+          return { outcome: 'failed' as const, id: null };
+        }
+        db.writeAttempts += 1;
+        const id = await fake.upsertOwedSteer(input);
+        return id === null
+          ? { outcome: 'not_owed' as const, id: null, reason: db.notOwedReason }
+          : { outcome: 'stored' as const, id };
+      },
+    }),
+);
+vi.mock('../db/harnessState.queries.js', () =>
+  withDetailedUpsert({
+    upsertOwedSteer: vi.fn(
+      async (input: { sessionId: string; kind: FakeRow['kind']; steerText: string; detail?: FakeRow['detail'] }) => {
+        if (db.missing) return null;
+        if (db.writeDelayMs > 0) await new Promise((r) => setTimeout(r, db.writeDelayMs));
+        if (db.notOwed.has(input.sessionId)) return null;
+        const open = table().find(
+          (r) => r.session_id === input.sessionId && r.kind === input.kind && r.state === 'owed',
+        );
+        if (open) {
+          open.steer_text = input.steerText;
+          open.detail = input.detail ?? {};
+          open.requested_at = Date.now();
+          return open.owed_id;
+        }
+        const row: FakeRow = {
+          owed_id: String(++db.seq),
+          session_id: input.sessionId,
+          kind: input.kind,
+          steer_text: input.steerText,
+          detail: input.detail ?? {},
+          state: 'owed',
+          outcome_reason: null,
+          attempts: 0,
+          claimed_until: null,
+          requested_at: Date.now(),
+        };
+        table().push(row);
+        return row.owed_id;
+      },
+    ),
+    getOpenOwedSteers: vi.fn(async (sessionId: string) =>
+      db.missing || db.failReads
+        ? null
+        : table()
+            .filter((r) => r.session_id === sessionId && r.state === 'owed')
+            .map(view),
+    ),
+    claimOwedSteer: vi.fn(async (owedId: string, _by: string, seconds: number) => {
+      const r = table().find((x) => x.owed_id === owedId);
+      if (!r || r.state !== 'owed' || (r.claimed_until !== null && r.claimed_until > Date.now())) return false;
+      r.claimed_until = Date.now() + seconds * 1000;
+      r.attempts += 1;
+      return true;
+    }),
+    markOwedSteerInjected: vi.fn(async (owedId: string) => {
+      const r = table().find((x) => x.owed_id === owedId);
+      if (!r || r.state !== 'owed') return false;
       r.state = 'injected';
       r.claimed_until = null;
-    }
-    return rows.length;
-  }),
-  releaseOwedSteer: vi.fn(async (owedId: string) => {
-    const r = table().find((x) => x.owed_id === owedId);
-    if (r && r.state === 'owed') r.claimed_until = null;
-  }),
-  dropOwedSteers: vi.fn(async (sessionId: string, kinds: string[], reason: string) =>
-    db.missing
-      ? null
-      : table()
-          .filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed')
-          .map((r) => drop(r, reason)),
-  ),
-  dropOwedSteersOfEndedSession: vi.fn(async (sessionId: string) =>
-    db.missing
-      ? null
-      : table()
-          .filter((r) => r.session_id === sessionId && r.state === 'owed' && db.ended.has(sessionId))
-          .map((r) => drop(r, 'call_ended')),
-  ),
-  dropOwedSteerById: vi.fn(async (owedId: string, reason: string) => {
-    const r = table().find((x) => x.owed_id === owedId);
-    return r && r.state === 'owed' ? drop(r, reason) : null;
-  }),
-  dropStaleOwedSteers: vi.fn(async (maxAgeSeconds: number) => {
-    if (db.missing) return null;
-    const ended = table()
-      .filter((r) => r.state === 'owed' && db.ended.has(r.session_id))
-      .map((r) => drop(r, 'call_ended'));
-    const expired = table()
-      .filter((r) => r.state === 'owed' && Date.now() - r.requested_at > maxAgeSeconds * 1000)
-      .map((r) => drop(r, 'expired'));
-    return { ended, expired };
-  }),
-  getSessionsWithOwedSteers: vi.fn(async () => [
-    ...new Set(
-      table()
-        .filter((r) => r.state === 'owed')
-        .map((r) => r.session_id),
+      return true;
+    }),
+    markOwedSteersInjected: vi.fn(async (sessionId: string, kinds: string[]) => {
+      const rows = table().filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed');
+      for (const r of rows) {
+        r.state = 'injected';
+        r.claimed_until = null;
+      }
+      return rows.length;
+    }),
+    releaseOwedSteer: vi.fn(async (owedId: string) => {
+      const r = table().find((x) => x.owed_id === owedId);
+      if (r && r.state === 'owed') r.claimed_until = null;
+    }),
+    dropOwedSteers: vi.fn(async (sessionId: string, kinds: string[], reason: string) =>
+      db.missing
+        ? null
+        : table()
+            .filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed')
+            .map((r) => drop(r, reason)),
     ),
-  ]),
-  getSteerDebt: vi.fn(async (ids: string[]) => {
-    if (db.missing) return null;
-    if (db.failReads) throw new Error('db down');
-    const mine = table().filter((r) => ids.includes(r.session_id));
-    return {
-      owed: mine.filter((r) => r.state === 'owed').length,
-      neverInjected: mine.filter((r) => r.state === 'dropped' && r.outcome_reason !== 'superseded').length,
-      unmonitoredGap: false,
-    };
+    dropOwedSteersOfEndedSession: vi.fn(async (sessionId: string) =>
+      db.missing
+        ? null
+        : table()
+            .filter((r) => r.session_id === sessionId && r.state === 'owed' && db.ended.has(sessionId))
+            .map((r) => drop(r, 'call_ended')),
+    ),
+    dropOwedSteerById: vi.fn(async (owedId: string, reason: string) => {
+      const r = table().find((x) => x.owed_id === owedId);
+      return r && r.state === 'owed' ? drop(r, reason) : null;
+    }),
+    dropStaleOwedSteers: vi.fn(async (maxAgeSeconds: number) => {
+      if (db.missing) return null;
+      const ended = table()
+        .filter((r) => r.state === 'owed' && db.ended.has(r.session_id))
+        .map((r) => drop(r, 'call_ended'));
+      const expired = table()
+        .filter((r) => r.state === 'owed' && Date.now() - r.requested_at > maxAgeSeconds * 1000)
+        .map((r) => drop(r, 'expired'));
+      return { ended, expired };
+    }),
+    getSessionsWithOwedSteers: vi.fn(async () => [
+      ...new Set(
+        table()
+          .filter((r) => r.state === 'owed')
+          .map((r) => r.session_id),
+      ),
+    ]),
+    getSteerDebt: vi.fn(async (ids: string[]) => {
+      if (db.missing) return null;
+      if (db.failReads) throw new Error('db down');
+      const mine = table().filter((r) => ids.includes(r.session_id));
+      return {
+        owed: mine.filter((r) => r.state === 'owed').length,
+        neverInjected: mine.filter((r) => r.state === 'dropped' && r.outcome_reason !== 'superseded').length,
+        unmonitoredGap: db.gap === 'declared',
+        gapOnRecord: db.gap !== null,
+      };
+    }),
   }),
-}));
+);
 vi.mock('./crisisDetection.service.js', () => ({ logInterventionAction: m.logInterventionAction }));
 vi.mock('./sessionIntegrity.service.js', () => ({ noteIntegrityEvent: m.noteIntegrityEvent }));
 vi.mock('./sidebandManager.service.js', () => ({ sidebandManager: m.sideband }));
@@ -209,6 +252,11 @@ beforeEach(() => {
   db.writeDelayMs = 0;
   db.missing = false;
   db.failReads = false;
+  db.failWrites = 0;
+  db.participation.clear();
+  db.writeAttempts = 0;
+  db.notOwedReason = 'not_voice';
+  db.gap = null;
   (global as unknown as { io: unknown }).io = {};
   m.sideband.isConnected.mockReturnValue(true);
   m.sideband.tryInject.mockResolvedValue(true);
@@ -680,7 +728,8 @@ describe('without the store (migration 154 not applied, or unreadable)', () => {
     svc.oweSteer({ sessionId: 's', kind: 'safety_protocol', steerText: PROTOCOL });
     expect(await svc.deliverOwedSteers('s', 'reconnect')).toBe('unavailable');
     expect(await svc.closeOwedSteersAtEnd('s')).toBeNull();
-    expect(await svc.readHandoffSteerDebt(['s'], 1000)).toBe('none');
+    // Not "no debt": nothing was ever recorded (audit 484 recount 3, path 16).
+    expect(await svc.readHandoffSteerDebt(['s'], 1000)).toBe('unavailable');
   });
 
   it('inside a test run that did not ask for it, nothing is stored or read', async () => {
@@ -743,6 +792,165 @@ describe('what the hand-off is told', () => {
   });
 });
 
+// Audit 484 recount 3, path 16 (row 18 residual 4): a debt that is not in the
+// store is not "nothing owed", and somebody is told.
+describe('a debt the store did not keep', () => {
+  const notStoredEvents = () =>
+    m.noteIntegrityEvent.mock.calls.map((c) => c[0]).filter((e) => e.reason === 'safety_steer_not_stored');
+  const notices = () => m.emit.mock.calls.map((c) => c[2] as { status: string; message: string });
+
+  it('the write fails once: it is tried once more and the debt is stored; nothing is reported', async () => {
+    const id = fresh();
+    const svc = await boot();
+    db.failWrites = 1;
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL, detail: { riskScore: 91 } });
+    await vi.advanceTimersByTimeAsync(svc.OWED_STEER_WRITE_RETRY_MS + 10);
+    await settle();
+    expect(db.writeAttempts).toBe(2);
+    expect(stateOf(id)).toEqual([['safety_protocol', 'owed', null]]);
+    expect(notStoredEvents()).toEqual([]);
+    expect(notices()).toEqual([]);
+    expect(svc._owedSteersNotStoredForTests()).toEqual([]);
+  });
+
+  // Review of PR 197, F2: a typed chat reaches oweSteer on every high turn,
+  // and the insert's own guard is exactly what is not there when it fails.
+  it.each([
+    ['a typed chat (no live call here)', false, 'participant'],
+    ['a demo or sandbox voice session', true, 'not_participant'],
+    ['a red-team harness voice session', true, 'not_participant'],
+    ['a live call whose owner cannot be read', true, 'unknown'],
+  ] as const)(
+    'the write fails twice for %s: nothing on the session, no notice (the lost write is counted where it failed)',
+    async (_name, live, who) => {
+      const id = fresh();
+      db.participation.set(id, who);
+      m.sideband.isConnected.mockReturnValue(live);
+      const svc = await boot();
+      db.failWrites = 2;
+      svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL, detail: { riskScore: 91 } });
+      await vi.advanceTimersByTimeAsync(svc.OWED_STEER_WRITE_RETRY_MS + 10);
+      await settle();
+      expect(db.writeAttempts).toBe(2);
+      expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+      expect(m.emit).not.toHaveBeenCalled();
+      expect(svc._owedSteersNotStoredForTests()).toEqual([]);
+    },
+  );
+
+  it('the write fails twice on a live call: recorded on the session and staff are told it is held in memory only', async () => {
+    const id = fresh();
+    m.sideband.isConnected.mockReturnValue(true);
+    const svc = await boot();
+    db.failWrites = 2;
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL, detail: { riskScore: 91 } });
+    await vi.advanceTimersByTimeAsync(svc.OWED_STEER_WRITE_RETRY_MS + 10);
+    await settle();
+    // Once more, and no third time.
+    expect(db.writeAttempts).toBe(2);
+    expect(table()).toEqual([]);
+    expect(svc._owedSteersNotStoredForTests()).toEqual([{ sessionId: id, why: 'write_failed' }]);
+    expect(notStoredEvents()).toEqual([
+      {
+        sessionId: id,
+        kind: 'pipeline_error_after_scoring',
+        reason: 'safety_steer_not_stored',
+        detail: { steer: 'safety_protocol', why: 'write_failed' },
+      },
+    ]);
+    expect(notices()).toEqual([expect.objectContaining({ sessionId: id, status: 'steer_not_stored', riskScore: 91 })]);
+    expect(notices()[0].message).toMatch(/could not be stored/);
+    expect(notices()[0].message).toMatch(/Not paged/);
+  });
+
+  it.each(['session_not_active', 'call_closed', 'no_session', 'unknown'] as const)(
+    'the store keeps nothing (%s) for a session THIS process holds a live call to: recorded, never silent',
+    async (reason) => {
+      const id = fresh();
+      db.notOwed.add(id);
+      db.notOwedReason = reason;
+      m.sideband.isConnected.mockReturnValue(true);
+      const svc = await boot();
+      svc.oweSteer({ sessionId: id, kind: 'risk_check_required', steerText: LADDER });
+      await settle();
+      expect(table()).toEqual([]);
+      // Not a failed write: no retry.
+      expect(db.writeAttempts).toBe(1);
+      expect(svc._owedSteersNotStoredForTests()).toEqual([{ sessionId: id, why: reason }]);
+      expect(notStoredEvents()).toEqual([
+        expect.objectContaining({ sessionId: id, detail: { steer: 'risk_check_required', why: reason } }),
+      ]);
+      expect(notices()).toEqual([expect.objectContaining({ sessionId: id, status: 'steer_not_stored' })]);
+    },
+  );
+
+  it('the same answer with NO live call here is the ordinary "nothing owed": nothing is recorded', async () => {
+    const id = fresh();
+    db.notOwed.add(id);
+    db.notOwedReason = 'session_not_active';
+    m.sideband.isConnected.mockReturnValue(false);
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    await settle();
+    expect(svc._owedSteersNotStoredForTests()).toEqual([]);
+    expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+    expect(m.emit).not.toHaveBeenCalled();
+  });
+
+  it.each(['not_voice', 'not_participant'] as const)(
+    'a typed chat or a demo, sandbox or red-team session (%s) is never reported, live call or not',
+    async (reason) => {
+      const id = fresh();
+      db.notOwed.add(id);
+      db.notOwedReason = reason;
+      m.sideband.isConnected.mockReturnValue(true);
+      const svc = await boot();
+      svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+      await settle();
+      expect(svc._owedSteersNotStoredForTests()).toEqual([]);
+      expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+      expect(m.emit).not.toHaveBeenCalled();
+    },
+  );
+
+  it('staff are told once per session and reason, the record is written each time', async () => {
+    const id = fresh();
+    m.sideband.isConnected.mockReturnValue(true);
+    const svc = await boot();
+    db.failWrites = 4;
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    await vi.advanceTimersByTimeAsync(svc.OWED_STEER_WRITE_RETRY_MS + 10);
+    await settle();
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    await vi.advanceTimersByTimeAsync(svc.OWED_STEER_WRITE_RETRY_MS + 10);
+    await settle();
+    expect(notStoredEvents()).toHaveLength(2);
+    expect(notices()).toHaveLength(1);
+  });
+});
+
+describe('what the hand-off is told about a monitoring gap', () => {
+  it('a gap on the watch row is a gap with or without `anyGap`', async () => {
+    const svc = await boot();
+    db.gap = 'declared';
+    expect(await svc.readHandoffSteerDebt(['s'], 1000)).toEqual({ steerNeverInjected: false, unmonitoredGap: true });
+    expect(await svc.readHandoffSteerDebt(['s'], 1000, { anyGap: true })).toEqual({
+      steerNeverInjected: false,
+      unmonitoredGap: true,
+    });
+  });
+
+  it('a shorter gap (a reconnect past the replay) counts only when the caller asks for any gap', async () => {
+    const svc = await boot();
+    db.gap = 'short';
+    expect(await svc.readHandoffSteerDebt(['s'], 1000)).toBe('none');
+    expect(await svc.readHandoffSteerDebt(['s'], 1000, { anyGap: true })).toEqual({
+      steerNeverInjected: false,
+      unmonitoredGap: true,
+    });
+  });
+});
+
 // Harness wave 4, audit row 16: a response being resumed reads what became of
 // the steer it has just had to leave owed, and a late steer is dated at its turn.
 describe('wave 4: the response that waits on a debt', () => {
@@ -774,8 +982,7 @@ describe('wave 4: the response that waits on a debt', () => {
     const id = fresh();
     const svc = await boot();
     const hq = await import('../db/harnessState.queries.js');
-    const upsert = vi.mocked(hq.upsertOwedSteer);
-    upsert.mockClear();
+    const upsert = vi.spyOn(hq, 'upsertOwedSteerDetailed');
     const turnAt = new Date(Date.now() - 200_000);
     svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL, askedAt: turnAt });
     await settle();

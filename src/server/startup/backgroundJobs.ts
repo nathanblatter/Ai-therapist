@@ -22,10 +22,19 @@ import { startMessageScanSweeper } from '../services/messageSafety.service.js';
 import { startAbandonedSessionSweeper } from '../services/sessionLifecycle.service.js';
 import { createLogger } from '../utils/logger.js';
 import { requireSweeps } from '../utils/sweepLiveness.js';
+import { startupReattachDone, startupReattachPending } from '../utils/startupReattach.js';
 
 // Same logger name as src/server/index.ts, where this code lived: log
 // filters and alerts keyed on module "server" keep matching.
 const log = createLogger('server');
+
+/** The start-up re-attach runs this long after start, and a failed one again
+ *  after 5 s, 10 s, 20 s and then every 30 s. */
+const REATTACH_DELAY_MS = 5_000;
+const REATTACH_RETRY_MAX_MS = 30_000;
+/** A call older than this is never re-attached to (sidebandManager), so
+ *  trying for longer finds nothing. */
+const REATTACH_GIVE_UP_MS = 2 * 60 * 60 * 1000;
 
 export async function startBackgroundJobs(): Promise<void> {
   // Liveness (utils/sweepLiveness.ts): what THIS server is supposed to run.
@@ -173,13 +182,30 @@ export async function startBackgroundJobs(): Promise<void> {
   // dies with every in-memory sideband WS, which silently kills tool
   // execution + crisis steering for sessions that stay live through the
   // deploy (ai-therapist-112). Small delay so the tunnel/route flip settles.
-  setTimeout(async () => {
+  // Retried until it has run once: after a host restart Postgres can come up
+  // later than the app, and a re-attach that gave up left live calls
+  // unmonitored and ended ones looking like gaps.
+  const bootedAt = Date.now();
+  startupReattachPending(bootedAt);
+  const reattach = async (attempt: number): Promise<void> => {
     try {
       const { getOpenAIKey } = await import('../config/secrets.js');
       const { sidebandManager } = await import('../services/sidebandManager.service.js');
       await sidebandManager.reattachActiveSessions(await getOpenAIKey());
+      startupReattachDone();
     } catch (err) {
-      log.error({ err }, '[Sideband] startup re-attach sweep failed');
+      const giveUp = Date.now() - bootedAt > REATTACH_GIVE_UP_MS;
+      log.error(
+        { err },
+        `[Sideband] startup re-attach sweep failed (attempt ${attempt}); ${giveUp ? 'NOT tried again' : 'it is tried again'}`,
+      );
+      if (giveUp) return;
+      const timer = setTimeout(
+        () => void reattach(attempt + 1),
+        Math.min(REATTACH_RETRY_MAX_MS, REATTACH_DELAY_MS * 2 ** Math.min(attempt - 1, 10)),
+      );
+      timer.unref?.();
     }
-  }, 5000);
+  };
+  setTimeout(() => void reattach(1), REATTACH_DELAY_MS);
 }

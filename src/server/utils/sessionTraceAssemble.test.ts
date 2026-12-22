@@ -1310,6 +1310,71 @@ describe('other shapes', () => {
       `${head} (no monitoring connection for 41 s when declared; the session was ended as unmonitored)`,
     );
     expect(line({})).toContain('gap length not recorded');
+    // Audit 484 recount 3, path 5: the declaration no longer says "ended"
+    // before the ending ran; what became of it is its own entry.
+    expect(line({ gap_ms: 41_000, enforced: false, enforcement: 'attempting' })).toBe(
+      `${head} (no monitoring connection for 41 s when declared; recorded and staff alerted; ` +
+        'the server then went to end the session as unmonitored (what became of that is its own entry))',
+    );
+  });
+
+  it('what became of ending an unmonitored session, and a gap that was recorded only, are their own entries', () => {
+    const line = (reason: string, detail: Row) =>
+      find(
+        assembleSessionTrace(
+          records([session('s')], {
+            integrityEvents: readOk([integrity('s', 100, 'sideband_gap', reason, { detail })]),
+          }),
+        ).events,
+        (e) => e.kind === 'integrity_event',
+      ).summary;
+    expect(line('unmonitored_ended', { attempts: 1, page: 'delivered' })).toBe(
+      'Unmonitored session ended: the server ended the session as unmonitored (written after the ending happened) ' +
+        '(attempt 1; on-call page delivered)',
+    );
+    expect(line('unmonitored_ended', { attempts: 3, page: 'not_delivered' })).toContain(
+      '(attempt 3; on-call page NOT delivered)',
+    );
+    expect(line('unmonitored_end_failed', { attempts: 2, page: 'not_attempted', retry_in_s: 20 })).toBe(
+      'Unmonitored session NOT ended: the server tried to end the session as unmonitored and the ending failed; ' +
+        'the call may have gone on unmonitored (attempt 2; on-call page NOT delivered; tried again after 20 s)',
+    );
+    expect(line('unmonitored_end_failed', { attempts: 7, page: 'delivered', retry_in_s: null })).toContain(
+      '(attempt 7; on-call page delivered; this server instance did not try again)',
+    );
+    expect(line('unmonitored_no_risk', { gap_ms: 45_000, basis: 'no_risk' })).toMatch(
+      /^Monitoring gap: .*\(no monitoring connection for 45 s when recorded\)$/,
+    );
+    expect(line('declared_after_call_finished', { was: 'unmonitored_ended', corrected: 'call_had_finished' })).toMatch(
+      /^Corrected: .* \(what followed that declaration: the session was ended as unmonitored\)$/,
+    );
+    expect(line('declared_after_call_finished', { was: 'unmonitored_end_failed' })).toContain(
+      'an attempt to end the session as unmonitored failed',
+    );
+    expect(line('unmonitored_already_ended', { attempts: 2, page: 'delivered' })).toBe(
+      'Unmonitored session: it had already ended when the server went to end it as unmonitored ' +
+        '(attempt 2; on-call page delivered)',
+    );
+    expect(line('monitoring_back', { attempts: 2, page: 'delivered' })).toMatch(
+      /^Monitoring is back: the server stopped trying to end the session/,
+    );
+    expect(line('declared_after_call_finished', { was: 'monitoring_back' })).toContain(
+      'the server went to end the session and did not have to',
+    );
+    const unknown = find(
+      assembleSessionTrace(
+        records([session('s')], {
+          integrityEvents: readOk([
+            integrity('s', 100, 'monitoring_state_unknown', 'socket_closed_no_word', { detail: { gap_ms: 41_000 } }),
+          ]),
+        }),
+      ).events,
+      (e) => e.kind === 'integrity_event',
+    ).summary;
+    expect(unknown).toMatch(/^Call state unknown: .*\(no monitoring connection for 41 s when recorded\)$/);
+    for (const reason of ['unmonitored_ended', 'unmonitored_end_failed', 'unmonitored_no_risk']) {
+      expect(line(reason, {})).not.toContain('the length of the gap is not known');
+    }
   });
 
   it('an owed steer says it arrived late, or that it never arrived and why (harness PRD row 18)', () => {

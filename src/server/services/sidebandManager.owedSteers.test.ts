@@ -86,10 +86,13 @@ describe('a sideband that opens', () => {
 });
 
 describe('ending a session the gap watch declared unmonitored', () => {
-  it('is the existing fail-closed path, with the reason given', async () => {
-    const failClosed = vi.spyOn(sb, 'failClosedUnmonitored').mockResolvedValue(undefined);
-    await sidebandManager.endUnmonitoredSession('s-unmonitored', 'no monitoring connection for 41 s');
-    expect(failClosed.mock.calls).toEqual([['s-unmonitored', 'no monitoring connection for 41 s']]);
+  it('is the existing fail-closed path, with the reason given, and hands back what became of it', async () => {
+    const outcome = { result: 'failed', page: 'delivered', failure: 'end_failed' };
+    const failClosed = vi.spyOn(sb, 'failClosedUnmonitored').mockResolvedValue(outcome);
+    expect(await sidebandManager.endUnmonitoredSession('s-unmonitored', 'no monitoring connection for 41 s')).toBe(
+      outcome,
+    );
+    expect(failClosed.mock.calls).toEqual([['s-unmonitored', 'no monitoring connection for 41 s', {}]]);
     failClosed.mockRestore();
   });
 });

@@ -48,7 +48,13 @@ import WebSocket from 'ws';
 import { pool } from '../config/db.js';
 import { getSessionOfferedToolNames, insertMessagesBatch, markMessageUnverifiedSpeech } from '../db/index.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
-import { classifyVendorClose, recordVendorCut, unrecognisedCloseIsSafetyCut } from './vendorCutEvidence.js';
+import {
+  classifyVendorClose,
+  noteVendorCloseSeen,
+  recordVendorCut,
+  unrecognisedCloseIsSafetyCut,
+} from './vendorCutEvidence.js';
+import type { UnmonitoredEndOutcome } from './unmonitoredEnding.service.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { emitCrisisResources, hasEmittedHighRiskResources } from './crisisResources.js';
 import { noteClinicalSteer, noteSidebandDown } from './videoPrototype.service.js';
@@ -1134,7 +1140,10 @@ export class SidebandManager {
         // the retries run out. Firing here too would kill a session mid-retry
         // and page the on-call about a conversation that never started.
         if (!initialAttach) {
-          void this.failClosedUnmonitored(sessionId, `attach rejected with HTTP ${res.statusCode}`);
+          // The vendor does not know this call: it has probably ended, and
+          // nothing may record that it ran on unmonitored.
+          if (res.statusCode === 404 || res.statusCode === 410) this.noteCallStateUnknown(sessionId);
+          void this.failClosedOrRetry(sessionId, `attach rejected with HTTP ${res.statusCode}`);
         }
       });
     });
@@ -1311,11 +1320,29 @@ export class SidebandManager {
    * and page the study team, because this is an operational failure a human
    * needs to know about rather than a console line.
    */
-  private async failClosedUnmonitored(sessionId: string, reason: string): Promise<void> {
+  private async failClosedUnmonitored(
+    sessionId: string,
+    reason: string,
+    /** Another attempt at an ending that failed, not a new trigger. */
+    opts: { retry?: boolean } = {},
+  ): Promise<UnmonitoredEndOutcome> {
+    // What became of it is RETURNED (harness PRD row 18): a caller records
+    // "ended" and tells staff so only once that is true, and retries when it
+    // is not. An outcome that is not known is 'failed', never 'ended'.
+    let page: UnmonitoredEndOutcome['page'] = 'not_attempted';
     try {
       const { getSessionAccessInfo } = await import('../db/index.js');
-      const session = await getSessionAccessInfo(sessionId);
-      if (!session || session.status !== 'active') return;
+      let session: Awaited<ReturnType<typeof getSessionAccessInfo>>;
+      try {
+        session = await getSessionAccessInfo(sessionId);
+      } catch (err) {
+        console.error(
+          `[Live] failClosedUnmonitored could not read the status of ${sessionId.substring(0, 12)}...; it is NOT ended:`,
+          err,
+        );
+        return { result: 'failed', page, failure: 'status_unreadable' };
+      }
+      if (!session || session.status !== 'active') return { result: 'not_active', page };
 
       console.error(
         `[Live] UNMONITORED SESSION ${sessionId.substring(0, 12)}... — ${reason}. ` +
@@ -1323,17 +1350,42 @@ export class SidebandManager {
       );
 
       // Alert first: if the teardown itself fails, the page still went out.
+      // One DELIVERED page per monitoring gap, whichever trigger, attempt or
+      // app instance gets here first (unmonitoredEnding pageUnmonitoredOnce).
+      const { pageUnmonitoredOnce } = await import('./unmonitoredEnding.service.js');
+      page = await pageUnmonitoredOnce(
+        sessionId,
+        `AI-Therapist: voice session ${sessionId.substring(0, 12)}... lost its monitoring connection ` +
+          `(${reason}) and was ended automatically. No crisis detection was running on that session ` +
+          'after the disconnect. Review the transcript.',
+        opts,
+      );
+
       try {
-        const { sendCrisisAlert } = await import('./crisisAlert.service.js');
-        await sendCrisisAlert(
-          `AI-Therapist: voice session ${sessionId.substring(0, 12)}... lost its monitoring connection ` +
-            `(${reason}) and was ended automatically. No crisis detection was running on that session ` +
-            'after the disconnect. Review the transcript.',
-        );
+        const { serverEndSession } = await import('./sessionLifecycle.service.js');
+        const endedHere = await serverEndSession(sessionId, {
+          endedBy: 'system',
+          reason: 'sideband_lost',
+          // The ending record names the specific cause (staff-facing only).
+          sidebandCause: reason,
+          message:
+            'Your session ended because the connection to our monitoring system was lost. ' +
+            'Nothing you shared was lost. You can start a new session whenever you are ready.',
+        });
+        // The participant (or another path) ended it between the status read
+        // and here: this call ended nothing, and nothing may say it did.
+        if (endedHere === false) return { result: 'not_active', page };
       } catch (err) {
-        console.error('[Live] Failed to page on unmonitored session:', err);
+        console.error(`[Live] failClosedUnmonitored could not end ${sessionId.substring(0, 12)}...:`, err);
+        // The ending threw. It may have got as far as the status change: only
+        // a session that now reads as not active counts as ended.
+        const after = await getSessionAccessInfo(sessionId).catch(() => 'unreadable' as const);
+        if (after === 'unreadable' || (after && after.status === 'active')) {
+          return { result: 'failed', page, failure: 'end_failed' };
+        }
       }
 
+      // Staff are told it ended once it has (this event carries `endedAt`).
       if (global.io) {
         void broadcastAdminEventForSession(
           global.io,
@@ -1346,19 +1398,41 @@ export class SidebandManager {
           sessionId,
         );
       }
-
-      const { serverEndSession } = await import('./sessionLifecycle.service.js');
-      await serverEndSession(sessionId, {
-        endedBy: 'system',
-        reason: 'sideband_lost',
-        // The ending record names the specific cause (staff-facing only).
-        sidebandCause: reason,
-        message:
-          'Your session ended because the connection to our monitoring system was lost. ' +
-          'Nothing you shared was lost. You can start a new session whenever you are ready.',
-      });
+      return { result: 'ended', page };
     } catch (err) {
       console.error(`[Live] failClosedUnmonitored failed for ${sessionId.substring(0, 12)}...:`, err);
+      return { result: 'failed', page, failure: 'end_failed' };
+    }
+  }
+
+  /** Whether this call is still running is not known (the gap watch's record). In the background; never throws. */
+  private noteCallStateUnknown(sessionId: string): void {
+    void import('./sidebandGapWatch.service.js')
+      .then((m) => m.noteSidebandStateUnknown(sessionId))
+      .catch((err: unknown) => console.error('[Live] Could not mark the call state as unknown:', err));
+  }
+
+  /**
+   * failClosedUnmonitored for the sideband's own callers (an attach the
+   * vendor rejected, a reconnect that ran out): an ending that FAILED is put
+   * on record, staff are told the call may still be running, and it is tried
+   * again with a backoff (services/unmonitoredEnding.service). When the
+   * first attempt works, nothing here differs from before. Never throws.
+   */
+  private async failClosedOrRetry(sessionId: string, reason: string): Promise<void> {
+    try {
+      const outcome = await this.failClosedUnmonitored(sessionId, reason);
+      const { handleSidebandEnding } = await import('./unmonitoredEnding.service.js');
+      await handleSidebandEnding({ sessionId, reason, outcome }, async () =>
+        // Monitoring came back here between attempts: the session is not
+        // ended for a gap that is over. (Another instance's is read from the
+        // watch row before this is called.)
+        this.isConnected(sessionId)
+          ? { result: 'not_active', page: 'not_attempted', why: 'monitoring_back' }
+          : this.failClosedUnmonitored(sessionId, reason, { retry: true }),
+      );
+    } catch (err) {
+      console.error(`[Live] could not handle the failed ending of ${sessionId.substring(0, 12)}...:`, err);
     }
   }
 
@@ -2293,10 +2367,15 @@ export class SidebandManager {
    * End a session that the gap watch has declared unmonitored
    * (sidebandGapWatch.service, only with system_config.sideband_gap_enforcement
    * on): the same fail-closed path a sideband that cannot be re-attached
-   * takes. Never throws.
+   * takes. Returns what became of it (ended, not active, or FAILED: the
+   * caller records and retries). Never throws.
    */
-  async endUnmonitoredSession(sessionId: string, reason: string): Promise<void> {
-    await this.failClosedUnmonitored(sessionId, reason);
+  async endUnmonitoredSession(
+    sessionId: string,
+    reason: string,
+    opts: { retry?: boolean } = {},
+  ): Promise<UnmonitoredEndOutcome> {
+    return this.failClosedUnmonitored(sessionId, reason, opts);
   }
 
   private startKeepalive(sessionId: string): void {
@@ -2480,6 +2559,9 @@ export class SidebandManager {
         // The vendor says the call is over. Noted before the flush below
         // scores the last turn: a steer that turn earns has no call to go to.
         this.noteCallFinished(sessionId, event.reason === 'content' ? 'vendor_content_close' : 'vendor_closed');
+        // The class of this close, for a typed hand-off whose browser names
+        // another reason (audit row 25; vendorCutEvidence readVendorCloseClass).
+        noteVendorCloseSeen(sessionId, event.reason);
         const state = this.sessions.get(sessionId);
         if (state) {
           const usage = event.usage as { seconds?: number } | undefined;
@@ -4119,6 +4201,7 @@ export class SidebandManager {
         `[Live] Sideband for ${sessionId.substring(0, 12)}... closed normally (1000) WITHOUT session.closed: ` +
           'whether the call ended is not known. No reconnect is scheduled; the gap watch judges it.',
       );
+      this.noteCallStateUnknown(sessionId);
     }
 
     // Flush pending fragments before losing them with the connection.
@@ -4183,7 +4266,7 @@ export class SidebandManager {
     const attempts = state.reconnectAttempts;
     if (attempts >= this.maxReconnectAttempts) {
       console.error(`[Live] Max reconnection attempts reached for ${sessionId.substring(0, 12)}...`);
-      await this.failClosedUnmonitored(
+      await this.failClosedOrRetry(
         sessionId,
         `sideband reconnect exhausted after ${this.maxReconnectAttempts} attempts`,
       );

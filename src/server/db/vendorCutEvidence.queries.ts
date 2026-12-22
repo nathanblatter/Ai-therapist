@@ -172,3 +172,23 @@ export async function countCutOnlyFloorPaging(windowSeconds: number): Promise<Cu
     summaries: Number(row?.summaries ?? 0) || 0,
   };
 }
+
+/**
+ * The class of the vendor's own CLOSE of the session's call, as stored: the
+ * newest `session_closed` row (only a close the vendor did not name as
+ * something else is stored: the content filter's, or one with a reason the
+ * app does not recognise). Null: no such close is stored. A `content_filter`
+ * error row alone is not a close: the call may have gone on after it. Throws
+ * on a failed read, and when the table does not exist.
+ */
+export async function getVendorCloseClass(sessionId: string): Promise<VendorCutClass | null> {
+  const result = await pool.query<{ cut_class: VendorCutClass }>(
+    `SELECT e.cut_class
+       FROM vendor_cut_evidence e
+      WHERE e.session_id = $1 AND e.vendor_signal = 'session_closed'
+      ORDER BY e.cut_at DESC, e.evidence_id DESC
+      LIMIT 1 /* vendor-close-class */`,
+    [sessionId],
+  );
+  return result.rows[0]?.cut_class ?? null;
+}

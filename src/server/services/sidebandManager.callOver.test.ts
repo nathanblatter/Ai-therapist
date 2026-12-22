@@ -68,6 +68,7 @@ vi.mock('./crisisIntervention.service.js', () => ({ deliverPendingSteer: m.deliv
 vi.mock('./owedSteers.service.js', () => ({ sweepOwedSteers: m.sweepOwedSteers }));
 vi.mock('./healthAlert.service.js', () => ({ raiseComponentDegraded: vi.fn(), clearComponentDegraded: vi.fn() }));
 // The watch table, with the rules of db/harnessState.queries.
+const stateUnknown = vi.hoisted(() => ({ mark: vi.fn(async (_id: string) => true) }));
 vi.mock('../db/harnessState.queries.js', () => ({
   beatSidebandWatch: vi.fn(async (ids: string[], _by: string, opts: { attach?: boolean } = {}) => {
     for (const id of ids) {
@@ -103,10 +104,14 @@ vi.mock('../db/harnessState.queries.js', () => ({
     },
   ),
   takeAttachGaps: vi.fn(async () => []),
+  getCalmGapCandidates: vi.fn(async () => []),
+  settleEnforcement: vi.fn(async () => true),
+  harnessStateKnownMissing: vi.fn(() => false),
   getEnforcementPending: vi.fn(async () => []),
   claimEnforcement: vi.fn(async () => false),
   recordInstanceBoot: vi.fn(async () => true),
   instanceBootedWithin: vi.fn(async () => false),
+  markCallStateUnknown: stateUnknown.mark,
   getGapCandidates: vi.fn(async (afterSeconds: number) =>
     [...watch()]
       .filter(
@@ -261,6 +266,19 @@ describe('the call is known to be over BEFORE its last turn is scored', () => {
     expect(finishedAtFlush).toBe(true);
   });
 
+  // Audit 484 recount 3, row 25: the server keeps how the vendor closed the
+  // call, for a hand-off whose browser gives another reason.
+  it.each([
+    ['content', 'safety'],
+    ['expired', 'not_safety'],
+    ['a_reason_nobody_knows', 'unknown'],
+  ])("session.closed with reason '%s': the server holds the close as %s", async (reason, held) => {
+    const { readVendorCloseClass } = await import('./vendorCutEvidence.js');
+    const id = await riskCall();
+    await sb.handleEvent(id, { type: 'session.closed', reason });
+    expect(await readVendorCloseClass(id)).toBe(held);
+  });
+
   it('a call that is running, and one this process never held, are not "finished"', async () => {
     const id = await riskCall();
     expect(sidebandManager.callFinished(id)).toBe(false);
@@ -339,6 +357,8 @@ describe('REAL sideband loss is still a gap', () => {
     await sb.handleClose(id, 1000, Buffer.from(''));
     await flush();
     expect(watch().get(id)).toMatchObject({ closed: 'vendor_closed' });
+    // The vendor said it was over: its state is known.
+    expect(stateUnknown.mark).not.toHaveBeenCalledWith(id);
     await sidebandManager.connect(id, `live_${id}_2`, 'sk-test', { model: 'gpt-live', backendModel: 'gpt-backend' });
     await sb.handleOpen(id, `live_${id}_2`);
     await flush();
@@ -398,6 +418,8 @@ describe('R2: a socket close with no session.closed is "state unknown", whatever
         .mock.calls.map((c) => String(c[0]))
         .join('\n'),
     ).toContain('closed normally (1000) WITHOUT session.closed');
+    // On the watch row too: a calm gap after it is "not known", not a gap.
+    await vi.waitFor(() => expect(stateUnknown.mark).toHaveBeenCalledWith(id));
   });
 
   it.each([1001, 1005, 1006, 1011])(

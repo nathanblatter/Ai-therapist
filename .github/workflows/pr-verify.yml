@@ -231,6 +231,7 @@ jobs:
             src/server/db/sessionTrace.queries.live.test.ts
             src/server/utils/safetySwitches.live.test.ts
             src/server/db/harnessState.queries.live.test.ts
+            src/server/db/unmonitoredEnd.queries.live.test.ts
             src/server/db/outputGuard.queries.live.test.ts
             src/server/db/crisisCardDelivery.queries.live.test.ts
             src/server/db/sessionEndings.queries.live.test.ts

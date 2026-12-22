@@ -41,10 +41,31 @@ export const HARNESS_STATE_STATUSES = {
     alarming: true,
     line: 'UNMONITORED voice session: no monitoring connection. On-call NOT paged yet: a server instance has just started and may be re-attaching. If monitoring is not back the session is ended as unmonitored and the on-call is paged.',
   },
+  // Sent AFTER the ending: each of the next three says what became of it.
   unmonitored_ended: {
     topic: 'monitoring',
     alarming: true,
-    line: 'UNMONITORED voice session: no monitoring connection. It is being ended as an unmonitored session and the on-call is paged.',
+    line: 'UNMONITORED voice session: no monitoring connection. It was ended as an unmonitored session and the on-call was paged.',
+  },
+  unmonitored_ended_not_paged: {
+    topic: 'monitoring',
+    alarming: true,
+    line: 'UNMONITORED voice session: no monitoring connection. It was ended as an unmonitored session. The on-call page was NOT delivered. Review the session.',
+  },
+  unmonitored_end_failed: {
+    topic: 'monitoring',
+    alarming: true,
+    line: 'UNMONITORED voice session: no monitoring connection, and ending it FAILED. The call may still be running with no crisis detection. End the session from Live Monitoring.',
+  },
+  unmonitored_ended_page_pending: {
+    topic: 'monitoring',
+    alarming: true,
+    line: 'UNMONITORED voice session: no monitoring connection. It was ended as an unmonitored session. Another server instance is sending the on-call page. Review the session.',
+  },
+  unmonitored_already_ended: {
+    topic: 'monitoring',
+    alarming: true,
+    line: 'UNMONITORED voice session: it lost its monitoring connection and had already ended when the server went to end it. Review the session.',
   },
   monitoring_back: {
     topic: 'monitoring',
@@ -65,6 +86,11 @@ export const HARNESS_STATE_STATUSES = {
     topic: 'steer',
     alarming: true,
     line: "A safety steer this session's risk asked for never reached the voice model. On-call NOT paged. Review the transcript.",
+  },
+  steer_not_stored: {
+    topic: 'steer',
+    alarming: true,
+    line: "A safety steer this session's risk asked for has not reached the voice model and could not be stored for a later delivery; it is held in one server's memory only. On-call NOT paged. Review the session.",
   },
   // A response resumed too late to steer. NOT "never reached": a steer that
   // was delivered and whose row was lost looks the same.

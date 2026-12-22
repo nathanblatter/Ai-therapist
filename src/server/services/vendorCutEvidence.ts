@@ -245,6 +245,87 @@ export async function readStoredVendorCut(sessionId: string): Promise<StoredVend
   }
 }
 
+/** The class of the vendor close this process saw, by session (bounded). */
+const closeClassesSeen = new Map<string, VendorCutClass>();
+
+/**
+ * This process saw the vendor CLOSE the session's call (`session.closed`),
+ * with this reason: every close, whatever its class (the stored evidence
+ * keeps only closes that are a signal, and not the close that follows a
+ * filter error). Synchronous; never throws.
+ */
+export function noteVendorCloseSeen(sessionId: string, reason: unknown): void {
+  try {
+    closeClassesSeen.delete(sessionId);
+    closeClassesSeen.set(sessionId, classifyVendorClose(reason));
+    if (closeClassesSeen.size > 1000) {
+      for (const id of closeClassesSeen.keys()) {
+        if (closeClassesSeen.size <= 500) break;
+        closeClassesSeen.delete(id);
+      }
+    }
+  } catch (err) {
+    log.error({ err }, 'could not remember the class of a vendor close');
+  }
+}
+
+/** Test hook: forget the closes this process saw. */
+export function _resetVendorCloseClassesForTests(): void {
+  closeClassesSeen.clear();
+}
+
+/**
+ * The class of the vendor's own close of this session's call, as the SERVER
+ * holds it (audit 484 recount 3, row 25 residual 2). In order:
+ *   1. what this process saw (noteVendorCloseSeen): exact, every class;
+ *   2. the stored evidence of a close (vendor_cut_evidence `session_closed`:
+ *      a filter close with no error before it, or an unrecognised one);
+ *   3. the sideband watch's record that the vendor closed the call with
+ *      reason `content` (sideband_watch.closed_reason `vendor_content_close`,
+ *      written for every such close, the one after a filter error included).
+ * Answers:
+ *   a class       the server holds the vendor's close as that class
+ *   null          both stored records were read and neither holds a filter
+ *                 or unrecognised close for the call (it ended another way,
+ *                 the vendor's time limit included)
+ *   'unreadable'  this process did not see the close and a stored record
+ *                 could not be read (failed, slow, or its migration is not
+ *                 applied): NOT "no such close"
+ * Never throws.
+ */
+export async function readVendorCloseClass(sessionId: string): Promise<VendorCutClass | null | 'unreadable'> {
+  const seenHere = closeClassesSeen.get(sessionId);
+  if (seenHere !== undefined) return seenHere;
+  if (process.env.VITEST && !recordInTests) return 'unreadable';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const work = (async (): Promise<VendorCutClass | null | 'unreadable'> => {
+      const db = await import('../db/vendorCutEvidence.queries.js');
+      const { getSidebandCloseReason } = await import('../db/harnessState.queries.js');
+      const [stored, watch] = await Promise.all([db.getVendorCloseClass(sessionId), getSidebandCloseReason(sessionId)]);
+      if (stored !== null) return stored;
+      if (watch === 'vendor_content_close') return 'safety';
+      return watch === 'unreadable' ? 'unreadable' : null;
+    })();
+    work.catch(() => undefined);
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`vendor close class read timed out after ${CUT_EVIDENCE_READ_TIMEOUT_MS} ms`)),
+          CUT_EVIDENCE_READ_TIMEOUT_MS,
+        );
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+  } catch (err) {
+    log.warn({ err }, `could not read the stored vendor close of ${sessionId.substring(0, 12)}...`);
+    return 'unreadable';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * `session.closed` arrived with a reason the app does not recognise. Is it to
  * be handled as the vendor's safety cut (the participant gets the content-cut

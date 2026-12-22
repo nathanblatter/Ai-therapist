@@ -162,6 +162,17 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 caseload_lookup_failed or
  *                                 session_owner_unresolved; detail.outcome
  *                                 delivered_late or not_delivered)
+ *   monitoring_state_unknown      the monitoring socket of a voice call closed
+ *                                 normally and the vendor never said the call
+ *                                 had ended (reason: socket_closed_no_word),
+ *                                 or the sideband went to end the session on
+ *                                 a rejected attach or a lost reconnect
+ *                                 (unmonitored_ended, _end_failed,
+ *                                 _already_ended; the gap was not measured):
+ *                                 it may simply have ended. Sets no flag. A
+ *                                 sideband that attaches to it later proves
+ *                                 it was a gap, and that is a sideband_gap
+ *                                 event of its own (migration 159)
  *   ending_recorded_late          the record of how the session ended could
  *                                 not be written when it ended and was
  *                                 written by a background retry (migration
@@ -198,6 +209,9 @@ export const INTEGRITY_EVENT_KINDS_141 = [
 export const INTEGRITY_EVENT_KINDS_156 = ['org_unknown_broadcast', 'gate_state_unknown_view'] as const;
 /** Kind added to the CHECK by migration 157 (the care team was not notified). */
 export const INTEGRITY_EVENT_KINDS_157 = ['care_team_not_notified'] as const;
+/** Added to the CHECK by migration 159. A record, not a flag: the view
+ *  session_integrity_flags does not read it. */
+export const INTEGRITY_EVENT_KINDS_159 = ['monitoring_state_unknown'] as const;
 /** Kinds added to the CHECK by migration 160 (endings, the output guard, the
  *  age gate). Until it is applied a write of one of these is dropped, logged
  *  and counted as a lost safety write. */
@@ -214,6 +228,7 @@ export const INTEGRITY_EVENT_KINDS = [
   'card_not_shown',
   ...INTEGRITY_EVENT_KINDS_156,
   ...INTEGRITY_EVENT_KINDS_157,
+  ...INTEGRITY_EVENT_KINDS_159,
   ...INTEGRITY_EVENT_KINDS_160,
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
@@ -230,6 +245,7 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   turn_never_assessed: 'Participant turn never risk-assessed',
   card_not_shown: "Crisis card not confirmed on the participant's screen",
   org_unknown_broadcast: 'Safety alert sent to every organisation without details',
+  monitoring_state_unknown: 'Whether the call was still running is not known',
   gate_state_unknown_view: 'Served to a researcher not on duty while its crisis state was unreadable',
   care_team_not_notified: "A safety alert did not reach the participant's care team when it happened",
   ending_recorded_late: 'How the session ended was recorded late',
@@ -263,7 +279,7 @@ const REASON_LABEL: Record<string, string> = {
     'the required ladder was still not complete after the model had been asked three times; it is not asked again',
   ladder_incomplete_at_end: 'the session ended with the required ladder not complete',
   steer_never_injected: 'the call was owed a safety steer that never reached the model',
-  unmonitored_gap: 'the call had a monitoring gap that was declared unmonitored',
+  unmonitored_gap: 'the call had a monitoring gap on record',
   steer_debt_unread: 'whether the call was owed a safety steer could not be read',
   not_rescored_in_time: 'the risk check kept failing and the re-score window closed; review the turn',
   words_not_stored: "the turn's words are not stored, so it cannot be scored; review the session",
@@ -311,6 +327,27 @@ const REASON_LINE: Record<string, string> = {
     'Safety steer never injected: a steer the crisis pipeline asked for never reached the model',
   'sideband_gap:unmonitored':
     'Session unmonitored: no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer',
+  'sideband_gap:unmonitored_no_risk':
+    'Monitoring gap: no server instance held a monitoring connection for the declared time, on a session with no risk on record and no owed safety steer (recorded only: staff were not alerted, the session was not ended)',
+  'sideband_gap:unmonitored_ended':
+    'Unmonitored session ended: the server ended the session as unmonitored (written after the ending happened)',
+  'sideband_gap:unmonitored_end_failed':
+    'Unmonitored session NOT ended: the server tried to end the session as unmonitored and the ending failed; the call may have gone on unmonitored',
+  'sideband_gap:unmonitored_already_ended':
+    'Unmonitored session: it had already ended when the server went to end it as unmonitored',
+  'sideband_gap:monitoring_back':
+    'Monitoring is back: the server stopped trying to end the session as unmonitored (what was said in the gap was not transcribed or scored)',
+  'monitoring_state_unknown:socket_closed_no_word':
+    'Call state unknown: the monitoring connection closed normally and the voice service never said the call had ended, so it is not known whether the call went on unmonitored (it sets no flag)',
+  'monitoring_state_unknown:unmonitored_ended':
+    'Session ended as unmonitored after its monitoring connection was lost; whether the call was still running is not known (it sets no flag)',
+  'monitoring_state_unknown:unmonitored_end_failed':
+    'Session NOT ended: its monitoring connection was lost and the server could not end it; whether the call was still running is not known (it sets no flag)',
+  'monitoring_state_unknown:unmonitored_already_ended':
+    'The session had already ended when the server went to end it as unmonitored; whether the call ran on without monitoring is not known (it sets no flag)',
+  'monitoring_state_unknown:declared_after_call_finished': 'Call state known after all: the call had already finished',
+  'pipeline_error_after_scoring:safety_steer_not_stored':
+    'Safety steer not stored: a steer the crisis pipeline asked for could not be put in the owed-steer store and was held in one server process only',
   'sideband_gap:reattached_after_gap':
     'Monitoring gap found on re-attach: no server instance held a monitoring connection, and the gap was not declared while it was open',
   'sideband_gap:declared_after_call_finished':
@@ -323,7 +360,7 @@ const REASON_LINE: Record<string, string> = {
     'Under-18 check: the confirmation ran and did not confirm a minor with enough confidence; handling its result failed',
   'age_confirm_failed:minor_confirmed_handling_failed':
     'Under-18 CONFIRMED, and ending the session for it failed part-way: check whether the session was ended',
-  'handoff_incomplete_read:unmonitored_gap': 'Hand-off after a call with a declared monitoring gap',
+  'handoff_incomplete_read:unmonitored_gap': 'Hand-off after a call with a monitoring gap on record',
 };
 
 /** "Unknown" lines are built from a fixed vocabulary only: never free text. */
