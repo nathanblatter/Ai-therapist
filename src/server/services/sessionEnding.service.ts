@@ -74,9 +74,15 @@ function noteMissingTable(): void {
   missingTableLogged = true;
   log.warn('session_endings does not exist (migration 144 not applied): session end reasons are not being recorded');
 }
+let countNotAssessedInTests = false;
 /** Test hook. */
 export function _resetSessionEndingForTests(): void {
   missingTableLogged = false;
+  countNotAssessedInTests = false;
+}
+/** Test hook: let the unassessed-turn count through to the (mocked) query. */
+export function _countTurnsNotAssessedInTests(on: boolean): void {
+  countNotAssessedInTests = on;
 }
 
 async function bounded<T>(work: Promise<T>, what: string): Promise<T> {
@@ -205,6 +211,8 @@ async function store(
   detail: Record<string, unknown>,
 ): Promise<void> {
   try {
+    // Started alongside the evidence read, so it adds no wait of its own.
+    const notAssessedRead = readTurnsNotAssessed(sessionId);
     const evidence = await readEvidence(sessionId);
     const incidentHigh = await readIncidentHigh(sessionId, evidence);
     const classified = classifyEnding({ reported, source, evidence, incidentHigh });
@@ -213,6 +221,10 @@ async function store(
     // reached the model. Adds keys only when there is something to say;
     // bounded, never throws (sessionSafetyDebts.service).
     const debts = await closeOutSafetyDebts(sessionId);
+    // Staff-facing, never shown to the participant: how many of the session's
+    // turns have no assessment of their risk on record when it ends (audit
+    // row 16, path b). Absent when it could not be counted, never 0.
+    const notAssessed = await notAssessedRead;
     await bounded(
       upsertSessionEnding({
         sessionId,
@@ -220,13 +232,37 @@ async function store(
         reason: classified.reason,
         source: classified.source,
         safetyPath: classified.safetyPath,
-        detail: { ...detail, ...debts },
+        detail: {
+          ...detail,
+          ...debts,
+          ...(notAssessed === null ? {} : { risk_not_assessed_turns: notAssessed }),
+        },
       }),
       'ending write',
     );
   } catch (err) {
     if (isMissingEndingsTable(err)) noteMissingTable();
     else log.error({ err, sessionId, reported }, 'could not record how a session ended');
+  }
+}
+
+/** How many turns of the session have no risk assessment on record
+ *  (db/unknownTurns.queries countTurnsNotAssessed). Null when it cannot be
+ *  read in time: the record then says nothing, which is not "none". */
+async function readTurnsNotAssessed(sessionId: string): Promise<number | null> {
+  // Unit tests only: suites that reach an end path leave the pool unmocked.
+  if (process.env.VITEST && !countNotAssessedInTests) return null;
+  try {
+    return await bounded(
+      (async () => {
+        const { countTurnsNotAssessed } = await import('../db/unknownTurns.queries.js');
+        return countTurnsNotAssessed(sessionId);
+      })(),
+      'unassessed-turn count',
+    );
+  } catch (err) {
+    log.warn({ err, sessionId }, 'could not count the turns whose risk was not assessed');
+    return null;
   }
 }
 

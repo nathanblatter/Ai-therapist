@@ -14,7 +14,9 @@ const m = vi.hoisted(() => ({
   claimRescoreActs: vi.fn(),
   nextUnknownTurnRescoreDueMs: vi.fn(async (): Promise<number | null> => null),
   finishRescoreAct: vi.fn(async () => true),
-  rescorePageOnRecord: vi.fn(async () => false),
+  getResponseRecord: vi.fn(async (..._args: unknown[]): Promise<unknown> => null),
+  claimRescoreActAbandons: vi.fn(async (): Promise<unknown[]> => []),
+  endRescoreAct: vi.fn(async () => true),
   releaseUnknownTurnRescore: vi.fn(async (..._args: unknown[]): Promise<boolean> => true),
   finishUnknownTurnRescore: vi.fn(async () => true),
   expireUnknownTurnRescores: vi.fn(async () => 0),
@@ -38,7 +40,9 @@ vi.mock('../db/unknownTurns.queries.js', () => ({
   claimRescoreActs: m.claimRescoreActs,
   nextUnknownTurnRescoreDueMs: m.nextUnknownTurnRescoreDueMs,
   finishRescoreAct: m.finishRescoreAct,
-  rescorePageOnRecord: m.rescorePageOnRecord,
+  getResponseRecord: m.getResponseRecord,
+  claimRescoreActAbandons: m.claimRescoreActAbandons,
+  endRescoreAct: m.endRescoreAct,
   releaseUnknownTurnRescore: m.releaseUnknownTurnRescore,
   finishUnknownTurnRescore: m.finishUnknownTurnRescore,
   expireUnknownTurnRescores: m.expireUnknownTurnRescores,
@@ -124,7 +128,8 @@ beforeEach(() => {
   m.nextUnknownTurnRescoreDueMs.mockResolvedValue(null);
   m.releaseUnknownTurnRescore.mockReset().mockResolvedValue(true);
   m.finishRescoreAct.mockResolvedValue(true);
-  m.rescorePageOnRecord.mockResolvedValue(false);
+  m.getResponseRecord.mockResolvedValue({ record: NOTHING_ON_RECORD, unflaggedSince: false });
+  m.claimRescoreActAbandons.mockResolvedValue([]);
   m.finishUnknownTurnRescore.mockResolvedValue(true);
   m.expireUnknownTurnRescores.mockResolvedValue(0);
   m.recordRescoreResult.mockResolvedValue(true);
@@ -262,7 +267,8 @@ describe('a pass', () => {
       expect(options.rescored.historyId).toBe(11);
       expect(options.rescored.pageOnRecord).toBe(false);
       // A fresh response does not look for an earlier page.
-      expect(m.rescorePageOnRecord).not.toHaveBeenCalled();
+      expect(m.getResponseRecord).not.toHaveBeenCalled();
+      expect(options.rescored).not.toHaveProperty('resumed');
       // "Flagged high" was read as of the turn; paging is a question about now.
       expect(options.rescored.verdict.sessionFlaggedHigh).toBeNull();
       // Done only after the pipeline has responded.
@@ -449,6 +455,16 @@ describe('a pass', () => {
   });
 });
 
+const NOTHING_ON_RECORD = {
+  steer: false,
+  ladder: false,
+  flag: false,
+  autoFlag: false,
+  respond: false,
+  page: false,
+  card: false,
+};
+
 describe('a response still owed after a restart is resumed (review F6)', () => {
   const owed = (over: Record<string, unknown> = {}) => ({
     historyId: 11,
@@ -468,6 +484,9 @@ describe('a response still owed after a restart is resumed (review F6)', () => {
       expect.any(String),
       RESCORE_STALE_CLAIM_MS / 1000,
       expect.any(Number),
+      // Capped like the response owed to a scored turn: 2 h, 5 resumes.
+      7200,
+      5,
     );
     expect(done.actedOn).toBe(1);
     // The turn is not scored again: the stored verdict is what is acted on.
@@ -486,30 +505,31 @@ describe('a response still owed after a restart is resumed (review F6)', () => {
       lateSeconds: 400,
       historyId: 11,
       pageOnRecord: false,
+      // A resumed response: told so, with what is already on record.
+      resumed: true,
+      record: NOTHING_ON_RECORD,
     });
     expect(m.finishRescoreAct).toHaveBeenCalledWith(11);
   });
 
   it('a page for this late score is already on record: the pipeline is told, so the on-call is not paged twice', async () => {
     m.claimRescoreActs.mockResolvedValue([owed()]);
-    m.rescorePageOnRecord.mockResolvedValue(true);
+    m.getResponseRecord.mockResolvedValue({ record: { ...NOTHING_ON_RECORD, page: true }, unflaggedSince: false });
     await sweepUnknownTurnRescores();
-    expect(m.rescorePageOnRecord).toHaveBeenCalledWith('live_session_A', 11);
+    // Read for the late score (counted from when it was recorded), by row id.
+    expect(m.getResponseRecord).toHaveBeenCalledWith('live_session_A', 11, 'rescore');
     const options = (m.runCrisisPipeline.mock.calls[0] as unknown as unknown[])[2] as {
       rescored: { pageOnRecord: boolean };
     };
     expect(options.rescored.pageOnRecord).toBe(true);
   });
 
-  it('whether a page is on record cannot be read: not assumed paged (the paging fold is then the guard)', async () => {
+  it('what is on record cannot be read: nothing is done on a guess; the turn stays owed for a later pass', async () => {
     m.claimRescoreActs.mockResolvedValue([owed()]);
-    m.rescorePageOnRecord.mockRejectedValue(new Error('db blip'));
+    m.getResponseRecord.mockRejectedValue(new Error('db blip'));
     await sweepUnknownTurnRescores();
-    const options = (m.runCrisisPipeline.mock.calls[0] as unknown as unknown[])[2] as {
-      rescored: { pageOnRecord: boolean };
-    };
-    expect(options.rescored.pageOnRecord).toBe(false);
-    expect(m.finishRescoreAct).toHaveBeenCalledWith(11);
+    expect(m.runCrisisPipeline).not.toHaveBeenCalled();
+    expect(m.finishRescoreAct).not.toHaveBeenCalled();
   });
 
   it('the resumed response fails again: still not done, tried on a later pass; other work of the pass goes on', async () => {

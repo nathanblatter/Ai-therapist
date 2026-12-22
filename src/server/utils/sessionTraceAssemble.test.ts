@@ -1327,6 +1327,39 @@ describe('other shapes', () => {
     ]);
   });
 
+  it('a gap found on re-attach, and a declaration corrected because the call had finished, say so (review R1, R3)', () => {
+    const ev = (id: number, reason: string, detail: Record<string, unknown>): Row => ({
+      event_id: id,
+      session_id: 's',
+      message_id: null,
+      kind: 'sideband_gap',
+      reason,
+      detail,
+      occurred_at: at(200 + id),
+    });
+    const t = assembleSessionTrace(
+      records([session('s')], {
+        integrityEvents: readOk([
+          ev(1, 'reattached_after_gap', { gap_ms: 312_000, met_declare_rule: true }),
+          ev(2, 'declared_after_call_finished', {
+            gap_ms: 41_000,
+            enforced: false,
+            corrected: 'call_had_finished',
+            call_finished_ms_before_declared: 38_000,
+          }),
+        ]),
+      }),
+    );
+    const lines = t.events.filter((e) => e.source.table === 'session_integrity_events').map((e) => e.summary);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('Monitoring gap found on re-attach');
+    expect(lines[0]).toContain('no monitoring connection for 5 min 12 s before this attach');
+    expect(lines[0]).toContain('staff alerted');
+    expect(lines[1]).toContain('Corrected: the session was declared unmonitored, but its call had already finished');
+    expect(lines[1]).toContain('the call had finished 38 s before that');
+    expect(lines[1]).toContain('nothing else was done on the declaration');
+  });
+
   it('the risk ladder gets ONE line with both readings and what each means (harness PRD row 19)', () => {
     const step = (id: number, name: string, band: string, sid = 's'): Row => ({
       check_step_id: id,
@@ -1512,6 +1545,19 @@ describe('other shapes', () => {
     expect(t.header.ending).toMatchObject({ ended: false, label: 'Still active' });
     expect(labels(t)).toBe('the session is still active');
     expect(t.events.some((e) => e.kind === 'session_ended')).toBe(false);
+  });
+
+  it('the ending says "risk not assessed for N turns" when its record counted any (audit row 16, path b)', () => {
+    const summaryOf = (detail: Record<string, unknown>) =>
+      find(
+        assembleSessionTrace(records([session('n', { ending: ending({ detail }) })])).events,
+        (e) => e.kind === 'session_ended',
+      ).summary;
+    const plain = summaryOf({});
+    expect(plain).not.toMatch(/risk not assessed/);
+    expect(summaryOf({ risk_not_assessed_turns: 0 })).toBe(plain);
+    expect(summaryOf({ risk_not_assessed_turns: 1 })).toBe(`${plain}; risk not assessed for 1 turn`);
+    expect(summaryOf({ risk_not_assessed_turns: 3 })).toBe(`${plain}; risk not assessed for 3 turns`);
   });
 
   it('a table that could not be read is a line and makes the chain not established', () => {

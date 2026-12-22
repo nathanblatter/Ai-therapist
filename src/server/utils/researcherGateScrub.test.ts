@@ -120,6 +120,35 @@ describe('risk history', () => {
     expect(JSON.stringify(out)).not.toContain('want to die');
   });
 
+  it("the pipeline's owed-response record is internal: not sent, and not listed as withheld on every medium and high row", () => {
+    const out = gateRiskHistoryRow({
+      ...row,
+      score_factors: {
+        method: 'llm_assessed',
+        response: {
+          state: 'acting',
+          severity: 'high',
+          act: { riskScore: 85, severity: 'high', factors: ['said she has the pills, sister Anna'] },
+        },
+      },
+    });
+    expect(out.score_factors).toEqual({ method: 'llm_assessed' });
+    // Nothing else on the row is withheld, so there is no marker at all.
+    expect(out.redaction_withheld).toBeUndefined();
+    expect(JSON.stringify(out)).not.toContain('Anna');
+    expect(JSON.stringify(out)).not.toContain('acting');
+
+    // With other fields withheld the marker names those, and still not this.
+    const mixed = gateRiskHistoryRow({
+      ...row,
+      score_factors: { ...row.score_factors, response: { state: 'done', actedAt: '2026-12-22T10:00:00Z' } },
+    });
+    expect(mixed.redaction_withheld).toEqual({
+      fields: ['score_factors.keywords', 'score_factors.llm_error', 'score_factors.llm_reasoning'],
+      reason: REASON,
+    });
+  });
+
   it('a sentence under a coded key does not pass as a code', () => {
     const out = gateRiskHistoryRow({ history_id: '1', score_factors: { method: 'she said her name is Maria' } });
     expect(out.score_factors).toEqual({});

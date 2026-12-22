@@ -269,6 +269,34 @@ describe('the call is known to be over BEFORE its last turn is scored', () => {
   });
 });
 
+describe("R4: another backend's call (Grok) is answered by that backend", () => {
+  afterEach(() => sidebandManager._clearDelegatesForTests());
+
+  it('the delegate says its upstream closed: finished, for a session it still owns and for one it has let go', () => {
+    const over = new Set(['grok-owned', 'grok-gone']);
+    sidebandManager.registerDelegate({
+      owns: (id: string) => id === 'grok-owned' || id === 'grok-live',
+      callFinished: (id: string) => over.has(id),
+    } as unknown as Parameters<typeof sidebandManager.registerDelegate>[0]);
+    expect(sidebandManager.callFinished('grok-owned')).toBe(true);
+    expect(sidebandManager.callFinished('grok-gone')).toBe(true);
+    expect(sidebandManager.callFinished('grok-live')).toBe(false);
+  });
+
+  it('a delegate that cannot say (an older one), or that throws, is "not known": false', () => {
+    sidebandManager.registerDelegate({ owns: () => true } as unknown as Parameters<
+      typeof sidebandManager.registerDelegate
+    >[0]);
+    sidebandManager.registerDelegate({
+      owns: () => false,
+      callFinished: () => {
+        throw new Error('boom');
+      },
+    } as unknown as Parameters<typeof sidebandManager.registerDelegate>[0]);
+    expect(sidebandManager.callFinished('grok-x')).toBe(false);
+  });
+});
+
 describe('REAL sideband loss is still a gap', () => {
   it('the socket drops abnormally with no session.closed and never comes back: declared, recorded, staff told', async () => {
     const id = await riskCall();
@@ -365,18 +393,24 @@ describe('R2: a socket close with no session.closed is "state unknown", whatever
     await sb.handleClose(id, 1000, Buffer.from(''));
     await vi.advanceTimersByTimeAsync(20_000);
     expect(connect).not.toHaveBeenCalled();
-    expect(vi.mocked(console.error).mock.calls.map((c) => String(c[0])).join('\n')).toContain(
-      'closed normally (1000) WITHOUT session.closed',
-    );
+    expect(
+      vi
+        .mocked(console.error)
+        .mock.calls.map((c) => String(c[0]))
+        .join('\n'),
+    ).toContain('closed normally (1000) WITHOUT session.closed');
   });
 
-  it.each([1001, 1005, 1006, 1011])('close code %i with no session.closed still schedules the reconnect', async (code) => {
-    const id = await riskCall();
-    const connect = vi.spyOn(sidebandManager, 'connect').mockRejectedValue(new Error('vendor unreachable'));
-    await sb.handleClose(id, code, Buffer.from(''));
-    await vi.advanceTimersByTimeAsync(20_000);
-    expect(connect).toHaveBeenCalled();
-  });
+  it.each([1001, 1005, 1006, 1011])(
+    'close code %i with no session.closed still schedules the reconnect',
+    async (code) => {
+      const id = await riskCall();
+      const connect = vi.spyOn(sidebandManager, 'connect').mockRejectedValue(new Error('vendor unreachable'));
+      await sb.handleClose(id, code, Buffer.from(''));
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(connect).toHaveBeenCalled();
+    },
+  );
 
   it.each([1000, 1001, 1005, 1006, 1011])(
     'close code %i AFTER session.closed: finished, never declared, no reconnect',

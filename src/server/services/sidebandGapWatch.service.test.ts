@@ -340,7 +340,11 @@ describe('R1: the write that a call finished is retried until it lands', () => {
     expect(m.closeSidebandWatch).toHaveBeenCalledTimes(4);
     expect(_pendingCloseCountForTests()).toBe(0);
     // A retry is a LATE write: it says how long ago the call finished and asks for the correction.
-    expect(m.closeSidebandWatch.mock.calls[3]).toEqual(['s-retry', 'vendor_closed', { finishedMsAgo: 7_000, correct: true }]);
+    expect(m.closeSidebandWatch.mock.calls[3]).toEqual([
+      's-retry',
+      'vendor_closed',
+      { finishedMsAgo: 7_000, correct: true },
+    ]);
     await tick(120_000);
     expect(m.closeSidebandWatch).toHaveBeenCalledTimes(4);
   });
@@ -360,7 +364,9 @@ describe('R1: the write that a call finished is retried until it lands', () => {
   });
 
   it('a write that throws is retried the same way', async () => {
-    m.closeSidebandWatch.mockRejectedValueOnce(new Error('db down')).mockResolvedValue({ outcome: 'written', corrected: [] });
+    m.closeSidebandWatch
+      .mockRejectedValueOnce(new Error('db down'))
+      .mockResolvedValue({ outcome: 'written', corrected: [] });
     noteSidebandCallOver('s-throw', 'vendor_closed');
     await tick(CLOSE_RETRY_BASE_MS);
     expect(m.closeSidebandWatch).toHaveBeenCalledTimes(2);
@@ -426,9 +432,10 @@ describe('R1: the write that a call finished is retried until it lands', () => {
   });
 
   it('a corrected declaration that had ENDED the session says so', async () => {
-    m.closeSidebandWatch
-      .mockResolvedValueOnce({ outcome: 'failed', corrected: [] })
-      .mockResolvedValue({ outcome: 'written', corrected: [{ gapMs: 50_000, enforced: true, declaredAt: new Date() }] });
+    m.closeSidebandWatch.mockResolvedValueOnce({ outcome: 'failed', corrected: [] }).mockResolvedValue({
+      outcome: 'written',
+      corrected: [{ gapMs: 50_000, enforced: true, declaredAt: new Date() }],
+    });
     noteSidebandCallOver('s-ended', 'vendor_closed');
     await tick(CLOSE_RETRY_BASE_MS);
     expect(notices().find((n) => n.outcome === 'corrected')?.message).toContain(

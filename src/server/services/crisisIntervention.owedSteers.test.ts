@@ -297,6 +297,58 @@ describe('delivering what is owed when a sideband opens', () => {
       expect(m.deliverOwedSteers).not.toHaveBeenCalled();
     });
 
+    it('review (minor): a sweep delivery STUCK on the database does not delay the held copy of a later attach', async () => {
+      const id = fresh();
+      // A sweep delivery is under way and its stored read never answers.
+      m.deliverOwedSteers.mockReturnValue(new Promise(() => undefined));
+      void deliverPendingSteer(id, 'sweep');
+      await vi.waitFor(() => expect(m.deliverOwedSteers).toHaveBeenCalledTimes(1));
+      expect(m.sideband.tryInject).not.toHaveBeenCalled();
+      // A turn earns a steer while the sideband is down; then it attaches.
+      await hold(id);
+      void deliverPendingSteer(id, 'reconnect');
+      await vi.waitFor(() => expect(m.sideband.tryInject).toHaveBeenCalledTimes(1));
+      expect(m.sideband.tryInject).toHaveBeenCalledWith(
+        id,
+        'system',
+        expect.stringContaining(steeringGuidance(55, 'medium')),
+        false,
+      );
+      await vi.waitFor(() =>
+        expect(m.logInterventionAction).toHaveBeenCalledWith(
+          id,
+          'risk_steering',
+          expect.objectContaining({ delivered: true, deliveredOn: 'reconnect' }),
+        ),
+      );
+      // The stored part of the attach is still queued behind the sweep: one stored delivery at a time.
+      expect(m.deliverOwedSteers).toHaveBeenCalledTimes(1);
+    });
+
+    it('review (minor): the stored delivery is told which debt the held copy already covered', async () => {
+      const id = fresh();
+      await hold(id);
+      m.closeOwedAfterMemoryDelivery.mockResolvedValue(undefined);
+      let said: unknown[] = [];
+      m.deliverOwedSteers.mockImplementation(
+        async (_id: string, _t: string, opts: { sentFromMemory: (r: unknown) => boolean }) => {
+          const at = (ms: number) => new Date(Date.now() + ms);
+          said = [
+            // The same debt (asked for when the copy was held).
+            opts.sentFromMemory({ kind: 'risk_steering', requested_at: at(-500) }),
+            // A NEWER request of the kind is a new debt.
+            opts.sentFromMemory({ kind: 'risk_steering', requested_at: at(60_000) }),
+            // A higher debt is not covered by an ordinary steer; the ladder requirement never is.
+            opts.sentFromMemory({ kind: 'safety_protocol', requested_at: at(-500) }),
+            opts.sentFromMemory({ kind: 'risk_check_required', requested_at: at(-500) }),
+          ];
+          return { delivered: [], stillOwed: [], hadRows: false };
+        },
+      );
+      await deliverPendingSteer(id, 'socket_ready');
+      expect(said).toEqual([true, false, false, false]);
+    });
+
     it('the injection comes BEFORE anything is asked of the stored record', async () => {
       const id = fresh();
       await hold(id);

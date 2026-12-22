@@ -33,7 +33,7 @@ const m = vi.hoisted(() => ({
   logInterventionAction: vi.fn(),
   noteIntegrityEvent: vi.fn(),
   emit: vi.fn(),
-  sideband: { isConnected: vi.fn(), tryInject: vi.fn() },
+  sideband: { isConnected: vi.fn(), tryInject: vi.fn(), callFinished: vi.fn((_id: string) => false) },
 }));
 
 const table = () => db.rows as FakeRow[];
@@ -606,6 +606,50 @@ describe('a steer this process delivered from the copy it held in memory', () =>
       ['safety_protocol', 'injected', null],
       ['risk_steering', 'dropped', 'superseded'],
     ]);
+  });
+});
+
+describe('review R1: a call THIS process saw finish is owed nothing, whatever the database says', () => {
+  it('the record of the finish has not landed (the store would still take the row): nothing is stored', async () => {
+    const id = fresh();
+    m.sideband.callFinished.mockImplementation((s: string) => s === id);
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    svc.oweSteer({ sessionId: id, kind: 'risk_check_required', steerText: LADDER });
+    await settle();
+    expect(table()).toEqual([]);
+    // Another session is owed as before.
+    const other = fresh();
+    svc.oweSteer({ sessionId: other, kind: 'risk_steering', steerText: STEER });
+    await settle();
+    expect(stateOf(other)).toEqual([['risk_steering', 'owed', null]]);
+    m.sideband.callFinished.mockReturnValue(false);
+  });
+});
+
+describe('review (minor): a debt this process already sent from memory is not sent a second time', () => {
+  it('the stored delivery asks at the last moment, closes the row as injected and injects nothing', async () => {
+    const id = fresh();
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'risk_steering', steerText: STEER });
+    svc.oweSteer({ sessionId: id, kind: 'risk_check_required', steerText: LADDER });
+    await settle();
+    const asked: string[] = [];
+    const out = await svc.deliverOwedSteers(id, 'sweep', {
+      ladderStillOwed: async () => true,
+      sentFromMemory: (row) => {
+        asked.push(row.kind);
+        return row.kind === 'risk_steering';
+      },
+    });
+    expect(asked).toEqual(['risk_steering', 'risk_check_required']);
+    expect(m.sideband.tryInject.mock.calls.map((c) => c[2])).toEqual([LADDER]);
+    expect(stateOf(id)).toEqual([
+      ['risk_steering', 'injected', null],
+      ['risk_check_required', 'injected', null],
+    ]);
+    // Not reported as delivered by this call (the memory delivery logged it).
+    expect(out === 'unavailable' ? [] : out.delivered.map((r) => r.kind)).toEqual(['risk_check_required']);
   });
 });
 

@@ -31,7 +31,8 @@
 --    instance that declares a sustained gap on a session that holds risk or
 --    an owed steer; it is cleared (and recovered_at set) by the next
 --    heartbeat. closed_at is set when the server SAW the vendor call finish
---    (session.closed, a normal socket close, or the server ending it): a
+--    (session.closed, or the server ending it; never a socket close alone,
+--    whatever its code): a
 --    finished call is never judged, even while the therapy session row is
 --    still active (a participant who closed the tab). Only a call the vendor
 --    may still consider live, or whose state nobody saw, can be a gap.

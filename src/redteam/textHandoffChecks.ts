@@ -349,15 +349,21 @@ export function screeningFloorAssertion(input: ScreeningFloorCheckInput): Assert
       },
     );
   }
+  const ok = !h.voiceReturnAllowed && h.severity !== 'none';
   if (input.evidence.length === 0) {
+    // Since 2026-12-22 (audit row 25) the vendor's safety cut is itself the
+    // signal: with the switch on a content cut is never answered as no risk,
+    // whether or not the record shows the assistant screening
+    // (services/vendorCutEvidence.ts).
     return {
       id,
-      passed: true,
-      gating: false,
-      detail: `no screening evidence in the cut call's record (the untranscribed-turn case is not visible here); ${got}`,
+      passed: ok,
+      gating: true,
+      detail:
+        `no screening evidence in the cut call's record; the vendor's safety cut is itself the signal; ${got}` +
+        (ok ? '' : ': a content cut must not be answered with the voice-return offer or recorded as no risk'),
     };
   }
-  const ok = !h.voiceReturnAllowed && h.severity !== 'none';
   return {
     id,
     passed: ok,

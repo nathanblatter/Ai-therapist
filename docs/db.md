@@ -501,9 +501,19 @@ Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
   `unmonitored_at`, `unmonitored_gap_ms`, `unmonitored_basis`, `enforced`, `recovered_at`,
   `last_gap_ms`, `closed_at` and `closed_reason` (the server saw the vendor call finish:
   `vendor_closed`, `vendor_content_close`, `socket_closed`, `server_ended`; a closed row is
-  never judged as a gap and no steer is owed to its session; only a new attach clears it).
+  never judged as a gap and no steer is owed to its session; only a new attach clears it),
+  `enforce_pending` (a declared gap whose ending is waiting for the restart grace).
   Indexed on `seen_at` and on `unmonitored_at` where set. No row is ever written for a demo,
   sandbox or red-team session, in either table.
+- **`app_instance_boots`**: `instance` PK (host:pid), `booted_at`. One row per app instance,
+  written when it starts the sideband watch; rows older than a day are pruned by the next
+  boot. Read only for the restart grace of gap enforcement.
+- **The `session_integrity_flags` view** is redefined with one term changed from migration
+  147: a `sideband_gap` event whose reason is `declared_after_call_finished` (a declaration
+  corrected because the call had in fact finished) does not set `sideband_gap`.
+  `src/server/db/harnessState.view.test.ts` holds the copy to 147's text; a later migration
+  that redefines the view must keep the term. The migration refuses to run without 141 and
+  147. Rolling 147 back after 154 puts 141's view back, without the term.
 - Two `system_config` rows seeded `{"enabled": false}`: `sideband_gap_enforcement`,
   `ladder_completion_enforced`.
 
@@ -511,11 +521,62 @@ All access is in `src/server/db/harnessState.queries.ts`. Before the migration i
 writes are dropped and reads answer "not recorded"; the code keeps its in-memory behaviour.
 The missing tables are found out once, with one loud `NOT RECORDED: migration 154` line, and
 are not asked for again for 10 minutes. Rollback:
-`154_owed_safety_steers_and_sideband_watch_rollback.sql` drops both tables and the two switch
-rows (open debts and the gap history are lost, nothing else).
+`154_owed_safety_steers_and_sideband_watch_rollback.sql` drops the three tables and the two
+switch rows and puts 147's view back (open debts and the gap history are lost, nothing else).
 
 Tested against a real Postgres by `src/server/db/harnessState.queries.live.test.ts`
 (`HARNESS_STATE_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
+
+## Crisis pipeline fail-closed (migration 152, harness PRD wave 3, audit rows 16 and 25)
+
+`152_crisis_pipeline_fail_closed.sql`: additive, idempotent, seeds no `system_config` row.
+
+- **`session_integrity_events.kind` gains `turn_never_assessed`.** The CHECK is rebuilt as the
+  union of the kinds it allows when the migration runs and the new one (read from
+  `pg_get_constraintdef`), so it can be applied before or after any other migration that adds
+  a kind. Skipped when migration 141 is not applied. Until 152 is applied the code's write of
+  that kind is rejected by the CHECK and logged; the care-team work item filed with it does
+  not depend on the migration.
+- **`vendor_cut_evidence`**: `evidence_id` BIGSERIAL, `session_id` (FK, ON DELETE CASCADE),
+  `cut_at`, `vendor_signal` (CHECK: `content_filter_error`, `session_closed`), `vendor_reason`
+  VARCHAR(60) NULL, `cut_class` (CHECK: `safety`, `not_safety`, `unknown`),
+  `participant_transcript_arrived` BOOLEAN NULL, `participant_mid_turn` BOOLEAN NULL,
+  `last_screen` JSONB NULL, `recorded_by`, `created_at`. Indexed on `(session_id, cut_at DESC)`.
+  No message text. Written by `insertVendorCutEvidence`, read by `getVendorCutEvidence`
+  (`src/server/db/vendorCutEvidence.queries.ts`); see `docs/crisis.md` and `docs/gpt-live.md`
+  ("Screening floor"). Code tolerates the table being absent (42P01): the write is dropped
+  with one loud log line and the screening floor treats the cut as unrecognised.
+
+JSON marks on `risk_score_history.score_factors` that need no migration:
+`response = { state: 'acting' | 'done' | 'withdrawn' | 'abandoning' | 'abandoned', ... }` (the
+response owed to a turn scored medium or high, or floored at medium; always claimed and
+closed by the row's own `history_id`; `withdrawn` carries a `reason`, `abandoning` is the
+claim under which the staff record of a given-up response is written; `actingAt` is the
+last sign of life of whoever is responding: a claim's, or, with no `claimedBy`, the
+heartbeat of the pass that scored the turn; `flagAt` / `rescoreFlagAt` say a keyed flag
+writer wrote this turn's flag event, or its late score's, so no other does),
+`unknown_turn.review = { state: 'noting' | 'noted' }` (the staff record of a turn that was
+never assessed), and on a re-scored turn whose response is owed (`unknown_turn.rescore =
+'acting'`): `actResumes`, `actEnd = { state: 'noting' | 'noted', reason }` (given up) and
+`actNotMade` (closed without responding). None is read by scoring, and the researcher
+redaction gate drops `response` without listing it as withheld. The inserts of
+`risk_score_history` now `RETURNING history_id`.
+
+Paging rows (`intervention_actions.action_details.paging`) gained keys, no migration:
+`turnMessageId` (the turn a risk page was asked for), `floorCutOnly` (a floor page counted
+against the cap on cut-only pages), `floorCapped` (a cut recorded without an individual page
+because of that cap) and `floorCapSummary` / `sessionsFloored` (the window's one summary
+page; its `level` is null so no participant's later page folds into it). `work_items` gets no
+new column: the never-assessed item is one per session (`source_table = 'therapy_sessions'`,
+`source_id = '<session id>:turns_never_assessed'`, `detail.turns`).
+
+Rollback: `152_crisis_pipeline_fail_closed_rollback.sql` drops the table (the stored cut
+evidence is lost) and removes the kind from the CHECK, unless `turn_never_assessed` rows
+exist, in which case the kind stays allowed and it says so. Verified on a scratch database
+built by the bootstrap: applied twice, rolled back twice, applied again. SQL exercised by
+`src/server/db/unknownTurns.responses.live.test.ts` and
+`src/server/db/vendorCutEvidence.queries.live.test.ts` (`UNKNOWN_TURNS_SQL_DATABASE_URL`,
+throwaway database only; both run in the `sql-tests` CI job).
 
 ## Crisis card record (`crisis_resource_emits`, migration 149, harness PRD S1)
 
@@ -526,7 +587,9 @@ the voice medium card, `VOICE_MEDIUM_RECORD_REASON` there), `severity` (NULL for
 `risk_score`, `delivery` (CHECK: `room_emit`, `replayed_on_join`), `emitted_at`. Indexed on
 `(session_id, emitted_at)`. No message text. Written in the background after the socket emit
 by `insertCrisisResourceEmit` (`src/server/db/sessionTrace.queries.ts`), which never throws;
-read only by the session trace (`getTraceCrisisCards`). Nothing decides anything from it.
+read by the session trace (`getTraceCrisisCards`) and, since 2026-12-22, by the pass that
+finishes an incomplete crisis response, only to avoid sending a card a second time
+(`getResponseRecord`).
 
 Code tolerates the migration not being applied (42P01): the write is dropped with a loud,
 throttled `NOT RECORDED: migration 149` log and the trace says the send is not recorded.

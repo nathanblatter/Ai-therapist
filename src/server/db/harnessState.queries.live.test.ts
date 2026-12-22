@@ -581,6 +581,261 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(await candidates()).toEqual([]);
     });
 
+    // Review round 2 (R1, R3, the restart grace).
+    describe('review round 2: late closes, corrections, attach gaps, the restart grace', () => {
+      const riskCall = async () => {
+        const s = await session();
+        await mediumScore(s);
+        await hs.beatSidebandWatch([s], 'a', { attach: true });
+        return s;
+      };
+      const declare = async (s: string, enforced = false, enforcePending = false) => {
+        const claimed = await hs.claimUnmonitored({
+          sessionId: s,
+          afterSeconds: 30,
+          basis: 'risk_on_record',
+          enforced,
+          enforcePending,
+        });
+        expect(claimed).not.toBeNull();
+        // What sidebandGapWatch records for a declaration.
+        await q(
+          `INSERT INTO session_integrity_events (session_id, kind, reason, detail)
+           VALUES ($1, 'sideband_gap', 'unmonitored', $2::jsonb)`,
+          [s, JSON.stringify({ gap_ms: Math.round(claimed!.gapMs), enforced, basis: 'risk_on_record' })],
+        );
+      };
+      const gapFlag = async (s: string) =>
+        (await q(`SELECT sideband_gap, any_flag FROM session_integrity_flags WHERE session_id = $1`, [s])).rows[0];
+      const events = async (s: string) =>
+        (
+          await q(
+            `SELECT reason, detail FROM session_integrity_events WHERE session_id = $1 AND kind = 'sideband_gap' ORDER BY event_id`,
+            [s],
+          )
+        ).rows;
+
+      it('R1: a close that lands LATE corrects a declaration made after the call had finished', async () => {
+        const s = await riskCall();
+        // The call finished 50 s ago (its write failed); 20 s ago another instance declared it.
+        await lastSeen(s, 60);
+        await declare(s);
+        await q(
+          `UPDATE session_integrity_events SET occurred_at = now() - interval '20 seconds' WHERE session_id = $1`,
+          [s],
+        );
+        expect(await gapFlag(s)).toMatchObject({ sideband_gap: true });
+        expect((await hs.getUnmonitoredNow())!.sessions).toBeGreaterThanOrEqual(1);
+
+        const result = await hs.closeSidebandWatch(s, 'vendor_closed', { finishedMsAgo: 50_000, correct: true });
+        expect(result.outcome).toBe('written');
+        expect(result.corrected).toHaveLength(1);
+        expect(result.corrected[0]).toMatchObject({ enforced: false });
+        expect(result.corrected[0].gapMs).toBeGreaterThan(59_000);
+
+        // The row: closed as of when the call finished, the declaration resolved.
+        const row = (
+          await q(
+            `SELECT closed_reason, unmonitored_at IS NULL AS resolved, enforce_pending,
+                    closed_at < now() - interval '45 seconds' AS closed_then
+               FROM sideband_watch WHERE session_id = $1`,
+            [s],
+          )
+        ).rows[0];
+        expect(row).toEqual({
+          closed_reason: 'vendor_closed',
+          resolved: true,
+          enforce_pending: false,
+          closed_then: true,
+        });
+        // The record: kept, re-labelled, with when and why; no longer a gap flag.
+        const ev = await events(s);
+        expect(ev).toHaveLength(1);
+        expect(ev[0].reason).toBe('declared_after_call_finished');
+        expect(ev[0].detail).toMatchObject({
+          corrected: 'call_had_finished',
+          call_finished_reason: 'vendor_closed',
+          enforced: false,
+        });
+        expect(Number(ev[0].detail.call_finished_ms_before_declared)).toBeGreaterThan(25_000);
+        expect(Number(ev[0].detail.call_finished_ms_before_declared)).toBeLessThan(35_000);
+        expect(await gapFlag(s)).toMatchObject({ sideband_gap: false, any_flag: false });
+        expect((await hs.getSteerDebt([s]))!.unmonitoredGap).toBe(false);
+        expect(await candidates()).toEqual([]);
+
+        // A retry of the same close corrects nothing twice.
+        const again = await hs.closeSidebandWatch(s, 'vendor_closed', { finishedMsAgo: 55_000, correct: true });
+        expect(again).toEqual({ outcome: 'written', corrected: [] });
+        expect(await events(s)).toHaveLength(1);
+      });
+
+      it('R1: the other instance had already ENDED the session on its declaration: still corrected, and the close time is the real one', async () => {
+        const s = await riskCall();
+        await lastSeen(s, 60);
+        await declare(s, true);
+        // That instance ended the session and closed the row itself, just now.
+        expect(await hs.markSidebandWatchClosed(s, 'server_ended')).toBe(true);
+        await q(`UPDATE therapy_sessions SET status = 'ended' WHERE session_id = $1`, [s]);
+        const result = await hs.closeSidebandWatch(s, 'vendor_closed', { finishedMsAgo: 50_000, correct: true });
+        expect(result.corrected).toHaveLength(1);
+        expect(result.corrected[0].enforced).toBe(true);
+        expect(
+          (
+            await q(
+              `SELECT closed_reason, closed_at < now() - interval '45 seconds' AS closed_then FROM sideband_watch WHERE session_id = $1`,
+              [s],
+            )
+          ).rows[0],
+        ).toEqual({ closed_reason: 'vendor_closed', closed_then: true });
+        expect(await gapFlag(s)).toMatchObject({ sideband_gap: false });
+      });
+
+      it('R1: a declaration made BEFORE the call finished was a real gap: resolved, not corrected', async () => {
+        const s = await riskCall();
+        await lastSeen(s, 120);
+        await declare(s);
+        await q(
+          `UPDATE session_integrity_events SET occurred_at = now() - interval '60 seconds' WHERE session_id = $1`,
+          [s],
+        );
+        // The call was seen to finish 10 s ago, after the declaration.
+        const result = await hs.closeSidebandWatch(s, 'vendor_closed', { finishedMsAgo: 10_000, correct: true });
+        expect(result).toEqual({ outcome: 'written', corrected: [] });
+        expect((await events(s)).map((e) => e.reason)).toEqual(['unmonitored']);
+        expect(await gapFlag(s)).toMatchObject({ sideband_gap: true });
+      });
+
+      it('R1: an ordinary close (on time) asks for no correction and touches no event', async () => {
+        const s = await riskCall();
+        expect(await hs.closeSidebandWatch(s, 'server_ended')).toEqual({ outcome: 'written', corrected: [] });
+        const chat = await session({ type: 'chat' });
+        expect(await hs.closeSidebandWatch(chat, 'server_ended')).toEqual({ outcome: 'not_applicable', corrected: [] });
+        const harness = await session({ owner: harnessUserId });
+        expect((await hs.closeSidebandWatch(harness, 'server_ended', { correct: true })).outcome).toBe(
+          'not_applicable',
+        );
+      });
+
+      it('R3: an attach after a gap nobody declared returns its length, marks the row seen, and says whether it met the rule', async () => {
+        const risky = await riskCall();
+        const calm = await session();
+        const owing = await session();
+        await hs.beatSidebandWatch([calm, owing], 'a', { attach: true });
+        await owe(owing, 'risk_steering');
+        const quick = await riskCall();
+        const finished = await riskCall();
+        await hs.markSidebandWatchClosed(finished, 'vendor_closed');
+        const declared = await riskCall();
+        for (const s of [risky, calm, owing, finished, declared]) await lastSeen(s, 300);
+        await lastSeen(quick, 10);
+        await declare(declared);
+
+        const gaps = (await hs.takeAttachGaps([risky, calm, owing, quick, finished, declared], 'instance-b', 30))!;
+        const by = Object.fromEntries(gaps.map((g) => [g.session_id, g]));
+        // Not the quick reconnect, not the finished call, not the declared gap (the beat's recovery reports that one).
+        expect(Object.keys(by).sort()).toEqual([risky, calm, owing].sort());
+        expect(by[risky]).toMatchObject({ risk_on_record: true, steer_owed: false });
+        expect(by[calm]).toMatchObject({ risk_on_record: false, steer_owed: false });
+        expect(by[owing]).toMatchObject({ risk_on_record: false, steer_owed: true });
+        for (const g of gaps) {
+          expect(g.gap_ms).toBeGreaterThan(299_000);
+          expect(g.gap_ms).toBeLessThan(310_000);
+        }
+        const row = (
+          await q(
+            `SELECT seen_by, seen_at > now() - interval '5 seconds' AS fresh, last_gap_ms > 299000 AS length_kept
+               FROM sideband_watch WHERE session_id = $1`,
+            [risky],
+          )
+        ).rows[0];
+        expect(row).toEqual({ seen_by: 'instance-b', fresh: true, length_kept: true });
+        // Taken once: a second attach beat finds no gap, and no instance can declare it now.
+        expect(await hs.takeAttachGaps([risky, calm, owing], 'instance-b', 30)).toEqual([]);
+        expect((await candidates()).map((c) => c.session_id)).not.toContain(risky);
+      });
+
+      it('R3: a steer that was owed during the gap and delivered a moment before the read still counts', async () => {
+        const s = await session();
+        await hs.beatSidebandWatch([s], 'a', { attach: true });
+        await lastSeen(s, 120);
+        const id = await owe(s, 'risk_steering');
+        await hs.markOwedSteerInjected(id!);
+        expect((await hs.takeAttachGaps([s], 'b', 30))![0]).toMatchObject({ steer_owed: true });
+      });
+
+      it('the restart grace: a declaration whose ending waits is listed, and taken by exactly one instance', async () => {
+        const s = await riskCall();
+        await lastSeen(s, 60);
+        await declare(s, false, true);
+        const mine = async () => ((await hs.getEnforcementPending()) ?? []).filter((p) => p.session_id === s);
+        expect(await mine()).toHaveLength(1);
+        expect((await mine())[0].gap_ms).toBeGreaterThan(59_000);
+        const [a, b] = await Promise.all([hs.claimEnforcement(s), asOther(() => hs.claimEnforcement(s))]);
+        expect([a, b].filter(Boolean)).toHaveLength(1);
+        expect(await mine()).toEqual([]);
+        expect(
+          (await q(`SELECT enforced, enforce_pending FROM sideband_watch WHERE session_id = $1`, [s])).rows[0],
+        ).toEqual({ enforced: true, enforce_pending: false });
+      });
+
+      it('the restart grace: a waiting gap that is no longer one (re-attached, finished, ended) is neither listed nor taken', async () => {
+        const back = await riskCall();
+        const over = await riskCall();
+        const ended = await riskCall();
+        const off = await riskCall();
+        for (const s of [back, over, ended, off]) {
+          await lastSeen(s, 60);
+          await declare(s, false, s !== off);
+        }
+        await hs.beatSidebandWatch([back], 'b', { attach: true });
+        await hs.markSidebandWatchClosed(over, 'vendor_closed');
+        await q(`UPDATE therapy_sessions SET status = 'ended' WHERE session_id = $1`, [ended]);
+        const listed = ((await hs.getEnforcementPending()) ?? []).map((p) => p.session_id);
+        for (const s of [back, over, ended, off]) expect(listed).not.toContain(s);
+        expect(await hs.claimEnforcement(back)).toBe(false);
+        expect(await hs.claimEnforcement(over)).toBe(false);
+        // Declared with enforcement off: nothing is waiting, nothing to take.
+        expect(await hs.claimEnforcement(off)).toBe(false);
+      });
+
+      it('the restart grace: instance boots are recorded and read by age', async () => {
+        const me = `${tag}-host:1`;
+        await q(`DELETE FROM app_instance_boots`);
+        expect(await hs.instanceBootedWithin(90)).toBe(false);
+        expect(await hs.recordInstanceBoot(me)).toBe(true);
+        expect(await hs.instanceBootedWithin(90)).toBe(true);
+        await q(`UPDATE app_instance_boots SET booted_at = now() - interval '91 seconds' WHERE instance = $1`, [me]);
+        expect(await hs.instanceBootedWithin(90)).toBe(false);
+        // A restart of the same instance name is a new boot; day-old rows are pruned.
+        await q(`INSERT INTO app_instance_boots (instance, booted_at) VALUES ($1, now() - interval '2 days')`, [
+          `${tag}-old:9`,
+        ]);
+        expect(await hs.recordInstanceBoot(me)).toBe(true);
+        expect(await hs.instanceBootedWithin(90)).toBe(true);
+        expect((await q(`SELECT instance FROM app_instance_boots`)).rows).toEqual([{ instance: me }]);
+        await q(`DELETE FROM app_instance_boots`);
+      });
+
+      it('the response record (PR #188): a steer that is owed, or was injected late, is on record; a dropped one is not', async () => {
+        const s = await session();
+        const since = new Date(Date.now() - 60_000);
+        expect(await hs.getSteerDebtSince(s, since)).toEqual({ steer: false, ladder: false });
+        const steer = await owe(s, 'risk_steering');
+        expect(await hs.getSteerDebtSince(s, since)).toEqual({ steer: true, ladder: false });
+        await owe(s, 'risk_check_required');
+        expect(await hs.getSteerDebtSince(s, since)).toEqual({ steer: true, ladder: true });
+        await hs.markOwedSteerInjected(steer!);
+        expect(await hs.getSteerDebtSince(s, since)).toEqual({ steer: true, ladder: true });
+        // Asked for BEFORE the turn: not this turn's steer.
+        expect(await hs.getSteerDebtSince(s, new Date(Date.now() + 60_000))).toEqual({ steer: false, ladder: false });
+        // Never injected: not on record (it has its own never-injected record).
+        const t = await session();
+        const dropped = await owe(t, 'safety_protocol');
+        await hs.dropOwedSteerById(dropped!, 'expired');
+        expect(await hs.getSteerDebtSince(t, since)).toEqual({ steer: false, ladder: false });
+      });
+    });
+
     describe('a call that FINISHED is not a gap (the therapy session row stays active until the abandon check)', () => {
       const riskCall = async () => {
         const s = await session();

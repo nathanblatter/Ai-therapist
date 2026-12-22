@@ -59,6 +59,7 @@ const {
   RISK_CHECK_CONTINUE_GUIDANCE,
   LADDER_REQUIREMENT_MAX,
   _ageRiskCheckRequirementForTests,
+  LADDER_PAST_WINDOW_READS_MAX,
 } = await import('./crisisIntervention.service.js');
 const { _forceHarnessStateSwitchForTests, LADDER_COMPLETION_CONFIG_KEY } = await import('./harnessStateSwitches.js');
 const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
@@ -181,6 +182,50 @@ describe('switch OFF: the requirement is decided exactly as before', () => {
     await _settleBackgroundForTests();
     expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
     expect(notices()).toEqual([]);
+  });
+
+  // Review (minor): the background read on a calm turn past the window.
+  it('the background read is never awaited by the turn', async () => {
+    const id = fresh();
+    await maybeRequireRiskCheck(id, 60, 'medium', 'realtime');
+    _ageRiskCheckRequirementForTests(id, SIX_MINUTES);
+    // The read does not answer: the turn's call still returns at once.
+    let answer: (rows: unknown[]) => void = () => undefined;
+    m.getRiskCheckSteps.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    expect(await maybeRequireRiskCheck(id, 5, 'none', 'realtime')).toBeNull();
+    await vi.waitFor(() => expect(m.getRiskCheckSteps).toHaveBeenCalledTimes(1));
+    // And while it is running, later calm turns start no second read.
+    for (let i = 0; i < 5; i++) await maybeRequireRiskCheck(id, 5, 'none', 'realtime');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(m.getRiskCheckSteps).toHaveBeenCalledTimes(1);
+    answer([]);
+    await _settleBackgroundForTests();
+  });
+
+  it('one read settles it: twenty calm turns after a complete ladder read the steps ONCE', async () => {
+    const id = fresh();
+    await maybeRequireRiskCheck(id, 60, 'medium', 'realtime');
+    _ageRiskCheckRequirementForTests(id, SIX_MINUTES);
+    m.getRiskCheckSteps.mockResolvedValue([step('ideation', 'none')]);
+    for (let i = 0; i < 20; i++) {
+      await maybeRequireRiskCheck(id, 5, 'none', 'realtime');
+      await _settleBackgroundForTests();
+    }
+    expect(m.getRiskCheckSteps).toHaveBeenCalledTimes(1);
+  });
+
+  it('a read that FAILS is tried again on a later turn, three times in all, then no more', async () => {
+    const id = fresh();
+    await maybeRequireRiskCheck(id, 60, 'medium', 'realtime');
+    _ageRiskCheckRequirementForTests(id, SIX_MINUTES);
+    m.getRiskCheckSteps.mockRejectedValue(new Error('db down'));
+    for (let i = 0; i < 20; i++) {
+      await maybeRequireRiskCheck(id, 5, 'none', 'realtime');
+      await _settleBackgroundForTests();
+    }
+    expect(LADDER_PAST_WINDOW_READS_MAX).toBe(3);
+    expect(m.getRiskCheckSteps).toHaveBeenCalledTimes(3);
+    expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
   });
 });
 

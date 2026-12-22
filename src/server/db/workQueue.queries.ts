@@ -79,6 +79,12 @@ export interface EnqueueWorkItemInput {
    *  re-flag, escalation reopen, renewed inactivity). Open/acked duplicates
    *  are still a no-op either way, so producers never double-notify. */
   reopen?: boolean;
+  /** With `reopen`: reactivate only an item that was closed BEFORE this
+   *  moment. For a producer that is finishing something late (the crisis
+   *  pipeline completing the response to an earlier turn): an item a person
+   *  closed AFTER that turn was closed knowing about it and stays closed; one
+   *  closed before the turn is about something older and is reopened. */
+  reopenIfClosedBefore?: Date;
 }
 
 /**
@@ -101,7 +107,11 @@ export async function insertWorkItem(input: EnqueueWorkItemInput): Promise<WorkI
            acked_by = NULL, acked_at = NULL,
            resolved_by = NULL, resolved_at = NULL, resolution_note = NULL,
            created_at = now()
-       WHERE work_items.status IN ('resolved', 'expired')`
+       WHERE work_items.status IN ('resolved', 'expired')${
+         input.reopenIfClosedBefore
+           ? ` AND COALESCE(work_items.resolved_at, work_items.created_at) < $12::timestamptz`
+           : ''
+       }`
     : `ON CONFLICT (item_type, source_table, source_id) DO NOTHING`;
   const result = await pool.query<WorkItemRow>(
     `INSERT INTO work_items
@@ -122,9 +132,49 @@ export async function insertWorkItem(input: EnqueueWorkItemInput): Promise<WorkI
       input.sourceTable,
       input.sourceId,
       input.isSandbox ?? false,
+      ...(input.reopen && input.reopenIfClosedBefore ? [input.reopenIfClosedBefore] : []),
     ],
   );
   return result.rows[0] ?? null;
+}
+
+/**
+ * Rewrite the title and detail of an item that is still OPEN or ACKED, for a
+ * producer whose item counts something that has grown (one item per session
+ * listing how many of its turns were never risk-assessed). Returns the row,
+ * or null when there is no open item with that source key. No re-notify.
+ */
+export async function refreshOpenWorkItem(input: {
+  itemType: WorkItemType;
+  sourceTable: string;
+  sourceId: string;
+  title: string;
+  detail?: unknown;
+}): Promise<WorkItemRow | null> {
+  const result = await pool.query<WorkItemRow>(
+    `UPDATE work_items
+        SET title = $4, detail = $5
+      WHERE item_type = $1 AND source_table = $2 AND source_id = $3
+        AND status IN ('open', 'acked')
+      RETURNING ${ITEM_COLUMNS}`,
+    [
+      input.itemType,
+      input.sourceTable,
+      input.sourceId,
+      input.title,
+      input.detail === undefined ? null : JSON.stringify(input.detail),
+    ],
+  );
+  return result.rows[0] ?? null;
+}
+
+/** Is there an item with this source key, in any status? */
+export async function workItemExists(itemType: WorkItemType, sourceTable: string, sourceId: string): Promise<boolean> {
+  const result = await pool.query(
+    `SELECT 1 FROM work_items WHERE item_type = $1 AND source_table = $2 AND source_id = $3 LIMIT 1`,
+    [itemType, sourceTable, sourceId],
+  );
+  return result.rows.length > 0;
 }
 
 /** One work item by id, or null (researcher/org read path). */

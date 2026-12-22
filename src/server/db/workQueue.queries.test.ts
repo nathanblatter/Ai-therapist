@@ -7,6 +7,8 @@ vi.mock('../config/db.js', () => ({
 
 import {
   insertWorkItem,
+  refreshOpenWorkItem,
+  workItemExists,
   getWorkItemById,
   listWorkItemsForMember,
   listWorkItemsForOrg,
@@ -92,6 +94,82 @@ describe('insertWorkItem', () => {
       reopen: true,
     });
     expect(row).toBeNull();
+  });
+});
+
+describe('insertWorkItem reopenIfClosedBefore (a producer finishing something late)', () => {
+  const input = {
+    orgId: 1,
+    clientId: 42,
+    itemType: 'crisis_flag' as const,
+    severity: 'urgent' as const,
+    title: 'Crisis flag',
+    sourceTable: 'therapy_sessions',
+    sourceId: 'sess-1:high',
+  };
+
+  it('reopens only an item closed BEFORE the given moment', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    const turnAt = new Date('2026-12-22T10:00:00Z');
+    expect(await insertWorkItem({ ...input, reopen: true, reopenIfClosedBefore: turnAt })).toBeNull();
+    const [sql, params] = queryMock.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain(`WHERE work_items.status IN ('resolved', 'expired')`);
+    expect(sql).toContain('AND COALESCE(work_items.resolved_at, work_items.created_at) < $12::timestamptz');
+    expect(params).toHaveLength(12);
+    expect(params[11]).toBe(turnAt);
+  });
+
+  it('without it the statement and its parameters are exactly what they were', async () => {
+    queryMock.mockResolvedValue({ rows: [] });
+    await insertWorkItem({ ...input, reopen: true });
+    const [sql, params] = queryMock.mock.calls[0] as [string, unknown[]];
+    expect(sql).not.toContain('$12');
+    expect(params).toHaveLength(11);
+    // Not a reopen: the moment is ignored (there is nothing to reopen).
+    await insertWorkItem({ ...input, reopenIfClosedBefore: new Date() });
+    const [sql2, params2] = queryMock.mock.calls[1] as [string, unknown[]];
+    expect(sql2).toContain('DO NOTHING');
+    expect(params2).toHaveLength(11);
+  });
+});
+
+describe('refreshOpenWorkItem / workItemExists', () => {
+  it('rewrites the title and detail of an OPEN or ACKED item only', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [ITEM] });
+    const row = await refreshOpenWorkItem({
+      itemType: 'crisis_flag',
+      sourceTable: 'therapy_sessions',
+      sourceId: 's1:turns_never_assessed',
+      title: 'Review needed: 4 participant turns in this session were never risk-assessed',
+      detail: { turns: 4 },
+    });
+    expect(row).toEqual(ITEM);
+    const [sql, params] = queryMock.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain('UPDATE work_items');
+    expect(sql).toContain(`status IN ('open', 'acked')`);
+    // Not a new item: it is not re-dated and nobody is notified again.
+    expect(sql).not.toContain('created_at = now()');
+    expect(params).toEqual([
+      'crisis_flag',
+      'therapy_sessions',
+      's1:turns_never_assessed',
+      'Review needed: 4 participant turns in this session were never risk-assessed',
+      '{"turns":4}',
+    ]);
+  });
+
+  it('no open item: null', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    expect(
+      await refreshOpenWorkItem({ itemType: 'crisis_flag', sourceTable: 't', sourceId: 'x', title: 'y' }),
+    ).toBeNull();
+  });
+
+  it('workItemExists: any status', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [{}] }).mockResolvedValueOnce({ rows: [] });
+    expect(await workItemExists('crisis_flag', 'risk_score_history', '40:response_never_completed')).toBe(true);
+    expect(await workItemExists('crisis_flag', 'risk_score_history', '41:response_never_completed')).toBe(false);
+    expect(String(queryMock.mock.calls[0][0])).not.toContain('status');
   });
 });
 

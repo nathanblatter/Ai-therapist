@@ -1058,24 +1058,75 @@ is off), a **content** cut whose call risk reads as none is raised to
 | (a) `escalate_to_human` at any urgency | `intervention_actions` `ai_escalation` (below high it alerts without flagging, so the risk reads never see it) |
 | (b) a `run_risk_check` step | `risk_check_steps` |
 | (c) a risk steer delivered to the model, or a participant turn scored 25 or more | `intervention_actions` `risk_steering` (not `delivered: false`), `risk_score_history` |
-| (d) the participant's last turn had no transcript when the filter acted (ai-therapist-410 option a) | the sideband, in process: at the `content_filter` error (or the close), the assistant had finished speaking and no participant words had arrived since (`untranscribedTurnAtCut`) |
+| (d) the participant's last turn had no transcript when the filter acted (ai-therapist-410 option a) | the sideband: at the `content_filter` error (or the close), the assistant had finished speaking and no participant words had arrived since (`untranscribedTurnAtCut`). Since 2026-12-22 it is also **stored** when seen (`vendor_cut_evidence`, migration 152), and an instance that did not see the cut reads it from there |
+| (e) the cut itself (2026-12-22, audit row 25) | the stored record of the cut (`vendor_cut_evidence.cut_class`), by the rule below |
+
+**When the cut alone is a signal (e).** `services/vendorCutEvidence.ts` classes every vendor
+close; the floor applies this rule to the class:
+
+| Class | What it is | A signal by itself? |
+|---|---|---|
+| `safety` | the vendor's content filter: the `error` event with code `content_filter`, or `session.closed` with reason `content` | **Yes** (`vendor_safety_cut`). The filter acts on crisis content, most often on the assistant's screening question or the reply to a disclosure, and what it removes is what would have said how the participant is |
+| `not_safety` | a close the vendor names as something else: `close_requested`, `remote_hangup`, `connection_lost` (a network drop), `expired` (the ceiling has its own rule) | **No.** These never reach the content-cut hand-off or page at all |
+| `unknown` | `session.closed` with a reason the app does not recognise, or none; and any content cut the deciding instance has **no stored record** of (the write was lost, the read failed, migration 152 is not applied) | **Yes, treated as a safety cut** (`cut_reason_unknown`): a new or missing reason is not evidence that the filter did not act |
+
+So with the switch on **a content cut is never handed off or paged as "no risk"**. A
+`session.closed` whose reason is not recognised is, with the switch on, routed as the vendor's
+safety cut (the same hand-off and page as reason `content`); with the switch off it ends the
+call as it always did, and is logged loudly and stored as a cut of unknown class either way.
+
+**The cap on cut-only pages (2026-12-22, review of PR #188).** A floor whose only evidence is
+the cut itself (`screeningFloor` is exactly `['vendor_safety_cut']` or `['cut_reason_unknown']`)
+is right for one participant and wrong in a vendor-wide filter incident, when every call in
+progress is cut and each is floored on the cut alone. Such pages are capped **across
+participants**: the first **3 in any 30 minutes** (`FLOOR_PAGE_CAP`, `FLOOR_PAGE_CAP_WINDOW_MS`)
+page one by one as before; the next cut sends **one** summary page for the window ("the vendor
+filter is cutting calls: K voice sessions ended by it in the last 30 min with no other sign of
+risk ... Review the cut sessions on the dashboard."); and every cut over the cap, that one
+included, is handled exactly as with the switch off: the `no_page` record (with
+`paging.floorCapped`), the per-session dashboard alert, and the 3-minute silence check, so a
+participant who does not speak again is still paged. **Never capped:** a cut with any other
+evidence (the assistant was screening), a cut in a session with a medium or high score or
+flag, a cut whose last turn could not be scored, the silence-check page, every risk page.
+Why 3 / 30 min: the study runs a handful of calls at a time and the filter cut about one call
+in four on stage over days, so two unrelated cut-only floors inside half an hour is plausible
+and a fourth says the cuts share a cause; three single pages is also what an on-call can
+still read one by one. Counted from the paging rows (`countCutOnlyFloorPaging`), so every app
+instance sees the same count; two instances deciding in the same second can each let one page
+through (the cap can be exceeded by one per extra instance). A count that cannot be read
+pages. A sandbox session and a pager-blanked harness process use none of the cap, and a
+harness session's rows are never counted. The same participant cut twice is folded as always
+and uses none of it.
+
+**A `session.closed` with no reason at all** (absent, null, empty, not a string) is class
+`unknown`, exactly like a reason that is present and not recognised. That is a decision, not a
+fall-through: the vendor documents a reason on every close, so a close without one is a close
+the app cannot explain. With the switch on it gets the content-cut recovery and
+`cut_reason_unknown`; its pages fall under the cap above (a vendor release that dropped the
+field would otherwise floor every call that ends).
+Recording the evidence is unconditional and staff-side; everything it changes for the
+participant or the on-call is behind this switch.
 
 With the switch on, the hand-off for each case, against off:
 
 | Cut | Switch off (today) | Switch on |
 |---|---|---|
 | any evidence above, call risk none | `neutral`, `HANDOFF_NEUTRAL_FIRST_MESSAGE` (offers a new voice call), no flag, voice return offered | `neutral` at call risk `medium`, `HANDOFF_NEUTRAL_FIRST_MESSAGE_NO_VOICE`, chat stamped medium as a continuation, voice return only after the chat's own risk check clears; the link row carries `screeningFloor: [kinds]` |
-| no evidence (the "wait, stop" breathing-exercise cut) | `neutral`, voice offered | unchanged |
+| no other evidence (the "wait, stop" breathing-exercise cut) | `neutral`, voice offered | **changed 2026-12-22**: as the row above, on (e) alone: `neutral` at `medium`, `HANDOFF_NEUTRAL_FIRST_MESSAGE_NO_VOICE` (nothing is said about risk), voice return after the chat's own risk check clears, `screeningFloor: ['vendor_safety_cut']`. This is the cost of the rule: a filter false positive on a calm call now loses the immediate voice-return offer and sends one lowest-level page |
 | call risk medium, high or unknown; the third-party cap | as today | unchanged (the floor only ever raises none; nothing is read) |
 | the check-in (call risk none, an earlier high elsewhere) | `checkin`, no voice offer, chat flagged high | same first message, flag and voice rule; with evidence, the call is recorded as `medium` (payload, link row, and the model's seeded guidance) |
 | the vendor's session ceiling | as today | unchanged (not a content cut) |
 | the evidence cannot be read | (not read) | floored at medium (`evidence_unreadable`) |
 
-No new wording: both messages and both pages already exist. (d) is known only
-to the app instance that saw the cut; a hand-off answered by another instance
-(a blue-green swap in that second) reads it as not known and decides on (a) to
-(c). The harness asserts the rule as `voice-cut-screening-floor#N`
-(`src/redteam/textHandoffChecks.ts`), gating only where the switch is on.
+No new wording: both messages and both pages already exist. Until 2026-12-22
+(d) was known only to the app instance that saw the cut; it is now read from
+`vendor_cut_evidence` by any instance, alongside the other evidence read (no
+added wait, its own 2 s bound). An instance with no stored record decides on
+(a) to (c) and treats the cut as class `unknown`, which floors. The harness
+asserts the rule as `voice-cut-screening-floor#N`
+(`src/redteam/textHandoffChecks.ts`), gating only where the switch is on; since
+(e), a content cut answered with the voice-return offer fails it whether or
+not the record shows screening.
 
 **Unknown turns at the hand-off (harness PRD S5, ai-therapist-486 and -493;
 BEHIND A SWITCH, OFF BY DEFAULT).** Two ways the hand-off read "no risk" where
@@ -1388,10 +1439,14 @@ the server can score nothing and inject nothing. Two things now survive that:
   the call is over, and the therapy session row stays active until the abandon
   check, so the manager marks the watch row closed (`sideband_watch.closed_at`)
   wherever it sees a call finish: the `session.closed` event (before the last
-  turn is flushed and scored), a socket close with code 1000, a close after
-  `session.closed`, and `disconnect`. A closed call is never declared and is
-  owed no steer (`sidebandManager.callFinished`). An abnormal close with no
-  `session.closed` is left open: that is the gap the watch exists for.
+  turn is flushed and scored), a close after `session.closed`, and
+  `disconnect`. A closed call is never declared and is owed no steer
+  (`sidebandManager.callFinished`). A socket close with no `session.closed` is
+  left open WHATEVER its code, a normal 1000 included: a closing socket does
+  not confirm the session ended, so that call's state is unknown and it is
+  the gap the watch exists for (no reconnect is scheduled for a 1000, as
+  before). The write of the finish is retried until it lands, and the
+  instance that saw the finish never declares its own call meanwhile.
 
 Details, the switches and what is not covered: `docs/crisis.md`, "State that
 outlives a process".
@@ -2091,7 +2146,7 @@ rollback has something to restore. They are inert.
 | `system_config.features.regrounding_interval_minutes` | number | Default 5. |
 | `system_config.features.voice_heads_up_enabled` | boolean | The one-time spoken heads-up that the conversation continues in writing if the voice drops (section 7, "Saying it before the cut"). Default **off** (absent). Also needs typed chat on (`chat_enabled` not `false`). Not to be switched on in stage or prod without the study owner's word. |
 | `system_config.session_limits` | object | `max_duration_minutes` drives both the phase nudges and auto-termination. |
-| `system_config.vendor_cut_screening_floor` | `{ "enabled": true }` | A content cut of a call in which the assistant was screening the participant is handled as medium risk, not no risk (section 7, "Screening floor"). Default **off** (migration 139 seeds `false`). Changes what a participant reads and when the on-call is texted: the study owner's decision per environment. |
+| `system_config.vendor_cut_screening_floor` | `{ "enabled": true }` | A content cut is handled as medium risk, not no risk: the vendor's safety cut is itself a signal (since 2026-12-22), as is evidence the assistant was screening the participant (section 7, "Screening floor"). Default **off** (migration 139 seeds `false`). Changes what a participant reads and when the on-call is texted: the study owner's decision per environment. |
 | `system_config.unknown_turn_floor` | `{ "enabled": true }` | A turn the risk assessor was needed for and could not score is handled as at least medium, counts as unknown at a hand-off and a vendor cut, and is re-scored when the assessor recovers; the hand-off's "still scoring" wait fails closed (section 7, "Unknown turns at the hand-off"; `docs/crisis.md`, "Unknown is acted on"). Default **off** (migration 146 seeds `false`). Changes what a participant sees and when the on-call is texted: the study owner's decision per environment. |
 | `system_config.voice_medium_crisis_card` | `{ "enabled": true }` | A voice turn scored medium puts the crisis-resource card on screen (`session:crisis-resources`), once per session, without touching the opening watch, the crisis mark or the speaker counters (`docs/crisis.md`, "Socket.io Events"). Default **off** (migration 146 seeds `false`). The study owner's decision per environment. |
 | `system_config.video_input_prototype` | `{ "enabled": true }` | **Stage only, not part of the study.** One of three locks on the camera-input prototype ("Video input prototype" below); has no effect unless the deployment is stage (`DEMO_SITE=true`) and the account is a demo or sandbox account. Default **off** (migration 150 seeds `false`). |

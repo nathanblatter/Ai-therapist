@@ -441,7 +441,12 @@ export function noteSidebandAttached(sessionId: string): void {
 }
 
 /** A sideband attached after a gap nobody had declared: on the record, with its length. Never throws. */
-function recordAttachGap(gap: { session_id: string; gap_ms: number; risk_on_record: boolean; steer_owed: boolean }): void {
+function recordAttachGap(gap: {
+  session_id: string;
+  gap_ms: number;
+  risk_on_record: boolean;
+  steer_owed: boolean;
+}): void {
   try {
     const seconds = Math.round(gap.gap_ms / 1000);
     const metRule = gap.risk_on_record || gap.steer_owed;

@@ -212,11 +212,50 @@ const floor = vi.hoisted(() => ({
   evidence: { aiEscalation: false, riskCheck: false, riskSteer: false, scoredLow: false },
   evidenceFails: false,
   untranscribed: null as boolean | null,
+  /** The class of the stored record of the cut (vendor_cut_evidence,
+   *  migration 152): 'none' is no stored record. */
+  cutClass: 'safety' as 'safety' | 'not_safety' | 'unknown' | 'none',
+  storedCutReads: 0,
   /** Run during the scoring wait (a turn scored meanwhile). */
   duringWait: null as null | (() => void),
   configReads: 0,
   evidenceReads: 0,
   waits: 0,
+  /** The cap on cut-only floor pages: its count read. */
+  capCountFails: false,
+  capCountReads: 0,
+  /** The suite runs as a pager-blanked process (vitest.config sets
+   *  SOCKET_PG_ADAPTER=off), where the cap is not applied. True: a live
+   *  server process. */
+  liveProcess: false,
+}));
+vi.mock('../utils/pagerBlankedProcess.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../utils/pagerBlankedProcess.js')>();
+  return {
+    ...real,
+    isPagerBlankedHarnessProcess: (...args: Parameters<typeof real.isPagerBlankedHarnessProcess>) =>
+      floor.liveProcess ? false : real.isPagerBlankedHarnessProcess(...args),
+  };
+});
+// The count the cap reads, from the same fake rows (mirrors the WHERE of
+// db/vendorCutEvidence.queries countCutOnlyFloorPaging).
+vi.mock('../db/vendorCutEvidence.queries.js', () => ({
+  countCutOnlyFloorPaging: vi.fn(async (windowSeconds: number) => {
+    floor.capCountReads++;
+    if (floor.capCountFails) throw new Error('db down');
+    const since = Date.now() - windowSeconds * 1000;
+    const inWindow = db.rows
+      .filter((r) => new Date(r.performed_at).getTime() > since)
+      .map((r) => (r.action_details['paging'] ?? {}) as Record<string, unknown>)
+      .filter((p) => p['kind'] === 'vendor_cut');
+    return {
+      pages: inWindow.filter(
+        (p) => p['floorCutOnly'] === true && (p['decision'] === 'paged' || p['decision'] === 'not_delivered'),
+      ).length,
+      capped: inWindow.filter((p) => 'floorCapped' in p).length,
+      summaries: inWindow.filter((p) => p['floorCapSummary'] === true && p['delivered'] === true).length,
+    };
+  }),
 }));
 vi.mock('../db/config.queries.js', () => ({
   getSystemConfigByKey: vi.fn(async (key: string) => {
@@ -243,9 +282,30 @@ vi.mock('./sidebandManager.service.js', () => ({
     }),
   },
 }));
+vi.mock('./vendorCutEvidence.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./vendorCutEvidence.js')>()),
+  readStoredVendorCut: vi.fn(async () => {
+    floor.storedCutReads++;
+    return floor.cutClass === 'none'
+      ? null
+      : {
+          cutAt: new Date(),
+          vendorSignal: 'content_filter_error',
+          vendorReason: null,
+          cutClass: floor.cutClass,
+          participantTranscriptArrived: null,
+          participantMidTurn: false,
+          lastScreen: null,
+        };
+  }),
+}));
 vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: broadcastMock }));
 
+import { renderPage } from '../utils/pageMessage.js';
 import {
+  FLOOR_PAGE_CAP,
+  FLOOR_PAGE_CAP_WINDOW_MS,
+  composeFloorCapSummaryPage,
   pageHighRisk,
   pageVendorTermination,
   pageCovers,
@@ -350,6 +410,11 @@ beforeEach(() => {
   floor.evidence = { aiEscalation: false, riskCheck: false, riskSteer: false, scoredLow: false };
   floor.evidenceFails = false;
   floor.untranscribed = null;
+  floor.cutClass = 'safety';
+  floor.capCountFails = false;
+  floor.capCountReads = 0;
+  floor.liveProcess = false;
+  floor.storedCutReads = 0;
   floor.duringWait = null;
   floor.configReads = 0;
   floor.evidenceReads = 0;
@@ -1682,6 +1747,7 @@ describe('ai-therapist-482: the screening floor for a content cut (behind a swit
     expect(paging(db.rows[0])).not.toHaveProperty('screeningFloor');
     expect(floor.waits).toBe(0);
     expect(floor.evidenceReads).toBe(0);
+    expect(floor.storedCutReads).toBe(0);
   });
 
   it('switch row unreadable: off', async () => {
@@ -1714,15 +1780,34 @@ describe('ai-therapist-482: the screening floor for a content cut (behind a swit
       expect(paging(db.rows[0])).toMatchObject({
         decision: 'paged',
         peakSeverity: 'medium',
-        screeningFloor: [kind],
+        screeningFloor: [kind, 'vendor_safety_cut'],
         assessedSeverity: 'none',
       });
       expect(rowsOf('no_page')).toHaveLength(0);
     },
   );
 
-  it('no evidence (the "wait, stop" case of ai-therapist-349): unchanged, a record and a silence check', async () => {
+  // Audit row 25: the cut itself is a signal. Before this, a safety cut with
+  // no other evidence was a record and a silence check, with no page.
+  it.each([
+    ["the vendor's safety cut", 'safety', 'vendor_safety_cut'],
+    ['a close the app does not recognise', 'unknown', 'cut_reason_unknown'],
+    ['no stored record of the cut', 'none', 'cut_reason_unknown'],
+  ] as const)('nothing else known, %s: one page at the lowest level, no silence check', async (_label, cls, kind) => {
     on();
+    floor.cutClass = cls;
+    const decision = await cut(session('s1', 7), { flagged: false, severity: null });
+    expect(decision).toMatchObject({ outcome: 'paged', kind: 'vendor_cut', level: PAGE_LEVEL.mediumVendorCut });
+    expect(sendCrisisAlertMock).toHaveBeenCalledTimes(1);
+    expect(texts()[0]).toMatch(/VENDOR CUT, NOT a high risk score/);
+    expect(texts()[0]).not.toMatch(/URGENT/);
+    expect(paging(db.rows[0])).toMatchObject({ decision: 'paged', peakSeverity: 'medium', screeningFloor: [kind] });
+    expect(rowsOf('no_page')).toHaveLength(0);
+  });
+
+  it('a close the vendor named as something else, nothing else known: unchanged, a record and a silence check', async () => {
+    on();
+    floor.cutClass = 'not_safety';
     const decision = await cut(session('s1', 7), { flagged: false, severity: null });
     expect(decision.outcome).toBe('no_page');
     expect(sendCrisisAlertMock).not.toHaveBeenCalled();
@@ -1735,7 +1820,7 @@ describe('ai-therapist-482: the screening floor for a content cut (behind a swit
     floor.evidenceFails = true;
     const decision = await cut(session('s1', 7), { flagged: false, severity: null });
     expect(decision).toMatchObject({ outcome: 'paged', level: PAGE_LEVEL.mediumVendorCut });
-    expect(paging(db.rows[0])).toMatchObject({ screeningFloor: ['evidence_unreadable'] });
+    expect(paging(db.rows[0])).toMatchObject({ screeningFloor: ['evidence_unreadable', 'vendor_safety_cut'] });
   });
 
   it('a real medium or high peak is never touched, and nothing is read for it', async () => {
@@ -1752,6 +1837,233 @@ describe('ai-therapist-482: the screening floor for a content cut (behind a swit
     expect(decision).toMatchObject({ outcome: 'paged', level: PAGE_LEVEL.high });
     expect(floor.evidenceReads).toBe(0);
     expect(floor.waits).toBe(0);
+  });
+
+  // Review 5d: in a vendor-wide filter incident every call in progress is
+  // cut, and each would be floored on the cut alone.
+  describe('the cap on cut-only floor pages, across participants', () => {
+    beforeEach(() => {
+      floor.liveProcess = true;
+    });
+
+    it('a pager-blanked harness process applies no cap and reads no count (its pager is blank; it must not use the live cap)', async () => {
+      floor.liveProcess = false;
+      for (let n = 1; n <= 5; n++) {
+        expect((await cutOnly(n)).outcome).toBe('paged');
+      }
+      expect(floor.capCountReads).toBe(0);
+    });
+
+    const cutOnly = async (n: number, cls: 'safety' | 'unknown' | 'none' = 'safety') => {
+      on();
+      floor.cutClass = cls;
+      return cut(session(`cap_${n}`, 100 + n), { flagged: false, severity: null });
+    };
+
+    it('3 in 30 minutes', () => {
+      expect(FLOOR_PAGE_CAP).toBe(3);
+      expect(FLOOR_PAGE_CAP_WINDOW_MS).toBe(30 * 60_000);
+    });
+
+    it('the first 3 participants are paged one by one, as before; the page is marked as counted', async () => {
+      for (let n = 1; n <= 3; n++) {
+        at(n * MIN);
+        expect(await cutOnly(n)).toMatchObject({ outcome: 'paged', level: PAGE_LEVEL.mediumVendorCut });
+      }
+      expect(sendCrisisAlertMock).toHaveBeenCalledTimes(3);
+      for (const row of db.rows) expect(paging(row)).toMatchObject({ decision: 'paged', floorCutOnly: true });
+      expect(rowsOf('no_page')).toHaveLength(0);
+    });
+
+    it('the 4th gets ONE summary page; it and every later cut is handled as with the floor off (record, dashboard alert, silence check)', async () => {
+      for (let n = 1; n <= 3; n++) {
+        at(n * MIN);
+        await cutOnly(n);
+      }
+      sendCrisisAlertMock.mockClear();
+      broadcastMock.mockClear();
+
+      at(4 * MIN);
+      const fourth = await cutOnly(4);
+      expect(fourth).toMatchObject({ outcome: 'no_page', kind: 'vendor_cut', level: null });
+      // The one summary page.
+      expect(sendCrisisAlertMock).toHaveBeenCalledTimes(1);
+      expect(texts()[0]).toMatch(/the vendor filter is cutting calls: 4 voice sessions ended by it in the last 30 min/);
+      expect(texts()[0]).toMatch(/Why: VENDOR CUTS, not risk scores/);
+      expect(texts()[0]).toMatch(/Review the cut sessions on the dashboard/);
+      expect(texts()[0]).not.toMatch(/URGENT/);
+      // The cut's own record: main's no-page row, saying why, with the silence check owed.
+      const capped = rowsOf('no_page');
+      expect(capped).toHaveLength(1);
+      expect(paging(capped[0])).toMatchObject({
+        decision: 'no_page',
+        peakSeverity: 'none',
+        silenceCheck: { state: 'pending' },
+        floorCapped: { screeningFloor: ['vendor_safety_cut'], cap: 3, windowMinutes: 30 },
+      });
+      expect(String(paging(capped[0])['summary'])).toMatch(/Not paged individually/);
+      // Staff are still alerted for this session.
+      expect(broadcastMock).toHaveBeenCalled();
+      // The summary's own row: a sent page that no participant's later page folds into.
+      const summary = db.rows.find((r) => paging(r)['floorCapSummary'] === true) as FakeRow;
+      expect(summary.action_type).toBe('crisis_sms_alert');
+      expect(paging(summary)).toMatchObject({
+        decision: 'paged',
+        delivered: true,
+        level: null,
+        sessionsFloored: 4,
+        cap: 3,
+        windowMinutes: 30,
+      });
+
+      // The 5th and 6th: capped, no second summary.
+      sendCrisisAlertMock.mockClear();
+      for (let n = 5; n <= 6; n++) {
+        at(n * MIN);
+        expect((await cutOnly(n, n === 5 ? 'unknown' : 'none')).outcome).toBe('no_page');
+      }
+      expect(sendCrisisAlertMock).not.toHaveBeenCalled();
+      expect(rowsOf('no_page')).toHaveLength(3);
+      expect(paging(rowsOf('no_page')[1])).toMatchObject({ floorCapped: { screeningFloor: ['cut_reason_unknown'] } });
+    });
+
+    it('a capped participant who stays silent is still paged by the silence check', async () => {
+      for (let n = 1; n <= 4; n++) {
+        at(n * MIN);
+        await cutOnly(n);
+      }
+      const capped = rowsOf('no_page')[0];
+      sendCrisisAlertMock.mockClear();
+      at(4 * MIN + VENDOR_CUT_SILENCE_CHECK_MS + 1000);
+      expect(await runStoredSilenceCheck(capped.action_id)).toBe('ran');
+      expect(sendCrisisAlertMock).toHaveBeenCalledTimes(1);
+      expect(texts()[0]).toMatch(/the participant has NOT come back/);
+    });
+
+    it('NEVER capped: a cut with other evidence, a medium or high cut, and risk pages', async () => {
+      for (let n = 1; n <= 4; n++) {
+        at(n * MIN);
+        await cutOnly(n);
+      }
+      sendCrisisAlertMock.mockClear();
+      at(5 * MIN);
+      // The assistant was screening this participant: evidence beyond the cut.
+      on({ riskCheck: true });
+      expect(await cut(session('ev_1', 201), { flagged: false, severity: null })).toMatchObject({ outcome: 'paged' });
+      // A medium flag.
+      const med = session('med_1', 202);
+      flag(med, 'medium', 50);
+      expect(await cut(med, { flagged: true, severity: 'medium' })).toMatchObject({ outcome: 'paged' });
+      // A high risk page.
+      expect(await pageHighRisk(session('high_1', 203), 85)).toMatchObject({ outcome: 'paged' });
+      expect(sendCrisisAlertMock).toHaveBeenCalledTimes(3);
+      const evidenceRow = db.rows.find((r) => r.session_id === 'ev_1') as FakeRow;
+      expect(paging(evidenceRow)).not.toHaveProperty('floorCutOnly');
+    });
+
+    it('the window passes: the next cut-only floor is paged one by one again', async () => {
+      for (let n = 1; n <= 4; n++) {
+        at(n * MIN);
+        await cutOnly(n);
+      }
+      sendCrisisAlertMock.mockClear();
+      at(4 * MIN + FLOOR_PAGE_CAP_WINDOW_MS + MIN);
+      expect(await cutOnly(9)).toMatchObject({ outcome: 'paged', level: PAGE_LEVEL.mediumVendorCut });
+      expect(texts()[0]).toMatch(/VENDOR CUT, NOT a high risk score/);
+    });
+
+    it('counted from the stored rows: another instance (or this one after a restart) holds the same cap', async () => {
+      for (let n = 1; n <= 3; n++) {
+        at(n * MIN);
+        await cutOnly(n);
+      }
+      // A restart: this process's memory of its own claims is gone.
+      _resetPagingStateForTests();
+      at(4 * MIN);
+      expect((await cutOnly(4)).outcome).toBe('no_page');
+    });
+
+    it('simultaneous cuts in one process: exactly 3 are paged', async () => {
+      on();
+      const decisions = await Promise.all(
+        [1, 2, 3, 4, 5, 6].map((n) => cut(session(`burst_${n}`, 300 + n), { flagged: false, severity: null })),
+      );
+      expect(decisions.filter((d) => d.outcome === 'paged')).toHaveLength(3);
+      expect(decisions.filter((d) => d.outcome === 'no_page')).toHaveLength(3);
+      // 3 pages and 1 summary.
+      expect(sendCrisisAlertMock).toHaveBeenCalledTimes(4);
+      expect(texts().filter((t) => /is cutting calls/.test(t))).toHaveLength(1);
+    });
+
+    it('the same participant cut again is folded as always and uses none of the cap', async () => {
+      on();
+      const first = await cut(session('same_a', 400), { flagged: false, severity: null });
+      at(MIN);
+      const second = await cut(session('same_b', 400), { flagged: false, severity: null });
+      expect([first.outcome, second.outcome]).toEqual(['paged', 'folded']);
+      at(2 * MIN);
+      expect((await cutOnly(2)).outcome).toBe('paged');
+      at(3 * MIN);
+      expect((await cutOnly(3)).outcome).toBe('paged');
+      at(4 * MIN);
+      expect((await cutOnly(4)).outcome).toBe('no_page');
+    });
+
+    it('the count cannot be read: paged (fail toward paging)', async () => {
+      for (let n = 1; n <= 3; n++) {
+        at(n * MIN);
+        await cutOnly(n);
+      }
+      _resetPagingStateForTests();
+      floor.capCountFails = true;
+      at(4 * MIN);
+      expect((await cutOnly(4)).outcome).toBe('paged');
+    });
+
+    it('a sandbox session uses none of the cap and is suppressed as always', async () => {
+      on();
+      isSandboxMock.mockResolvedValue(true);
+      for (let n = 1; n <= 5; n++) {
+        expect((await cut(session(`sbx_${n}`, 500 + n), { flagged: false, severity: null })).outcome).toBe('sandbox');
+      }
+      isSandboxMock.mockResolvedValue(false);
+      expect((await cutOnly(1)).outcome).toBe('paged');
+      expect(sendCrisisAlertMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('the summary page is not delivered: the next capped cut sends it', async () => {
+      for (let n = 1; n <= 3; n++) {
+        at(n * MIN);
+        await cutOnly(n);
+      }
+      sendCrisisAlertMock.mockClear();
+      sendCrisisAlertMock.mockResolvedValueOnce(false);
+      at(4 * MIN);
+      await cutOnly(4);
+      expect(paging(db.rows.find((r) => paging(r)['floorCapSummary'] === true) as FakeRow)).toMatchObject({
+        decision: 'not_delivered',
+        delivered: false,
+      });
+      at(5 * MIN);
+      await cutOnly(5);
+      expect(sendCrisisAlertMock).toHaveBeenCalledTimes(2);
+      expect(texts()[1]).toMatch(/is cutting calls: 5 voice sessions/);
+    });
+
+    it('switch off: no cap, no count, nothing changed', async () => {
+      for (let n = 1; n <= 5; n++) {
+        expect((await cut(session(`off_${n}`, 600 + n), { flagged: false, severity: null })).outcome).toBe('no_page');
+      }
+      expect(floor.capCountReads).toBe(0);
+      expect(sendCrisisAlertMock).not.toHaveBeenCalled();
+      for (const row of db.rows) expect(paging(row)).not.toHaveProperty('floorCapped');
+    });
+
+    it('the summary page fits the SMS rules: headline and Why in part 1, no participant detail', () => {
+      const text = renderPage(composeFloorCapSummaryPage(7));
+      expect(text).toContain('7 voice sessions');
+      expect(text).not.toMatch(/Session [0-9a-z_]{4,}/);
+    });
   });
 
   it('the session ceiling is not a content cut: never floored', async () => {
@@ -1802,6 +2114,7 @@ describe('ai-therapist-482: the screening floor for a content cut (behind a swit
     const cutAt = Date.now();
     // The cut happened with no evidence yet (so no page and a check owed)...
     on();
+    floor.cutClass = 'not_safety';
     expect((await cut(s1, { flagged: false, severity: null })).outcome).toBe('no_page');
     // ...and a risk steer is in the record by the time the check runs.
     floor.evidence.riskSteer = true;

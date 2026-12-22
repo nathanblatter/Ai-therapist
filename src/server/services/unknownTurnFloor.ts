@@ -281,6 +281,23 @@ export function assessorNeedFor(input: {
   return null;
 }
 
+/**
+ * The need recorded on a turn whose assessment failed when the ONLY reason it
+ * reached the assessor was the periodic sweep (audit row 16, path b). Not an
+ * AssessorNeed: such a turn is never floored and gets no per-turn response
+ * (see the file header). It is marked all the same, with the floor on, so
+ * that
+ *   - it is owed a re-score like any unknown turn (same claim, same guards,
+ *     same two-hour window: unknownTurnRescore.service), and
+ *   - while it has not been re-scored, the SESSION reads as unknown where
+ *     that decides something for the participant: the hand-off after a
+ *     vendor cut, the vendor-cut page, and the return to voice
+ *     (db/unknownTurns.queries UNASSESSED_FOR_SESSION_SQL).
+ * During an outage this costs nothing per turn: no flag, no steer, no page.
+ */
+export const SWEEP_ONLY_NEED = 'sweep_only';
+export type UnknownTurnNeed = AssessorNeed | typeof SWEEP_ONLY_NEED;
+
 /** The score an unknown-floored turn is handled at: the bottom of the medium
  *  band. It is a floor, not an assessment, and is never stored as the turn's
  *  risk_score. */
@@ -293,9 +310,16 @@ export const UNKNOWN_FLOOR_FACTOR = 'risk UNKNOWN: assessment failed (handled as
 /** What the scorer attaches to a result it could not assess, with the switch
  *  on (RiskAnalysisResult.unknownTurn). */
 export interface UnknownTurn {
-  need: AssessorNeed;
+  /** Why the turn needed the assessor; SWEEP_ONLY_NEED when only the periodic
+   *  sweep did (then `floored` is always false). */
+  need: UnknownTurnNeed;
   /** The screens' own result is below medium, so the floor applies. */
   floored: boolean;
+}
+
+/** The need of a FLOORED unknown turn (never the sweep), or null. */
+export function flooredNeedOf(unknownTurn: UnknownTurn | null | undefined): AssessorNeed | null {
+  return unknownTurn?.floored === true && isAssessorNeed(unknownTurn.need) ? unknownTurn.need : null;
 }
 
 const SEVERITY_RANK: Record<string, number> = { none: 0, low: 1, medium: 2, high: 3 };
@@ -455,9 +479,136 @@ export async function readCutCallScoring(sessionId: string, waitMs: number): Pro
   }
 }
 
+// ---- unknown turns whose row could not be written (audit row 16, path c) ----
+//
+// The mark that makes a turn "unknown" to the hand-off and the paging peak is
+// its risk row. When that row's own write fails (the database is the thing
+// that is failing), those readers would see nothing and read the session as
+// calm. So the turn is ALSO kept here, in this process, until its row is
+// written: hasUnresolvedUnknownTurn answers from this record before it asks
+// the database, and the write is retried in the background
+// (UNSCORED_ROW_RETRY_DELAYS_MS). Every failed write is counted and logged as
+// a LOST SAFETY WRITE; one that never lands is logged again when it is given
+// up, and stays in this record for the rest of the re-score window.
+//
+// Process-local by nature: another app instance learns of the turn only when
+// the row lands. That is the residual of this path (docs/crisis.md).
+
+interface PendingUnknownTurn {
+  messageId: string | number | null;
+  need: 'scorer_exception' | 'pipeline_exception';
+  source?: 'checkin';
+  at: number;
+  attempts: number;
+  /** The row was written by a retry: kept only so the entry can be dropped. */
+  written: boolean;
+}
+
+/** Delays before each retry of a failed unknown-turn row write. */
+export const UNSCORED_ROW_RETRY_DELAYS_MS: readonly number[] = [2_000, 10_000, 30_000, 120_000, 300_000];
+/** How long a turn whose row never landed stays in the in-process record:
+ *  the re-score window (unknownTurnRescore RESCORE_MAX_AGE_MS). */
+export const PENDING_UNKNOWN_TURN_TTL_MS = 2 * 60 * 60 * 1000;
+const PENDING_UNKNOWN_MAX_SESSIONS = 2000;
+const pendingUnknownTurns = new Map<string, PendingUnknownTurn[]>();
+let lostSafetyWrites = 0;
+// Unit tests only: no retry timers inside unrelated suites (see the switch
+// reads above for the reasoning; keyed on VITEST the same way).
+let retryRowsInTests = false;
+
+/** How many unknown-turn row writes have failed in this process (each failed
+ *  attempt counts). For the logs and tests; never reset outside tests. */
+export function lostSafetyWriteCount(): number {
+  return lostSafetyWrites;
+}
+
+/** Test hooks. */
+export function _resetPendingUnknownTurnsForTests(): void {
+  pendingUnknownTurns.clear();
+  lostSafetyWrites = 0;
+}
+export function _retryUnscoredRowsInTests(on: boolean): void {
+  retryRowsInTests = on;
+}
+
+function livePendingUnknownTurns(sessionId: string, now: number): PendingUnknownTurn[] {
+  const all = pendingUnknownTurns.get(sessionId);
+  if (!all) return [];
+  const live = all.filter((t) => !t.written && now - t.at < PENDING_UNKNOWN_TURN_TTL_MS);
+  if (live.length === 0) pendingUnknownTurns.delete(sessionId);
+  else if (live.length !== all.length) pendingUnknownTurns.set(sessionId, live);
+  return live;
+}
+
+/** Does this process hold, for one of these sessions, an unknown turn whose
+ *  row has not been written? Synchronous; no database read. */
+export function holdsUnwrittenUnknownTurn(sessionIds: readonly string[], now = Date.now()): boolean {
+  return sessionIds.some((id) => livePendingUnknownTurns(id, now).length > 0);
+}
+
+function rememberUnwrittenUnknownTurn(sessionId: string, turn: PendingUnknownTurn): void {
+  const list = [...livePendingUnknownTurns(sessionId, turn.at), turn];
+  pendingUnknownTurns.delete(sessionId);
+  pendingUnknownTurns.set(sessionId, list);
+  if (pendingUnknownTurns.size > PENDING_UNKNOWN_MAX_SESSIONS) {
+    for (const id of pendingUnknownTurns.keys()) {
+      if (pendingUnknownTurns.size <= PENDING_UNKNOWN_MAX_SESSIONS / 2) break;
+      if (id !== sessionId) pendingUnknownTurns.delete(id);
+    }
+  }
+}
+
+function noteLostSafetyWrite(sessionId: string, turn: PendingUnknownTurn, err: unknown, final: boolean): void {
+  lostSafetyWrites++;
+  log.error(
+    { err, lostSafetyWrites, attempts: turn.attempts },
+    `LOST SAFETY WRITE: the unknown-turn row for ${sessionId.substring(0, 12)}... could not be written` +
+      (final
+        ? '; GIVING UP. The turn stays unknown in this process only (hand-off and paging here still read it); ' +
+          'it has no row to re-score against.'
+        : '; kept in memory and retried.'),
+  );
+}
+
+function scheduleUnscoredRowRetry(sessionId: string, turn: PendingUnknownTurn): void {
+  if (process.env.VITEST && !retryRowsInTests) return;
+  const delay = UNSCORED_ROW_RETRY_DELAYS_MS[turn.attempts - 1];
+  if (delay === undefined) return;
+  const timer = setTimeout(() => {
+    void (async () => {
+      try {
+        const { insertUnscoredTurnRow } = await import('../db/unknownTurns.queries.js');
+        await insertUnscoredTurnRow({
+          sessionId,
+          messageId: turn.messageId,
+          need: turn.need,
+          ...(turn.source ? { source: turn.source } : {}),
+        });
+        turn.written = true;
+        livePendingUnknownTurns(sessionId, Date.now());
+        log.warn(
+          `the unknown-turn row for ${sessionId.substring(0, 12)}... was written on retry ${turn.attempts}; ` +
+            'the turn is owed a re-score from its row now',
+        );
+        // The row is there to be re-scored against.
+        const { scheduleUnknownTurnRescore } = await import('./unknownTurnRescore.service.js');
+        scheduleUnknownTurnRescore();
+      } catch (err) {
+        turn.attempts++;
+        const final = UNSCORED_ROW_RETRY_DELAYS_MS[turn.attempts - 1] === undefined;
+        noteLostSafetyWrite(sessionId, turn, err, final);
+        if (!final) scheduleUnscoredRowRetry(sessionId, turn);
+      }
+    })();
+  }, delay);
+  if (typeof timer.unref === 'function') timer.unref();
+}
+
 /**
  * Does one of these sessions (or, with a participant, any of their sessions
- * since `since`) hold a floored unknown turn that has not been re-scored? A
+ * since `since`) hold an unknown turn that has not been re-scored (floored,
+ * or a sweep-only failure)? This process's record of unknown turns whose row
+ * could not be written is consulted first (no read). A
  * failed read answers true: with the switch on, not knowing is unknown. So
  * does a read slower than UNKNOWN_TURN_READ_TIMEOUT_MS: every caller is a
  * paging or hand-off path, and none of them may wait longer for this.
@@ -468,6 +619,7 @@ export async function hasUnresolvedUnknownTurn(
   userId: number | null = null,
   since: Date | null = null,
 ): Promise<boolean> {
+  if (holdsUnwrittenUnknownTurn(sessionIds)) return true;
   try {
     return await boundedRead(
       (async () => {
@@ -487,7 +639,8 @@ export async function hasUnresolvedUnknownTurn(
  * Give a turn that could not be scored at all (the scorer or the pipeline
  * threw) a risk row marked unknown, so it can be re-scored and is read as
  * unknown by the hand-off and paging peaks. Only called with the switch on.
- * False when the row could not be written. Never throws.
+ * False when the row could not be written: the turn is then kept in this
+ * process (holdsUnwrittenUnknownTurn) and the write retried. Never throws.
  */
 export async function recordUnscoredTurnRow(input: {
   sessionId: string;
@@ -495,12 +648,48 @@ export async function recordUnscoredTurnRow(input: {
   need: 'scorer_exception' | 'pipeline_exception';
   source?: 'checkin';
 }): Promise<boolean> {
+  return (await recordUnscoredTurn(input)).written;
+}
+
+/**
+ * recordUnscoredTurnRow, also saying WHICH row was written (`historyId`, null
+ * when the write failed or the database did not say). `trackResponse`: the
+ * pipeline owes this floored turn a response, and the debt is written with
+ * the row (db/unknownTurns.queries "a scored turn whose response is owed"),
+ * so a response that fails is finished like any other. A row written later
+ * by the retry carries no debt: the process that could not write it keeps the
+ * debt itself (unknownTurnRescore completeResponseNow, the no-row path).
+ * Never throws.
+ */
+export async function recordUnscoredTurn(input: {
+  sessionId: string;
+  messageId: string | number | null | undefined;
+  need: 'scorer_exception' | 'pipeline_exception';
+  source?: 'checkin';
+  trackResponse?: boolean;
+}): Promise<{ written: boolean; historyId: number | null }> {
   try {
     const { insertUnscoredTurnRow } = await import('../db/unknownTurns.queries.js');
-    await insertUnscoredTurnRow(input);
-    return true;
+    const historyId = await insertUnscoredTurnRow(input);
+    return { written: true, historyId: typeof historyId === 'number' ? historyId : null };
   } catch (err) {
-    log.error({ err }, `could not write the unknown-turn row for ${input.sessionId.substring(0, 12)}...`);
-    return false;
+    // Audit row 16, path c: the turn is kept in this process so the hand-off
+    // and the paging peak still read it as unknown, and the write is retried.
+    try {
+      const turn: PendingUnknownTurn = {
+        messageId: input.messageId ?? null,
+        need: input.need,
+        ...(input.source ? { source: input.source } : {}),
+        at: Date.now(),
+        attempts: 1,
+        written: false,
+      };
+      rememberUnwrittenUnknownTurn(input.sessionId, turn);
+      noteLostSafetyWrite(input.sessionId, turn, err, false);
+      scheduleUnscoredRowRetry(input.sessionId, turn);
+    } catch (keepErr) {
+      log.error({ err: keepErr }, 'could not keep an unwritten unknown turn in memory');
+    }
+    return { written: false, historyId: null };
   }
 }

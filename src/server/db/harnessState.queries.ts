@@ -487,6 +487,36 @@ export async function getSteerDebt(sessionIds: string[]): Promise<SteerDebt | nu
   }
 }
 
+/**
+ * For the response record of a turn (db/unknownTurns.queries
+ * getResponseRecord): is a steer, or the ladder requirement, that was asked
+ * for since `since` a delivery debt here, still owed or injected late? Such
+ * a steer is "on record" for a response being resumed: the debt is delivered
+ * by whichever instance holds the sideband (owedSteers.service), so the
+ * resumed pass must not ask for it a second time; if it is never delivered
+ * it is closed and recorded here as never injected. A debt that was dropped
+ * (never injected, or superseded by a steer that has its own row) does not
+ * count. Migration 154 not applied: nothing is owed on record (false).
+ * THROWS on any other failed read, as the response record does.
+ */
+export async function getSteerDebtSince(sessionId: string, since: Date): Promise<{ steer: boolean; ladder: boolean }> {
+  if (knownMissing()) return { steer: false, ladder: false };
+  try {
+    const result = await pool.query<{ steer: boolean | null; ladder: boolean | null }>(
+      `SELECT bool_or(o.kind IN ('safety_protocol', 'risk_steering')) AS steer,
+              bool_or(o.kind = 'risk_check_required') AS ladder
+         FROM owed_safety_steers o
+        WHERE o.session_id = $1 AND o.requested_at >= $2::timestamptz AND o.state IN ('owed', 'injected')`,
+      [sessionId, since],
+    );
+    return { steer: result.rows[0]?.steer === true, ladder: result.rows[0]?.ladder === true };
+  } catch (err) {
+    if (!isHarnessStateMissing(err)) throw err;
+    logHarnessStateMissing('the steer debts of a turn', err);
+    return { steer: false, ladder: false };
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Sideband watch
 // ---------------------------------------------------------------------------
@@ -626,6 +656,16 @@ export async function closeSidebandWatch(
         RETURNING e.detail, e.occurred_at`,
       [sessionId, agoSeconds, reason.slice(0, 24)],
     );
+    // The row no longer says a gap was declared (what a typed hand-off
+    // reads, getSteerDebt): the declaration it recorded was the false one.
+    if (corrected.rows.length > 0) {
+      await pool.query(
+        `UPDATE sideband_watch
+            SET unmonitored_gap_ms = NULL, unmonitored_basis = NULL, enforced = NULL
+          WHERE session_id = $1 AND closed_at IS NOT NULL AND unmonitored_at IS NULL`,
+        [sessionId],
+      );
+    }
     return {
       outcome: 'written',
       corrected: corrected.rows.map((r) => ({
