@@ -160,7 +160,7 @@ describe('the camera code cannot reach a recorder, an upload or storage', () => 
       ['VideoGrantPanel.tsx', panel],
     ] as const) {
       expect(text, name).not.toMatch(
-        /MediaRecorder|audioTee|audioUploader|createAudioUploader|startMixedTee|captureStream|ImageCapture|grabFrame|takePhoto|toDataURL|toBlob|drawImage|<canvas|<video|createElement\(|srcObject|localStorage|sessionStorage|indexedDB|sendBeacon|reportClientEvent|logConversation|console\.(log|info|debug)/,
+        /MediaRecorder|audioTee|audioUploader|createAudioUploader|startMixedTee|sessionRecording|createSessionRecording|captureStream|ImageCapture|grabFrame|takePhoto|toDataURL|toBlob|drawImage|<canvas|<video|createElement\(|srcObject|localStorage|sessionStorage|indexedDB|sendBeacon|reportClientEvent|logConversation|console\.(log|info|debug)/,
       );
     }
   });
@@ -183,13 +183,32 @@ describe('the camera code cannot reach a recorder, an upload or storage', () => 
   });
 
   it('App.tsx gives the recorder and the microphone state only the microphone and assistant streams', () => {
-    // The tee is started from `ms` (the getUserMedia audio stream) and the
-    // remote stream, in both voice backends, and from nothing else.
-    const tees = (app.match(/startMixedTee\(\s*\[[^,]*,[^,]*\],/g) ?? []).map((t) => t.replace(/\s+/g, ''));
-    expect(tees.sort()).toEqual(['startMixedTee([ms,client.remoteStream],', 'startMixedTee([ms,e.streams[0]],']);
-    expect(app.match(/startMixedTee\(/g)?.length).toBe(2);
-    // The participant-only tap is the same microphone stream.
-    expect(app.match(/stream: ms,/g)?.length).toBe(2);
+    // The recording is started from `ms` (the getUserMedia audio stream) and
+    // the remote stream, in both voice backends, and from nothing else.
+    const starts = (app.match(/\brecording\.start\([^)]*\)/g) ?? []).map((t) => t.replace(/\s+/g, ''));
+    expect(starts.sort()).toEqual([
+      'recording.start(newSessionId,ms,client.remoteStream)',
+      'recording.start(newSessionId,ms,e.streams[0])',
+    ]);
+    // Under that one name only: no alias, no second recording, no tee or
+    // uploader of App's own.
+    expect(app.match(/createSessionRecording\(/g)?.length).toBe(1);
+    expect(app.match(/\brecordingRef\b/g)?.length).toBe(4);
+    expect(app).not.toMatch(/startMixedTee|startAudioTee|createAudioUploader/);
+
+    // sessionRecording.ts hands those two streams to the tee as they came, and
+    // the participant-only tap is the same microphone stream.
+    const recording = stripComments(read(join(here, 'sessionRecording.ts')));
+    expect(recording.match(/startMixedTee\(/g)?.length).toBe(1);
+    expect(recording).toMatch(/start: \(sessionId, mic, assistant\) =>/);
+    expect(recording).toMatch(/startMixedTee\(\[mic, assistant\],/);
+    expect(recording.match(/stream: [^,]+,/g)).toEqual(['stream: mic,']);
+    // Nothing else in the client starts a tee.
+    for (const file of sources(clientDir)) {
+      if (/(audioTee|sessionRecording)\.ts$/.test(file)) continue;
+      expect(stripComments(read(file)), file).not.toMatch(/startMixedTee\(|startAudioTee\(/);
+    }
+
     // The microphone stream is built from an audio-only request.
     for (const call of app.match(/getUserMedia\(\s*\{[\s\S]{0,300}?\}\s*\)/g) ?? []) {
       expect(call).not.toMatch(/\bvideo\s*:/);
@@ -199,6 +218,5 @@ describe('the camera code cannot reach a recorder, an upload or storage', () => 
     expect(app.match(/\.addTrack\(/g)?.length).toBe(1);
     expect(app).toMatch(/pc\.addTrack\(ms\.getTracks\(\)\[0\], ms\);/);
     expect(app).not.toMatch(/setLocalStream\([^)]*(video|camera|grant)/i);
-    expect(app).not.toMatch(/createAudioUploader\([^)]*(video|camera)/i);
   });
 });

@@ -41,15 +41,8 @@ import { initializeLogger } from '../utils/logger';
 import ToastContainer, { toast } from '../../shared/components/Toast';
 import BugReport from './BugReport';
 import DemoSwitcher from '../../shared/components/DemoSwitcher';
-import { startMixedTee, type AudioTeeHandle } from '../lib/audioTee';
-import {
-  beaconRecordingTail,
-  createAudioUploader,
-  drainAndReport,
-  endAfterRecordingDrained,
-  isMicMuted,
-  type AudioUploader,
-} from '../lib/audioUploader';
+import { endAfterRecordingDrained } from '../lib/audioUploader';
+import { createSessionRecording, type SessionRecording } from '../lib/sessionRecording';
 import { createSessionEndGate } from '../lib/sessionEnd';
 import {
   causeFromLiveClose,
@@ -294,9 +287,9 @@ export default function App() {
   const { log: logConversation, flush: flushLogs, startPeriodicFlush, stopPeriodicFlush } = logBatcherRef.current;
   // Always-on capture: tee mixes mic+assistant audio; uploader POSTs it to the
   // server (HTTP, since the participant socket is unreliable through the tunnel).
-  const audioTeeRef = useRef<AudioTeeHandle | null>(null);
-  const audioUploaderRef = useRef<AudioUploader | null>(null);
-  const participantUploaderRef = useRef<AudioUploader | null>(null);
+  const recordingRef = useRef<SessionRecording | null>(null);
+  if (recordingRef.current === null) recordingRef.current = createSessionRecording();
+  const recording = recordingRef.current;
   const [sessionId, setSessionId] = useState<string | null>(null);
   // Latest-ref for stopSession (ai-therapist-113): the WebRTC data-channel
   // handler is attached once inside startRealtimeSession, closing over THAT
@@ -2567,29 +2560,7 @@ export default function App() {
       // Gated on the features.session_recording_enabled flag (also shown in the
       // consent screen the participant just accepted) — when it's off, capture
       // never starts and nothing is uploaded.
-      if (!audioTeeRef.current && features.session_recording_enabled) {
-        const uploader = createAudioUploader(newSessionId, 'mixed');
-        audioUploaderRef.current = uploader;
-        // Second, mic-only track (pre-gain tap) for prosody research — a
-        // subset of the audio already captured in the mix, same consent gate.
-        const participantUploader = createAudioUploader(newSessionId, 'participant');
-        participantUploaderRef.current = participantUploader;
-        audioTeeRef.current = startMixedTee(
-          [ms, e.streams[0]],
-          (pcm, sampleRate) => {
-            uploader.push(pcm, sampleRate);
-          },
-          {
-            stream: ms,
-            onChunk: (pcm, sampleRate) => {
-              // Each chunk carries whether the mic was muted (the mic button
-              // disables this very track), so muted stretches are not mistaken
-              // for lost audio and prosody analysis can tell them from pauses.
-              participantUploader.push(pcm, sampleRate, isMicMuted(ms));
-            },
-          },
-        );
-      }
+      if (features.session_recording_enabled) recording.start(newSessionId, ms, e.streams[0]);
     };
 
     // Apply the answer. The HTTP request already started the session — there is
@@ -2935,45 +2906,14 @@ export default function App() {
 
     // Session recording: same consent-gated tee and HTTP uploader as the
     // GPT-Live path, tapping the mic and the assistant playback stream.
-    if (!audioTeeRef.current && features.session_recording_enabled && client.remoteStream) {
-      const uploader = createAudioUploader(newSessionId, 'mixed');
-      audioUploaderRef.current = uploader;
-      const participantUploader = createAudioUploader(newSessionId, 'participant');
-      participantUploaderRef.current = participantUploader;
-      audioTeeRef.current = startMixedTee(
-        [ms, client.remoteStream],
-        (pcm, sampleRate) => {
-          uploader.push(pcm, sampleRate);
-        },
-        {
-          stream: ms,
-          onChunk: (pcm, sampleRate) => {
-            participantUploader.push(pcm, sampleRate, isMicMuted(ms));
-          },
-        },
-      );
+    if (features.session_recording_enabled && client.remoteStream) {
+      recording.start(newSessionId, ms, client.remoteStream);
     }
   }
 
-  /**
-   * Stop capturing the session's audio and drain both uploaders (bounded by
-   * DRAIN_TIMEOUT_MS), then report the upload counts and the mic timeline once
-   * (ai-therapist-372). The tee and the refs are released synchronously, so a
-   * recovery session can start its own capture at once; only the drain is
-   * asynchronous. Callers await it before POST /end, except on the
-   * content-filter takeover, where it runs in the background so it can never
-   * delay the hold screen and the crisis numbers. Never rejects.
-   */
+  /** Stop the recording and drain its uploads (lib/sessionRecording.ts stop). */
   function stopRecordingCapture(endingSessionId: string | null): Promise<void> {
-    audioTeeRef.current?.stop();
-    audioTeeRef.current = null;
-    const uploaders = { mixed: audioUploaderRef.current, participant: participantUploaderRef.current };
-    audioUploaderRef.current = null;
-    participantUploaderRef.current = null;
-    if (!uploaders.mixed && !uploaders.participant) return Promise.resolve();
-    return drainAndReport(uploaders, (kind, detail) => reportClientEvent(kind, detail, endingSessionId)).catch(
-      () => {},
-    );
+    return recording.stop((kind, detail) => reportClientEvent(kind, detail, endingSessionId));
   }
 
   /** Teardown for a Grok session (called from stopSession). */
@@ -3682,14 +3622,7 @@ export default function App() {
       // it, inside what the browser's 64 KiB beacon budget leaves after the
       // log batch and the end beacon; the participant track has priority
       // (ai-therapist-372). The rest is lost, and counted.
-      if (audioUploaderRef.current || participantUploaderRef.current) {
-        audioTeeRef.current?.stop();
-        audioTeeRef.current = null;
-        beaconRecordingTail(
-          { mixed: audioUploaderRef.current, participant: participantUploaderRef.current },
-          PAGEHIDE_BEACON_BUDGET_BYTES - logBlob.size - endBlob.size,
-        );
-      }
+      recording.beaconTail(PAGEHIDE_BEACON_BUDGET_BYTES - logBlob.size - endBlob.size);
 
       // Flush logs regardless of session state
       navigator.sendBeacon?.('/logs/batch', logBlob);
@@ -3720,7 +3653,7 @@ export default function App() {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       window.removeEventListener('pagehide', handlePageHide);
     };
-  }, [isSessionActive, sessionId, sessionType, speakerApi]);
+  }, [isSessionActive, sessionId, sessionType, speakerApi, recording]);
 
   // Send one client event on the GPT-Live data channel. Guarded on
   // `session.started` as well as the channel state: the HTTP request starts the
