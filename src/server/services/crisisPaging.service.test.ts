@@ -1760,7 +1760,7 @@ describe('ai-therapist-482: the screening floor for a content cut (behind a swit
     expect(floor.configReads).toBe(0);
   });
 
-  it('a turn scored high during the scoring wait pages HIGH once, not medium now and high a moment later', async () => {
+  it('a turn scored high during the scoring wait is paged as a HIGH vendor cut, not a medium one first', async () => {
     on({ scoredLow: true });
     const s = session('s1', 7);
     floor.duringWait = () => assessed(s, 'high', 85);

@@ -1055,7 +1055,8 @@ With the switch on, the hand-off for each case, against off:
 |---|---|---|
 | any evidence above, call risk none | `neutral`, `HANDOFF_NEUTRAL_FIRST_MESSAGE` (offers a new voice call), no flag, voice return offered | `neutral` at call risk `medium`, `HANDOFF_NEUTRAL_FIRST_MESSAGE_NO_VOICE`, chat stamped medium as a continuation, voice return only after the chat's own risk check clears; the link row carries `screeningFloor: [kinds]` |
 | no evidence (the "wait, stop" breathing-exercise cut) | `neutral`, voice offered | unchanged |
-| call risk medium, high or unknown; the third-party cap; the check-in after an earlier high | as today | unchanged (the floor only ever raises none; nothing is read) |
+| call risk medium, high or unknown; the third-party cap | as today | unchanged (the floor only ever raises none; nothing is read) |
+| the check-in (call risk none, an earlier high elsewhere) | `checkin`, no voice offer, chat flagged high | same first message, flag and voice rule; with evidence, the call is recorded as `medium` (payload, link row, and the model's seeded guidance) |
 | the vendor's session ceiling | as today | unchanged (not a content cut) |
 | the evidence cannot be read | (not read) | floored at medium (`evidence_unreadable`) |
 

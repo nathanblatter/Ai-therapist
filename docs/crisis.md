@@ -707,7 +707,8 @@ Responses are tiered by severity/score:
     (`services/screeningFloor.ts`; the same rule picks the hand-off wording, `docs/gpt-live.md`
     "Screening floor"). Before reading the evidence the page waits up to 3 s for the cut
     call's last participant turn to be scored, as the hand-off does, so a turn that scores
-    high in that time pages high once.
+    high in that time is paged as a high vendor cut, never as a medium one first (the risk
+    pipeline's own high page for that turn is a separate text, as on main).
 
     | Content cut, peak none | Switch off (today) | Switch on |
     |---|---|---|

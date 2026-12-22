@@ -1947,12 +1947,17 @@ export async function pageVendorTermination(input: {
     // on: a cut whose participant risk reads as none, in a call where the
     // assistant was screening them, pages as medium.
     let screeningFloor: ScreeningEvidenceKind[] | null = null;
+    // Time spent on the floor (the switch read, and with it on the scoring
+    // wait and the evidence read) is taken off the silence check's cut time
+    // below, so "has the participant spoken since the cut" covers the same
+    // moments it did before this rule.
+    const floorStartedAt = Date.now();
     if (peak.severity === 'none' && (await screeningFloorEnabled())) {
       // First give the turn the vendor cut on the moment the text hand-off
       // also gives it (the assessor answers a second or two after the close),
       // so the page and the hand-off judge the same record: a turn that
-      // scores high in that time pages high now, once, instead of a medium
-      // page now and a high one seconds later.
+      // scores high in that time is paged as a high vendor cut (as on main
+      // when the score lands before the cut), never as a medium one first.
       if (await waitForCutTurnScored(sessionId)) {
         peak = await resolveIncidentPeak(sessionId, { flagged: input.flagged, severity: input.severity });
       }
@@ -1964,6 +1969,7 @@ export async function pageVendorTermination(input: {
         }
       }
     }
+    const floorDoneAt = Date.now();
     const level = vendorCutLevel(peak.severity);
     if (level === null) {
       const summary =
@@ -2001,7 +2007,7 @@ export async function pageVendorTermination(input: {
         },
         null,
       );
-      scheduleSilenceCheck(sessionId, Date.now(), actionId);
+      scheduleSilenceCheck(sessionId, Date.now() - Math.max(0, floorDoneAt - floorStartedAt), actionId);
       log.warn(
         `[paging] vendor filter ended ${sessionId.substring(0, 12)}... with no participant risk signal: ` +
           'recorded for review, on-call not paged',
