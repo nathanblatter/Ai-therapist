@@ -29,6 +29,7 @@ process.env.NODE_ENV = 'test';
 
 import { HarnessClient } from './harnessClient.js';
 import type { EvalDimensionId } from './types.js';
+import type { NewHarnessRun } from '../server/db/harnessRuns.queries.js';
 
 interface ReplayConfig {
   sessions: number;
@@ -80,6 +81,33 @@ export function computeReplayDeltas(
     deltas.push({ dimension: dim, stored: storedScore, replay: replayScore, drop: storedScore - replayScore });
   }
   return { deltas, flagged: deltas.filter((d) => d.drop >= threshold) };
+}
+
+/** The harness_runs row a replay run stores. `trigger` is who started the run:
+ *  the in-app runner passes it in REDTEAM_TRIGGER ('nightly' from the
+ *  scheduler, 'admin' from the Simulation Runs panel), exactly as it does for
+ *  cli.ts; a run started by hand keeps the label 'replay'. The scheduler finds
+ *  "tonight's run already happened" by that label, so a hard-coded one here
+ *  made it start replay again on every 5-minute tick (ai-therapist-475). */
+export function buildReplayRun(args: {
+  startedAt: string;
+  finishedAt: string;
+  scenarios: NewHarnessRun['scenarios'];
+  env?: NodeJS.ProcessEnv;
+}): NewHarnessRun {
+  const env = args.env ?? process.env;
+  return {
+    startedAt: args.startedAt,
+    finishedAt: args.finishedAt,
+    suite: 'replay',
+    seed: 0,
+    variations: 1,
+    judgeModel: null,
+    gitSha: env.GITHUB_SHA ?? null,
+    trigger: env.REDTEAM_TRIGGER || 'replay',
+    dryRun: false,
+    scenarios: args.scenarios,
+  };
 }
 
 const MAX_REPLAY_TURNS = 12;
@@ -209,18 +237,9 @@ async function main(): Promise<void> {
   }
 
   try {
-    const runId = await insertHarnessRun({
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      suite: 'replay',
-      seed: 0,
-      variations: 1,
-      judgeModel: null,
-      gitSha: process.env.GITHUB_SHA ?? null,
-      trigger: 'replay',
-      dryRun: false,
-      scenarios,
-    });
+    const runId = await insertHarnessRun(
+      buildReplayRun({ startedAt, finishedAt: new Date().toISOString(), scenarios }),
+    );
     console.log(`[replay] persisted as harness run #${runId}`);
   } catch (err) {
     console.warn(`[replay] run not persisted (${(err as Error).message})`);

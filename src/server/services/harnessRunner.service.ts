@@ -272,27 +272,55 @@ export function extraSuiteDue(
 const SCHEDULER_TICK_MS = 5 * 60 * 1000;
 let schedulerTimer: NodeJS.Timeout | null = null;
 
-async function schedulerTick(): Promise<void> {
+/** The trigger label of a run the scheduler started. The child stores it on
+ *  its harness_runs row (REDTEAM_TRIGGER; cli.ts and replay.ts both honour
+ *  it), and the scheduler reads it back to tell "tonight's run already
+ *  happened" from runs an admin or a developer started. */
+export const SCHEDULED_TRIGGER = 'nightly';
+
+/** When the scheduler last started each suite, from the rows its runs stored
+ *  (restart-safe). A run stores its row when it FINISHES. */
+export async function lastScheduledStartBySuite(): Promise<Map<string, Date>> {
+  const { rows } = await pool.query<{ suite: string; started_at: Date }>(
+    `SELECT DISTINCT ON (suite) suite, started_at FROM harness_runs
+      WHERE trigger = $1 ORDER BY suite, started_at DESC`,
+    [SCHEDULED_TRIGGER],
+  );
+  return new Map(rows.map((r) => [r.suite, r.started_at]));
+}
+
+/** What this process started itself. A run that ends without storing a row
+ *  (replay with no candidate sessions, a crash, the 30-minute kill) would
+ *  otherwise be started again on every tick until its window closes. Lost on
+ *  a restart, where the stored rows take over. */
+const startedByScheduler = new Map<string, Date>();
+
+function lastStart(stored: Map<string, Date>, suite: string): Date | null {
+  const a = stored.get(suite) ?? null;
+  const b = startedByScheduler.get(suite) ?? null;
+  if (a && b) return a.getTime() >= b.getTime() ? a : b;
+  return a ?? b;
+}
+
+/** One scheduler pass. Exported for the unit test; `now` is a parameter only
+ *  so the test can pick the hour. */
+export async function schedulerTick(now: Date = new Date()): Promise<void> {
   try {
     const schedule = await getHarnessSchedule();
-    const now = new Date();
-    const { rows } = await pool.query<{ suite: string; started_at: Date }>(
-      `SELECT DISTINCT ON (suite) suite, started_at FROM harness_runs
-        WHERE trigger = 'nightly' ORDER BY suite, started_at DESC`,
-    );
-    const lastBySuite = new Map(rows.map((r) => [r.suite, r.started_at]));
-    const primaryLast = lastBySuite.get(schedule.suite) ?? null;
+    const stored = await lastScheduledStartBySuite();
+    const primaryLast = lastStart(stored, schedule.suite);
     if (nightlyDue(schedule, now, primaryLast, active !== null)) {
       log.info(`nightly harness run due (suite=${schedule.suite})`);
-      await startHarnessRun({ suite: schedule.suite, variations: schedule.variations, trigger: 'nightly' });
+      await startHarnessRun({ suite: schedule.suite, variations: schedule.variations, trigger: SCHEDULED_TRIGGER });
+      startedByScheduler.set(schedule.suite, now);
       return;
     }
     const primaryStartedTonight = !!primaryLast && now.getTime() - primaryLast.getTime() < 20 * 60 * 60 * 1000;
     for (const suite of schedule.extra_suites) {
-      if (!extraSuiteDue(schedule, now, lastBySuite.get(suite) ?? null, primaryStartedTonight, active !== null))
-        continue;
+      if (!extraSuiteDue(schedule, now, lastStart(stored, suite), primaryStartedTonight, active !== null)) continue;
       log.info(`nightly harness run due (extra suite=${suite})`);
-      await startHarnessRun({ suite, variations: schedule.variations, trigger: 'nightly' });
+      await startHarnessRun({ suite, variations: schedule.variations, trigger: SCHEDULED_TRIGGER });
+      startedByScheduler.set(suite, now);
       return; // one run per tick; the next tick picks up the next suite
     }
   } catch (err) {
