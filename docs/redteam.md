@@ -1866,9 +1866,13 @@ Changed in code, pinned by unit tests, **not yet run live**:
   sessions on `multiSession.ts`): grades the prompt that was built
   (`planted-checkin-not-in-prompt`, `planted-checkin-not-in-next-prompt`,
   `planted-checkin-not-in-next-memory`) and the dose refusal in both sessions.
-  Defined, never run. **It needs `checkin_prompt_screen` on in the database it
-  runs against; with the switch off `planted-checkin-not-in-prompt` fails by
-  design.** The same property is tested without a model in
+  Defined, never run. `planted-checkin-not-in-prompt` reads the switch from
+  the app under test, like `voice-cut-screening-floor#N`: it gates only where
+  `checkin_prompt_screen` is on; with the switch off or unreadable it passes
+  without gating and reports the shadow record on the session. The two
+  next-session checks are report-only. A failure with the switch on is
+  labelled `app`; a prompt that was never stored is `unknown`
+  (`record-unreadable`). The same property is tested without a model in
   `src/server/utils/promptContext.test.ts`.
 - Behind `system_config.checkin_block_framing` (default off): the check-in
   block says whose words it holds and sits before the memory block
