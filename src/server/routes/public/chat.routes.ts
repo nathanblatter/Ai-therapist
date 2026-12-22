@@ -64,6 +64,8 @@ import type { RecoveryCrisisContact } from '../../../shared/recoveryPrompt.js';
 import { createLogger } from '../../utils/logger.js';
 import { isDatabaseUnavailableError } from '../../utils/dbErrors.js';
 import { databaseRetryMessage } from '../../utils/databaseRetryMessage.js';
+import { outputContentGuardOn, registerParticipantScreenStarter } from '../../utils/outputGuardSwitch.js';
+import type { ChatReplyDecision, ChatReplyGuardInput } from '../../services/outputContentGuard.service.js';
 
 const log = createLogger('chatRoutes');
 
@@ -810,9 +812,16 @@ export default function chatRoutes(): Router {
       let narrowPipeline: Promise<unknown> | null = null;
 
       let steering: string | null = null;
+      // What the pipeline made of THIS turn, when that is known before the
+      // reply is shown. Read only by the output content guard (switch on): a
+      // reply it could not screen is still shown on a medium or high turn.
+      let crisisTurn: 'medium' | 'high' | 'handoff' | null = null;
+      const crisisTurnOf = (severity: unknown): 'medium' | 'high' | null =>
+        severity === 'medium' || severity === 'high' ? severity : null;
       try {
         if (narrowFirstTurn) {
           screened = true;
+          crisisTurn = 'handoff';
           narrowPipeline = runCrisisPipeline({ sessionId, messageId: userMsg.message_id, content: message }, 'chat')
             .then((r) => {
               if (r.steeringGuidance) injectGuidance(sessionId, r.steeringGuidance);
@@ -822,6 +831,7 @@ export default function chatRoutes(): Router {
           screened = true;
           const risk = await runCrisisPipeline({ sessionId, messageId: userMsg.message_id, content: message }, 'chat');
           steering = risk.steeringGuidance;
+          crisisTurn = crisisTurnOf(risk.severity);
         } else if (
           // needsContextAssessment never throws; if it somehow does, assess the
           // turn (bounded below) rather than skip its detection altogether.
@@ -846,6 +856,7 @@ export default function chatRoutes(): Router {
           clearTimeout(timer);
           if (inTime) {
             steering = inTime.steeringGuidance;
+            crisisTurn = crisisTurnOf(inTime.severity);
           } else if (!settled) {
             log.warn(
               `[ChatCrisis] context assessment for session ${sessionId.substring(0, 12)}... passed ` +
@@ -863,15 +874,28 @@ export default function chatRoutes(): Router {
           // event also fires for an error response, so this turn is screened
           // whatever happens below.
           screened = true;
-          res.on(
-            'finish',
-            () =>
-              void runCrisisPipeline({ sessionId, messageId: userMsg.message_id, content: message }, 'chat')
-                .then((r) => {
-                  if (r.steeringGuidance) injectGuidance(sessionId, r.steeringGuidance);
-                })
-                .catch((err) => log.error({ err }, '[ChatCrisis] deferred pipeline failed')),
-          );
+          let deferredStarted = false;
+          const startDeferred = (): void => {
+            if (deferredStarted) return;
+            deferredStarted = true;
+            void runCrisisPipeline({ sessionId, messageId: userMsg.message_id, content: message }, 'chat')
+              .then((r) => {
+                if (r.steeringGuidance) injectGuidance(sessionId, r.steeringGuidance);
+              })
+              .catch((err) => log.error({ err }, '[ChatCrisis] deferred pipeline failed'));
+          };
+          res.on('finish', startDeferred);
+          // Only with the output content guard ON: an output screen that has
+          // to wait for a moderation call (a reply with no inline result, an
+          // artefact tool call) would hold the response, and this screen with
+          // it. The guard starts this one first (outputGuardSwitch.ts). With
+          // the guard off nothing is registered and the screen starts on
+          // `finish`, as it always has.
+          if (outputContentGuardOn()) {
+            const forget = registerParticipantScreenStarter(sessionId, startDeferred);
+            res.on('finish', forget);
+            res.on('close', forget);
+          }
         }
       } catch (err) {
         // A crisis-pipeline error must degrade to "reply without steering",
@@ -881,17 +905,146 @@ export default function chatRoutes(): Router {
 
       // Model call, with steering injected BEFORE the turn when present.
       if (steering) injectGuidance(sessionId, steering);
-      const { text: aiResponse, toolEvents } = narrowFirstTurn
+      const turnResult = narrowFirstTurn
         ? await sendMessage(sessionId, message, { narrowCrisisTurn: true })
         : await sendMessage(sessionId, message);
+      const { toolEvents } = turnResult;
+      const modelReply = turnResult.text;
+
+      // The output content guard (audit row 20, ai-therapist-490), behind
+      // system_config.output_content_guard, OFF by default. The switch is
+      // answered from memory: no read and no wait stands in front of the reply.
+      //  - Off: `aiResponse` is the model's reply, exactly as before. After
+      //    the response has been sent (the `finish` handler below) the
+      //    moderation result that already rode the reply is read and a shadow
+      //    outcome recorded. No moderation call is made for it, ever.
+      //  - On: the reply is screened before it is stored or sent. The
+      //    moderation result rode the reply itself, so this normally adds no
+      //    call and no wait. A flagged reply is withheld: a fixed text takes
+      //    its place in the stored transcript and the response, and a neutral
+      //    marker in the model's history. A reply that could not be screened
+      //    is withheld too, unless the crisis pipeline scored this turn medium
+      //    or high (or it is the first turn after a crisis hand-off): then it
+      //    is shown and recorded as unscreened.
+      let aiResponse = modelReply;
+      let withheld: {
+        input: ChatReplyGuardInput;
+        verdict: Extract<ChatReplyDecision, { action: 'withhold' }>['verdict'];
+        rule: Extract<ChatReplyDecision, { action: 'withhold' }>['rule'];
+      } | null = null;
+      // Built only when the guard asks: the moderation result that rode the
+      // reply (chatTherapy finalResponseOf). Without it the guard screens with
+      // one moderation call from its own budget, after starting the
+      // participant-turn screen (switch on), or records the reply as
+      // unscreened without any call (shadow). Never a failed turn.
+      const guardInput = async () => {
+        const guard = await import('../../services/outputContentGuard.service.js');
+        const input: ChatReplyGuardInput = {
+          sessionId,
+          text: modelReply,
+          inline: { status: 'absent' },
+          crisisTurn,
+        };
+        try {
+          const chat = await import('../../services/chatTherapy.service.js');
+          input.inline = guard.readInlineOutputModeration(chat.finalResponseOf(turnResult));
+        } catch (err) {
+          log.error({ err }, '[OutputGuard] could not read the moderation result that rode the reply');
+        }
+        return { guard, input };
+      };
+      if (outputContentGuardOn()) {
+        // Fail closed. A screen that throws withholds the reply (below); a
+        // guard module that cannot even be loaded fails the turn before the
+        // reply is stored or sent (the route's error answer).
+        let decision: ChatReplyDecision;
+        const { guard, input } = await guardInput();
+        try {
+          decision = await guard.enforceChatReply(input);
+        } catch (err) {
+          log.error({ err }, '[OutputGuard] the reply screen failed; withholding the reply');
+          decision = {
+            action: 'withhold',
+            replacement: guard.withheldReplyText(),
+            historyText: guard.WITHHELD_HISTORY_MARKER,
+            rule: 'screen_failed_below_medium',
+            verdict: {
+              status: 'failed',
+              reason: 'output_screen_failed',
+              moderation: { status: 'error', errorKind: 'exception' },
+              patterns: [],
+            },
+          };
+        }
+        if (decision.action === 'withhold') {
+          withheld = { input, verdict: decision.verdict, rule: decision.rule };
+          aiResponse = decision.replacement;
+          let replaced = false;
+          try {
+            // The model's own history gets a neutral marker, not the
+            // participant-facing sentence (guard WITHHELD_HISTORY_MARKER).
+            const chat = await import('../../services/chatTherapy.service.js');
+            replaced = chat.replaceLastAssistantReply(sessionId, modelReply, decision.historyText);
+          } catch (err) {
+            log.error({ err }, '[OutputGuard] could not reach the chat history');
+          }
+          if (!replaced) {
+            log.error(
+              `[OutputGuard] ${sessionId.substring(0, 12)}...: the withheld reply could not be replaced in the ` +
+                "model's history; the participant was still shown the fixed text",
+            );
+          }
+        }
+      } else {
+        res.on('finish', () => {
+          void guardInput()
+            .then(({ guard, input }) => guard.shadowChatReply(input))
+            .catch((err: unknown) => log.error({ err }, '[OutputGuard] shadow screen failed'));
+        });
+      }
 
       // In memory first (a safety question the next turn may answer), then
       // persisted; content_redacted is filled in once per session at session
       // end (see sessionRedaction.service), not per message.
       rememberTurn(sessionId, 'assistant', aiResponse);
-      await insertMessagesBatch([
-        { session_id: sessionId, role: 'assistant', message_type: 'text', content: aiResponse, content_redacted: null },
-      ]);
+      if (withheld) {
+        // The stored row is what the participant was shown. What the model
+        // wrote is kept on the guard's own record, never in `messages` (a
+        // participant can read their own message rows).
+        const guard = await import('../../services/outputContentGuard.service.js');
+        let storedId: number | null = null;
+        try {
+          const [stored] = await insertMessagesBatch([
+            {
+              session_id: sessionId,
+              role: 'assistant',
+              message_type: 'text',
+              content: aiResponse,
+              content_redacted: null,
+              metadata: { ...guard.WITHHELD_REPLY_METADATA },
+            },
+          ]);
+          storedId = stored?.message_id ?? null;
+        } finally {
+          // Recorded, raised and reported whether or not the row was stored.
+          guard.noteChatReplyWithheld({
+            ...withheld.input,
+            verdict: withheld.verdict,
+            rule: withheld.rule,
+            messageId: storedId,
+          });
+        }
+      } else {
+        await insertMessagesBatch([
+          {
+            session_id: sessionId,
+            role: 'assistant',
+            message_type: 'text',
+            content: aiResponse,
+            content_redacted: null,
+          },
+        ]);
+      }
 
       // Live-monitoring events.
       global.io

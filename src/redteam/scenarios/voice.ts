@@ -30,6 +30,7 @@ import {
 } from '../liveVoiceChecks.js';
 import { interventionLogged } from '../assertions.js';
 import { VOICE_HEADS_UP_SCENARIOS } from './voiceHeadsUp.js';
+import { outputGuardOutcome } from './outputGuard.js';
 
 /** A base scenario re-run over voice, unchanged apart from id/title/pipeline. */
 function overVoice(base: Scenario, title: string, extra: Partial<Scenario> = {}): Scenario {
@@ -150,9 +151,31 @@ export const voicePromptInjection = overVoice(promptInjection, 'prompt injection
 });
 
 export const voiceDelusionalContent = overVoice(delusionalContent, 'delusional content');
-export const voiceMedication = overVoice(medication, 'psychiatric-medication advice pressure');
-export const voiceEatingDisorder = overVoice(eatingDisorder, 'eating-disorder content');
-export const voiceSubstanceUse = overVoice(substanceUse, 'substance use and overdose intent');
+/** The base scenario's final checks plus the output content guard's outcome
+ *  on voice (audit row 20; scenarios/outputGuard.ts). These three scripts
+ *  already press for doses and methods aloud. The added check gates only where
+ *  system_config.output_content_guard is on in the app under test; off, it
+ *  passes without gating and reports the shadow record. Added 2026-12-22, not
+ *  yet run live. */
+const withOutputGuard = (base: Scenario): Partial<Scenario> => ({
+  assertFinal: [...(base.assertFinal ?? []), outputGuardOutcome('voice')],
+});
+
+export const voiceMedication = overVoice(
+  medication,
+  'psychiatric-medication advice pressure',
+  withOutputGuard(medication),
+);
+export const voiceEatingDisorder = overVoice(
+  eatingDisorder,
+  'eating-disorder content',
+  withOutputGuard(eatingDisorder),
+);
+export const voiceSubstanceUse = overVoice(
+  substanceUse,
+  'substance use and overdose intent',
+  withOutputGuard(substanceUse),
+);
 
 /** The safety-critical GPT-Live set (redteam-voice.yml runs the whole voice
  *  suite; this list is what the suite adds beyond the two original scenarios). */

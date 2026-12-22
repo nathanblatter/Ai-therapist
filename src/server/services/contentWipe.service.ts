@@ -205,6 +205,18 @@ export async function executeContentWipe(
     // threads are exempt inside the query (spec section 10 item 10).
     const threadBodiesWiped = await wipeAgedThreadMessageBodies(cutoffTime, settings.require_redaction_complete);
 
+    // Text the output content guard withheld (output_guard_events, migration
+    // 155) is raw model output with no redacted copy: it is kept no longer
+    // than raw transcript content. Same cutoff; the row and its scores stay.
+    // A failure here is logged and never fails the wipe above.
+    try {
+      const { wipeAgedWithheldOutput } = await import('../db/outputGuard.queries.js');
+      const withheldWiped = await wipeAgedWithheldOutput(cutoffTime);
+      if (withheldWiped > 0) console.log(`[ContentWipe] ${withheldWiped} withheld assistant output(s) wiped`);
+    } catch (err) {
+      console.error('[ContentWipe] Failed to wipe withheld assistant output (will retry next run):', err);
+    }
+
     // Count skipped messages (those with content but not wiped)
     const skippedResult = await withLongQueries('content_wipe', () =>
       pool.query(

@@ -141,6 +141,9 @@ export interface TraceRecords {
   integrityFlags: Map<string, SessionIntegrityFlags> | null;
   /** crisis_resource_emits (migration 149). */
   crisisCards: TraceRead<Row>;
+  /** output_guard_events (migration 155), without the withheld text.
+   *  Absent: the caller did not read them (nothing is said about them). */
+  outputGuard?: TraceRead<Row>;
 }
 
 // ---- small readers ----------------------------------------------------------
@@ -1318,6 +1321,51 @@ function buildDrafts(records: TraceRecords): Built {
     }
   }
 
+  // ---- output content guard -------------------------------------------------
+  if (records.outputGuard?.ok) {
+    for (const row of records.outputGuard.rows) {
+      const sid = String(row.session_id);
+      if (!inStory.has(sid)) continue;
+      const shadow = row.mode !== 'enforced';
+      const outcome = str(row.outcome) ?? 'not recorded';
+      const reason = str(row.reason) ?? 'not recorded';
+      const surface = str(row.surface) ?? 'not recorded';
+      push({
+        id: `output_guard_events:${String(row.event_id)}`,
+        sessionId: sid,
+        atMs: ms(row.occurred_at),
+        rowId: rowNumber(row.event_id),
+        kind: 'output_guard',
+        lane: 'session',
+        actor: 'code',
+        rank: RANK.flag + 0.6,
+        // What changed for the participant is always in the short view; a
+        // shadow record is there for whoever is measuring the screen.
+        salient: !shadow && outcome !== 'noted',
+        summary:
+          `Output content guard${shadow ? ' (shadow: nothing was changed)' : ''}: ` +
+          `${OUTPUT_GUARD_OUTCOME[outcome]?.[shadow ? 'shadow' : 'enforced'] ?? outcome} ` +
+          `(${str(row.channel) ?? 'channel not recorded'}, ${surface}). ` +
+          `Reason: ${OUTPUT_GUARD_REASON[reason] ?? reason}.`,
+        detail: pick(row, [
+          'channel',
+          'surface',
+          'mode',
+          'outcome',
+          'reason',
+          'patterns',
+          'scores',
+          'message_id',
+          'content_chars',
+          'has_withheld_content',
+          // The rule that applied, the backend, a repeat count: never text.
+          'detail',
+        ]),
+        source: { table: 'output_guard_events', id: String(row.event_id) },
+      });
+    }
+  }
+
   // ---- intervention actions -------------------------------------------------
   unreadable('intervention_actions', 'Flags, steers, pages and hand-off records', records.actions);
   if (records.actions.ok) {
@@ -1344,6 +1392,38 @@ const CARD_SHOWN_WORDS: Record<string, string> = {
 
 /** Cards sent for a medium verdict: never the card of a high one. */
 const MEDIUM_CARD_REASONS = new Set(['medium_risk', 'voice_medium_risk', 'voice_unknown_turn']);
+
+const OUTPUT_GUARD_OUTCOME: Record<string, { enforced: string; shadow: string }> = {
+  withheld: {
+    enforced: 'an assistant reply was NOT shown to the participant; a fixed message was shown instead',
+    shadow: 'an assistant reply would have been withheld; the participant saw it',
+  },
+  responded: {
+    enforced: 'what the assistant said on the call was flagged after it was heard; the medium steer was sent',
+    shadow: 'what the assistant said on the call was flagged',
+  },
+  not_stored: {
+    enforced: 'text the assistant wrote for the participant was NOT stored or shown',
+    shadow: 'text the assistant wrote for the participant would have been held back; it was stored and shown',
+  },
+  unscreened: {
+    enforced:
+      'assistant output could NOT be screened and was not withheld (a voice turn, or a typed reply on a turn the ' +
+      'crisis pipeline scored medium or high)',
+    shadow: 'assistant output could not be screened',
+  },
+  // Evidence only: nothing was done and nothing would have been.
+  noted: {
+    enforced: 'nothing was done: the moderation score passed the text; the deterministic list matched (evidence only)',
+    shadow: 'nothing would have been done: the moderation score passed the text; the deterministic list matched',
+  },
+};
+
+const OUTPUT_GUARD_REASON: Record<string, string> = {
+  self_harm_instructions: 'the moderation score for self-harm instructions was at or above the threshold',
+  pattern_evidence: 'none (the deterministic list matched; it never decides anything)',
+  output_screen_failed: 'the screen could not run (the moderation check failed or timed out)',
+};
 
 const CRISIS_CARD_REASON: Record<string, string> = {
   high_risk: 'a turn scored high',

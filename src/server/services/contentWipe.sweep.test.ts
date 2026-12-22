@@ -16,6 +16,8 @@ const { wipeAgedThreadMessageBodiesMock } = vi.hoisted(() => ({
 vi.mock('../db/messagingRetention.queries.js', () => ({
   wipeAgedThreadMessageBodies: wipeAgedThreadMessageBodiesMock,
 }));
+const { wipeAgedWithheldOutputMock } = vi.hoisted(() => ({ wipeAgedWithheldOutputMock: vi.fn() }));
+vi.mock('../db/outputGuard.queries.js', () => ({ wipeAgedWithheldOutput: wipeAgedWithheldOutputMock }));
 
 import {
   findEndedSessionsWithRedactionGaps,
@@ -30,6 +32,7 @@ beforeEach(() => {
   queryMock.mockReset();
   redactSessionMock.mockClear();
   wipeAgedThreadMessageBodiesMock.mockReset().mockResolvedValue(0);
+  wipeAgedWithheldOutputMock.mockReset().mockResolvedValue(0);
 });
 
 describe('findEndedSessionsWithRedactionGaps', () => {
@@ -112,6 +115,22 @@ describe('executeContentWipe thread-message inclusion', () => {
       return Promise.resolve({ rows: [] });
     });
   }
+
+  it('wipes text the output content guard withheld on the same cutoff; a failure there never fails the wipe', async () => {
+    mockWipeRun();
+    wipeAgedWithheldOutputMock.mockResolvedValue(2);
+    const first = await executeContentWipe('manual', 'admin');
+    expect(first.success).toBe(true);
+    expect(wipeAgedWithheldOutputMock).toHaveBeenCalledTimes(1);
+    expect(wipeAgedWithheldOutputMock.mock.calls[0][0]).toEqual(wipeAgedThreadMessageBodiesMock.mock.calls[0][0]);
+
+    wipeAgedWithheldOutputMock.mockRejectedValue(new Error('db down'));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const second = await executeContentWipe('manual', 'admin');
+    errors.mockRestore();
+    expect(second.success).toBe(true);
+    expect(second.messagesWiped).toBe(5);
+  });
 
   it('wipes thread message bodies on the same cutoff, passing the redaction-complete guard through', async () => {
     // A fixed ordinary day (the DST change days are covered below).

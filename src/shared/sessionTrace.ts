@@ -88,6 +88,8 @@ export const TRACE_KINDS = [
   'session_still_active',
   'end_screen_shown',
   'crisis_card_sent',
+  // The output content guard (output_guard_events, migration 155).
+  'output_guard',
   'timer_extended',
   'staff_action',
   'vendor_event',

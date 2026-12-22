@@ -48,6 +48,16 @@ const {
   logInterventionActionMock: vi.fn(),
 }));
 
+// The output content guard (audit row 20): the manager's two call sites are
+// tested at the end of this file; everywhere else the guard is a stand-in
+// that does nothing, with its switch off.
+const guardMocks = vi.hoisted(() => ({
+  screenVoiceAssistantTurn: vi.fn(),
+  enforceToolArtefact: vi.fn(),
+  shadowToolArtefact: vi.fn(),
+}));
+vi.mock('./outputContentGuard.service.js', () => guardMocks);
+
 // vi.hoisted runs before ES imports are initialised, so the base class is
 // loaded inside it rather than imported at module scope.
 const { FakeWs, upstreams } = await vi.hoisted(async () => {
@@ -1329,5 +1339,209 @@ describe('reconnection (ai-therapist-245)', () => {
     ]);
     await vi.advanceTimersByTimeAsync(40_000);
     expect(serverEndSessionMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('output content guard call sites (audit row 20)', () => {
+  const WORKSHEET = { title: 'Evening plan', intro: 'A few steps for tonight', sections: [] };
+  const callWorksheet = (upstream: InstanceType<typeof FakeWs>) =>
+    fire(upstream, {
+      type: 'response.function_call_arguments.done',
+      call_id: 'ws_1',
+      name: 'create_custom_worksheet',
+      arguments: JSON.stringify(WORKSHEET),
+    });
+
+  beforeEach(() => {
+    guardMocks.screenVoiceAssistantTurn.mockReset();
+    guardMocks.enforceToolArtefact.mockReset().mockResolvedValue({ held: false });
+    guardMocks.shadowToolArtefact.mockReset();
+  });
+  afterEach(async () => {
+    const { _setOutputGuardForTests, _setOutputGuardShadowForTests } = await import('../utils/outputGuardSwitch.js');
+    _setOutputGuardForTests(null);
+    _setOutputGuardShadowForTests(null);
+  });
+  const shadowCallsOn = async (): Promise<void> => {
+    const { _setOutputGuardShadowForTests } = await import('../utils/outputGuardSwitch.js');
+    _setOutputGuardShadowForTests(true);
+  };
+
+  it('both switches off: an assistant turn and an artefact tool call never reach the guard', async () => {
+    const { upstream } = await bringUp();
+    fire(upstream, { type: 'response.output_audio_transcript.done', item_id: 'a1', transcript: 'I hear you.' });
+    callWorksheet(upstream);
+    await flush();
+    expect(guardMocks.screenVoiceAssistantTurn).not.toHaveBeenCalled();
+    expect(guardMocks.shadowToolArtefact).not.toHaveBeenCalled();
+    expect(guardMocks.enforceToolArtefact).not.toHaveBeenCalled();
+    expect(executeToolMock).toHaveBeenCalledWith('create_custom_worksheet', WORKSHEET, expect.anything());
+  });
+
+  it('guard on: every finished assistant turn goes to the voice screen', async () => {
+    const { _setOutputGuardForTests } = await import('../utils/outputGuardSwitch.js');
+    _setOutputGuardForTests(true);
+    const { upstream } = await bringUp();
+    fire(upstream, { type: 'response.output_audio_transcript.done', item_id: 'a1', transcript: 'I hear you.' });
+    await flush();
+    expect(guardMocks.screenVoiceAssistantTurn).toHaveBeenCalledWith(SESSION, 'I hear you.', 'grok');
+  });
+
+  it('shadow calls on: hands every finished assistant turn to the voice screen, after it has gone to the browser', async () => {
+    await shadowCallsOn();
+    const { client, upstream } = await bringUp();
+    fire(upstream, { type: 'response.output_audio_transcript.done', item_id: 'a1', transcript: 'I hear you.' });
+    await flush();
+    expect(guardMocks.screenVoiceAssistantTurn).toHaveBeenCalledTimes(1);
+    expect(guardMocks.screenVoiceAssistantTurn).toHaveBeenCalledWith(SESSION, 'I hear you.', 'grok');
+    // The turn reached the browser and the transcript whatever the screen does.
+    expect(sent(client)).toContainEqual({
+      type: 'transcript',
+      role: 'assistant',
+      itemId: 'a1',
+      text: 'I hear you.',
+      final: true,
+    });
+  });
+
+  it('a voice screen that throws does not cost the turn its row', async () => {
+    await shadowCallsOn();
+    guardMocks.screenVoiceAssistantTurn.mockImplementation(() => {
+      throw new Error('guard broke');
+    });
+    const { upstream } = await bringUp();
+    fire(upstream, { type: 'response.output_audio_transcript.done', item_id: 'a1', transcript: 'I hear you.' });
+    await flush();
+    const rows = insertMessagesBatchMock.mock.calls.flatMap((c: unknown[]) => c[0] as Array<{ role: string }>);
+    expect(rows.filter((r) => r.role === 'assistant')).toHaveLength(1);
+  });
+
+  it('guard off, shadow calls on: an artefact tool runs exactly as before; the screen only records', async () => {
+    await shadowCallsOn();
+    const { client, upstream } = await bringUp();
+    callWorksheet(upstream);
+    await flush();
+    expect(executeToolMock).toHaveBeenCalledWith('create_custom_worksheet', WORKSHEET, expect.anything());
+    expect(guardMocks.enforceToolArtefact).not.toHaveBeenCalled();
+    expect(guardMocks.shadowToolArtefact).toHaveBeenCalledWith(SESSION, 'create_custom_worksheet', WORKSHEET);
+    // The browser notice went out as it always did.
+    expect(sent(client)).toContainEqual({
+      type: 'tool_call',
+      callId: 'ws_1',
+      name: 'create_custom_worksheet',
+      args: WORKSHEET,
+    });
+  });
+
+  it('guard off, shadow calls on: a tool that is not an artefact never reaches the guard', async () => {
+    await shadowCallsOn();
+    const { upstream } = await bringUp();
+    fire(upstream, { type: 'response.function_call_arguments.done', call_id: 'c', name: 'log_mood', arguments: '{}' });
+    await flush();
+    expect(executeToolMock).toHaveBeenCalled();
+    expect(guardMocks.shadowToolArtefact).not.toHaveBeenCalled();
+    expect(guardMocks.enforceToolArtefact).not.toHaveBeenCalled();
+  });
+
+  it('switch ON, held: the tool is NOT run, the overlay is hidden and the model is told nothing is on screen', async () => {
+    const { _setOutputGuardForTests } = await import('../utils/outputGuardSwitch.js');
+    _setOutputGuardForTests(true);
+    guardMocks.enforceToolArtefact.mockResolvedValue({ held: true });
+    const { client, upstream } = await bringUp();
+    callWorksheet(upstream);
+    await flush();
+
+    expect(guardMocks.enforceToolArtefact).toHaveBeenCalledWith(SESSION, 'create_custom_worksheet', WORKSHEET, 'voice');
+    expect(executeToolMock).not.toHaveBeenCalled();
+    // The held text never left the server: no tool_call notice, and nothing
+    // sent to the browser carries the arguments.
+    expect(sent(client).filter((m) => m.type === 'tool_call')).toEqual([]);
+    expect(JSON.stringify(sent(client))).not.toContain('A few steps for tonight');
+    expect(sent(client).find((m) => m.type === 'tool_outcome')).toMatchObject({
+      callId: 'ws_1',
+      name: 'create_custom_worksheet',
+      overlay: 'hidden',
+    });
+    const out = sent(upstream).find((e) => e.item?.type === 'function_call_output');
+    expect(JSON.parse(out!.item.output)).toMatchObject({
+      success: false,
+      error: "Nothing from this call is on the participant's screen. Do not say or suggest that it is.",
+    });
+  });
+
+  it('switch ON, held: the arguments are in NO transcript row, NO staff event and NO analytics row', async () => {
+    const { _setOutputGuardForTests } = await import('../utils/outputGuardSwitch.js');
+    _setOutputGuardForTests(true);
+    const order: string[] = [];
+    guardMocks.enforceToolArtefact.mockImplementation(async () => {
+      order.push('screen');
+      return { held: true };
+    });
+    insertMessagesBatchMock.mockImplementation(async (batch: Array<{ message_type?: string }>) => {
+      if (batch[0]?.message_type === 'tool_call') order.push('tool_call row');
+      return [{ message_id: 1 }];
+    });
+    const { upstream } = await bringUp();
+    insertMessagesBatchMock.mockClear();
+    broadcastMock.mockClear();
+    callWorksheet(upstream);
+    await flush();
+
+    // Screened before the call was logged or announced to staff.
+    expect(order).toEqual(['screen', 'tool_call row']);
+    const written = JSON.stringify(insertMessagesBatchMock.mock.calls);
+    expect(written).not.toContain('A few steps for tonight');
+    expect(written).not.toContain('Evening plan');
+    const callRow = insertMessagesBatchMock.mock.calls
+      .flatMap((c: unknown[]) => c[0] as Array<{ message_type: string; metadata: Record<string, unknown> }>)
+      .find((r) => r.message_type === 'tool_call');
+    expect(callRow?.metadata).toEqual({
+      tool_name: 'create_custom_worksheet',
+      call_id: 'ws_1',
+      arguments: { withheld_by: 'output_content_guard', sha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      channel: 'grok',
+      status: 'held_by_output_guard',
+    });
+    const staff = broadcastMock.mock.calls
+      .filter((c: unknown[]) => c[1] === 'sideband:tool-call')
+      .map((c: unknown[]) => c[2]);
+    expect(staff.length).toBeGreaterThan(0);
+    for (const event of staff) {
+      expect(event).not.toHaveProperty('args');
+      expect(event).toMatchObject({ argsWithheld: true, status: 'held_by_output_guard' });
+    }
+    expect(JSON.stringify(broadcastMock.mock.calls)).not.toContain('A few steps for tonight');
+    expect(insertToolInvocationMock).toHaveBeenCalledWith(SESSION, 'create_custom_worksheet', null, true);
+  });
+
+  it('switch ON, clean: the tool runs and the browser is told once, before the outcome', async () => {
+    const { _setOutputGuardForTests } = await import('../utils/outputGuardSwitch.js');
+    _setOutputGuardForTests(true);
+    const { client, upstream } = await bringUp();
+    callWorksheet(upstream);
+    await flush();
+    expect(executeToolMock).toHaveBeenCalledWith('create_custom_worksheet', WORKSHEET, expect.anything());
+    const kinds = sent(client)
+      .filter((m) => m.type === 'tool_call' || m.type === 'tool_outcome')
+      .map((m) => m.type);
+    expect(kinds).toEqual(['tool_call', 'tool_outcome']);
+  });
+
+  it('switch ON, the gate itself breaks: a worksheet is held (fail closed), a safety plan still runs', async () => {
+    const { _setOutputGuardForTests } = await import('../utils/outputGuardSwitch.js');
+    _setOutputGuardForTests(true);
+    guardMocks.enforceToolArtefact.mockRejectedValue(new Error('guard broke'));
+    const { upstream } = await bringUp();
+    callWorksheet(upstream);
+    await flush();
+    expect(executeToolMock).not.toHaveBeenCalled();
+    fire(upstream, {
+      type: 'response.function_call_arguments.done',
+      call_id: 'sp_1',
+      name: 'create_safety_plan',
+      arguments: JSON.stringify({ warning_signs: ['x'], coping_strategies: ['y'] }),
+    });
+    await flush();
+    expect(executeToolMock).toHaveBeenCalledWith('create_safety_plan', expect.anything(), expect.anything());
   });
 });

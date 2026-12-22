@@ -39,6 +39,13 @@ import {
   voiceSilenceNotice,
   type VoiceNotice,
 } from '../utils/voiceSilenceNotice';
+import {
+  OUTPUT_GUARD_NOTICE_EVENT,
+  addOutputGuardNotice,
+  dismissOutputGuardNotice,
+  outputGuardNotice,
+  type OutputGuardNotice,
+} from '../utils/outputGuardNotice';
 
 // ---- Local types ----
 
@@ -177,6 +184,10 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
   // that the server is still acting on clears itself; one it has given up on
   // stays until dismissed.
   const [voiceNotice, setVoiceNotice] = useState<VoiceNotice | null>(null);
+  // The output content guard acted on (or could not screen) what the
+  // assistant wrote (utils/outputGuardNotice.ts). A list of its own, one
+  // notice per session, each dismissed on its own.
+  const [outputGuardNotices, setOutputGuardNotices] = useState<OutputGuardNotice[]>([]);
   const { socket: rawSocket, connected } = useSocket();
   const socket = rawSocket as Socket | null;
 
@@ -282,6 +293,14 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     socket.on('session:crisis-unflagged', handleCrisisUnflagged);
     socket.on('session:eligibility-violation', handleEligibilityViolation);
     socket.on('session:page-decision', handlePageDecision);
+    const handleOutputGuard = (data: unknown) => {
+      const notice = outputGuardNotice(data);
+      if (!notice) return;
+      // A late full copy must not replace a newer notice for the session.
+      if (!feedOrderRef.current.accept('output-guard', notice.sessionId, data)) return;
+      setOutputGuardNotices((prev) => addOutputGuardNotice(prev, notice));
+    };
+    socket.on(OUTPUT_GUARD_NOTICE_EVENT, handleOutputGuard);
     socket.on(STAFF_ALERT_RETRACTED_EVENT, handleAlertRetracted);
     socket.on(CARD_STAFF_EVENT, handleCardNotice);
     const voiceHandlers = VOICE_SILENCE_EVENTS.map((event) => {
@@ -311,6 +330,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
       socket.off('session:crisis-flagged', handleCrisisFlagged);
       socket.off('session:crisis-unflagged', handleCrisisUnflagged);
       socket.off('session:page-decision', handlePageDecision);
+      socket.off(OUTPUT_GUARD_NOTICE_EVENT, handleOutputGuard);
       socket.off(STAFF_ALERT_RETRACTED_EVENT, handleAlertRetracted);
       socket.off(CARD_STAFF_EVENT, handleCardNotice);
       for (const { event, handler } of voiceHandlers) socket.off(event, handler);
@@ -593,6 +613,11 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     if (data.event === CARD_STAFF_EVENT && data.sessionId) {
       const sessionId = data.sessionId;
       setCardNotices((list) => dismissCardNotice(list, sessionId));
+    }
+    // Likewise the output guard's notice: one per session.
+    if (data.event === OUTPUT_GUARD_NOTICE_EVENT && data.sessionId) {
+      const sessionId = data.sessionId;
+      setOutputGuardNotices((list) => dismissOutputGuardNotice(list, sessionId));
     }
     toast.info(STAFF_ALERT_RETRACTED_LINE + (data.sessionId ? ` Session: ${data.sessionId.substring(0, 12)}...` : ''));
     void fetchActiveSessions();
@@ -1138,6 +1163,45 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
           </div>
         </div>
       )}
+
+      {/* Output content guard: one notice per session, each dismissed on its own */}
+      {outputGuardNotices.map((notice) => (
+        <div
+          key={notice.sessionId}
+          className={`border-l-4 p-4 rounded flex items-center justify-between gap-3 ${
+            notice.repeated ? 'bg-red-100 border-red-500 text-red-900' : 'bg-amber-100 border-amber-500 text-amber-900'
+          }`}
+          role={notice.repeated ? 'alert' : 'status'}
+          aria-live={notice.repeated ? 'assertive' : 'polite'}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <AlertTriangle size={24} aria-hidden="true" className="flex-shrink-0" />
+            <div className="min-w-0">
+              <p className="font-bold">{notice.message}</p>
+              <p className="text-sm">
+                Session: {notice.sessionId.substring(0, 12)}...
+                {notice.count > 1 ? ` (${notice.count} guard events)` : ''}
+              </p>
+            </div>
+          </div>
+          <div className="flex gap-2 flex-shrink-0">
+            <button
+              onClick={() => onViewSession(notice.sessionId, false)}
+              className="px-3 py-1 bg-white bg-opacity-50 rounded hover:bg-opacity-75 transition text-sm font-medium min-h-[44px] whitespace-nowrap"
+              aria-label={`View session ${notice.sessionId.substring(0, 12)}`}
+            >
+              View Session
+            </button>
+            <button
+              onClick={() => setOutputGuardNotices((prev) => dismissOutputGuardNotice(prev, notice.sessionId))}
+              className="p-1 hover:bg-white hover:bg-opacity-25 rounded transition min-h-[44px] min-w-[44px] flex items-center justify-center"
+              aria-label={`Dismiss output guard notice for session ${notice.sessionId.substring(0, 12)}`}
+            >
+              <X size={20} />
+            </button>
+          </div>
+        </div>
+      ))}
 
       {voiceNotice && (
         <div

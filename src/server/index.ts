@@ -100,6 +100,7 @@ import { restrictParticipantsToUs } from './middleware/ipFilter.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
 import { startSafetySwitchRefresh } from './services/unknownTurnFloor.js';
 import { startHarnessStateSwitchRefresh } from './services/harnessStateSwitches.js';
+import { startOutputGuardSwitchRefresh } from './utils/outputGuardSwitch.js';
 import { startCardDeliverySweep, startCardRedeliverySwitchRefresh } from './services/crisisCardDelivery.service.js';
 import { registerSocketHandlers } from './sockets/socketHandlers.js';
 
@@ -776,6 +777,8 @@ if (isEntrypoint) {
   startSafetySwitchRefresh();
   // The same for the two switches of rows 18 and 19 (services/harnessStateSwitches.ts).
   startHarnessStateSwitchRefresh();
+  // The output content guard's switch, read the same way (default off).
+  startOutputGuardSwitchRefresh();
   // Crisis card delivery (services/crisisCardDelivery.service.ts): its switch
   // is read the same way, and the sweep that settles an unconfirmed card runs
   // on every instance from boot.

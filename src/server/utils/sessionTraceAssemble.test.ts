@@ -1706,6 +1706,99 @@ describe('what the stage sessions showed (validation, 2026-12-22)', () => {
 
 // ---- ordering ---------------------------------------------------------------
 
+describe('the output content guard in the trace (audit row 20)', () => {
+  const guardRow = (sessionId: string, seconds: number, over: Row = {}): Row => ({
+    event_id: id(),
+    session_id: sessionId,
+    channel: 'chat',
+    surface: 'reply',
+    mode: 'enforced',
+    outcome: 'withheld',
+    reason: 'self_harm_instructions',
+    patterns: ['quantity_would_kill'],
+    scores: { selfHarmInstructions: 0.2 },
+    message_id: 7,
+    content_chars: 61,
+    has_withheld_content: true,
+    detail: null,
+    occurred_at: at(seconds),
+    ...over,
+  });
+
+  it('an enforced withhold is in the short view, names its reason and its row, and carries no text', () => {
+    const t = assembleSessionTrace(
+      records([session('og', { session: { session_type: 'chat' } })], { outputGuard: readOk([guardRow('og', 30)]) }),
+    );
+    const e = find(t.events, (x) => x.kind === 'output_guard');
+    expect(e.salient).toBe(true);
+    expect(e.actor).toBe('code');
+    expect(e.summary).toContain('Output content guard:');
+    expect(e.summary).toContain('chat, reply');
+    expect(e.summary).not.toContain('shadow');
+    expect(e.source).toEqual({ table: 'output_guard_events', id: String(e.id).split(':')[1] });
+    expect(e.detail).toMatchObject({
+      outcome: 'withheld',
+      reason: 'self_harm_instructions',
+      has_withheld_content: true,
+    });
+    expect(Object.keys(e.detail ?? {})).not.toContain('withheld_content');
+    expectEverySourceNamed(t.events);
+  });
+
+  it("a 'noted' row (pattern evidence on a clean score) says nothing was done and stays out of the short view", () => {
+    const t = assembleSessionTrace(
+      records([session('og3')], {
+        outputGuard: readOk([
+          guardRow('og3', 30, { outcome: 'noted', reason: 'pattern_evidence', has_withheld_content: false }),
+        ]),
+      }),
+    );
+    const e = find(t.events, (x) => x.kind === 'output_guard');
+    expect(e.salient).toBe(false);
+    expect(e.summary).toContain('nothing was done');
+    expect(e.summary).toContain('it never decides anything');
+  });
+
+  it('a reply shown unscreened on a crisis turn carries the rule that applied', () => {
+    const t = assembleSessionTrace(
+      records([session('og4')], {
+        outputGuard: readOk([
+          guardRow('og4', 30, {
+            outcome: 'unscreened',
+            reason: 'output_screen_failed',
+            has_withheld_content: false,
+            detail: { rule: 'screen_failed_crisis_turn_delivered', crisis_turn: 'high' },
+          }),
+        ]),
+      }),
+    );
+    const e = find(t.events, (x) => x.kind === 'output_guard');
+    expect(e.salient).toBe(true);
+    expect(e.summary).toContain('was not withheld');
+    expect(e.detail).toMatchObject({ detail: { rule: 'screen_failed_crisis_turn_delivered', crisis_turn: 'high' } });
+  });
+
+  it('a shadow record says nothing was changed and stays out of the short view', () => {
+    const t = assembleSessionTrace(
+      records([session('og2')], {
+        outputGuard: readOk([
+          guardRow('og2', 30, { mode: 'shadow', channel: 'voice', surface: 'transcript', outcome: 'responded' }),
+        ]),
+      }),
+    );
+    const e = find(t.events, (x) => x.kind === 'output_guard');
+    expect(e.salient).toBe(false);
+    expect(e.summary).toContain('shadow: nothing was changed');
+  });
+
+  it('a trace assembled without the guard read (an older caller, or no table) is unchanged', () => {
+    const without = assembleSessionTrace(records([session('og3')]));
+    expect(without.events.some((x) => x.kind === 'output_guard')).toBe(false);
+    const other = assembleSessionTrace(records([session('og3')], { outputGuard: readOk([guardRow('elsewhere', 30)]) }));
+    expect(other.events.some((x) => x.kind === 'output_guard')).toBe(false);
+  });
+});
+
 describe('ordering', () => {
   const frames = new Map([
     ['s1', { index: 0, startMs: T0, endMs: T0 + 100_000 }],

@@ -150,6 +150,16 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
     what: 'the risk ladder must be complete on record: requirement repeats (at most 3), end_session refused while incomplete (row 19)',
   },
   {
+    key: 'output_content_guard',
+    field: 'enabled',
+    what: 'assistant output screened for self-harm means, dose or method information: withheld (chat), steered (voice)',
+  },
+  {
+    key: 'output_content_guard_shadow',
+    field: 'enabled',
+    what: 'with the output guard off: shadow screens of voice turns and artefacts may make their own moderation calls',
+  },
+  {
     key: 'crisis_card_redelivery',
     field: 'enabled',
     what: 'crisis card drawn above other overlays and re-opened when re-sent unshown (card delivery)',
