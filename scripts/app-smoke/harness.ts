@@ -29,7 +29,7 @@ export interface SeenRequest {
   answered: number;
 }
 
-interface Reply {
+export interface Reply {
   status?: number;
   json: unknown;
 }
