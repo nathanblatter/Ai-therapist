@@ -24,31 +24,44 @@
 //    (services/researcherRedactionGate.service.ts decideResearcherView). The
 //    session half is the same for every researcher, so it is decided once per
 //    event:
-//      'open'    crisis_response (the session carries a crisis flag) or
-//                recent_high_risk (active, high risk in the last
-//                RECENT_HIGH_RISK_MINUTES) or state_unknown (active, state
-//                unreadable, inside the bounded allowance of
-//                services/gateStateOutage.ts): every in-org researcher is
-//                served the full event, as before the gate.
-//      'duty'    active, none of the above: full to researchers on
-//                safety-monitoring duty, content withheld from the others.
-//      'closed'  not active, or nothing is known about the session: content
-//                withheld from every researcher (the route gates them too).
+//      'open'      crisis_response (the session carries a crisis flag) or
+//                  recent_high_risk (active, high risk in the last
+//                  RECENT_HIGH_RISK_MINUTES): every in-org researcher is
+//                  served the full event, as before the gate.
+//      'duty'      active, none of the above: full to researchers on
+//                  safety-monitoring duty, content withheld from the others.
+//      'closed'    not active, or nothing is known about the session: content
+//                  withheld from every researcher (the route gates them too).
+//      'responder' only when the state could NOT be read: see below.
 //    The state is read with getSessionGateStates, the query the route uses,
 //    cached FEED_STATE_TTL_MS per session (a transcript stream must not put a
 //    query per fragment on the pool) and re-read at once when a crisis event
 //    for the session passes through (in every server process: the crisis
 //    events are announced to the others, see 4). A safety-critical event waits
-//    for that read no longer than the broadcast's `criticalWaitMs`; when it
-//    does not arrive in time the event goes out on the last reading this
-//    process has, used in the one direction the route uses it (a flag it saw
-//    still stands; "not flagged" a moment ago is "unknown"). An unreadable
-//    state never takes a safety-critical event's content away from a
-//    researcher ON DUTY: the plan is then at least 'duty', and for a session
-//    that is live as far as anything says (it was active at the last reading,
-//    or there is no reading at all: the event itself comes from a live
-//    session) it is the route's responder-first rule, `state_unknown`: 'open'
-//    inside the bounded allowance, 'duty' after it.
+//    for that read no longer than the broadcast's `criticalWaitMs`.
+//
+//    WHEN THE STATE CANNOT BE READ (failed, or too slow for this event), the
+//    event goes out on the last reading this process has, used in the one
+//    direction the route uses it: a flag it saw still stands ('open'); "not
+//    flagged" a moment ago is "unknown". For an unknown state (harness audit
+//    row 14):
+//      - an ORDINARY content-bearing event (live transcript, tool arguments)
+//        is never opened by the failure. It is 'duty' while the session was
+//        active at a reading no older than FEED_STATE_MAX_AGE_MS: researchers
+//        on duty keep it, everybody else gets it with the content withheld.
+//        After that, or with no reading at all, 'closed'. (It used to be
+//        'open' to every in-org researcher for the whole allowance.)
+//      - a SAFETY-CRITICAL event never loses its content for a researcher ON
+//        DUTY: the plan is at least 'duty'. For a session that is live as far
+//        as anything says (active at the last reading, or no reading at all:
+//        the event itself comes from a live session) it is 'responder' inside
+//        the bounded allowance of services/gateStateOutage.ts, 'duty' after
+//        it. 'responder' is the route's responder-first rule narrowed by what
+//        is known about the RECIPIENT: full to a researcher on duty and to one
+//        READ as not on duty no longer ago than DUTY_READING_MAX_AGE_MS;
+//        withheld (every operational field kept, section 3) from a researcher
+//        whose duty is unknown. The first such event of a session in an
+//        outage is an integrity event at once, not only on recovery.
 //
 // 3. THE RESEARCHER HALF: DUTY ROOMS (DutyMembership). A researcher socket on
 //    declared duty sits in two rooms beside its organisation's room R:
@@ -93,8 +106,22 @@
 //      test). A membership that was asked to end is BLOCKED from re-entering
 //      until the route announces that the end is on record (or
 //      END_BLOCK_MS), so a re-check that raced the end cannot put it back.
-//    - A duty read that FAILS is "not on duty" (the reader's rule): the socket
-//      comes out. It keeps receiving every event, with content withheld.
+//    - A duty read that FAILS never puts a socket IN the content room. A
+//      socket already there, on a successful reading whose declaration has
+//      not lapsed, STAYS until that lapse (its own timers, no read needed;
+//      an end of duty still takes it out first): the database being down
+//      with the gate on must not leave nobody on the researcher side with
+//      the content of a crisis alert. Logged at error level, and the first
+//      content delivered that way per session is an integrity event
+//      (gateStateOutage.ts noteUnconfirmedDutyDelivery).
+//    - DUTY KNOWN. Beside C and X each researcher socket has a second pair,
+//      K = dutyKnownRoom(R) and KX = dutyKnownNoWithheldRoom(R), which it is in
+//      while its duty has been READ (on or off) no longer ago than
+//      DUTY_READING_MAX_AGE_MS. A 'responder' event is
+//        io.to(R).except([X, KX]).emit(withheld);  io.to([C, K]).emit(full);
+//      so a socket whose duty was never read, or was read too long ago, gets
+//      the withheld copy without anything having to happen to it. K and KX
+//      are entered and left in the same two steps as C and X.
 //    - Each socket's duty is re-read every DUTY_RECHECK_MS, which is how the
 //      gate being switched on reaches it, and the fallback for a declaration
 //      made in another process when the announcement below does not arrive.
@@ -141,8 +168,12 @@ export const GATE_REFRESH_MS = SAFETY_SWITCH_REFRESH_MS;
 
 // Unit tests: the gate is OFF unless a test sets it (setStaffFeedGateForTest),
 // as before (most suites leave the pool unmocked or mock the barrel
-// partially). No effect outside NODE_ENV=test.
-const gateReadsEnabled = process.env.NODE_ENV !== 'test';
+// partially). Keyed on VITEST (which only the test runner sets), NOT on
+// NODE_ENV, as services/sessionIntegrity.service.ts is: the red-team harness
+// runs the real app in process with NODE_ENV=test, and there the gate must be
+// read like anywhere else, or a run "with the gate on" passes for code that
+// never ran (harness audit row 14, path 17). No effect outside a Vitest run.
+const gateReadsEnabled = !process.env.VITEST;
 let gateOverride: boolean | null = null;
 
 /** Start the first switch read (boot). Resolves when it has landed. The
@@ -178,7 +209,15 @@ export function setStaffFeedGateForTest(value: boolean | null): void {
 
 // ---- 2. the session half ------------------------------------------------------
 
-export type FeedPlan = 'open' | 'duty' | 'closed';
+/**
+ * 'responder' is the one plan an UNREADABLE state can still open (see
+ * planFromMemory): a safety-critical event of a session that is live as far
+ * as anything says, inside the bounded state_unknown allowance. Full to every
+ * researcher whose duty is KNOWN (on duty, or read as not on duty no longer
+ * ago than DUTY_READING_MAX_AGE_MS); content withheld from a researcher whose
+ * duty is unknown.
+ */
+export type FeedPlan = 'open' | 'duty' | 'responder' | 'closed';
 
 /** How long one session-state reading is reused for the feed. */
 export const FEED_STATE_TTL_MS = 3_000;
@@ -263,6 +302,13 @@ function planFromState(state: SessionGateState | null): FeedPlan {
  * The plan when the state could not be read now (failed or too slow).
  * `critical`: the event is safety-critical, so an unreadable state must not
  * take its content away from a researcher on duty (see the file header).
+ *
+ * Harness audit row 14: an unreadable state no longer opens ORDINARY content
+ * (live transcript, tool arguments) to anybody who is not on duty. It is
+ * 'duty' for a session that was live at the last reading: researchers on duty
+ * keep the content, everybody else gets the event with the content withheld.
+ * Only a safety-critical event can still be opened by an unreadable state,
+ * and then as 'responder', not 'open' (see FeedPlan).
  */
 function planFromMemory(sessionId: string, critical: boolean): FeedPlan {
   const hit = feedStates.get(sessionId);
@@ -270,7 +316,8 @@ function planFromMemory(sessionId: string, critical: boolean): FeedPlan {
   if (known) {
     // The last read worked and found no such session.
     if (!known.state) return critical ? 'duty' : 'closed';
-    // A flag this process saw still stands; anything else it saw is unknown now.
+    // A flag this process saw still stands (crisis response, not
+    // state_unknown); anything else it saw is unknown now.
     if (known.state.crisisFlagged === true) return 'open';
     if (known.state.status !== 'active') return critical ? 'duty' : 'closed';
   } else if (!critical) {
@@ -278,9 +325,12 @@ function planFromMemory(sessionId: string, critical: boolean): FeedPlan {
     return 'closed';
   }
   // Live as far as anything says (active at the last reading, or a
-  // safety-critical event with no reading), crisis state unknown: the
-  // route's responder-first rule, bounded (services/gateStateOutage.ts).
-  return allowStateUnknownView(FEED_VIEWER, sessionId) ? 'open' : 'duty';
+  // safety-critical event with no reading), crisis state unknown.
+  if (!critical) return 'duty';
+  // The route's responder-first rule, bounded (services/gateStateOutage.ts).
+  // The first such view of the session in an outage is written to the
+  // integrity record there, at once.
+  return allowStateUnknownView(FEED_VIEWER, sessionId) ? 'responder' : 'duty';
 }
 
 /**
@@ -321,6 +371,29 @@ export function noWithheldRoom(orgRoom: string): string {
   return `researchers:no-withheld:${orgRoom}`;
 }
 
+/**
+ * The "duty known" pair, the same two-room arrangement as C and X, for the
+ * 'responder' plan: a researcher socket whose duty has been READ (on or off)
+ * no longer ago than DUTY_READING_MAX_AGE_MS sits in
+ *   K  = dutyKnownRoom(R)        receives the FULL copy of a 'responder' event
+ *   KX = dutyKnownNoWithheldRoom(R)   is EXCLUDED from its withheld copy
+ * and a socket whose duty is unknown (never read, or read too long ago) is in
+ * neither, so it gets the withheld copy: unknown is the default, and nothing
+ * has to happen for a socket to be treated as unknown. Entered K first and KX
+ * one step later, left KX first and K one step later, so a socket changing
+ * state between the two emits of one event gets both copies, never neither.
+ */
+export function dutyKnownRoom(orgRoom: string): string {
+  return `researchers:duty-known:${orgRoom}`;
+}
+export function dutyKnownNoWithheldRoom(orgRoom: string): string {
+  return `researchers:duty-known-no-withheld:${orgRoom}`;
+}
+
+/** How old a socket's last successful duty reading may be and still count as
+ *  "duty known" for the 'responder' plan. */
+export const DUTY_READING_MAX_AGE_MS = 10 * 60_000;
+
 const dutyTiming = {
   /** Gap between the two room changes of one transition. Longer than the gap
    *  between the two messages of one event on another server process. */
@@ -356,6 +429,60 @@ function unrefTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
 
 const memberships = new Map<string, DutyMembership>();
 
+/** One (content, excluded) room pair of one socket: see dutyKnownRoom. */
+class RoomPair {
+  private stepTimer: ReturnType<typeof setTimeout> | null = null;
+  private excludedLeftAt = 0;
+
+  constructor(
+    private readonly socket: DutySocket,
+    readonly content: string,
+    readonly excluded: string,
+  ) {}
+
+  get entered(): boolean {
+    return this.socket.rooms.has(this.content);
+  }
+
+  private clear(): void {
+    if (this.stepTimer) clearTimeout(this.stepTimer);
+    this.stepTimer = null;
+  }
+
+  /** In: the content room now, the excluded room one step later. */
+  enter(): void {
+    this.clear();
+    if (!this.socket.rooms.has(this.content)) this.socket.join(this.content);
+    if (this.socket.rooms.has(this.excluded)) return;
+    this.stepTimer = unrefTimer(() => {
+      this.stepTimer = null;
+      if (this.socket.rooms.has(this.content)) this.socket.join(this.excluded);
+    }, dutyTiming.roomStepMs);
+  }
+
+  /** Out: the excluded room now, the content room one full step after it. */
+  leaveInSteps(): void {
+    this.clear();
+    if (this.socket.rooms.has(this.excluded)) {
+      this.socket.leave(this.excluded);
+      this.excludedLeftAt = Date.now();
+    }
+    if (!this.socket.rooms.has(this.content)) return;
+    const wait = Math.min(dutyTiming.roomStepMs, Math.max(0, this.excludedLeftAt + dutyTiming.roomStepMs - Date.now()));
+    if (wait === 0) this.socket.leave(this.content);
+    else {
+      this.stepTimer = unrefTimer(() => {
+        this.stepTimer = null;
+        this.socket.leave(this.content);
+      }, wait);
+    }
+  }
+
+  stop(): void {
+    this.clear();
+  }
+}
+
 /** One researcher socket's place in the duty rooms of its organisation. */
 export class DutyMembership {
   private readonly c: string;
@@ -372,6 +499,12 @@ export class DutyMembership {
   /** Not to re-enter before this time: duty is being ended (see block). */
   private blockedUntil = 0;
   private stopped = false;
+  /** When this socket's duty was last READ (ms), whatever it said; 0: never. */
+  private dutyReadAt = 0;
+  /** The duty read is failing and this socket is kept in the content room on
+   *  its last successful reading (see refresh); since when (ms), or 0. */
+  private heldSince = 0;
+  private readonly known: RoomPair;
 
   constructor(
     private readonly socket: DutySocket,
@@ -379,6 +512,29 @@ export class DutyMembership {
   ) {
     this.c = contentRoom(orgRoom);
     this.x = noWithheldRoom(orgRoom);
+    this.known = new RoomPair(socket, dutyKnownRoom(orgRoom), dutyKnownNoWithheldRoom(orgRoom));
+  }
+
+  /** Is this socket in the content room on a duty reading that could not be
+   *  confirmed at the last re-check? */
+  get heldOnLastReading(): boolean {
+    return this.heldSince > 0 && this.socket.rooms.has(this.c);
+  }
+
+  /** Age of the last successful duty reading (ms); null when never read. */
+  dutyReadingAgeMs(now: number): number | null {
+    return this.dutyReadAt > 0 ? Math.max(0, now - this.dutyReadAt) : null;
+  }
+
+  /** Is this socket's duty known (read recently enough), on or off? */
+  dutyKnown(now: number): boolean {
+    return this.dutyReadAt > 0 && now - this.dutyReadAt <= DUTY_READING_MAX_AGE_MS;
+  }
+
+  /** Put the socket in or out of the "duty known" pair as its reading says. */
+  private syncKnown(now: number): void {
+    if (this.dutyKnown(now)) this.known.enter();
+    else this.known.leaveInSteps();
   }
 
   get userId(): number | undefined {
@@ -397,6 +553,9 @@ export class DutyMembership {
    * declaration itself has lapsed.
    */
   expireIfDue(now: number): void {
+    // A duty reading too old to count: out of the "duty known" pair (in two
+    // steps, like every exit).
+    if (this.known.entered && !this.dutyKnown(now)) this.known.leaveInSteps();
     if (this.deadline <= 0 || now < this.deadline) return;
     if (now >= this.deadline + dutyTiming.lapseMarginMs) this.leaveNow('duty lapsed');
     else this.leaveInSteps('duty lapsed');
@@ -443,6 +602,7 @@ export class DutyMembership {
     this.generation += 1;
     this.clearTransitionTimers();
     this.deadline = 0;
+    this.heldSince = 0;
     this.leaveX();
     this.socket.leave(this.c);
     if (was && !quiet) {
@@ -499,7 +659,21 @@ export class DutyMembership {
 
   /**
    * Read the gate and this researcher's duty and put the socket where they
-   * say. Never throws. A duty read that fails is "not on duty".
+   * say. Never throws.
+   *
+   * A duty read that FAILS (harness audit row 14, path 11):
+   *   - a socket that is NOT in the content room stays out: an unreadable duty
+   *     never opens content, and after DUTY_READING_MAX_AGE_MS the socket's
+   *     duty is "unknown" (out of the duty-known pair);
+   *   - a socket that IS in the content room, put there by a successful
+   *     reading whose declaration has not lapsed, STAYS until that lapse. It
+   *     used to be taken out, which meant a database outage with the gate on
+   *     left nobody on the researcher side with the content of a crisis alert.
+   *     The stay is bounded by the same local lapse timers as ever (no read is
+   *     needed to leave), an end of duty still takes the socket out first
+   *     (endDutyMemberships, no read either), and it is recorded: an error
+   *     line here, and an integrity event on the first session whose content
+   *     is delivered that way (noteUnconfirmedDutyDelivery).
    */
   async refresh(): Promise<void> {
     if (this.stopped) return;
@@ -514,13 +688,33 @@ export class DutyMembership {
         // Gate off: the rooms are not used and nobody is removed from a
         // session room. Leave quietly so a later switch-on starts clean.
         if (generation === this.generation) this.leaveInSteps('gate off', true);
+        this.known.leaveInSteps();
         return;
       }
-      const lapseAt = await this.readLapse();
+      const read = await this.readLapse();
       if (generation !== this.generation || this.stopped) return;
       const now = Date.now();
+      if (read.ok) this.dutyReadAt = now;
+      this.syncKnown(now);
       // Being ended: stay out whatever was read (the end may not be on record yet).
       if (now < this.blockedUntil) return;
+      if (!read.ok) {
+        if (this.socket.rooms.has(this.c) && this.deadline > now) {
+          if (this.heldSince === 0) {
+            this.heldSince = now;
+            log.error(
+              `safety-monitoring duty of researcher socket ${this.socket.id} could not be read; it STAYS in the live ` +
+                `content room on its last reading until that declaration lapses (${new Date(this.deadline).toISOString()})`,
+            );
+          }
+          return;
+        }
+        this.leaveInSteps('duty unreadable');
+        void this.leaveGatedSessionRooms();
+        return;
+      }
+      this.heldSince = 0;
+      const lapseAt = read.lapseAt;
       if (lapseAt === null || lapseAt - dutyTiming.lapseMarginMs - dutyTiming.roomStepMs <= now) {
         this.leaveInSteps(lapseAt === null ? 'not on duty' : 'duty about to lapse');
         // Not on duty with the gate on: no gated session room either, however
@@ -533,10 +727,13 @@ export class DutyMembership {
       if (joined) {
         // Verify after the join: a declaration that ended while the first
         // read was in flight is seen by this one, and one that ends after it
-        // started removes the socket itself (endDutyMemberships).
+        // started removes the socket itself (endDutyMemberships). A read that
+        // fails here changes nothing: the reading a moment ago stands.
         const entered = this.generation;
         const again = await this.readLapse();
-        if (entered === this.generation && again === null) this.leaveInSteps('duty ended during the join');
+        if (entered === this.generation && again.ok && again.lapseAt === null) {
+          this.leaveInSteps('duty ended during the join');
+        }
       }
     } catch (err) {
       log.error({ err }, `duty re-check failed for researcher socket ${this.socket.id}; treated as not on duty`);
@@ -544,16 +741,17 @@ export class DutyMembership {
     }
   }
 
-  /** When the declaration lapses (ms), or null when not on duty or unreadable. */
-  private async readLapse(): Promise<number | null> {
+  /** When the declaration lapses (ms; null: not on duty), or `ok: false` when
+   *  the duty could not be read. */
+  private async readLapse(): Promise<{ ok: true; lapseAt: number | null } | { ok: false }> {
     try {
       const duty = await getMonitoringDuty(this.socket.userId as number);
-      if (!duty.onDuty || !duty.expiresAt) return null;
+      if (!duty.onDuty || !duty.expiresAt) return { ok: true, lapseAt: null };
       const lapseAt = new Date(duty.expiresAt).getTime();
-      return Number.isFinite(lapseAt) ? lapseAt : null;
+      return { ok: true, lapseAt: Number.isFinite(lapseAt) ? lapseAt : null };
     } catch (err) {
-      log.error({ err }, 'could not read safety-monitoring duty for the live feed; treated as not on duty');
-      return null;
+      log.error({ err }, 'could not read safety-monitoring duty for the live feed');
+      return { ok: false };
     }
   }
 
@@ -611,6 +809,8 @@ export class DutyMembership {
     if (this.recheckTimer) clearTimeout(this.recheckTimer);
     this.recheckTimer = null;
     this.deadline = 0;
+    this.heldSince = 0;
+    this.known.stop();
     memberships.delete(this.socket.id);
   }
 }
@@ -637,6 +837,22 @@ export function expireDueMemberships(): void {
   if (memberships.size === 0) return;
   const now = Date.now();
   for (const membership of memberships.values()) membership.expireIfDue(now);
+}
+
+/**
+ * How many researcher sockets of THIS process are in the content room on a
+ * duty reading that could not be confirmed, and how old the oldest such
+ * reading is. Zero when the duty reads are working.
+ */
+export function unconfirmedDutyHolds(now: number = Date.now()): { sockets: number; oldestReadingAgeMs: number } {
+  let sockets = 0;
+  let oldest = 0;
+  for (const m of memberships.values()) {
+    if (!m.heldOnLastReading) continue;
+    sockets += 1;
+    oldest = Math.max(oldest, m.dutyReadingAgeMs(now) ?? 0);
+  }
+  return { sockets, oldestReadingAgeMs: oldest };
 }
 
 /** Put this account's sockets IN THIS PROCESS where its duty says, now.

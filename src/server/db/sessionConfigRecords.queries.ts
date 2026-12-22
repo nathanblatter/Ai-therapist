@@ -12,6 +12,7 @@
 // arrangement as db/textHandoff.queries and db/paging.queries).
 import { pool } from '../config/db.js';
 import { ownerOrgScopeSql } from './organizations.queries.js';
+import { harnessSessionSql } from './paging.queries.js';
 import type { PromptVersion, SessionConfigSnapshot } from '../utils/sessionConfigRecord.js';
 
 /** undefined_table / undefined_column: migration 140 is not applied here. */
@@ -245,9 +246,13 @@ const EXPORT_SESSIONS_SQL = `
  */
 const exportScopeSql = (orgId?: number | null): string =>
   orgId === null || orgId === undefined
-    ? `WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1`
-    : `WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+    ? `WHERE ${exportStudySessionSql()} AND ts.created_at <= $1`
+    : `WHERE ${exportStudySessionSql()} AND ts.created_at <= $1
        AND ${ownerOrgScopeSql('$2', 'ts.user_id')}`;
+/** A study session: not demo traffic and not red-team harness output (the
+ *  rule of db/datasetExport.queries.ts; a harness session that was given a
+ *  pseudonym by an export before that rule existed is left out here too). */
+const exportStudySessionSql = (): string => `ts.is_demo IS NOT TRUE AND NOT ${harnessSessionSql('ts')}`;
 const exportScopeParams = (asOf: string, orgId?: number | null): unknown[] =>
   orgId === null || orgId === undefined ? [asOf] : [asOf, orgId];
 const EXPORT_STARTED_AT_SQL = `to_char(ts.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`;

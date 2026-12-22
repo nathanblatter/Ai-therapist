@@ -4,6 +4,7 @@ import bcrypt from 'bcrypt';
 import { randomBytes } from 'crypto';
 import { pool } from '../config/db.js';
 import { forgetParticipantTurns } from '../utils/recentTurns.js';
+import { isHarnessReservedName } from '../utils/harnessReservedNames.js';
 import { participantSessionIds } from './sessions.queries.js';
 
 const SALT_ROUNDS = 10;
@@ -165,6 +166,15 @@ export interface CreateUserOptions {
   isSandbox?: boolean;
 }
 
+/** A username under the red-team harness prefix was asked for. Carries the
+ *  duplicate-name message on purpose (see createUser). */
+export class ReservedUsernameError extends Error {
+  constructor() {
+    super('Username already exists');
+    this.name = 'ReservedUsernameError';
+  }
+}
+
 /** Create a user with a hashed password (for registration). */
 export async function createUser(
   username: string,
@@ -172,6 +182,13 @@ export async function createUser(
   role: string,
   options: CreateUserOptions = {},
 ): Promise<UserRow> {
+  // The harness prefix is reserved (utils/harnessReservedNames.ts): the
+  // harness's own accounts are inserted by its fixtures, never through here,
+  // so every sign-up, invite and staff-created account passes this check.
+  // Answered as a taken name: the same error, status and wording as a
+  // duplicate, so no route needs a new case and nothing new is shown.
+  if (isHarnessReservedName(username)) throw new ReservedUsernameError();
+
   // IRB invariant (fail closed): never mint a caseworker inside a research
   // org. The org is resolved exactly as the INSERT below resolves it, so the
   // check and the write cannot disagree; an unresolvable org also rejects.
@@ -323,6 +340,14 @@ export async function updateUser(userid: number | string, updates: Record<string
     const updateFields: string[] = [];
     const values: unknown[] = [];
     let paramIndex = 1;
+
+    // A rename INTO the harness prefix is refused like a sign-up under it
+    // (createUser). An account already under it (a harness account) may keep
+    // its name through an update that repeats it.
+    if (typeof updates.username === 'string' && isHarnessReservedName(updates.username)) {
+      const current = await pool.query<{ username: string }>('SELECT username FROM users WHERE userid = $1', [userid]);
+      if (current.rows[0]?.username !== updates.username) throw new ReservedUsernameError();
+    }
 
     for (const [key, value] of Object.entries(updates)) {
       if (allowedFields.includes(key) && value !== undefined) {

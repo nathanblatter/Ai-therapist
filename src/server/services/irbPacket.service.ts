@@ -147,7 +147,7 @@ const SOURCES: Record<string, string> = {
   sessions: 'therapy_sessions (created_at in window) x session_configurations.modality',
   safety: 'crisis_events, therapy_sessions.crisis_*, intervention_actions, escalations',
   adverse_events: 'adverse_event_reports (occurred_at in window, org-scoped)',
-  deviations: 'protocol_deviations (occurred_at in window; study-global)',
+  deviations: "protocol_deviations (occurred_at in window; the caller's organisation)",
   consent: 'consent_documents in force during window; participant_consents acceptances',
   monitoring: 'eval_drift_alerts; harness_runs (dry runs excluded)',
   data_access: 'data_access_log by action x actor role (actor or participant in org)',

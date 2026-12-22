@@ -30,6 +30,7 @@ const db = vi.hoisted(() => ({
 vi.mock('../db/index.js', () => db);
 
 import {
+  broadcastAdminEvent,
   broadcastAdminEventForSession,
   clearSessionUserCache,
   clearUserScopeCache,
@@ -37,11 +38,14 @@ import {
   setBroadcastTimingForTest,
 } from './adminBroadcast.js';
 import { joinStaffRooms } from './staffSocketRooms.js';
-import { STAFF_EVENT_CLASSES } from './staffEventClasses.js';
+import { ORG_UNKNOWN_SAFE_KEYS, STAFF_EVENT_CLASSES, gateAltersPayload } from './staffEventClasses.js';
 import {
+  DUTY_READING_MAX_AGE_MS,
   clearStaffFeedStateForTest,
   contentRoom,
   announceDutyChange,
+  dutyKnownNoWithheldRoom,
+  dutyKnownRoom,
   endDutyMemberships,
   noWithheldRoom,
   refreshDutyMemberships,
@@ -50,6 +54,8 @@ import {
   trackDutyMembership,
 } from './staffFeedGate.js';
 import { _resetGateStateOutageForTests } from '../services/gateStateOutage.js';
+import { _holdIntegrityEventsInTests, _resetHeldIntegrityEventsForTests } from '../services/heldIntegrityEvents.js';
+import type { IntegrityEventInput } from '../db/sessionIntegrity.queries.js';
 
 const IRB_ORG = 1;
 const PRACTICE_ORG = 5;
@@ -100,7 +106,15 @@ async function serverMembershipRefresh(userId: number): Promise<void> {
   }
 }
 const got = (name: string, event: string) => received[name].filter((r) => r.event === event).map((r) => r.payload);
-const roomsOf = (name: string) => [...serverSockets[name].rooms].filter((r) => r !== serverSockets[name].id).sort();
+const K = dutyKnownRoom('admin-broadcast');
+const KX = dutyKnownNoWithheldRoom('admin-broadcast');
+/** The socket's rooms without the "duty known" pair (see knownRoomsOf). */
+const roomsOf = (name: string) =>
+  [...serverSockets[name].rooms].filter((r) => r !== serverSockets[name].id && r !== K && r !== KX).sort();
+/** Which of the "duty known" pair the socket is in. */
+const knownRoomsOf = (name: string) => [...serverSockets[name].rooms].filter((r) => r === K || r === KX).sort();
+/** Integrity events the gate wrote (through the held writer). */
+const integrityEvents: IntegrityEventInput[] = [];
 
 /** Put every researcher socket where the gate and the duty mock say, and wait
  *  out the second room step. */
@@ -154,6 +168,8 @@ beforeAll(async () => {
 afterAll(async () => {
   setStaffFeedGateForTest(null);
   setDutyTimingForTest();
+  _holdIntegrityEventsInTests(false);
+  _resetHeldIntegrityEventsForTests();
   for (const client of Object.values(clients)) client.close();
   await io.close();
 });
@@ -163,6 +179,12 @@ beforeEach(async () => {
   clearUserScopeCache();
   clearStaffFeedStateForTest();
   _resetGateStateOutageForTests();
+  _resetHeldIntegrityEventsForTests();
+  integrityEvents.length = 0;
+  _holdIntegrityEventsInTests(true, async (input) => {
+    integrityEvents.push(input);
+    return true;
+  });
   setBroadcastTimingForTest({
     criticalRetryDelaysMs: [0, 0],
     orgUnknownFollowUpDelaysMs: [0, 0],
@@ -245,6 +267,9 @@ describe('gate OFF: delivery is what it was, for every event kind', () => {
     await applyDuty();
     expect(roomsOf('RON')).toEqual(['admin-broadcast', 'user:3']);
     expect(roomsOf('ROFF')).toEqual(['admin-broadcast', 'user:8']);
+    // Nor in the "duty known" pair: with the gate off no room is used at all.
+    expect(knownRoomsOf('RON')).toEqual([]);
+    expect(knownRoomsOf('ROFF')).toEqual([]);
   });
 
   it.each(SESSION_EVENTS)('%s: same recipients, same payload, one copy each', async (event) => {
@@ -289,24 +314,42 @@ describe('gate ON: an active session that is not open for crisis response', () =
     // On duty, and the therapist: the event as it was sent.
     expect(got('RON', event)).toEqual([RICH]);
     expect(got('T1', event)).toEqual([RICH]);
-    // Not on duty: exactly one copy too. Unchanged when the event carries no
-    // content; otherwise the content fields are gone and the marker says so.
+    // Not on duty: exactly one copy too.
     const off = got('ROFF', event);
     expect(off).toHaveLength(1);
-    if (cls.content.length === 0) {
+    if (!gateAltersPayload(event, RICH)) {
+      // Every field of the payload is one this event is allowed to carry.
       expect(off[0]).toEqual(RICH);
     } else {
-      // Every content field is gone (or, for a `message` the screen needs,
-      // rebuilt from what is left), and every other field is as it was sent.
+      // Classification is by FIELD (harness audit row 14 (vi)). What arrives
+      // is an allowlist: a field the event lists (`allow`, `minimal`) as it
+      // was sent, a common operational key or one of the event's `codes`
+      // only while its value is a code, and a `message` rebuilt from what is
+      // left. Everything else is gone and named in the marker, whether or not
+      // the event declared it as content.
       const replaced = cls.replace ? Object.keys(cls.replace({ ...RICH })) : [];
-      const expected: Record<string, unknown> = { ...RICH };
-      for (const field of cls.content) delete expected[field];
-      Object.assign(expected, cls.replace ? cls.replace(expected) : {});
-      expected.redaction_withheld = { fields: [...cls.content].sort(), reason: 'monitoring_duty_required' };
-      expect(off[0]).toEqual(expected);
-      for (const field of cls.content) {
-        if (!replaced.includes(field)) expect(off[0]).not.toHaveProperty(field);
-        else expect(off[0][field]).not.toEqual(RICH[field as keyof typeof RICH]);
+      const asIs = new Set([...(cls.allow ?? []), ...(cls.minimal ?? [])]);
+      const { redaction_withheld: marker, ...delivered } = off[0];
+      for (const [field, value] of Object.entries(delivered)) {
+        expect(cls.content.includes(field) && !replaced.includes(field)).toBe(false);
+        if (replaced.includes(field)) {
+          expect(value).not.toEqual(RICH[field as keyof typeof RICH]);
+          continue;
+        }
+        expect(value).toEqual(RICH[field as keyof typeof RICH]);
+        if (asIs.has(field)) continue;
+        expect(ORG_UNKNOWN_SAFE_KEYS.has(field) || (cls.codes ?? []).includes(field)).toBe(true);
+        expect(typeof value === 'number' || /^[A-Za-z0-9_.:+-]{1,64}$/.test(String(value))).toBe(true);
+      }
+      const gone = Object.keys(RICH).filter(
+        (f) => !(f in delivered) || (replaced.includes(f) && cls.content.includes(f)),
+      );
+      expect(marker).toEqual({ fields: gone.sort(), reason: 'monitoring_duty_required' });
+      // The declared content is always among what is gone.
+      for (const field of cls.content) expect(gone).toContain(field);
+      // Nothing a participant said survives outside a field the event lists.
+      for (const [field, value] of Object.entries(delivered)) {
+        if (!asIs.has(field) && !replaced.includes(field)) expect(JSON.stringify(value)).not.toContain('Maria');
       }
     }
     expect(got('R5', event)).toEqual([]);
@@ -383,7 +426,10 @@ describe('gate ON: the session half of the decision', () => {
     expect(got('RON', 'sideband:transcript')[0]).not.toHaveProperty('delta');
   });
 
-  it('state unreadable, last seen active: served to every in-org researcher (state_unknown), bounded', async () => {
+  // Harness audit row 14 (v). This used to be 'open': a database that could
+  // not answer one read put the live transcript in front of every in-org
+  // researcher for 15 minutes.
+  it('state unreadable, last seen active, ORDINARY content: withheld from researchers not on duty; on duty keeps it', async () => {
     await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION); // remembered as active
     await settle();
     clearSeen();
@@ -393,20 +439,42 @@ describe('gate ON: the session half of the decision', () => {
       vi.setSystemTime(Date.now() + 4_000); // past the 3 s reading
       await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION);
       await settle();
-      expect(got('ROFF', 'sideband:transcript')).toEqual([transcript]);
-      clearSeen();
-      vi.setSystemTime(Date.now() + 9 * 60_000); // minute 9 of the outage: still inside
-      await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION);
-      await settle();
-      expect(got('ROFF', 'sideband:transcript')).toEqual([transcript]);
+      expect(got('RON', 'sideband:transcript')).toEqual([transcript]);
+      expect(got('ROFF', 'sideband:transcript')).toHaveLength(1);
+      expect(got('ROFF', 'sideband:transcript')[0]).not.toHaveProperty('delta');
+      expect(got('ROFF', 'sideband:transcript')[0].redaction_withheld).toEqual({
+        fields: ['delta'],
+        reason: 'monitoring_duty_required',
+      });
+      expect(got('T1', 'sideband:transcript')).toEqual([transcript]);
+      // Nothing was opened by the failure, so there is nothing to record.
+      expect(integrityEvents).toEqual([]);
       clearSeen();
       // Minute 11: the last reading is older than its ten-minute limit, so
       // nothing says the session is live any more. Withheld from everyone.
-      vi.setSystemTime(Date.now() + 2 * 60_000);
+      vi.setSystemTime(Date.now() + 11 * 60_000);
       await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION);
       await settle();
       expect(got('ROFF', 'sideband:transcript')[0]).not.toHaveProperty('delta');
       expect(got('RON', 'sideband:transcript')[0]).not.toHaveProperty('delta');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('state unreadable, but this process SAW the crisis flag: still open to every in-org researcher (crisis response)', async () => {
+    sessionState = { status: 'active', crisisFlagged: true, recentHighRisk: false };
+    await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION); // remembered as flagged
+    await settle();
+    clearSeen();
+    sessionState = 'throw';
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 4_000);
+      await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION);
+      await settle();
+      expect(got('ROFF', 'sideband:transcript')).toEqual([transcript]);
+      expect(got('RON', 'sideband:transcript')).toEqual([transcript]);
     } finally {
       vi.useRealTimers();
     }
@@ -430,8 +498,95 @@ describe('gate ON: the session half of the decision', () => {
     expect(got('RON', 'session:crisis-detected')).toEqual([alert]);
     // The event comes from a live session whose crisis state cannot be read:
     // the transcript route's responder-first rule (state_unknown), bounded.
+    // ROFF's duty was READ a moment ago ("not on duty"): a known recipient.
+    expect(knownRoomsOf('ROFF')).toEqual([K, KX].sort());
     expect(got('ROFF', 'session:crisis-detected')).toEqual([alert]);
     expect(got('R5', 'session:crisis-detected')).toEqual([]);
+    // On record AT THIS FIRST VIEW, while the outage is still open.
+    expect(integrityEvents).toEqual([
+      {
+        sessionId: SESSION,
+        kind: 'gate_state_unknown_view',
+        reason: 'state_read_failed',
+        detail: { phase: 'first_view', surface: 'feed', recipient_class: 'off_duty', max_minutes: 15 },
+      },
+    ]);
+  });
+
+  // Harness audit row 14 (v): "prefer minimal over full where the recipient's
+  // duty is unknown". The same database outage that makes the session state
+  // unreadable makes duty unreadable, so "every in-org researcher" was the
+  // widest possible answer exactly when nothing was known about any of them.
+  it('state unreadable, SAFETY-CRITICAL event, recipient whose duty is UNKNOWN: the alert arrives, without its content', async () => {
+    sessionState = 'throw';
+    db.getMonitoringDuty.mockRejectedValue(new Error('db down'));
+    const alert = {
+      sessionId: SESSION,
+      severity: 'high',
+      riskScore: 82,
+      factors: { phrases: ['end it'] },
+      message: 'HIGH risk',
+    };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // ROFF's last duty reading is now older than it may be: unknown.
+      vi.setSystemTime(Date.now() + DUTY_READING_MAX_AGE_MS + 1_000);
+      await serverMembershipRefresh(STAFF.ROFF.userId);
+      await serverMembershipRefresh(STAFF.RON.userId);
+      await sleep(STEP_MS + 30);
+      expect(knownRoomsOf('ROFF')).toEqual([]);
+      clearSeen();
+      await broadcastAdminEventForSession(io, 'session:crisis-detected', alert, SESSION);
+      await settle();
+    } finally {
+      vi.useRealTimers();
+    }
+    // Still exactly one copy, with everything a responder acts on.
+    expect(got('ROFF', 'session:crisis-detected')).toEqual([
+      {
+        sessionId: SESSION,
+        severity: 'high',
+        riskScore: 82,
+        message: 'HIGH risk',
+        redaction_withheld: { fields: ['factors'], reason: 'monitoring_duty_required' },
+      },
+    ]);
+    // On duty by the last reading (the declaration has not lapsed): full.
+    expect(got('RON', 'session:crisis-detected')).toEqual([alert]);
+    expect(got('T1', 'session:crisis-detected')).toEqual([alert]);
+    // Both are on record: the state_unknown view, and content delivered on a
+    // duty reading that could not be confirmed.
+    expect(integrityEvents.map((e) => [e.reason, (e.detail as Record<string, unknown>).recipient_class])).toEqual([
+      ['state_read_failed', 'off_duty'],
+      ['duty_read_failed', 'on_duty_unconfirmed'],
+    ]);
+  });
+
+  it('the "duty known" pair follows the reading: in when read (on or off), out when the reading is too old', async () => {
+    expect(knownRoomsOf('RON')).toEqual([K, KX].sort());
+    expect(knownRoomsOf('ROFF')).toEqual([K, KX].sort());
+    expect(knownRoomsOf('T1')).toEqual([]);
+    db.getMonitoringDuty.mockRejectedValue(new Error('db down'));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // A failed read inside the limit changes nothing: the reading stands.
+      vi.setSystemTime(Date.now() + 60_000);
+      await serverMembershipRefresh(STAFF.ROFF.userId);
+      expect(knownRoomsOf('ROFF')).toEqual([K, KX].sort());
+      // Past the limit with no re-check at all: the next gated emit enforces
+      // it, the excluded room first and the content room one step later
+      // (both copies for one step, never neither).
+      vi.setSystemTime(Date.now() + DUTY_READING_MAX_AGE_MS);
+      await broadcastAdminEventForSession(io, 'sideband:transcript', transcript, SESSION);
+      expect(knownRoomsOf('ROFF')).toEqual([K]);
+    } finally {
+      vi.useRealTimers();
+    }
+    await sleep(STEP_MS + 30);
+    expect(knownRoomsOf('ROFF')).toEqual([]);
+    // A read that works puts it back.
+    await applyDuty();
+    expect(knownRoomsOf('ROFF')).toEqual([K, KX].sort());
   });
 
   it('G1: the same once the bounded allowance is used up: still full for the researcher on duty, withheld from the others', async () => {
@@ -524,6 +679,72 @@ describe('gate ON: the session half of the decision', () => {
     expect(Date.now() - started).toBeLessThan(1_000);
     expect(got('ROFF', 'session:crisis-detected')).toHaveLength(1);
     expect(got('RON', 'session:crisis-detected')).toHaveLength(1);
+  });
+});
+
+// Harness audit row 14 (vii). A crisis alert raised from a message THREAD has
+// no session, so the gate (which decides per session) never saw it: with the
+// gate on its `factors` still reached every in-org researcher.
+describe('gate ON: a thread-origin crisis alert (no session) is classified', () => {
+  const thread = (severity: string, extra: Record<string, unknown> = {}) => ({
+    clientId: OWNER,
+    threadId: 7,
+    messageId: 99,
+    crisisEventId: 3,
+    severity,
+    riskScore: 55,
+    factors: { phrases: ['I told Maria'] },
+    ...extra,
+  });
+
+  it('medium: full to a researcher on duty and to the care team; the alert without its factors to the others', async () => {
+    const alert = thread('medium');
+    await broadcastAdminEvent(io, 'message:crisis-detected', alert, OWNER);
+    await settle();
+    expect(got('RON', 'message:crisis-detected')).toEqual([alert]);
+    expect(got('T1', 'message:crisis-detected')).toEqual([alert]);
+    const { factors: _factors, ...rest } = alert;
+    expect(got('ROFF', 'message:crisis-detected')).toEqual([
+      { ...rest, redaction_withheld: { fields: ['factors'], reason: 'monitoring_duty_required' } },
+    ]);
+    expect(got('R5', 'message:crisis-detected')).toEqual([]);
+    // No session: no session state is read for it.
+    expect(db.getSessionGateStates).not.toHaveBeenCalled();
+  });
+
+  it.each(['high', 'critical'])(
+    '%s: open to every in-org researcher, as a flagged session is (crisis response)',
+    async (severity) => {
+      const alert = thread(severity);
+      await broadcastAdminEvent(io, 'message:crisis-detected', alert, OWNER);
+      await settle();
+      expect(got('ROFF', 'message:crisis-detected')).toEqual([alert]);
+      expect(got('RON', 'message:crisis-detected')).toEqual([alert]);
+    },
+  );
+
+  it('requiresImmediateIntervention opens it too, whatever the severity says', async () => {
+    const alert = thread('medium', { requiresImmediateIntervention: true });
+    await broadcastAdminEvent(io, 'message:crisis-detected', alert, OWNER);
+    await settle();
+    expect(got('ROFF', 'message:crisis-detected')).toEqual([alert]);
+  });
+
+  it('gate OFF: every in-org researcher gets it whole, as before', async () => {
+    setStaffFeedGateForTest(false);
+    await applyDuty();
+    clearSeen();
+    const alert = thread('medium');
+    await broadcastAdminEvent(io, 'message:crisis-detected', alert, OWNER);
+    await settle();
+    for (const name of ['RON', 'ROFF', 'T1']) expect(got(name, 'message:crisis-detected')).toEqual([alert]);
+  });
+
+  it('a user-keyed event with nothing to withhold is sent as it always was (the gate is not consulted)', async () => {
+    const created = { escalation_id: 4, client_id: OWNER, assigned_to: 7, raised_by: 21, status: 'open' };
+    await broadcastAdminEvent(io, 'escalation:created', created, OWNER, 'summary');
+    await settle();
+    for (const name of ['RON', 'ROFF', 'T1', 'C1']) expect(got(name, 'escalation:created')).toEqual([created]);
   });
 });
 
@@ -620,9 +841,54 @@ describe('gate ON: duty declared, ended, lapsed, unreadable', () => {
     expect(roomsOf('ROFF')).toEqual(['admin-broadcast', 'user:8']);
   });
 
-  it('a duty read that fails is "not on duty": the socket comes out', async () => {
-    db.getMonitoringDuty.mockRejectedValue(new Error('db down'));
+  // Harness audit row 14, path 11. A failed duty read used to take the socket
+  // out: with the gate on, a database outage left NO researcher with the
+  // content of a crisis alert.
+  it('a duty read that FAILS keeps a socket that is on duty by its last reading in, until that declaration lapses', async () => {
+    const lapseAt = Date.now() + MARGIN_MS + STEP_MS + 400;
+    duty.set(STAFF.RON.userId, lapseAt);
     await applyDuty();
+    db.getMonitoringDuty.mockRejectedValue(new Error('db down'));
+    await serverMembershipRefresh(STAFF.RON.userId);
+    await sleep(STEP_MS + 30);
+    expect(roomsOf('RON')).toEqual(
+      ['admin-broadcast', contentRoom('admin-broadcast'), noWithheldRoom('admin-broadcast'), 'user:3'].sort(),
+    );
+    expect(await text('RON')).toBe(true);
+    // Recorded: content went out on a duty reading nothing could confirm.
+    expect(integrityEvents).toEqual([
+      expect.objectContaining({
+        sessionId: SESSION,
+        kind: 'gate_state_unknown_view',
+        reason: 'duty_read_failed',
+        detail: expect.objectContaining({ recipient_class: 'on_duty_unconfirmed', sockets_this_process: 1 }),
+      }),
+    ]);
+    // The lapse still needs no read: out by its own timers.
+    await sleep(Math.max(0, lapseAt - Date.now()) + 30);
+    expect(roomsOf('RON')).toEqual(['admin-broadcast', 'user:3']);
+    expect(await text('RON')).toBe(false);
+    // And a failed read never puts it back.
+    await serverMembershipRefresh(STAFF.RON.userId);
+    await sleep(STEP_MS + 30);
+    expect(roomsOf('RON')).toEqual(['admin-broadcast', 'user:3']);
+  });
+
+  it('a duty read that fails never OPENS content: a socket that was not on duty stays out', async () => {
+    db.getMonitoringDuty.mockRejectedValue(new Error('db down'));
+    await serverMembershipRefresh(STAFF.ROFF.userId);
+    await sleep(STEP_MS + 30);
+    expect(roomsOf('ROFF')).toEqual(['admin-broadcast', 'user:8']);
+    expect(await text('ROFF')).toBe(false);
+    // No socket is being kept in on an unconfirmed reading: nothing to record.
+    expect(integrityEvents).toEqual([]);
+  });
+
+  it('ending duty takes a socket out even while the duty read is failing (no read is needed to leave)', async () => {
+    db.getMonitoringDuty.mockRejectedValue(new Error('db down'));
+    await serverMembershipRefresh(STAFF.RON.userId);
+    expect(await text('RON')).toBe(true);
+    await endDutyMemberships(STAFF.RON.userId);
     expect(roomsOf('RON')).toEqual(['admin-broadcast', 'user:3']);
     expect(await text('RON')).toBe(false);
   });
@@ -649,6 +915,8 @@ describe('gate ON: duty declared, ended, lapsed, unreadable', () => {
     const leave = socket.leave.bind(socket);
     const check = () => {
       if (socket.rooms.has(x) && !socket.rooms.has(c)) violated = true;
+      // The same rule for the "duty known" pair.
+      if (socket.rooms.has(KX) && !socket.rooms.has(K)) violated = true;
     };
     socket.join = ((room: string) => {
       const r = join(room);
@@ -667,7 +935,7 @@ describe('gate ON: duty declared, ended, lapsed, unreadable', () => {
         void broadcastAdminEventForSession(
           io,
           'session:crisis-detected',
-          { sessionId: SESSION, n: sent, factors: ['x'] },
+          { sessionId: SESSION, attempts: sent, factors: ['x'] },
           SESSION,
         );
       }, 3);
@@ -681,7 +949,7 @@ describe('gate ON: duty declared, ended, lapsed, unreadable', () => {
       clearInterval(pump);
       await sleep(30);
       await settle();
-      const seen = new Set(got('ROFF', 'session:crisis-detected').map((p) => p.n));
+      const seen = new Set(got('ROFF', 'session:crisis-detected').map((p) => p.attempts));
       expect(sent).toBeGreaterThan(20);
       for (let n = 1; n <= sent; n++) expect(seen.has(n)).toBe(true);
       expect(violated).toBe(false);

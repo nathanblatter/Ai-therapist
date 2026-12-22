@@ -14,6 +14,7 @@ import {
   getSessionIntegrityEvents,
   getSessionIntegrityFlags,
   insertIntegrityEvent,
+  insertIntegrityEventOutcome,
   insertRiskScoreRow,
   integrityFilterSql,
   isIntegrityRecordMissing,
@@ -31,6 +32,7 @@ import {
   INTEGRITY_EVENT_KINDS,
   INTEGRITY_EVENT_KINDS_141,
   INTEGRITY_EVENT_KINDS_156,
+  INTEGRITY_EVENT_KINDS_157,
   INTEGRITY_FILTERS,
   INTEGRITY_FLAGS,
   isOptionalIntegrityFlag,
@@ -91,6 +93,35 @@ describe('insertIntegrityEvent', () => {
     queryMock.mockRejectedValue(new Error('connection terminated'));
     await expect(insertIntegrityEvent({ sessionId: 's1', kind: 'turn_unscored' })).resolves.toBe(false);
     expect(errorSpy.mock.calls.some((c) => /FAILED to record 'turn_unscored'/.test(String(c[0])))).toBe(true);
+  });
+});
+
+describe('insertIntegrityEventOutcome says why a row was not written', () => {
+  const failing = (code?: string) => Object.assign(new Error('refused'), code ? { code } : {});
+  it.each([
+    ['23514', 'rejected'], // kind CHECK, before the migration that adds it
+    ['23502', 'rejected'],
+    ['22P02', 'rejected'],
+    ['42P01', 'rejected'], // migration 141 not applied
+    ['23503', 'parent_missing'],
+    ['08006', 'unavailable'],
+    ['53300', 'unavailable'],
+    ['57014', 'unavailable'], // statement timeout
+    ['57P01', 'unavailable'],
+    ['25006', 'unavailable'], // read-only during a failover
+    ['40P01', 'unavailable'],
+    ['ECONNREFUSED', 'unavailable'],
+    [undefined, 'unavailable'],
+  ])('%s: %s, and the boolean form is false', async (code, outcome) => {
+    queryMock.mockRejectedValue(failing(code));
+    const input = { sessionId: 's1', kind: 'turn_unscored' } as const;
+    await expect(insertIntegrityEventOutcome(input)).resolves.toBe(outcome);
+    await expect(insertIntegrityEvent(input)).resolves.toBe(false);
+  });
+
+  it('written', async () => {
+    queryMock.mockResolvedValue({ rows: [] });
+    await expect(insertIntegrityEventOutcome({ sessionId: 's1', kind: 'turn_unscored' })).resolves.toBe('written');
   });
 });
 
@@ -371,6 +402,32 @@ describe('migration 141 agrees with the code', () => {
     // Built from the constraint as it stands, not from a fixed list.
     expect(sql156).toContain('pg_get_constraintdef');
     expect(sql156).not.toMatch(/CHECK \(kind IN \('turn_unscored'/);
+  });
+
+  it('migration 157 adds exactly its own kind (care_team_not_notified), keeping the ones already allowed', () => {
+    const dir = '../../database/migrations/';
+    const sql157 = readFileSync(
+      fileURLToPath(new URL(`${dir}157_deviation_org_scope_and_care_team_kind.sql`, import.meta.url)),
+      'utf8',
+    );
+    const wanted = /wanted TEXT\[\] := ARRAY\[([^\]]+)\]/.exec(sql157);
+    expect(wanted).not.toBeNull();
+    expect(wanted![1].split(',').map((v) => v.trim())).toEqual(quotedList(INTEGRITY_EVENT_KINDS_157));
+    expect(INTEGRITY_EVENT_KINDS_157).toEqual(['care_team_not_notified']);
+    expect(INTEGRITY_EVENT_KINDS).toEqual(expect.arrayContaining([...INTEGRITY_EVENT_KINDS_157]));
+    // Built from the constraint as it stands, not from a fixed list, and in
+    // one transaction.
+    expect(sql157).toContain('pg_get_constraintdef');
+    expect(sql157).not.toMatch(/CHECK \(kind IN \('turn_unscored'/);
+    expect(sql157.trim().startsWith('--')).toBe(true);
+    expect(sql157).toMatch(/\nBEGIN;\n[^]*\nCOMMIT;\s*$/);
+    // The rollback removes the kind and the column, and exists.
+    const rollback = readFileSync(
+      fileURLToPath(new URL(`${dir}157_deviation_org_scope_and_care_team_kind_rollback.sql`, import.meta.url)),
+      'utf8',
+    );
+    expect(rollback).toContain('care_team_not_notified');
+    expect(rollback).toMatch(/DROP COLUMN IF EXISTS organization_id/);
   });
 
   it('a kind a later migration adds is added to the constraint as it stands', () => {

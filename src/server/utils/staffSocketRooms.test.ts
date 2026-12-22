@@ -173,6 +173,43 @@ describe('joinStaffRooms: room membership per role and organization', () => {
     expect(scheduled).toHaveLength(1);
   });
 
+  // Harness audit row 12 (ii): orgIdFor now refuses an account whose row is
+  // gone. A socket of such an account used to sit in the unscoped room for
+  // ever (every safety-critical event, minimal form), retrying a lookup that
+  // could never succeed.
+  it('a researcher whose ACCOUNT IS GONE leaves the unscoped room, is disconnected, and is not retried', async () => {
+    const socket = makeSocket('researcher', 3);
+    const disconnect = vi.fn();
+    socket.disconnect = disconnect;
+    const scheduled: Array<() => void> = [];
+    const gone = Object.assign(new Error('Access denied'), { status: 403, code: 'account_not_found' });
+    const resolveOrgId = vi.fn<() => Promise<number | null>>().mockRejectedValue(gone);
+    await joinStaffRooms(socket, { resolveOrgId, retryDelaysMs: [1000], schedule: (fn) => scheduled.push(fn) });
+    expect([...socket.rooms]).toEqual([]);
+    expect(disconnect).toHaveBeenCalledWith(true);
+    expect(scheduled).toEqual([]);
+    expect(resolveOrgId).toHaveBeenCalledTimes(1);
+    // And it receives nothing: not even a system alert.
+    const io = makeIo([socket]);
+    broadcastSystemAlert(io, 'system:health-degraded', { component: 'db' });
+    expect(socket.received).toEqual([]);
+  });
+
+  it('any OTHER lookup failure still keeps the researcher unscoped and retrying (a failed read is not "account gone")', async () => {
+    const socket = makeSocket('researcher', 3);
+    const disconnect = vi.fn();
+    socket.disconnect = disconnect;
+    const scheduled: Array<() => void> = [];
+    await joinStaffRooms(socket, {
+      resolveOrgId: () => Promise.reject(new Error('db down')),
+      retryDelaysMs: [1000],
+      schedule: (fn) => scheduled.push(fn),
+    });
+    expect([...socket.rooms]).toEqual(['researchers:unscoped']);
+    expect(disconnect).not.toHaveBeenCalled();
+    expect(scheduled).toHaveLength(1);
+  });
+
   it('a researcher whose organization is unknown because the irb-study organization cannot be read stays unscoped', async () => {
     db.getIrbStudyOrgId.mockResolvedValue(null);
     const socket = makeSocket('researcher', 3);

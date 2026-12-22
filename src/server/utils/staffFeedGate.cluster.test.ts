@@ -15,6 +15,8 @@ import {
   clearDutyMembershipsForTest,
   clearFeedClusterSyncForTest,
   clearStaffFeedStateForTest,
+  dutyKnownNoWithheldRoom,
+  dutyKnownRoom,
   endDutyMemberships,
   feedPlanForSession,
   noWithheldRoom,
@@ -175,6 +177,12 @@ describe('what a process does with an announcement from another', () => {
   });
 });
 
+/** The socket's rooms of the on-duty pair (C and X), not the "duty known" pair. */
+const dutyRooms = (socket: { rooms: Set<string> }) =>
+  [...socket.rooms]
+    .filter((r) => r === contentRoom('admin-broadcast') || r === noWithheldRoom('admin-broadcast'))
+    .sort();
+
 describe('ending duty', () => {
   it('each process takes its OWN sockets out (X, then C a step later) and keeps them out until the end is announced as recorded', async () => {
     const { io, listeners, sent } = fakeIo(2);
@@ -183,32 +191,38 @@ describe('ending duty', () => {
     const mine = fakeSocket('m', 7);
     trackDutyMembership(mine, 'admin-broadcast');
     await new Promise((resolve) => setTimeout(resolve, 30));
-    expect([...mine.rooms].sort()).toEqual([contentRoom('admin-broadcast'), noWithheldRoom('admin-broadcast')]);
+    expect(dutyRooms(mine)).toEqual([contentRoom('admin-broadcast'), noWithheldRoom('admin-broadcast')]);
 
     // The process that serves the request: asks the others, and does its own.
     expect(await endDutyMemberships(7)).toBe('applied');
     expect(sent).toEqual([{ event: 'feed:duty-ending', args: [7] }]);
-    expect(mine.rooms.size).toBe(0);
+    expect(dutyRooms(mine)).toEqual([]);
 
     // A process that is asked: the same for its own sockets, answered when both rooms are left.
     const theirs = fakeSocket('t', 7);
     trackDutyMembership(theirs, 'admin-broadcast');
     await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(theirs.rooms.size).toBe(2);
+    expect(dutyRooms(theirs)).toHaveLength(2);
     const answered = new Promise<string>((resolve) => listeners.get('feed:duty-ending')!(7, resolve));
     expect(theirs.rooms.has(noWithheldRoom('admin-broadcast'))).toBe(false); // X at once
     expect(theirs.rooms.has(contentRoom('admin-broadcast'))).toBe(true); // C one step later
     expect(await answered).toBe('applied');
-    expect(theirs.rooms.size).toBe(0);
+    expect(dutyRooms(theirs)).toEqual([]);
 
     // The duty read still says "on duty" (the end is not on record yet): a
     // re-check must not put either back.
     await trackDutyMembership(theirs, 'admin-broadcast').refresh();
-    expect(theirs.rooms.size).toBe(0);
+    expect(dutyRooms(theirs)).toEqual([]);
     // "It is recorded" lifts that; the read decides again.
     db.getMonitoringDuty.mockResolvedValue({ onDuty: false, since: null, expiresAt: null });
     await new Promise<string>((resolve) => listeners.get('feed:duty-changed')!(7, resolve));
-    expect(theirs.rooms.size).toBe(0);
+    expect(dutyRooms(theirs)).toEqual([]);
+    // Ending duty says nothing about whether the duty is KNOWN: the socket
+    // stays in the "duty known" pair (its duty was read), which only the
+    // 'responder' plan uses.
+    expect([...theirs.rooms].sort()).toEqual(
+      [dutyKnownRoom('admin-broadcast'), dutyKnownNoWithheldRoom('admin-broadcast')].sort(),
+    );
     setDutyTimingForTest();
   });
 });

@@ -105,6 +105,24 @@ export default function logsRoutes(): Router {
             }
           }
           const { isNonStudyUser } = await import('../../utils/harness.js');
+          const { isHarnessReservedName } = await import('../../utils/harnessReservedNames.js');
+          // The harness session-id prefix is reserved (harness audit row 22).
+          // This route takes the id from the caller and needs no sign-in, so
+          // without this anyone could mint an ownerless `redteam_...` session:
+          // it would be classed as harness output (db/paging.queries
+          // harnessSessionSql) and so never page, never be re-scored, and be
+          // left out of the integrity filters and the dataset export. Only
+          // the harness itself may create one: a harness PROCESS (signals no
+          // request can set, utils/pagerBlankedProcess) or a signed-in
+          // harness account (the prefix is reserved at account creation).
+          // Refused like a foreign session, with the existing answer.
+          if (isHarnessReservedName(sessionId)) {
+            const { isPagerBlankedHarnessProcess } = await import('../../utils/pagerBlankedProcess.js');
+            if (!isPagerBlankedHarnessProcess() && !isHarnessReservedName(req.session?.username)) {
+              log.warn(`Rejected lazy creation of a session under the reserved harness prefix`);
+              return res.status(403).json({ error: 'Access denied' });
+            }
+          }
           // Sandbox accounts' sessions are stamped is_demo too (C3/s7).
           await createActiveRealtimeSession(
             sessionId,

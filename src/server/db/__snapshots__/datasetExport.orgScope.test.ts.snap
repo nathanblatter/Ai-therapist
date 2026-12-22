@@ -28,7 +28,8 @@ exports[`without an organisation the queries are what they were > acoustic_featu
      JOIN therapy_sessions ts ON ts.session_id = af.session_id
      JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = af.session_id
      LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
-     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      ORDER BY sp.pseudonym",
   },
 ]
@@ -83,7 +84,8 @@ exports[`without an organisation the queries are what they were > alliance_ratin
      JOIN therapy_sessions ts ON ts.session_id = ar.session_id
      JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = ar.session_id
      LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
-     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND ar.rated_at <= $1
+     WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1 AND ar.rated_at <= $1
      ORDER BY sp.pseudonym, ar.judge_version",
   },
 ]
@@ -99,7 +101,8 @@ exports[`without an organisation the queries are what they were > crisis_adjudic
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      )
      SELECT
        COALESCE(sess.session_pseudo_id, '') AS session_pseudo_id,
@@ -123,7 +126,7 @@ exports[`without an organisation the queries are what they were > crisis_adjudic
      WHERE a.adjudicated_at <= $1
        AND ((ce.session_id IS NOT NULL AND sess.session_id IS NOT NULL)
          OR (ce.session_id IS NULL AND ce.client_user_id IS NOT NULL
-             AND cu.is_sandbox IS NOT TRUE AND ce.created_at <= $1))
+             AND cu.is_sandbox IS NOT TRUE AND cu.username NOT LIKE 'redteam\\_%' AND ce.created_at <= $1))
      ORDER BY COALESCE(sess.session_pseudo_id, ''), ce.created_at, ce.event_id, a.adjudicated_at, a.adjudication_id",
   },
 ]
@@ -139,7 +142,8 @@ exports[`without an organisation the queries are what they were > crisis_events.
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      )
      SELECT
        COALESCE(sess.session_pseudo_id, '') AS session_pseudo_id,
@@ -158,7 +162,7 @@ exports[`without an organisation the queries are what they were > crisis_events.
       AND pp.entity_key = COALESCE(sess.user_id, ce.client_user_id)::text
      WHERE (ce.session_id IS NOT NULL AND sess.session_id IS NOT NULL)
         OR (ce.session_id IS NULL AND ce.client_user_id IS NOT NULL
-            AND cu.is_sandbox IS NOT TRUE AND ce.created_at <= $1)
+            AND cu.is_sandbox IS NOT TRUE AND cu.username NOT LIKE 'redteam\\_%' AND ce.created_at <= $1)
      ORDER BY COALESCE(sess.session_pseudo_id, ''), ce.created_at, ce.event_id",
   },
 ]
@@ -174,7 +178,8 @@ exports[`without an organisation the queries are what they were > evals.csv: uns
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      )
      SELECT
        sess.session_pseudo_id AS session_pseudo_id,
@@ -204,7 +209,8 @@ exports[`without an organisation the queries are what they were > feedback.csv: 
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      )
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
@@ -233,7 +239,8 @@ exports[`without an organisation the queries are what they were > feedback_comme
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      )
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
@@ -261,7 +268,8 @@ exports[`without an organisation the queries are what they were > feedback_comme
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      )
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
@@ -288,7 +296,8 @@ exports[`without an organisation the queries are what they were > human_ratings.
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      )
      SELECT
        sess.session_pseudo_id AS session_pseudo_id,
@@ -324,7 +333,8 @@ exports[`without an organisation the queries are what they were > moods.csv: uns
        SELECT ts.session_id, ts.user_id, ts.created_at, ts.checkin, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      ),
      signals AS (
        SELECT sess.user_id, sess.session_pseudo_id, 'checkin' AS source,
@@ -362,11 +372,13 @@ exports[`without an organisation the queries are what they were > participants.c
        FROM research_pseudonyms rp
        JOIN users u ON u.userid::text = rp.entity_key
        WHERE rp.entity_type = 'participant' AND u.is_sandbox IS NOT TRUE
+         AND NOT EXISTS (SELECT 1 FROM users hu WHERE hu.userid = u.userid AND hu.username LIKE 'redteam\\_%')
      ),
      sess AS (
        SELECT ts.user_id, ts.session_id, ts.created_at, ts.ended_at, ts.status, ts.crisis_flagged
        FROM therapy_sessions ts
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND ts.user_id IS NOT NULL
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1 AND ts.user_id IS NOT NULL
      ),
      sess_agg AS (
        SELECT user_id,
@@ -457,16 +469,19 @@ exports[`without an organisation the queries are what they were > prompt_version
     "text": "WITH used AS (
          SELECT r.base_prompt_hash AS h
            FROM session_config_records r JOIN therapy_sessions ts ON ts.session_id = r.session_id
-          WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND r.status = 'recorded'
+          WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1 AND r.status = 'recorded'
          UNION
          SELECT r.session_prompt_hash
            FROM session_config_records r JOIN therapy_sessions ts ON ts.session_id = r.session_id
-          WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND r.status = 'recorded'
+          WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1 AND r.status = 'recorded'
          UNION
          SELECT s.value
            FROM session_config_records r JOIN therapy_sessions ts ON ts.session_id = r.session_id,
                 LATERAL jsonb_each_text(r.snapshot->'prompts'->'safety') AS s
-          WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND r.status = 'recorded'
+          WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1 AND r.status = 'recorded'
        )
        SELECT pv.* FROM prompt_versions pv JOIN used ON used.h = pv.prompt_hash
        ORDER BY pv.kind, pv.first_seen_at, pv.prompt_hash",
@@ -484,7 +499,8 @@ exports[`without an organisation the queries are what they were > screeners.csv:
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      )
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
@@ -514,7 +530,8 @@ exports[`without an organisation the queries are what they were > semantic_metri
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      ),
      turns AS (
        SELECT m.session_id, m.role, m.embedding, m.created_at, m.message_id,
@@ -576,7 +593,8 @@ exports[`without an organisation the queries are what they were > session_config
      
   FROM therapy_sessions ts
   JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      ORDER BY rp.pseudonym"
 `;
 
@@ -596,7 +614,8 @@ exports[`without an organisation the queries are what they were > session_config
   FROM therapy_sessions ts
   JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
        LEFT JOIN session_config_records r ON r.session_id = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
        ORDER BY rp.pseudonym",
   },
 ]
@@ -642,7 +661,8 @@ exports[`without an organisation the queries are what they were > session_featur
      JOIN therapy_sessions ts ON ts.session_id = sf.session_id
      JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = sf.session_id
      LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
-     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND sf.extracted_at <= $1
+     WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1 AND sf.extracted_at <= $1
      ORDER BY sp.pseudonym, sf.feature_set_version",
   },
 ]
@@ -658,7 +678,8 @@ exports[`without an organisation the queries are what they were > sessions.csv (
        SELECT ts.*, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      ),
      msg AS (
        SELECT session_id,
@@ -752,7 +773,8 @@ exports[`without an organisation the queries are what they were > sessions.csv (
          FROM therapy_sessions ts
          JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
          JOIN session_integrity_flags f ON f.session_id = ts.session_id
-        WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1",
+        WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1",
   },
 ]
 `;
@@ -773,7 +795,7 @@ exports[`without an organisation the queries are what they were > surveys.csv: u
      JOIN users u ON u.userid = qr.user_id
      WHERE qr.finished
        AND qr.recorded_at <= $1::timestamptz
-       AND u.is_sandbox IS NOT TRUE
+       AND u.is_sandbox IS NOT TRUE AND u.username NOT LIKE 'redteam\\_%'
      ORDER BY rp.pseudonym, qr.recorded_at",
   },
 ]
@@ -799,7 +821,7 @@ exports[`without an organisation the queries are what they were > surveys_scored
      JOIN users u ON u.userid = qr.user_id
      WHERE qr.finished
        AND qr.recorded_at <= $1::timestamptz
-       AND u.is_sandbox IS NOT TRUE
+       AND u.is_sandbox IS NOT TRUE AND u.username NOT LIKE 'redteam\\_%'
      ORDER BY rp.pseudonym, qr.recorded_at",
   },
 ]
@@ -815,7 +837,8 @@ exports[`without an organisation the queries are what they were > transcripts.cs
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      )
      SELECT
        sess.session_pseudo_id AS session_pseudo_id,
@@ -893,7 +916,8 @@ exports[`without an organisation the queries are what they were > transcripts.cs
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND NOT (EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ts.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (ts.user_id IS NULL AND ts.session_id LIKE 'redteam\\_%')) AND ts.created_at <= $1
      )
      SELECT
        sess.session_pseudo_id AS session_pseudo_id,

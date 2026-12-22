@@ -465,7 +465,8 @@ apart.
 - **`session_integrity_events`**: `event_id` BIGSERIAL, `session_id` (FK, ON DELETE CASCADE),
   `message_id` BIGINT NULL (FK, ON DELETE SET NULL: the event outlives a deleted message), `kind` (CHECK),
   `reason`, `detail` JSONB (never message text), `occurred_at`. Indexed on `session_id` and on
-  `message_id` where present. Written only by `insertIntegrityEvent`, which never throws.
+  `message_id` where present. Written by `insertIntegrityEvent`, which never throws (`insertIntegrityEventOutcome` also
+  says why a row was refused).
 - **`session_integrity_flags`** (view): one row per `therapy_sessions` row; booleans
   `vendor_cut`, `unscored_turn`, `assessor_degraded`, `redaction_failed`,
   `handoff_incomplete`, `risk_check_undelivered`, `sideband_gap`, `pipeline_error`, `any_flag`,

@@ -18,6 +18,7 @@ vi.mock('../config/db.js', () => ({
 }));
 
 import {
+  getRandomRedactedMessages,
   updateRedactedContent,
   recordRedactionApproval,
   approveRedaction,
@@ -210,5 +211,32 @@ describe('listRedactionReviewLog', () => {
     }
     expect(queryMock.mock.calls[0][1]).toEqual([null, null, 2, 10, 0]);
     expect(queryMock.mock.calls[1][1]).toEqual([null, null, 2]);
+  });
+});
+
+// Harness audit row 14 (vii): with the researcher redaction gate on, the
+// review queue of a researcher who is not on duty leaves out live sessions.
+describe('getRandomRedactedMessages', () => {
+  it('by default: the query it always was (no clause about live sessions)', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [{ message_id: 1 }] });
+    expect(await getRandomRedactedMessages(5)).toEqual([{ message_id: 1 }]);
+    const [sql, params] = queryMock.mock.calls[0];
+    expect(String(sql)).not.toContain("live.status = 'active'");
+    expect(params).toEqual([5]);
+    // The same text whether the option is absent or false.
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    await getRandomRedactedMessages(5, { excludeActiveSessions: false });
+    expect(queryMock.mock.calls[1][0]).toBe(sql);
+  });
+
+  it('excludeActiveSessions: no row of a session that is still active, same organisation scope, same order', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    await getRandomRedactedMessages(5, { excludeActiveSessions: true });
+    const sql = String(queryMock.mock.calls[0][0]);
+    expect(sql).toMatch(
+      /AND NOT EXISTS \(SELECT 1 FROM therapy_sessions live\s+WHERE live\.session_id = messages\.session_id AND live\.status = 'active'\)/,
+    );
+    expect(sql.indexOf('NOT EXISTS (SELECT 1 FROM therapy_sessions live')).toBeLessThan(sql.indexOf('ORDER BY'));
+    expect(queryMock.mock.calls[0][1]).toEqual([5]);
   });
 });
