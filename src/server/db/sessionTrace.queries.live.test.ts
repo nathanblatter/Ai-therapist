@@ -331,7 +331,8 @@ describe.skipIf(!LIVE)('session trace in Postgres (harness PRD S1)', () => {
       expect.arrayContaining([
         'participant turn 1 scored 80 (high) by the assessor (woken by a keyword)',
         'high flag raised by code',
-        'crisis card sent to the browser',
+        // The story's card row carries no id (written as before migration 153).
+        'crisis card sent to the browser: display not recorded',
         'on-call paged, page delivered',
         "the vendor's content filter cut the call",
         'handed to typed chat with "crisis" wording (call risk read as high)',

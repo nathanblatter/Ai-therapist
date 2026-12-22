@@ -78,8 +78,8 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
 // ---- integrity events -------------------------------------------------------
 
 /**
- * session_integrity_events.kind (CHECK constraint in migration 141: a new kind
- * needs a migration).
+ * session_integrity_events.kind (CHECK constraint in migration 141, widened
+ * by migration 153 for card_not_shown: a new kind needs a migration).
  *   turn_unscored                 a participant turn has no risk score at all
  *                                 (reason: scorer_exception, pipeline_exception)
  *   score_not_recorded            the turn was scored and acted on, and its
@@ -112,6 +112,16 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 steer was declared unmonitored after the
  *                                 declared time (reason: unmonitored;
  *                                 detail.gap_ms)
+ *   card_not_shown                the crisis card of a HIGH turn was sent and
+ *                                 the participant's browser did not confirm
+ *                                 it was on screen in time; the staff alert
+ *                                 is sent separately and its time is on the
+ *                                 card's row (reason: not_acknowledged = a
+ *                                 browser was connected; participant_unreachable
+ *                                 = none was; room_unreadable = the server
+ *                                 could not tell for a minute). Migration 153; on a database
+ *                                 without it the write fails loudly and the
+ *                                 alert is still raised.
  */
 export const INTEGRITY_EVENT_KINDS = [
   'turn_unscored',
@@ -122,6 +132,7 @@ export const INTEGRITY_EVENT_KINDS = [
   'vendor_cut_assistant_turn',
   'vendor_cut_participant_turn',
   'sideband_gap',
+  'card_not_shown',
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
@@ -134,6 +145,7 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   vendor_cut_assistant_turn: 'Assistant reply cut by the voice service',
   vendor_cut_participant_turn: 'Participant turn cut by the voice service',
   sideband_gap: 'Server detached from the call',
+  card_not_shown: "Crisis card not confirmed on the participant's screen",
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -164,6 +176,10 @@ const REASON_LABEL: Record<string, string> = {
   steer_never_injected: 'the call was owed a safety steer that never reached the model',
   unmonitored_gap: 'the call had a monitoring gap that was declared unmonitored',
   steer_debt_unread: 'whether the call was owed a safety steer could not be read',
+  // Crisis card delivery.
+  not_acknowledged: "the participant's browser was connected and did not confirm the card",
+  participant_unreachable: 'no participant browser was connected to receive the card',
+  room_unreadable: 'the server could not establish whether a participant browser was connected',
 };
 
 /** Reasons that say more than their kind's label does: the whole line. */

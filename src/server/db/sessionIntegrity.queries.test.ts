@@ -311,10 +311,24 @@ describe('migration 141 agrees with the code', () => {
     expect(check![1].split(',').map((v) => v.trim())).toEqual(quotedList(ASSESSMENT_STATUSES));
   });
 
-  it('the event kind CHECK lists exactly the shared kinds', () => {
+  it('the event kind CHECK lists exactly the shared kinds (141, then the kinds later migrations add)', () => {
     const check = /CHECK \(kind IN \(([^)]+)\)\)/.exec(sql);
     expect(check).not.toBeNull();
-    expect(check![1].split(',').map((v) => v.trim())).toEqual(quotedList(INTEGRITY_EVENT_KINDS));
+    // Migration 153 widens the CHECK in place for card_not_shown.
+    const ADDED_LATER: Record<string, string> = { card_not_shown: '153_crisis_card_shown.sql' };
+    expect(check![1].split(',').map((v) => v.trim())).toEqual(
+      quotedList(INTEGRITY_EVENT_KINDS.filter((kind) => !(kind in ADDED_LATER))),
+    );
+    for (const [kind, file] of Object.entries(ADDED_LATER)) {
+      expect(INTEGRITY_EVENT_KINDS).toContain(kind);
+      const later = readFileSync(fileURLToPath(new URL(`../../database/migrations/${file}`, import.meta.url)), 'utf8');
+      // It adds the value to the constraint as it stands (keeping every other
+      // kind), and fails loudly rather than leave the kind out.
+      expect(later).toContain(`replace(def, 'ARRAY[', 'ARRAY[''${kind}''::character varying, ')`);
+      expect(later).toMatch(
+        /RAISE EXCEPTION 'migration 153: session_integrity_events_kind_check has an unexpected form/,
+      );
+    }
   });
 
   it('the view has one column per shared flag, in order, then any_flag and the counts', () => {

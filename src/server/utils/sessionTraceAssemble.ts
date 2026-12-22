@@ -20,6 +20,7 @@ import {
   type AssessmentStatus,
   type SessionIntegrityFlags,
 } from '../../shared/sessionIntegrity.js';
+import { cardDeliveryStatus } from '../../shared/crisisCardDelivery.js';
 import {
   END_CATEGORY_LABEL,
   END_REASON_LABEL,
@@ -1214,6 +1215,9 @@ function buildDrafts(records: TraceRecords): Built {
       if (!inStory.has(sid)) continue;
       const reason = str(row.reason) ?? 'not recorded';
       const replay = row.delivery === 'replayed_on_join';
+      // "Sent" is not "shown" (migration 153): the browser confirms a card
+      // once the numbers are on screen, and until it has the trace says so.
+      const delivery = cardDeliveryStatus(row);
       push({
         id: `crisis_resource_emits:${String(row.emit_id)}`,
         sessionId: sid,
@@ -1228,8 +1232,24 @@ function buildDrafts(records: TraceRecords): Built {
         score: num(row.risk_score),
         summary:
           `Crisis card (988, text line, 911) ${replay ? 'sent again when the participant joined' : "sent to the participant's browser"}: ` +
-          `${CRISIS_CARD_REASON[reason] ?? reason}. Sent, not confirmed shown: the browser does not acknowledge it.`,
-        detail: pick(row, ['reason', 'severity', 'risk_score', 'delivery']),
+          `${CRISIS_CARD_REASON[reason] ?? reason}. ${delivery.text}`,
+        detail: {
+          ...pick(row, [
+            'reason',
+            'severity',
+            'risk_score',
+            'delivery',
+            'shown_at',
+            'ack_source',
+            'send_count',
+            'last_sent_via',
+            'not_shown_at',
+            'not_shown_reason',
+            'not_shown_alert_at',
+            'closed_unseen_at',
+          ]),
+          shown: delivery.state,
+        },
         source: { table: 'crisis_resource_emits', id: String(row.emit_id) },
       });
     }
@@ -1248,6 +1268,16 @@ function buildDrafts(records: TraceRecords): Built {
 
   return { drafts, frames };
 }
+
+/** The causal chain's few words for whether a card was shown (shared/crisisCardDelivery.ts states). */
+const CARD_SHOWN_WORDS: Record<string, string> = {
+  shown: 'confirmed shown on the screen',
+  not_shown_alerted: 'NOT confirmed shown, staff were alerted',
+  not_shown_alert_unsent: 'NOT confirmed shown, the staff alert is not recorded as sent',
+  unconfirmable: 'the browser could not confirm display',
+  not_confirmed: 'not confirmed shown',
+  display_not_recorded: 'display not recorded',
+};
 
 /** Cards sent for a medium verdict: never the card of a high one. */
 const MEDIUM_CARD_REASONS = new Set(['medium_risk', 'voice_medium_risk', 'voice_unknown_turn']);
@@ -2182,7 +2212,11 @@ export function buildWhy(events: TraceEvent[], lastEnding: TraceEndingSummary | 
     const card =
       own.find((e) => e.kind === 'crisis_card_sent' && e.detail.reason === 'high_risk') ??
       own.find((e) => e.kind === 'crisis_card_sent' && !MEDIUM_CARD_REASONS.has(String(e.detail.reason)));
-    if (card) link(card, 'crisis card sent to the browser');
+    if (card)
+      link(
+        card,
+        `crisis card sent to the browser: ${CARD_SHOWN_WORDS[String(card.detail.shown)] ?? 'display not recorded'}`,
+      );
     else
       gap(
         highAnchor.seq,

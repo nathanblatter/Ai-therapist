@@ -150,6 +150,11 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
     what: 'the risk ladder must be complete on record: requirement repeats (at most 3), end_session refused while incomplete (row 19)',
   },
   {
+    key: 'crisis_card_redelivery',
+    field: 'enabled',
+    what: 'crisis card drawn above other overlays and re-opened when re-sent unshown (card delivery)',
+  },
+  {
     key: 'video_input_prototype',
     field: 'enabled',
     what: 'camera input prototype (stage only, demo and sandbox accounts; not part of the study)',

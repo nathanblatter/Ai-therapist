@@ -199,6 +199,8 @@ describe('executeGraduatedResponse — crisis resources go first (ai-therapist-2
       severity: 'high',
       riskScore: 92,
       reason: 'high_risk',
+      // Every card carries the id the browser confirms it with (shared/crisisCardDelivery.ts).
+      emitId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
   });
 

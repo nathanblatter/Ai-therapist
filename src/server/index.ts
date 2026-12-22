@@ -73,6 +73,7 @@ import opsRoutes from './routes/admin/ops.routes.js';
 import adminHealthRoutes from './routes/admin/health.routes.js';
 import consentRoutes from './routes/public/consent.routes.js';
 import participantExperienceRoutes from './routes/public/participantExperience.routes.js';
+import crisisCardsRoutes from './routes/public/crisisCards.routes.js';
 import videoPrototypeRoutes from './routes/public/videoPrototype.routes.js';
 import progressRoutes from './routes/public/progress.routes.js';
 import adminConsentRoutes from './routes/admin/consent.routes.js';
@@ -99,6 +100,7 @@ import { restrictParticipantsToUs } from './middleware/ipFilter.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
 import { startSafetySwitchRefresh } from './services/unknownTurnFloor.js';
 import { startHarnessStateSwitchRefresh } from './services/harnessStateSwitches.js';
+import { startCardDeliverySweep, startCardRedeliverySwitchRefresh } from './services/crisisCardDelivery.service.js';
 import { registerSocketHandlers } from './sockets/socketHandlers.js';
 
 import { createLogger } from './utils/logger.js';
@@ -409,6 +411,9 @@ app.use(consentRoutes());
 // Participant-experience switches, the opening contract and how a session
 // ended (harness PRD P1-P3) -> routes/public/participantExperience.routes.ts.
 app.use(participantExperienceRoutes());
+// Crisis card delivery over HTTP, for a browser whose socket is down (owner
+// only) -> routes/public/crisisCards.routes.ts.
+app.use(crisisCardsRoutes());
 // Video input prototype, stage only (404 everywhere else)
 // -> routes/public/videoPrototype.routes.ts.
 app.use(videoPrototypeRoutes());
@@ -771,6 +776,11 @@ if (isEntrypoint) {
   startSafetySwitchRefresh();
   // The same for the two switches of rows 18 and 19 (services/harnessStateSwitches.ts).
   startHarnessStateSwitchRefresh();
+  // Crisis card delivery (services/crisisCardDelivery.service.ts): its switch
+  // is read the same way, and the sweep that settles an unconfirmed card runs
+  // on every instance from boot.
+  startCardRedeliverySwitchRefresh();
+  startCardDeliverySweep();
 
   httpServer.listen(port, async () => {
     log.info(`Express server running on http://localhost:${port}`);
