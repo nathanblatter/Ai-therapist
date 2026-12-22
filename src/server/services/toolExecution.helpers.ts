@@ -18,6 +18,7 @@ import { isToolTimeoutError } from './toolTimeouts.js';
 import {
   ARTEFACT_TOOL_BLOCKS,
   ARTEFACT_TOOL_NAMES,
+  heldToolArguments,
   outputContentGuardOn,
   outputGuardShadowCallsOn,
 } from '../utils/outputGuardSwitch.js';
@@ -55,6 +56,29 @@ export async function executeLoggedToolCall(
    */
   call: { offeredTools?: ReadonlySet<string> | readonly string[]; argumentsParseError?: string } = {},
 ): Promise<ExecutedToolCall> {
+  // The output content guard (audit row 20): a tool whose arguments are text
+  // the model wrote for the participant to read or keep.
+  //  - system_config.output_content_guard off (the default): the call is
+  //    logged and run exactly as before and nothing is awaited here. No
+  //    screen runs and no moderation call is made, unless
+  //    output_content_guard_shadow is on too: then the screen is started in
+  //    the background and only records.
+  //  - On: the text is screened BEFORE the call is logged, announced to staff
+  //    or run. Flagged or unscreenable text holds the call (a gate that cannot
+  //    be loaded holds it too), and a held call's arguments are written
+  //    nowhere a participant can read and sent to no screen: the transcript
+  //    row carries a marker and a hash (heldToolArguments).
+  let held = false;
+  if (ARTEFACT_TOOL_NAMES.has(toolName) && outputContentGuardOn()) {
+    try {
+      const guard = await import('./outputContentGuard.service.js');
+      held = (await guard.enforceToolArtefact(sessionId, toolName, args, channel === 'chat' ? 'chat' : 'voice')).held;
+    } catch (err) {
+      console.error('[ToolExecution] output content guard could not be consulted; holding the call:', err);
+      held = ARTEFACT_TOOL_BLOCKS.get(toolName) === true;
+    }
+  }
+
   // Log the call to the transcript (same shape as sidebandManager).
   await insertMessagesBatch([
     {
@@ -63,7 +87,15 @@ export async function executeLoggedToolCall(
       message_type: 'tool_call',
       content: `Tool called: ${toolName}`,
       content_redacted: null,
-      metadata: { tool_name: toolName, call_id: callId, arguments: args, status: 'executing', channel },
+      metadata: held
+        ? {
+            tool_name: toolName,
+            call_id: callId,
+            arguments: heldToolArguments(args),
+            status: 'held_by_output_guard',
+            channel,
+          }
+        : { tool_name: toolName, call_id: callId, arguments: args, status: 'executing', channel },
     },
   ]).catch((err) => console.error('[ToolExecution] Failed to log tool_call message:', err));
 
@@ -71,42 +103,33 @@ export async function executeLoggedToolCall(
     void broadcastAdminEventForSession(
       global.io,
       'sideband:tool-call',
-      {
-        sessionId,
-        callId,
-        toolName,
-        args,
-        status: 'executing',
-        channel,
-        timestamp: new Date(),
-      },
+      held
+        ? {
+            sessionId,
+            callId,
+            toolName,
+            argsWithheld: true,
+            status: 'held_by_output_guard',
+            channel,
+            timestamp: new Date(),
+          }
+        : {
+            sessionId,
+            callId,
+            toolName,
+            args,
+            status: 'executing',
+            channel,
+            timestamp: new Date(),
+          },
       sessionId,
     );
   }
 
-  // The output content guard (audit row 20): a tool whose arguments are text
-  // the model wrote for the participant to read or keep.
-  //  - system_config.output_content_guard off (the default): the call runs
-  //    exactly as before and nothing is awaited here. No screen runs and no
-  //    moderation call is made, unless output_content_guard_shadow is on
-  //    too: then the screen is started in the background and only records.
-  //  - On: the text is screened BEFORE the tool runs; flagged or unscreenable
-  //    text holds the call (a gate that cannot be loaded holds it too).
-  let held = false;
-  if (ARTEFACT_TOOL_NAMES.has(toolName)) {
-    if (outputContentGuardOn()) {
-      try {
-        const guard = await import('./outputContentGuard.service.js');
-        held = (await guard.enforceToolArtefact(sessionId, toolName, args, channel === 'chat' ? 'chat' : 'voice')).held;
-      } catch (err) {
-        console.error('[ToolExecution] output content guard could not be consulted; holding the call:', err);
-        held = ARTEFACT_TOOL_BLOCKS.get(toolName) === true;
-      }
-    } else if (outputGuardShadowCallsOn()) {
-      void import('./outputContentGuard.service.js')
-        .then((guard) => guard.shadowToolArtefact(sessionId, toolName, args))
-        .catch((err: unknown) => console.error('[ToolExecution] output content guard shadow failed:', err));
-    }
+  if (ARTEFACT_TOOL_NAMES.has(toolName) && !outputContentGuardOn() && outputGuardShadowCallsOn()) {
+    void import('./outputContentGuard.service.js')
+      .then((guard) => guard.shadowToolArtefact(sessionId, toolName, args))
+      .catch((err: unknown) => console.error('[ToolExecution] output content guard shadow failed:', err));
   }
   if (held) {
     // Not run: nothing is stored and nothing is shown. An error envelope, so

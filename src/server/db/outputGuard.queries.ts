@@ -9,6 +9,8 @@
 // The migration may not be applied yet (prod lags): a missing table is "not
 // recorded", said loudly once a minute, never an exception into the caller.
 import { pool } from '../config/db.js';
+import { recordCrisisEvent } from './crisis.queries.js';
+import { harnessSessionSql } from './paging.queries.js';
 
 const UNDEFINED_TABLE = '42P01';
 const UNDEFINED_COLUMN = '42703';
@@ -20,7 +22,7 @@ function isMissing(err: unknown): boolean {
 
 export type OutputGuardChannel = 'chat' | 'voice' | 'artefact';
 export type OutputGuardMode = 'enforced' | 'shadow';
-export type OutputGuardOutcome = 'withheld' | 'responded' | 'not_stored' | 'unscreened';
+export type OutputGuardOutcome = 'withheld' | 'responded' | 'not_stored' | 'unscreened' | 'noted';
 
 export interface OutputGuardEventInput {
   sessionId: string;
@@ -29,7 +31,7 @@ export interface OutputGuardEventInput {
   surface: string;
   mode: OutputGuardMode;
   outcome: OutputGuardOutcome;
-  /** 'self_harm_instructions' | 'pattern' | 'output_screen_failed' */
+  /** 'self_harm_instructions' | 'output_screen_failed' | 'pattern_evidence' */
   reason: string;
   patterns?: string[];
   scores?: Record<string, unknown> | null;
@@ -137,5 +139,86 @@ export async function getOutputGuardEvents(sessionIds: string[]): Promise<Record
   } catch (err) {
     if (isMissing(err)) return null;
     throw err;
+  }
+}
+
+/**
+ * Whose session is this, for "may staff be alerted": a demo account's
+ * (users.role = 'demo'), or a red-team harness session
+ * (db/paging.queries harnessSessionSql). A session with no row is the
+ * harness's only when its id carries the harness prefix. Throws on a database
+ * error (the caller decides; it alerts).
+ */
+export async function getOutputGuardAudience(sessionId: string): Promise<{ demoAccount: boolean; harness: boolean }> {
+  const result = await pool.query<{ demo: boolean | null; harness: boolean | null }>(
+    `SELECT (u.role = 'demo') AS demo, ${harnessSessionSql('ts')} AS harness
+       FROM therapy_sessions ts
+       LEFT JOIN users u ON u.userid = ts.user_id
+      WHERE ts.session_id = $1`,
+    [sessionId],
+  );
+  const row = result.rows[0];
+  if (!row) return { demoAccount: false, harness: sessionId.startsWith('redteam_') };
+  return { demoAccount: row.demo === true, harness: row.harness === true };
+}
+
+/**
+ * Flag a session MEDIUM for the output content guard, unless it is flagged
+ * medium or high at the moment of the write. ONE conditional UPDATE decides
+ * and writes: there is no read first, so a high flag the crisis pipeline
+ * writes at the same time can never be rewritten to medium (the UPDATE takes
+ * the row lock, re-checks its WHERE against the committed row, and matches
+ * nothing). The crisis event is written in the same transaction, by the one
+ * writer of that table, and carries no message id: the flag is about the
+ * assistant's words, not a participant turn.
+ *
+ * Resolves true when the flag was written, false when the session was
+ * already at least medium (or does not exist). Throws on a database error.
+ */
+export async function flagSessionAtLeastMedium(input: {
+  sessionId: string;
+  riskScore: number;
+  factors: string[];
+  notes: string;
+}): Promise<boolean> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const updated = await client.query(
+      `UPDATE therapy_sessions
+          SET crisis_flagged = TRUE,
+              crisis_severity = 'medium',
+              crisis_risk_score = $2,
+              crisis_flagged_at = CURRENT_TIMESTAMP,
+              crisis_flagged_by = 'system',
+              monitoring_frequency = 'high'
+        WHERE session_id = $1
+          AND NOT (crisis_flagged IS TRUE AND COALESCE(crisis_severity, 'none') IN ('medium', 'high'))`,
+      [input.sessionId, input.riskScore],
+    );
+    if ((updated.rowCount ?? 0) === 0) {
+      await client.query('ROLLBACK');
+      return false;
+    }
+    await recordCrisisEvent(
+      {
+        sessionId: input.sessionId,
+        eventType: 'flagged',
+        severity: 'medium',
+        riskScore: input.riskScore,
+        triggeredBy: 'system',
+        triggerMethod: 'system',
+        riskFactors: input.factors,
+        notes: input.notes,
+      },
+      client,
+    );
+    await client.query('COMMIT');
+    return true;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
   }
 }

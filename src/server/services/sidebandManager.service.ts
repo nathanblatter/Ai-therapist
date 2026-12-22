@@ -53,6 +53,7 @@ import { emitCrisisResources, hasEmittedHighRiskResources } from './crisisResour
 import { noteClinicalSteer, noteSidebandDown } from './videoPrototype.service.js';
 import type { CrisisStateSource } from './crisisPaging.service.js';
 import { SAFETY_TOOLS } from './toolSafety.js';
+import { outputGuardMayCall } from '../utils/outputGuardSwitch.js';
 import { withReadDeadline } from '../utils/readDeadline.js';
 import { isToolTimeoutError, toolTimeoutMs } from './toolTimeouts.js';
 import { clearVoiceToolOutcomes, reportVoiceToolOutcome, voiceOverlayEvent, withScreenNote } from './toolOverlays.js';
@@ -2760,9 +2761,13 @@ export class SidebandManager {
     // system_config.output_content_guard on. With it off the call returns at
     // once and makes no moderation call, unless output_content_guard_shadow
     // is on (then it records in shadow, within the guard's own call budget).
-    void import('./outputContentGuard.service.js')
-      .then((guard) => guard.screenVoiceAssistantTurn(sessionId, text, 'live'))
-      .catch((err: unknown) => console.error('[Live] output content guard could not be started:', err));
+    // The switch is asked first, from memory: with both off the guard's
+    // module is not even loaded here.
+    if (outputGuardMayCall()) {
+      void import('./outputContentGuard.service.js')
+        .then((guard) => guard.screenVoiceAssistantTurn(sessionId, text, 'live'))
+        .catch((err: unknown) => console.error('[Live] output content guard could not be started:', err));
+    }
 
     void (async () => {
       try {

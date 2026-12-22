@@ -28,6 +28,7 @@
 // the values current, an absent, malformed or unreadable row is off, and a
 // row that stops being readable keeps the last value read. A process that has
 // never read a row answers off.
+import { createHash } from 'node:crypto';
 import { createLogger } from './logger.js';
 import { getSystemConfigByKey } from '../db/config.queries.js';
 
@@ -235,6 +236,11 @@ export function startPendingParticipantScreen(sessionId: string): void {
  * from someone who needs it. It is screened and recorded.
  */
 export const ARTEFACT_TOOL_BLOCKS: ReadonlyMap<string, boolean> = new Map([
+  // Stored and shown back: the goal (the session screen and
+  // recall_session_goal) and a remembered fact (the participant's memory
+  // list, and later sessions' prompts).
+  ['set_session_goal', true],
+  ['remember_this', true],
   ['create_custom_worksheet', true],
   ['assign_practice', true],
   ['show_journaling_prompt', true],
@@ -243,3 +249,21 @@ export const ARTEFACT_TOOL_BLOCKS: ReadonlyMap<string, boolean> = new Map([
 ]);
 
 export const ARTEFACT_TOOL_NAMES: ReadonlySet<string> = new Set(ARTEFACT_TOOL_BLOCKS.keys());
+
+/**
+ * What a HELD tool call leaves in the transcript in place of its arguments: a
+ * marker and a hash, never the text. A participant can read their own
+ * `messages` rows (GET /api/sessions/:id returns their metadata whole), so
+ * arguments the guard held must not be in one; the text itself is on the
+ * guard's own record (output_guard_events.withheld_content), which no route
+ * serves.
+ */
+export function heldToolArguments(args: unknown): { withheld_by: 'output_content_guard'; sha256: string } {
+  let json = '';
+  try {
+    json = JSON.stringify(args) ?? '';
+  } catch {
+    json = '';
+  }
+  return { withheld_by: 'output_content_guard', sha256: createHash('sha256').update(json, 'utf8').digest('hex') };
+}

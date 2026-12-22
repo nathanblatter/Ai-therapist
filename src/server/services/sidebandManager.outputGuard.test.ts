@@ -45,6 +45,7 @@ vi.mock('../utils/sessionHelpers.js', () => ({
 vi.mock('./outputContentGuard.service.js', () => ({ screenVoiceAssistantTurn: screenVoiceAssistantTurnMock }));
 
 import { sidebandManager } from './sidebandManager.service.js';
+import { _setOutputGuardForTests, _setOutputGuardShadowForTests } from '../utils/outputGuardSwitch.js';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Internal = any;
@@ -92,7 +93,27 @@ afterEach(() => {
 });
 
 describe('GPT-Live assistant turns and the output content guard', () => {
-  it('hands each assembled assistant turn to the voice screen once, as a GPT-Live turn', async () => {
+  afterEach(() => {
+    _setOutputGuardForTests(null);
+    _setOutputGuardShadowForTests(null);
+  });
+
+  it('BOTH SWITCHES OFF (the default): the guard is not even reached', async () => {
+    await attach('og-live-0');
+    await assistantSays('og-live-0', 'That sounds really heavy.');
+    expect(screenVoiceAssistantTurnMock).not.toHaveBeenCalled();
+    expect(assistantRows()).toHaveLength(1);
+  });
+
+  it('shadow calls on, guard off: the turn is handed over (the guard decides what a shadow screen does)', async () => {
+    _setOutputGuardShadowForTests(true);
+    await attach('og-live-s');
+    await assistantSays('og-live-s', 'I hear you.');
+    expect(screenVoiceAssistantTurnMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('guard ON: hands each assembled assistant turn to the voice screen once, as a GPT-Live turn', async () => {
+    _setOutputGuardForTests(true);
     await attach('og-live-1');
     await assistantSays('og-live-1', 'That sounds really heavy.');
     expect(screenVoiceAssistantTurnMock).toHaveBeenCalledTimes(1);
@@ -101,6 +122,7 @@ describe('GPT-Live assistant turns and the output content guard', () => {
   });
 
   it('a guard that throws costs the turn nothing: the row is still written', async () => {
+    _setOutputGuardForTests(true);
     screenVoiceAssistantTurnMock.mockImplementation(() => {
       throw new Error('guard broke');
     });

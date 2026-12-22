@@ -1408,6 +1408,51 @@ describe('output content guard call sites (audit row 20)', () => {
     });
   });
 
+  it('switch ON, held: the arguments are in NO transcript row, NO staff event and NO analytics row', async () => {
+    const { _setOutputGuardForTests } = await import('../utils/outputGuardSwitch.js');
+    _setOutputGuardForTests(true);
+    const order: string[] = [];
+    guardMocks.enforceToolArtefact.mockImplementation(async () => {
+      order.push('screen');
+      return { held: true };
+    });
+    insertMessagesBatchMock.mockImplementation(async (batch: Array<{ message_type?: string }>) => {
+      if (batch[0]?.message_type === 'tool_call') order.push('tool_call row');
+      return [{ message_id: 1 }];
+    });
+    const { upstream } = await bringUp();
+    insertMessagesBatchMock.mockClear();
+    broadcastMock.mockClear();
+    callWorksheet(upstream);
+    await flush();
+
+    // Screened before the call was logged or announced to staff.
+    expect(order).toEqual(['screen', 'tool_call row']);
+    const written = JSON.stringify(insertMessagesBatchMock.mock.calls);
+    expect(written).not.toContain('A few steps for tonight');
+    expect(written).not.toContain('Evening plan');
+    const callRow = insertMessagesBatchMock.mock.calls
+      .flatMap((c: unknown[]) => c[0] as Array<{ message_type: string; metadata: Record<string, unknown> }>)
+      .find((r) => r.message_type === 'tool_call');
+    expect(callRow?.metadata).toEqual({
+      tool_name: 'create_custom_worksheet',
+      call_id: 'ws_1',
+      arguments: { withheld_by: 'output_content_guard', sha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      channel: 'grok',
+      status: 'held_by_output_guard',
+    });
+    const staff = broadcastMock.mock.calls
+      .filter((c: unknown[]) => c[1] === 'sideband:tool-call')
+      .map((c: unknown[]) => c[2]);
+    expect(staff.length).toBeGreaterThan(0);
+    for (const event of staff) {
+      expect(event).not.toHaveProperty('args');
+      expect(event).toMatchObject({ argsWithheld: true, status: 'held_by_output_guard' });
+    }
+    expect(JSON.stringify(broadcastMock.mock.calls)).not.toContain('A few steps for tonight');
+    expect(insertToolInvocationMock).toHaveBeenCalledWith(SESSION, 'create_custom_worksheet', null, true);
+  });
+
   it('switch ON, clean: the tool runs and the browser is told once, before the outcome', async () => {
     const { _setOutputGuardForTests } = await import('../utils/outputGuardSwitch.js');
     _setOutputGuardForTests(true);

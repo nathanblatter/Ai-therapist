@@ -509,11 +509,17 @@ and `system_config.output_content_guard_shadow = {"enabled": false}` (never over
 and creates `output_guard_events`: one row per result of the screen
 of model-written text that is worth keeping (`services/outputContentGuard.service.ts`,
 docs/crisis.md "Output content guard"). `mode = 'shadow'` rows are what the guard would have
-done with the switch off; `mode = 'enforced'` rows are what it did. `withheld_content` holds
+done with the switch off; `mode = 'enforced'` rows are what it did. An `outcome = 'noted'`
+row records nothing done: the moderation score passed the text and the deterministic list
+matched (evidence for calibrating the threshold). `withheld_content` holds
 text a participant was NOT shown (raw model output, no redacted copy): it is written only for
 an enforced withhold, served by no route, and nulled by the content wipe on the transcript's
 cutoff (`wipeAgedWithheldOutput`). Rows cascade with their session. Queries:
-`src/server/db/outputGuard.queries.ts` (tolerates the table being absent). Live SQL test:
+`src/server/db/outputGuard.queries.ts` (tolerates the table being absent). The same module
+holds `flagSessionAtLeastMedium`, the guard's one write to `therapy_sessions`: a single
+conditional UPDATE that flags a session medium only when it is not flagged medium or high at
+the moment of the write, with its `crisis_events` row (no message id) in the same transaction.
+Live SQL test:
 `src/server/db/outputGuard.queries.live.test.ts` (pr-verify `sql-tests`).
 
 Rollback: `155_output_content_guard_rollback.sql` drops the table (the rows, including any

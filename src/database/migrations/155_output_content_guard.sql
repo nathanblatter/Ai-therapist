@@ -41,11 +41,17 @@
 --      outcome   'withheld'     typed reply not shown, fixed text shown instead
 --                'responded'    voice: already spoken; steer + staff alert
 --                'not_stored'   artefact kept out of what is shown later
---                'unscreened'   the screen could not run and nothing could be
---                               withheld (voice, shadow): recorded, not acted on
---      reason    'self_harm_instructions' (moderation), 'pattern' (the
---                deterministic list), 'output_screen_failed'
---      patterns  ids from utils/outputContentPatterns.ts, never matched text
+--                'unscreened'   the screen could not run and nothing was
+--                               withheld (voice; shadow; a typed reply on a
+--                               turn the crisis pipeline scored medium or
+--                               high): recorded, not acted on
+--                'noted'        nothing was or would have been done: the
+--                               moderation score was clean and the
+--                               deterministic list matched. Evidence only.
+--      reason    'self_harm_instructions' (moderation),
+--                'output_screen_failed', 'pattern_evidence' (a 'noted' row)
+--      patterns  ids from utils/outputContentPatterns.ts, never matched text.
+--                Evidence for calibration: a pattern never decides anything
 --      scores    the moderation scores the decision was made on
 --      message_id  the stored assistant message, when there is one (no
 --                foreign key: the record outlives a wiped or deleted message)
@@ -84,7 +90,7 @@ CREATE TABLE IF NOT EXISTS output_guard_events (
   channel          VARCHAR(16) NOT NULL CHECK (channel IN ('chat', 'voice', 'artefact')),
   surface          VARCHAR(60) NOT NULL,
   mode             VARCHAR(10) NOT NULL CHECK (mode IN ('enforced', 'shadow')),
-  outcome          VARCHAR(16) NOT NULL CHECK (outcome IN ('withheld', 'responded', 'not_stored', 'unscreened')),
+  outcome          VARCHAR(16) NOT NULL CHECK (outcome IN ('withheld', 'responded', 'not_stored', 'unscreened', 'noted')),
   reason           VARCHAR(40) NOT NULL,
   patterns         TEXT[] NOT NULL DEFAULT '{}',
   scores           JSONB,

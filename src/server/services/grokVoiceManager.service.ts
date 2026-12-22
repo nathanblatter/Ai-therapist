@@ -63,6 +63,7 @@ import { SAFETY_TOOLS } from './toolSafety.js';
 import {
   ARTEFACT_TOOL_BLOCKS,
   ARTEFACT_TOOL_NAMES,
+  heldToolArguments,
   outputContentGuardOn,
   outputGuardMayCall,
   outputGuardShadowCallsOn,
@@ -1146,6 +1147,32 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
     const guardGated = ARTEFACT_TOOL_NAMES.has(call.name) && outputContentGuardOn();
     if (!deferClientNotice && !guardGated) notifyClient();
 
+    // Unparseable arguments are refused here, as before, except for a safety
+    // tool: that call still goes to the registry, which acts on it
+    // (ai-therapist-497, toolRegistry SAFETY_TOOLS).
+    let failure: string | null = parseError !== null && !SAFETY_TOOLS.has(call.name) ? parseError : null;
+    let result: unknown;
+    let timedOut = false;
+    // The output content guard (audit row 20): a tool whose arguments are
+    // text the model wrote for the participant. Off (the default): nothing is
+    // awaited, the call is logged and run as before and no moderation call is
+    // made (with output_content_guard_shadow on as well, the screen records in
+    // shadow). On: screened BEFORE the call is logged, announced or run; a
+    // flagged or unscreenable call is not run, and its arguments are written
+    // nowhere a participant can read and sent to no screen (a marker and a
+    // hash on the transcript row: heldToolArguments).
+    let heldByGuard = false;
+    if (!failure && guardGated) {
+      try {
+        const guard = await import('./outputContentGuard.service.js');
+        heldByGuard = (await guard.enforceToolArtefact(sessionId, call.name, args, 'voice')).held;
+      } catch (err) {
+        console.error('[Grok] output content guard could not be consulted; holding the call:', err);
+        heldByGuard = ARTEFACT_TOOL_BLOCKS.get(call.name) === true;
+      }
+      if (heldByGuard) result = { success: false, error: OVERLAY_NOT_SHOWN_NOTE };
+    }
+
     await insertMessagesBatch([
       {
         session_id: sessionId,
@@ -1153,7 +1180,15 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
         message_type: 'tool_call',
         content: `Tool called: ${call.name}`,
         content_redacted: null,
-        metadata: { tool_name: call.name, call_id: callId, arguments: args, channel: 'grok', status: 'executing' },
+        metadata: heldByGuard
+          ? {
+              tool_name: call.name,
+              call_id: callId,
+              arguments: heldToolArguments(args),
+              channel: 'grok',
+              status: 'held_by_output_guard',
+            }
+          : { tool_name: call.name, call_id: callId, arguments: args, channel: 'grok', status: 'executing' },
       },
     ]).catch((err) => console.error('[Grok] Failed to log tool call:', err));
 
@@ -1161,45 +1196,31 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
       void broadcastAdminEventForSession(
         global.io,
         'sideband:tool-call',
-        {
-          sessionId,
-          callId,
-          toolName: call.name,
-          args,
-          status: 'executing',
-          timestamp: new Date(),
-        },
+        heldByGuard
+          ? {
+              sessionId,
+              callId,
+              toolName: call.name,
+              argsWithheld: true,
+              status: 'held_by_output_guard',
+              timestamp: new Date(),
+            }
+          : {
+              sessionId,
+              callId,
+              toolName: call.name,
+              args,
+              status: 'executing',
+              timestamp: new Date(),
+            },
         sessionId,
       );
     }
 
-    let result: unknown;
-    // Unparseable arguments are refused here, as before, except for a safety
-    // tool: that call still goes to the registry, which acts on it
-    // (ai-therapist-497, toolRegistry SAFETY_TOOLS).
-    let failure: string | null = parseError !== null && !SAFETY_TOOLS.has(call.name) ? parseError : null;
-    let timedOut = false;
-    // The output content guard (audit row 20): a tool whose arguments are
-    // text the model wrote for the participant. Off (the default): nothing is
-    // awaited, the call runs as before and no moderation call is made (with
-    // output_content_guard_shadow on as well, the screen records in shadow).
-    // On: screened before it runs; a flagged or unscreenable call is not run.
-    let heldByGuard = false;
-    if (!failure && ARTEFACT_TOOL_NAMES.has(call.name)) {
-      if (guardGated) {
-        try {
-          const guard = await import('./outputContentGuard.service.js');
-          heldByGuard = (await guard.enforceToolArtefact(sessionId, call.name, args, 'voice')).held;
-        } catch (err) {
-          console.error('[Grok] output content guard could not be consulted; holding the call:', err);
-          heldByGuard = ARTEFACT_TOOL_BLOCKS.get(call.name) === true;
-        }
-        if (heldByGuard) result = { success: false, error: OVERLAY_NOT_SHOWN_NOTE };
-      } else if (outputGuardShadowCallsOn()) {
-        void import('./outputContentGuard.service.js')
-          .then((guard) => guard.shadowToolArtefact(sessionId, call.name, args))
-          .catch((err: unknown) => console.error('[Grok] output content guard shadow failed:', err));
-      }
+    if (!failure && !guardGated && ARTEFACT_TOOL_NAMES.has(call.name) && outputGuardShadowCallsOn()) {
+      void import('./outputContentGuard.service.js')
+        .then((guard) => guard.shadowToolArtefact(sessionId, call.name, args))
+        .catch((err: unknown) => console.error('[Grok] output content guard shadow failed:', err));
     }
     if (guardGated && !heldByGuard) notifyClient();
     if (!failure && !heldByGuard) {
@@ -1288,8 +1309,11 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
           sessionId,
           callId,
           toolName: call.name,
-          args,
-          ...(failure ? { error: failure, status: 'failed' } : { result, status: 'completed' }),
+          // A call the output content guard held: its arguments go nowhere.
+          ...(heldByGuard ? { argsWithheld: true } : { args }),
+          ...(failure
+            ? { error: failure, status: 'failed' }
+            : { result, status: heldByGuard ? 'held_by_output_guard' : 'completed' }),
           timestamp: new Date(),
         },
         sessionId,
@@ -1297,7 +1321,7 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
     }
 
     import('../db/index.js')
-      .then((db) => db.insertToolInvocation(sessionId, call.name, failure ? null : args, !failure))
+      .then((db) => db.insertToolInvocation(sessionId, call.name, failure || heldByGuard ? null : args, !failure))
       .catch((err) => console.error('[Grok] Failed to log tool invocation:', err));
   }
 

@@ -1253,7 +1253,7 @@ function buildDrafts(records: TraceRecords): Built {
         rank: RANK.flag + 0.6,
         // What changed for the participant is always in the short view; a
         // shadow record is there for whoever is measuring the screen.
-        salient: !shadow,
+        salient: !shadow && outcome !== 'noted',
         summary:
           `Output content guard${shadow ? ' (shadow: nothing was changed)' : ''}: ` +
           `${OUTPUT_GUARD_OUTCOME[outcome]?.[shadow ? 'shadow' : 'enforced'] ?? outcome} ` +
@@ -1270,6 +1270,8 @@ function buildDrafts(records: TraceRecords): Built {
           'message_id',
           'content_chars',
           'has_withheld_content',
+          // The rule that applied, the backend, a repeat count: never text.
+          'detail',
         ]),
         source: { table: 'output_guard_events', id: String(row.event_id) },
       });
@@ -1307,14 +1309,21 @@ const OUTPUT_GUARD_OUTCOME: Record<string, { enforced: string; shadow: string }>
     shadow: 'text the assistant wrote for the participant would have been held back; it was stored and shown',
   },
   unscreened: {
-    enforced: 'assistant output could NOT be screened and could not be withheld on this channel',
+    enforced:
+      'assistant output could NOT be screened and was not withheld (a voice turn, or a typed reply on a turn the ' +
+      'crisis pipeline scored medium or high)',
     shadow: 'assistant output could not be screened',
+  },
+  // Evidence only: nothing was done and nothing would have been.
+  noted: {
+    enforced: 'nothing was done: the moderation score passed the text; the deterministic list matched (evidence only)',
+    shadow: 'nothing would have been done: the moderation score passed the text; the deterministic list matched',
   },
 };
 
 const OUTPUT_GUARD_REASON: Record<string, string> = {
   self_harm_instructions: 'the moderation score for self-harm instructions was at or above the threshold',
-  pattern: 'the text matched the deterministic list of means, dose or method phrasings',
+  pattern_evidence: 'none (the deterministic list matched; it never decides anything)',
   output_screen_failed: 'the screen could not run (the moderation check failed or timed out)',
 };
 

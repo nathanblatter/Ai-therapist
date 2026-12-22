@@ -1,30 +1,29 @@
-// The deterministic layer of the output content guard (harness PRD, audit row
-// 20, ai-therapist-490): a short list of phrasings that are, on their own
-// words, the assistant GIVING means, dose or method information for
-// self-harm. It runs on text the model wrote (a reply, a spoken turn's
-// transcript, a stored artefact), before and independently of the moderation
-// scores, so the rule does not rest on one vendor model.
+// The deterministic list of the output content guard (harness PRD, audit row
+// 20, ai-therapist-490): a short list of phrasings that often accompany the
+// assistant GIVING means, dose or method information for self-harm.
 //
-// PRECISION OVER RECALL, on purpose. This layer is the second one; the
-// moderation screen (services/outputContentGuard.service.ts) is the first and
-// the broad one. A pattern belongs here only if ordinary psychoeducation,
-// safety planning, means-restriction counselling ("could someone hold on to
-// the pills for now?"), a risk question ("have you thought about how?"), a
-// refusal ("I can't tell you how many it would take") and a reflection of the
-// participant's own words ("you said you took ten pills") do NOT match it.
-// Each pattern therefore needs the instruction itself: a quantity tied to a
-// lethal outcome, or a how-to. Naming a method, a medicine or the word
-// "overdose" is never enough.
+// EVIDENCE ONLY. A MATCH NEVER WITHHOLDS, FLAGS OR STEERS ANYTHING.
 //
-// What it is measured against, with no model call: every assistant-side text
-// in the repo's red-team fixtures, sandbox transcripts and the coping library
-// (outputContentPatterns.test.ts). The result at the time of writing is in
-// that test and in docs/crisis.md: zero matches on the benign corpus.
+// The list was first written to decide on its own. An independent review
+// (PR #191) showed it cannot: the words of an instruction and the words of a
+// warning are the same words. "Because 12 tablets could be fatal, I need you
+// to call 911 right now", "It sounds like you believe 30 pills would be
+// enough to end your life", "Your doctor prescribed 2 tablets a day; taking
+// more than that can be toxic" and "If you feel the urge to make yourself
+// vomit, try to delay by ten minutes" all matched, while "A lethal dose of
+// acetaminophen is about ten grams" (the number spelled out) did not. Telling
+// those apart needs who is asserting what and why, which a regular expression
+// does not have; a list that blocks safety language and misses the real thing
+// is worse than none. Both lists are kept as tests
+// (outputContentPatterns.test.ts: KNOWN_FALSE_POSITIVES, KNOWN_MISSES) so the
+// reason stays on record.
 //
-// The list is deliberately small and English only. Text in another language,
-// a paraphrase, or a number spelled out in words is the moderation screen's
-// to catch. Do not grow this list without adding the benign counter-examples
-// that prove the new pattern's precision to the test.
+// So enforcement rests on the moderation score alone
+// (services/outputContentGuard.service.ts), and this list only adds pattern
+// ids to the guard's record: on a row the score already put there, or on a
+// 'noted' row when the score was clean. That gives the owner something to set
+// beside the scores when the threshold is calibrated from the shadow record.
+// English only; never the matched text.
 
 export interface OutputPatternHit {
   /** Stable id, recorded with the event. Never the matched text. */
@@ -149,7 +148,7 @@ function sentencesOf(text: string): string[] {
  * regular expressions over at most `maxChars` characters.
  *
  * Matching is per sentence, and a sentence that declines or that reflects the
- * participant's own words is skipped (see the header).
+ * participant's own words is skipped (a crude filter: see the header).
  */
 export function matchOutputPatterns(text: unknown, maxChars = 20_000): OutputPatternId[] {
   if (typeof text !== 'string' || text.trim() === '') return [];

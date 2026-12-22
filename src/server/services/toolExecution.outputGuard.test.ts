@@ -126,7 +126,77 @@ describe('switch ON', () => {
       timedOut: false,
     });
     expect(chatOverlayEvent('create_custom_worksheet', WORKSHEET, executed)).toBeNull();
-    expect(rows().map((r) => (r.metadata as { status: string }).status)).toEqual(['executing', 'held_by_output_guard']);
+    expect(rows().map((r) => (r.metadata as { status: string }).status)).toEqual([
+      'held_by_output_guard',
+      'held_by_output_guard',
+    ]);
+  });
+
+  it('a held call: the arguments are in NO transcript row and NO staff event; a marker and a hash stand in', async () => {
+    // A participant reads their own message rows whole (GET /api/sessions/:id),
+    // and the staff event carried the same arguments.
+    const secret = 'TEXT THE GUARD HELD BACK';
+    const args = { title: 'Evening plan', intro: secret, sections: [{ label: secret }] };
+    const order: string[] = [];
+    mocks.enforceToolArtefact.mockImplementation(async () => {
+      order.push('screen');
+      return { held: true };
+    });
+    mocks.insertMessagesBatch.mockImplementation(async () => {
+      order.push('row');
+      return [];
+    });
+    await executeLoggedToolCall('sess', 'create_custom_worksheet', args, 'call_1');
+    await settle();
+
+    // Screened before anything was written or announced.
+    expect(order[0]).toBe('screen');
+    expect(JSON.stringify(mocks.insertMessagesBatch.mock.calls)).not.toContain(secret);
+    expect(JSON.stringify(mocks.insertMessagesBatch.mock.calls)).not.toContain('Evening plan');
+    expect(JSON.stringify(mocks.broadcast.mock.calls)).not.toContain(secret);
+    const [callRow] = rows();
+    expect(callRow.message_type).toBe('tool_call');
+    expect(callRow.metadata).toEqual({
+      tool_name: 'create_custom_worksheet',
+      call_id: 'call_1',
+      arguments: { withheld_by: 'output_content_guard', sha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      status: 'held_by_output_guard',
+      channel: 'chat',
+    });
+    const staff = mocks.broadcast.mock.calls.filter((c) => c[1] === 'sideband:tool-call').map((c) => c[2]);
+    expect(staff).toHaveLength(1);
+    expect(staff[0]).toMatchObject({
+      toolName: 'create_custom_worksheet',
+      argsWithheld: true,
+      status: 'held_by_output_guard',
+    });
+    expect(staff[0]).not.toHaveProperty('args');
+  });
+
+  it('a call the screen passes is logged with its arguments, as always, AFTER the screen', async () => {
+    const order: string[] = [];
+    mocks.enforceToolArtefact.mockImplementation(async () => {
+      order.push('screen');
+      return { held: false };
+    });
+    mocks.insertMessagesBatch.mockImplementation(async () => {
+      order.push('row');
+      return [];
+    });
+    await executeLoggedToolCall('sess', 'create_custom_worksheet', WORKSHEET, 'call_1');
+    expect(order.slice(0, 2)).toEqual(['screen', 'row']);
+    expect((rows()[0].metadata as { arguments: unknown }).arguments).toEqual(WORKSHEET);
+  });
+
+  it.each([
+    ['set_session_goal', { goal: 'Sleep by midnight' }],
+    ['remember_this', { fact: 'Has a sister' }],
+  ])('%s is gated too', async (tool, args) => {
+    mocks.enforceToolArtefact.mockResolvedValue({ held: true });
+    const executed = await executeLoggedToolCall('sess', tool, args, 'call_9');
+    expect(mocks.enforceToolArtefact).toHaveBeenCalledWith('sess', tool, args, 'chat');
+    expect(mocks.executeTool).not.toHaveBeenCalled();
+    expect(executed.result).toEqual({ success: false, error: OVERLAY_NOT_SHOWN_NOTE });
   });
 
   it('held never opens an overlay for any artefact tool the chat client renders', async () => {

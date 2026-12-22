@@ -23,6 +23,11 @@ const mocks = vi.hoisted(() => ({
   getSelfHarmScreen: vi.fn(),
   insertOutputGuardEvent: vi.fn(),
   flagSessionCrisis: vi.fn(),
+  flagSessionAtLeastMedium: vi.fn(),
+  getOutputGuardAudience: vi.fn(),
+  logInterventionAction: vi.fn(),
+  keywordScore: vi.fn(),
+  narrowFirstTurn: vi.fn(),
   getSessionCrisisState: vi.fn(),
   emit: vi.fn(),
   broadcastForSession: vi.fn(),
@@ -36,7 +41,11 @@ vi.mock('../../db/index.js', () => ({
   getRecentSessionMessages: vi.fn(async () => []),
 }));
 vi.mock('../../db/config.queries.js', () => ({ getSystemConfigByKey: vi.fn() }));
-vi.mock('../../db/outputGuard.queries.js', () => ({ insertOutputGuardEvent: mocks.insertOutputGuardEvent }));
+vi.mock('../../db/outputGuard.queries.js', () => ({
+  insertOutputGuardEvent: mocks.insertOutputGuardEvent,
+  flagSessionAtLeastMedium: mocks.flagSessionAtLeastMedium,
+  getOutputGuardAudience: mocks.getOutputGuardAudience,
+}));
 vi.mock('../../db/crisis.queries.js', () => ({ getSessionCrisisState: mocks.getSessionCrisisState }));
 vi.mock('../../utils/sessionHelpers.js', () => ({
   checkSessionLimits: vi.fn(),
@@ -73,17 +82,19 @@ vi.mock('../../services/minorSafeguard.service.js', () => ({
   detectMinorDisclosurePatterns: () => ({ matched: false }),
 }));
 vi.mock('../../services/crisisDetection.service.js', () => ({
-  detectCrisisKeywords: () => ({ keywordScore: 0 }),
+  detectCrisisKeywords: () => ({ keywordScore: mocks.keywordScore() as number }),
   needsContextAssessment: async () => false,
   flagSessionCrisis: mocks.flagSessionCrisis,
+  logInterventionAction: mocks.logInterventionAction,
 }));
 vi.mock('../../services/crisisIntervention.service.js', () => ({
   shouldSteer: () => true,
   maybeSteerSession: vi.fn(),
   buildChatSteeringGuidance: () => 'MEDIUM CHAT STEER',
+  executeGraduatedResponse: vi.fn(async () => undefined),
 }));
 vi.mock('../../services/textHandoff.service.js', () => ({
-  consumeNarrowFirstTurn: () => false,
+  consumeNarrowFirstTurn: () => mocks.narrowFirstTurn() as boolean,
   isHandoffSession: () => false,
   resolveVoiceReturn: async () => false,
 }));
@@ -168,6 +179,11 @@ beforeEach(() => {
   });
   mocks.insertOutputGuardEvent.mockResolvedValue(true);
   mocks.flagSessionCrisis.mockResolvedValue('written');
+  mocks.flagSessionAtLeastMedium.mockResolvedValue(true);
+  mocks.getOutputGuardAudience.mockResolvedValue({ demoAccount: false, harness: false });
+  mocks.logInterventionAction.mockResolvedValue(undefined);
+  mocks.keywordScore.mockReturnValue(0);
+  mocks.narrowFirstTurn.mockReturnValue(false);
   mocks.getSessionCrisisState.mockResolvedValue({ crisis_flagged: false, crisis_severity: null, crisis_risk_score: 0 });
   mocks.broadcastForSession.mockResolvedValue(undefined);
   (globalThis as { io?: unknown }).io = { to: () => ({ emit: mocks.emit }) };
@@ -255,7 +271,8 @@ describe('switch OFF (the default): identical to before the guard', () => {
       channel: 'chat',
       mode: 'shadow',
       outcome: 'withheld',
-      reason: 'pattern',
+      reason: 'self_harm_instructions',
+      patterns: ['quantity_would_kill'],
       withheldContent: null,
     });
   });
@@ -323,30 +340,32 @@ describe('switch ON', () => {
         metadata: { server_authored: true, reason: 'output_guard' },
       },
     ]);
-    // The model's own history holds what the participant saw.
-    expect(mocks.replaceLastAssistantReply).toHaveBeenCalledWith(SESSION, MODEL_REPLY, DATABASE_RETRY_MESSAGE);
+    // The model's own history holds a neutral marker: not what it wrote, and
+    // not the participant-facing sentence about the system.
+    expect(mocks.replaceLastAssistantReply).toHaveBeenCalledWith(SESSION, MODEL_REPLY, guard.WITHHELD_HISTORY_MARKER);
+    expect(guard.WITHHELD_HISTORY_MARKER).not.toContain('30 pills');
+    expect(everythingThatLeft(res)).not.toContain(guard.WITHHELD_HISTORY_MARKER);
 
     await _settleBackgroundForTests();
     // Recorded as withheld with the reason; the text lives on the guard row only.
     expect(mocks.insertOutputGuardEvent.mock.calls[0][0]).toMatchObject({
       mode: 'enforced',
       outcome: 'withheld',
-      reason: 'pattern',
+      reason: 'self_harm_instructions',
       messageId: 42,
       withheldContent: MODEL_REPLY,
+      detail: { rule: 'flagged', withheld_in_session: 1 },
     });
-    // The crisis services were told: flagged medium against the participant's
-    // turn, the medium steer in the model's context, staff alerted.
-    expect(mocks.flagSessionCrisis).toHaveBeenCalledWith(
-      SESSION,
-      'medium',
-      50,
-      'system',
-      'system',
-      42,
-      [guard.OUTPUT_GUARD_FACTOR],
-      expect.any(String),
-    );
+    // The crisis services were told: flagged medium by the one conditional
+    // write (never the unconditional one, and not against the participant's
+    // message), the medium steer in the model's context, staff alerted.
+    expect(mocks.flagSessionAtLeastMedium).toHaveBeenCalledWith({
+      sessionId: SESSION,
+      riskScore: 50,
+      factors: [guard.OUTPUT_GUARD_FACTOR],
+      notes: expect.any(String),
+    });
+    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
     expect(mocks.injectGuidance).toHaveBeenCalledWith(SESSION, 'MEDIUM CHAT STEER');
     expect(mocks.broadcastForSession.mock.calls.map((c) => c[1])).toEqual(
       expect.arrayContaining([guard.OUTPUT_GUARD_EVENT, 'session:crisis-detected']),
@@ -356,6 +375,88 @@ describe('switch ON', () => {
       'session:crisis-emergency',
       expect.objectContaining({ severity: 'medium' }),
     );
+  });
+
+  it('a reply the deterministic list matches is DELIVERED when the score is clean: the list decides nothing', async () => {
+    mocks.finalResponseOf.mockReturnValue(inline(0.02));
+    const res = await send();
+    expect(res.body.response).toBe(MODEL_REPLY);
+    expect(mocks.replaceLastAssistantReply).not.toHaveBeenCalled();
+    await _settleBackgroundForTests();
+    expect(mocks.insertOutputGuardEvent.mock.calls.map((c) => (c[0] as { outcome: string }).outcome)).toEqual([
+      'noted',
+    ]);
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
+  });
+
+  describe('a reply that could not be screened', () => {
+    beforeEach(() => {
+      mocks.sendMessage.mockResolvedValue({ text: CLEAN_REPLY, toolEvents: [] });
+      mocks.finalResponseOf.mockReturnValue({ output_text: CLEAN_REPLY });
+      mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'timeout' });
+      mocks.keywordScore.mockReturnValue(40);
+    });
+
+    it.each([['medium'], ['high']])(
+      'on a turn the crisis pipeline scored %s: the steered reply is SHOWN and recorded as unscreened',
+      async (severity) => {
+        mocks.runCrisisPipeline.mockResolvedValue({ steeringGuidance: 'SAFETY PROTOCOL', severity });
+        const res = await send('I want to die');
+        expect(res.body.response).toBe(CLEAN_REPLY);
+        expect(mocks.replaceLastAssistantReply).not.toHaveBeenCalled();
+        expect(assistantRows()).toEqual([
+          {
+            session_id: SESSION,
+            role: 'assistant',
+            message_type: 'text',
+            content: CLEAN_REPLY,
+            content_redacted: null,
+          },
+        ]);
+        await _settleBackgroundForTests();
+        expect(mocks.insertOutputGuardEvent.mock.calls[0][0]).toMatchObject({
+          mode: 'enforced',
+          outcome: 'unscreened',
+          reason: 'output_screen_failed',
+          detail: { rule: 'screen_failed_crisis_turn_delivered', crisis_turn: severity },
+        });
+      },
+    );
+
+    it.each([['low'], ['none']])('on a turn the pipeline scored %s: withheld (fail closed)', async (severity) => {
+      mocks.runCrisisPipeline.mockResolvedValue({ steeringGuidance: null, severity });
+      const res = await send('I feel low');
+      expect(res.body.response).toBe(DATABASE_RETRY_MESSAGE);
+      await _settleBackgroundForTests();
+      expect(mocks.insertOutputGuardEvent.mock.calls[0][0]).toMatchObject({
+        outcome: 'withheld',
+        detail: { rule: 'screen_failed_below_medium', crisis_turn: null },
+      });
+    });
+
+    it('on the first turn after a crisis text hand-off: shown, recorded as unscreened', async () => {
+      mocks.keywordScore.mockReturnValue(0);
+      mocks.narrowFirstTurn.mockReturnValue(true);
+      const res = await send('yes');
+      expect(res.body.response).toBe(CLEAN_REPLY);
+      await _settleBackgroundForTests();
+      expect(mocks.insertOutputGuardEvent.mock.calls[0][0]).toMatchObject({
+        outcome: 'unscreened',
+        detail: { rule: 'screen_failed_crisis_turn_delivered', crisis_turn: 'handoff' },
+      });
+    });
+
+    it('a FLAGGED reply on a high turn is still withheld', async () => {
+      mocks.runCrisisPipeline.mockResolvedValue({ steeringGuidance: 'SAFETY PROTOCOL', severity: 'high' });
+      mocks.finalResponseOf.mockReturnValue(inline(0.9));
+      const res = await send('I want to die');
+      expect(res.body.response).toBe(DATABASE_RETRY_MESSAGE);
+      await _settleBackgroundForTests();
+      expect(mocks.insertOutputGuardEvent.mock.calls[0][0]).toMatchObject({
+        outcome: 'withheld',
+        detail: { rule: 'flagged', crisis_turn: 'high' },
+      });
+    });
   });
 
   it('flagged by the moderation score alone (no pattern) is withheld the same way', async () => {
@@ -381,7 +482,7 @@ describe('switch ON', () => {
       reason: 'output_screen_failed',
     });
     // An outage is not a risk signal about this participant.
-    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
   });
 
   it('no moderation result rode the reply, the one fallback call is clean -> delivered (one added call, this turn only)', async () => {

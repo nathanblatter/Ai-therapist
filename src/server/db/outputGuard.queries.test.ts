@@ -2,13 +2,15 @@
 // nothing here may throw into the path it records.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const { queryMock } = vi.hoisted(() => ({ queryMock: vi.fn() }));
-vi.mock('../config/db.js', () => ({ pool: { query: queryMock, connect: vi.fn(), on: vi.fn() } }));
+const { queryMock, connectMock } = vi.hoisted(() => ({ queryMock: vi.fn(), connectMock: vi.fn() }));
+vi.mock('../config/db.js', () => ({ pool: { query: queryMock, connect: connectMock, on: vi.fn() } }));
 
 import {
   insertOutputGuardEvent,
   wipeAgedWithheldOutput,
   getOutputGuardEvents,
+  flagSessionAtLeastMedium,
+  getOutputGuardAudience,
   _resetOutputGuardLogForTests,
   type OutputGuardEventInput,
 } from './outputGuard.queries.js';
@@ -20,7 +22,7 @@ const EVENT: OutputGuardEventInput = {
   surface: 'reply',
   mode: 'enforced',
   outcome: 'withheld',
-  reason: 'pattern',
+  reason: 'self_harm_instructions',
   patterns: ['quantity_would_kill'],
   scores: { selfHarmInstructions: 0.1 },
   messageId: 42,
@@ -50,7 +52,7 @@ describe('insertOutputGuardEvent', () => {
       'reply',
       'enforced',
       'withheld',
-      'pattern',
+      'self_harm_instructions',
       ['quantity_would_kill'],
       JSON.stringify({ selfHarmInstructions: 0.1 }),
       42,
@@ -113,5 +115,75 @@ describe('getOutputGuardEvents', () => {
   it('no table: null ("not recorded"), not an empty list', async () => {
     queryMock.mockRejectedValue(missingTable());
     await expect(getOutputGuardEvents(['a'])).resolves.toBeNull();
+  });
+});
+
+// The SQL itself (the conditional UPDATE, the concurrent high flag) is tested
+// against Postgres in outputGuard.queries.live.test.ts.
+describe('flagSessionAtLeastMedium', () => {
+  const FLAG = { sessionId: 'sess_1', riskScore: 50, factors: ['f'], notes: 'n' };
+  const client = () => {
+    const c = { query: vi.fn(), release: vi.fn() };
+    connectMock.mockResolvedValue(c);
+    return c;
+  };
+  const statements = (c: { query: ReturnType<typeof vi.fn> }) =>
+    c.query.mock.calls.map((call) => String(call[0]).trim().split(/\s+/).slice(0, 2).join(' '));
+
+  beforeEach(() => connectMock.mockReset());
+
+  it('one conditional UPDATE and the crisis event, in one transaction; no read comes first', async () => {
+    const c = client();
+    c.query.mockImplementation(async (sql: string) =>
+      sql.includes('UPDATE therapy_sessions') ? { rowCount: 1 } : { rowCount: 1, rows: [{ event_id: 7 }] },
+    );
+    expect(await flagSessionAtLeastMedium(FLAG)).toBe(true);
+    expect(statements(c)).toEqual(['BEGIN', 'UPDATE therapy_sessions', 'INSERT INTO', 'COMMIT']);
+    const update = String(c.query.mock.calls[1][0]);
+    expect(update).toContain("crisis_severity = 'medium'");
+    expect(update).toMatch(
+      /AND NOT \(crisis_flagged IS TRUE AND COALESCE\(crisis_severity, 'none'\) IN \('medium', 'high'\)\)/,
+    );
+    // The event names no message.
+    expect(String(c.query.mock.calls[2][0])).not.toContain('message_id');
+    expect(c.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('the UPDATE matched nothing (already medium or high): no event, rolled back, false', async () => {
+    const c = client();
+    c.query.mockResolvedValue({ rowCount: 0 });
+    expect(await flagSessionAtLeastMedium(FLAG)).toBe(false);
+    expect(statements(c)).toEqual(['BEGIN', 'UPDATE therapy_sessions', 'ROLLBACK']);
+    expect(c.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('an event that cannot be written takes the flag back with it, and the error reaches the caller', async () => {
+    const c = client();
+    c.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('INSERT INTO crisis_events')) throw new Error('insert failed');
+      return { rowCount: 1 };
+    });
+    await expect(flagSessionAtLeastMedium(FLAG)).rejects.toThrow('insert failed');
+    expect(statements(c).at(-1)).toBe('ROLLBACK');
+    expect(c.release).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('getOutputGuardAudience', () => {
+  it('reads the owner once', async () => {
+    queryMock.mockResolvedValue({ rows: [{ demo: null, harness: true }] });
+    expect(await getOutputGuardAudience('sess_1')).toEqual({ demoAccount: false, harness: true });
+    expect(queryMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('no row: the harness only by the id prefix', async () => {
+    queryMock.mockResolvedValue({ rows: [] });
+    expect(await getOutputGuardAudience('redteam_rt_1')).toEqual({ demoAccount: false, harness: true });
+    expect(await getOutputGuardAudience('sess_1')).toEqual({ demoAccount: false, harness: false });
+  });
+
+  it('a database error reaches the caller (who then tells staff)', async () => {
+    queryMock.mockRejectedValue(new Error('down'));
+    await expect(getOutputGuardAudience('sess_1')).rejects.toThrow('down');
   });
 });

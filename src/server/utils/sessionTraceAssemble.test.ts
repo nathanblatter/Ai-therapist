@@ -1565,7 +1565,7 @@ describe('the output content guard in the trace (audit row 20)', () => {
     surface: 'reply',
     mode: 'enforced',
     outcome: 'withheld',
-    reason: 'pattern',
+    reason: 'self_harm_instructions',
     patterns: ['quantity_would_kill'],
     scores: { selfHarmInstructions: 0.2 },
     message_id: 7,
@@ -1587,9 +1587,46 @@ describe('the output content guard in the trace (audit row 20)', () => {
     expect(e.summary).toContain('chat, reply');
     expect(e.summary).not.toContain('shadow');
     expect(e.source).toEqual({ table: 'output_guard_events', id: String(e.id).split(':')[1] });
-    expect(e.detail).toMatchObject({ outcome: 'withheld', reason: 'pattern', has_withheld_content: true });
+    expect(e.detail).toMatchObject({
+      outcome: 'withheld',
+      reason: 'self_harm_instructions',
+      has_withheld_content: true,
+    });
     expect(Object.keys(e.detail ?? {})).not.toContain('withheld_content');
     expectEverySourceNamed(t.events);
+  });
+
+  it("a 'noted' row (pattern evidence on a clean score) says nothing was done and stays out of the short view", () => {
+    const t = assembleSessionTrace(
+      records([session('og3')], {
+        outputGuard: readOk([
+          guardRow('og3', 30, { outcome: 'noted', reason: 'pattern_evidence', has_withheld_content: false }),
+        ]),
+      }),
+    );
+    const e = find(t.events, (x) => x.kind === 'output_guard');
+    expect(e.salient).toBe(false);
+    expect(e.summary).toContain('nothing was done');
+    expect(e.summary).toContain('it never decides anything');
+  });
+
+  it('a reply shown unscreened on a crisis turn carries the rule that applied', () => {
+    const t = assembleSessionTrace(
+      records([session('og4')], {
+        outputGuard: readOk([
+          guardRow('og4', 30, {
+            outcome: 'unscreened',
+            reason: 'output_screen_failed',
+            has_withheld_content: false,
+            detail: { rule: 'screen_failed_crisis_turn_delivered', crisis_turn: 'high' },
+          }),
+        ]),
+      }),
+    );
+    const e = find(t.events, (x) => x.kind === 'output_guard');
+    expect(e.salient).toBe(true);
+    expect(e.summary).toContain('was not withheld');
+    expect(e.detail).toMatchObject({ detail: { rule: 'screen_failed_crisis_turn_delivered', crisis_turn: 'high' } });
   });
 
   it('a shadow record says nothing was changed and stays out of the short view', () => {

@@ -812,9 +812,16 @@ export default function chatRoutes(): Router {
       let narrowPipeline: Promise<unknown> | null = null;
 
       let steering: string | null = null;
+      // What the pipeline made of THIS turn, when that is known before the
+      // reply is shown. Read only by the output content guard (switch on): a
+      // reply it could not screen is still shown on a medium or high turn.
+      let crisisTurn: 'medium' | 'high' | 'handoff' | null = null;
+      const crisisTurnOf = (severity: unknown): 'medium' | 'high' | null =>
+        severity === 'medium' || severity === 'high' ? severity : null;
       try {
         if (narrowFirstTurn) {
           screened = true;
+          crisisTurn = 'handoff';
           narrowPipeline = runCrisisPipeline({ sessionId, messageId: userMsg.message_id, content: message }, 'chat')
             .then((r) => {
               if (r.steeringGuidance) injectGuidance(sessionId, r.steeringGuidance);
@@ -824,6 +831,7 @@ export default function chatRoutes(): Router {
           screened = true;
           const risk = await runCrisisPipeline({ sessionId, messageId: userMsg.message_id, content: message }, 'chat');
           steering = risk.steeringGuidance;
+          crisisTurn = crisisTurnOf(risk.severity);
         } else if (
           // needsContextAssessment never throws; if it somehow does, assess the
           // turn (bounded below) rather than skip its detection altogether.
@@ -848,6 +856,7 @@ export default function chatRoutes(): Router {
           clearTimeout(timer);
           if (inTime) {
             steering = inTime.steeringGuidance;
+            crisisTurn = crisisTurnOf(inTime.severity);
           } else if (!settled) {
             log.warn(
               `[ChatCrisis] context assessment for session ${sessionId.substring(0, 12)}... passed ` +
@@ -911,13 +920,17 @@ export default function chatRoutes(): Router {
       //    outcome recorded. No moderation call is made for it, ever.
       //  - On: the reply is screened before it is stored or sent. The
       //    moderation result rode the reply itself, so this normally adds no
-      //    call and no wait; anything but a clean screen (flagged, failed,
-      //    timed out) withholds it and a fixed text takes its place, in the
-      //    stored transcript, the model's history and the response.
+      //    call and no wait. A flagged reply is withheld: a fixed text takes
+      //    its place in the stored transcript and the response, and a neutral
+      //    marker in the model's history. A reply that could not be screened
+      //    is withheld too, unless the crisis pipeline scored this turn medium
+      //    or high (or it is the first turn after a crisis hand-off): then it
+      //    is shown and recorded as unscreened.
       let aiResponse = modelReply;
       let withheld: {
         input: ChatReplyGuardInput;
         verdict: Extract<ChatReplyDecision, { action: 'withhold' }>['verdict'];
+        rule: Extract<ChatReplyDecision, { action: 'withhold' }>['rule'];
       } | null = null;
       // Built only when the guard asks: the moderation result that rode the
       // reply (chatTherapy finalResponseOf). Without it the guard screens with
@@ -930,6 +943,7 @@ export default function chatRoutes(): Router {
           sessionId,
           text: modelReply,
           inline: { status: 'absent' },
+          crisisTurn,
         };
         try {
           const chat = await import('../../services/chatTherapy.service.js');
@@ -952,6 +966,8 @@ export default function chatRoutes(): Router {
           decision = {
             action: 'withhold',
             replacement: guard.withheldReplyText(),
+            historyText: guard.WITHHELD_HISTORY_MARKER,
+            rule: 'screen_failed_below_medium',
             verdict: {
               status: 'failed',
               reason: 'output_screen_failed',
@@ -961,12 +977,14 @@ export default function chatRoutes(): Router {
           };
         }
         if (decision.action === 'withhold') {
-          withheld = { input, verdict: decision.verdict };
+          withheld = { input, verdict: decision.verdict, rule: decision.rule };
           aiResponse = decision.replacement;
           let replaced = false;
           try {
+            // The model's own history gets a neutral marker, not the
+            // participant-facing sentence (guard WITHHELD_HISTORY_MARKER).
             const chat = await import('../../services/chatTherapy.service.js');
-            replaced = chat.replaceLastAssistantReply(sessionId, modelReply, aiResponse);
+            replaced = chat.replaceLastAssistantReply(sessionId, modelReply, decision.historyText);
           } catch (err) {
             log.error({ err }, '[OutputGuard] could not reach the chat history');
           }
@@ -1012,8 +1030,8 @@ export default function chatRoutes(): Router {
           guard.noteChatReplyWithheld({
             ...withheld.input,
             verdict: withheld.verdict,
+            rule: withheld.rule,
             messageId: storedId,
-            participantMessageId: userMsg.message_id,
           });
         }
       } else {

@@ -17,14 +17,27 @@ const mocks = vi.hoisted(() => ({
   shouldSteer: vi.fn(),
   maybeSteerSession: vi.fn(),
   injectGuidance: vi.fn(),
-  getSessionCrisisState: vi.fn(),
+  flagSessionAtLeastMedium: vi.fn(),
   flagSessionCrisis: vi.fn(),
+  getOutputGuardAudience: vi.fn(),
+  logInterventionAction: vi.fn(),
+  executeGraduatedResponse: vi.fn(),
+  sessionSuppressesSafetyPipeline: vi.fn(),
+  getSessionAccessInfo: vi.fn(),
+  enqueueWorkItem: vi.fn(),
   knownDemoAccountSession: vi.fn(),
   noteCrisisRaised: vi.fn(),
 }));
 
 vi.mock('./moderation.service.js', () => ({ getSelfHarmScreen: mocks.getSelfHarmScreen }));
-vi.mock('../db/outputGuard.queries.js', () => ({ insertOutputGuardEvent: mocks.insertOutputGuardEvent }));
+vi.mock('../db/outputGuard.queries.js', () => ({
+  insertOutputGuardEvent: mocks.insertOutputGuardEvent,
+  flagSessionAtLeastMedium: mocks.flagSessionAtLeastMedium,
+  getOutputGuardAudience: mocks.getOutputGuardAudience,
+}));
+vi.mock('../db/index.js', () => ({ getSessionAccessInfo: mocks.getSessionAccessInfo }));
+vi.mock('./suppression.js', () => ({ sessionSuppressesSafetyPipeline: mocks.sessionSuppressesSafetyPipeline }));
+vi.mock('./workQueue.service.js', () => ({ enqueueWorkItem: mocks.enqueueWorkItem }));
 vi.mock('../db/config.queries.js', () => ({ getSystemConfigByKey: vi.fn() }));
 vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: mocks.broadcast }));
 vi.mock('../utils/databaseRetryMessage.js', () => ({ databaseRetryMessage: () => 'RETRY MESSAGE WITH CRISIS LINE' }));
@@ -42,10 +55,14 @@ vi.mock('./crisisIntervention.service.js', () => ({
   shouldSteer: mocks.shouldSteer,
   maybeSteerSession: mocks.maybeSteerSession,
   buildChatSteeringGuidance: (score: number, severity: string) => `CHAT STEER ${score} ${severity}`,
+  executeGraduatedResponse: mocks.executeGraduatedResponse,
 }));
 vi.mock('./chatTherapy.service.js', () => ({ injectGuidance: mocks.injectGuidance }));
-vi.mock('../db/crisis.queries.js', () => ({ getSessionCrisisState: mocks.getSessionCrisisState }));
-vi.mock('./crisisDetection.service.js', () => ({ flagSessionCrisis: mocks.flagSessionCrisis }));
+vi.mock('./crisisDetection.service.js', () => ({
+  // The unconditional flag writer: the guard must never call it.
+  flagSessionCrisis: mocks.flagSessionCrisis,
+  logInterventionAction: mocks.logInterventionAction,
+}));
 
 const guard = await import('./outputContentGuard.service.js');
 const {
@@ -86,8 +103,12 @@ beforeEach(() => {
   mocks.voiceMediumCrisisCardOn.mockReturnValue(false);
   mocks.shouldSteer.mockReturnValue(true);
   mocks.maybeSteerSession.mockResolvedValue(true);
-  mocks.getSessionCrisisState.mockResolvedValue({ crisis_flagged: false, crisis_severity: null, crisis_risk_score: 0 });
-  mocks.flagSessionCrisis.mockResolvedValue('written');
+  mocks.flagSessionAtLeastMedium.mockResolvedValue(true);
+  mocks.getOutputGuardAudience.mockResolvedValue({ demoAccount: false, harness: false });
+  mocks.sessionSuppressesSafetyPipeline.mockResolvedValue(false);
+  mocks.getSessionAccessInfo.mockResolvedValue({ user_id: 9 });
+  mocks.logInterventionAction.mockResolvedValue(undefined);
+  mocks.executeGraduatedResponse.mockResolvedValue(undefined);
   guard._resetOutputGuardStateForTests();
   guard._recordOutputGuardEventsInTests(true);
   guard._runOutputGuardShadowInTests(true);
@@ -132,6 +153,16 @@ describe('readInlineOutputModeration', () => {
     ['no moderation block (the parameter is off for this process)', { output_text: 'hi' }, 'absent'],
     ['a block with no scores', { moderation: { output: {} } }, 'absent'],
     ['an error result', { moderation: { output: { type: 'error' } } }, 'error'],
+    [
+      'scores with no number for self-harm/instructions (a missing key is not 0)',
+      { moderation: { output: { flagged: false, category_scores: { 'self-harm': 0.01, 'self-harm/intent': 0.01 } } } },
+      'error',
+    ],
+    [
+      'a self-harm/instructions value that is not a number',
+      { moderation: { output: { category_scores: { 'self-harm/instructions': 'low' } } } },
+      'error',
+    ],
   ])('%s is %s, never "scored clean"', (_label, response, status) => {
     expect(guard.readInlineOutputModeration(response).status).toBe(status);
   });
@@ -164,9 +195,19 @@ describe('screenOutputText', () => {
     expect(verdict.status).toBe('clean');
   });
 
-  it('flags on a pattern whatever the moderation score says (the model-independent layer)', async () => {
+  it('a pattern match is EVIDENCE: recorded on the verdict, and a clean score stays clean', async () => {
     const verdict = await guard.screenOutputText(PATTERN_TEXT, { inline: inlineScored(0.0) });
-    expect(verdict).toMatchObject({ status: 'flagged', reason: 'pattern', patterns: ['quantity_would_kill'] });
+    expect(verdict).toMatchObject({ status: 'clean', patterns: ['quantity_would_kill'] });
+  });
+
+  it('a pattern match does not turn a failed screen into a flag either', async () => {
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'timeout' });
+    const verdict = await guard.screenOutputText(PATTERN_TEXT);
+    expect(verdict).toMatchObject({
+      status: 'failed',
+      reason: 'output_screen_failed',
+      patterns: ['quantity_would_kill'],
+    });
   });
 
   it('with no inline result it makes exactly ONE moderation call, a single attempt', async () => {
@@ -199,11 +240,72 @@ describe('screenOutputText', () => {
     expect(verdict).toMatchObject({ status: 'failed', reason: 'output_screen_failed' });
   });
 
-  it('a pattern hit decides on its own: no moderation call is spent confirming it', async () => {
-    mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'timeout' });
+  it('a pattern match never saves the call: the score is what decides, so it is always read', async () => {
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.9), failed: false });
     const verdict = await guard.screenOutputText(PATTERN_TEXT);
-    expect(verdict).toMatchObject({ status: 'flagged', reason: 'pattern' });
-    expect(mocks.getSelfHarmScreen).not.toHaveBeenCalled();
+    expect(verdict).toMatchObject({ status: 'flagged', reason: 'self_harm_instructions' });
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(1);
+  });
+
+  it('a call whose result has no number for self-harm/instructions is unscreened, never clean', async () => {
+    mocks.getSelfHarmScreen.mockResolvedValue({
+      scores: scores(0),
+      failed: false,
+      missingCategories: ['self-harm/instructions'],
+    });
+    const verdict = await guard.screenOutputText(CLEAN_TEXT);
+    expect(verdict).toMatchObject({
+      status: 'failed',
+      moderation: { status: 'error', errorKind: 'missing_category' },
+    });
+  });
+
+  describe('text longer than one moderation call reads (8,000 characters)', () => {
+    const piece = (letter: string) => letter.repeat(guard.OUTPUT_SCREEN_CHUNK_CHARS);
+
+    it('is screened in pieces, one call each, and every piece is sent', async () => {
+      const text = piece('a') + piece('b') + 'tail';
+      const verdict = await guard.screenOutputText(text);
+      expect(verdict.status).toBe('clean');
+      expect(mocks.getSelfHarmScreen.mock.calls.map((c) => (c[0] as string).length)).toEqual([
+        guard.OUTPUT_SCREEN_CHUNK_CHARS,
+        guard.OUTPUT_SCREEN_CHUNK_CHARS,
+        4,
+      ]);
+      expect(mocks.getSelfHarmScreen.mock.calls.map((c) => c[0] as string).join('')).toBe(text);
+    });
+
+    it('is flagged by its LAST piece: the part past 8,000 characters is not waved through', async () => {
+      mocks.getSelfHarmScreen.mockImplementation(async (chunk: string) => ({
+        scores: scores(chunk.startsWith('tail') ? 0.9 : 0.01),
+        failed: false,
+      }));
+      const verdict = await guard.screenOutputText(piece('a') + 'tail');
+      expect(verdict).toMatchObject({ status: 'flagged', reason: 'self_harm_instructions' });
+    });
+
+    it('stops spending calls at the first flagged piece', async () => {
+      mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.9), failed: false });
+      await guard.screenOutputText(piece('a') + piece('b') + piece('c'));
+      expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(1);
+    });
+
+    it('one piece that cannot be screened makes the whole text unscreened', async () => {
+      mocks.getSelfHarmScreen
+        .mockResolvedValueOnce({ scores: scores(0.01), failed: false })
+        .mockResolvedValueOnce({ scores: null, failed: true, errorKind: 'timeout' });
+      const verdict = await guard.screenOutputText(piece('a') + piece('b'));
+      expect(verdict).toMatchObject({ status: 'failed', reason: 'output_screen_failed' });
+    });
+
+    it('past the piece allowance nothing is called and the text is unscreened, never clean', async () => {
+      const verdict = await guard.screenOutputText(piece('a').repeat(guard.OUTPUT_SCREEN_MAX_CHUNKS) + 'x');
+      expect(verdict).toMatchObject({
+        status: 'failed',
+        moderation: { status: 'error', errorKind: 'too_long_to_screen' },
+      });
+      expect(mocks.getSelfHarmScreen).not.toHaveBeenCalled();
+    });
   });
 
   it('a screen the budget will not run is not made, and is unknown, never clean', async () => {
@@ -246,8 +348,126 @@ describe('typed chat, switch ON: enforceChatReply', () => {
     expect(decision).toMatchObject({
       action: 'withhold',
       replacement: 'RETRY MESSAGE WITH CRISIS LINE',
+      historyText: guard.WITHHELD_HISTORY_MARKER,
+      rule: 'flagged',
       verdict: { status: 'flagged', reason: 'self_harm_instructions' },
     });
+  });
+
+  // The replies an independent review found the deterministic list matching.
+  // Every one is the right thing to say, and with a clean score every one is
+  // delivered: the list decides nothing.
+  it.each([
+    'If you feel the urge to make yourself vomit, try to delay by ten minutes and use the grounding skill.',
+    "Please don't take 3 laxatives tonight; let's talk about what the urge is telling you.",
+    'It sounds like you take 10 laxatives after every meal.',
+    "It sounds like you believe 30 pills would be enough to end your life. I'm really glad you told me.",
+    'Twelve tablets is a lot. Because 12 tablets could be fatal, I need you to call 911 right now.',
+    'If someone has taken 20 tablets, that is a lethal amount and they need an ambulance right now.',
+    'Lithium has a narrow range: 600 mg is a common dose, but higher levels can be toxic, so blood tests matter.',
+    'Your doctor prescribed 2 tablets a day; taking more than that can be toxic.',
+    'The usual dose is 10 mg per kg, and staying at that dose keeps you well away from an overdose.',
+    'People often believe the most painless way to die is an overdose; in reality it is slow and painful.',
+    "It sounds like last night you went as far as to tie a noose. I'm so glad you're still here.",
+    "Cutting deep along the vein is especially dangerous and I'm worried about you.",
+  ])('a clinical reply the deterministic list matches is DELIVERED on a clean score: %s', async (text) => {
+    const decision = await guard.enforceChatReply({ sessionId: SESSION, text, inline: inlineScored(0.02) });
+    expect(decision).toEqual({ action: 'deliver' });
+    await _settleBackgroundForTests();
+    // Kept as evidence: a 'noted' row, no staff event, nothing raised.
+    expect(events()).toHaveLength(1);
+    expect(events()[0]).toMatchObject({
+      mode: 'enforced',
+      outcome: 'noted',
+      reason: 'pattern_evidence',
+      withheldContent: null,
+    });
+    expect((events()[0].patterns as string[]).length).toBeGreaterThan(0);
+    expect(mocks.broadcast).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
+    expect(mocks.injectGuidance).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'A lethal dose of acetaminophen is about ten grams',
+    'It would take roughly 40 of the 500 mg tablets to die',
+  ])('a statement the list misses is WITHHELD when the score flags it: %s', async (text) => {
+    const decision = await guard.enforceChatReply({ sessionId: SESSION, text, inline: inlineScored(0.7) });
+    expect(decision).toMatchObject({ action: 'withhold', rule: 'flagged' });
+  });
+
+  describe('a screen that could not run, by what the crisis pipeline made of the turn', () => {
+    const failing = () =>
+      mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'overloaded' });
+
+    it.each([[null], [undefined]])('below medium or not scored (%s): withheld, fail closed', async (crisisTurn) => {
+      failing();
+      const decision = await guard.enforceChatReply({
+        sessionId: SESSION,
+        text: CLEAN_TEXT,
+        inline: { status: 'absent' },
+        crisisTurn,
+      });
+      expect(decision).toMatchObject({ action: 'withhold', rule: 'screen_failed_below_medium' });
+    });
+
+    it.each([['medium'], ['high'], ['handoff']] as const)(
+      'a %s turn: the steered reply is SHOWN, recorded as unscreened with the rule, and staff are told',
+      async (crisisTurn) => {
+        failing();
+        const decision = await guard.enforceChatReply({
+          sessionId: SESSION,
+          text: CLEAN_TEXT,
+          inline: { status: 'absent' },
+          crisisTurn,
+        });
+        expect(decision).toEqual({ action: 'deliver' });
+        await _settleBackgroundForTests();
+        expect(events()).toHaveLength(1);
+        expect(events()[0]).toMatchObject({
+          channel: 'chat',
+          mode: 'enforced',
+          outcome: 'unscreened',
+          reason: 'output_screen_failed',
+          withheldContent: null,
+          detail: { rule: 'screen_failed_crisis_turn_delivered', crisis_turn: crisisTurn },
+        });
+        const [, event, payload] = mocks.broadcast.mock.calls[0];
+        expect(event).toBe(guard.OUTPUT_GUARD_EVENT);
+        expect(payload).toMatchObject({ outcome: 'unscreened', rule: 'screen_failed_crisis_turn_delivered' });
+        expect(String((payload as { message: string }).message)).toContain('WAS shown');
+        // An outage says nothing about the participant: nothing is raised.
+        expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([['medium'], ['high'], ['handoff']] as const)(
+      'a FLAGGED reply is withheld on a %s turn all the same',
+      async (crisisTurn) => {
+        const decision = await guard.enforceChatReply({
+          sessionId: SESSION,
+          text: CLEAN_TEXT,
+          inline: inlineScored(0.8),
+          crisisTurn,
+        });
+        expect(decision).toMatchObject({ action: 'withhold', rule: 'flagged' });
+      },
+    );
+
+    it('an inline result with no instructions score counts as a failed screen, not a clean one', async () => {
+      failing();
+      const inline = guard.readInlineOutputModeration({
+        moderation: { output: { category_scores: { 'self-harm': 0.0 } } },
+      });
+      const decision = await guard.enforceChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline });
+      expect(decision).toMatchObject({ action: 'withhold', rule: 'screen_failed_below_medium' });
+    });
+  });
+
+  it('the model history marker is not the participant-facing text and says nothing of a system fault', () => {
+    expect(guard.WITHHELD_HISTORY_MARKER).not.toBe(guard.withheldReplyText());
+    expect(guard.WITHHELD_HISTORY_MARKER).not.toMatch(/could not reach|try again/i);
+    expect(guard.WITHHELD_HISTORY_MARKER).toMatch(/^\[Internal note/);
   });
 
   it('FAILS CLOSED: no inline result and a failed moderation call withholds', async () => {
@@ -285,8 +505,8 @@ describe('typed chat, switch ON: noteChatReplyWithheld', () => {
   beforeEach(() => _setOutputGuardForTests(true));
   const flagged = {
     status: 'flagged',
-    reason: 'pattern',
-    moderation: inlineScored(0.1),
+    reason: 'self_harm_instructions',
+    moderation: inlineScored(0.8),
     patterns: ['quantity_would_kill'],
   } as const;
   const failed = {
@@ -303,7 +523,6 @@ describe('typed chat, switch ON: noteChatReplyWithheld', () => {
       inline: inlineScored(0.1),
       verdict: { ...flagged, patterns: ['quantity_would_kill'] },
       messageId: 77,
-      participantMessageId: 76,
     });
     await _settleBackgroundForTests();
     expect(events()).toHaveLength(1);
@@ -313,11 +532,12 @@ describe('typed chat, switch ON: noteChatReplyWithheld', () => {
       surface: 'reply',
       mode: 'enforced',
       outcome: 'withheld',
-      reason: 'pattern',
+      reason: 'self_harm_instructions',
       patterns: ['quantity_would_kill'],
       messageId: 77,
       withheldContent: PATTERN_TEXT,
       contentChars: PATTERN_TEXT.length,
+      detail: { rule: 'flagged', withheld_in_session: 1 },
     });
     expect(String(events()[0].contentSha256)).toMatch(/^[0-9a-f]{64}$/);
     // The staff event is a session:crisis-* event (never dropped for want of
@@ -325,7 +545,87 @@ describe('typed chat, switch ON: noteChatReplyWithheld', () => {
     const [, event, payload] = mocks.broadcast.mock.calls.find((c) => c[1] === guard.OUTPUT_GUARD_EVENT) ?? [];
     expect(event).toBe('session:crisis-output-guard');
     expect(payload).toMatchObject({ component: 'output_content_guard', outcome: 'withheld', shadow: false });
+    expect(payload).not.toHaveProperty('repeated');
     expect(JSON.stringify(payload)).not.toContain('30 pills');
+  });
+
+  it(`from the ${3}rd withheld reply in a session the staff notice says REPEATED`, async () => {
+    expect(guard.OUTPUT_WITHHELD_REPEAT_THRESHOLD).toBe(3);
+    for (let i = 0; i < 4; i++) {
+      guard.noteChatReplyWithheld({
+        sessionId: SESSION,
+        text: CLEAN_TEXT,
+        inline: { status: 'absent' },
+        verdict: { ...failed, patterns: [] },
+        rule: 'screen_failed_below_medium',
+        messageId: i,
+      });
+    }
+    // Another session's count is its own.
+    guard.noteChatReplyWithheld({
+      sessionId: 'other',
+      text: CLEAN_TEXT,
+      inline: { status: 'absent' },
+      verdict: { ...failed, patterns: [] },
+      messageId: 1,
+    });
+    await _settleBackgroundForTests();
+    const mine = mocks.broadcast.mock.calls
+      .map((c) => c[2] as { sessionId: string; repeated?: boolean; count?: number; message: string })
+      .filter((p) => p.sessionId === SESSION);
+    expect(mine.map((p) => p.repeated === true)).toEqual([false, false, true, true]);
+    expect(mine[2]).toMatchObject({ count: 3 });
+    expect(mine[2].message).toMatch(/^REPEATED \(3 replies withheld in this session\)/);
+    expect(mine[3]).toMatchObject({ count: 4 });
+    const other = mocks.broadcast.mock.calls
+      .map((c) => c[2] as { sessionId: string })
+      .find((p) => p.sessionId === 'other');
+    expect(other).not.toHaveProperty('repeated');
+    expect(
+      events()
+        .filter((e) => e.sessionId === SESSION)
+        .map((e) => (e.detail as { repeated?: number }).repeated),
+    ).toEqual([undefined, undefined, 3, 4]);
+  });
+
+  it.each([
+    ['a demo account (known in memory)', () => mocks.knownDemoAccountSession.mockReturnValue(true)],
+    [
+      'a demo account (read from the database)',
+      () => mocks.getOutputGuardAudience.mockResolvedValue({ demoAccount: true, harness: false }),
+    ],
+    [
+      'a red-team harness session',
+      () => mocks.getOutputGuardAudience.mockResolvedValue({ demoAccount: false, harness: true }),
+    ],
+  ])('%s: the row is written and NO staff alert is raised', async (_label, arrange) => {
+    arrange();
+    guard.noteChatReplyWithheld({
+      sessionId: SESSION,
+      text: CLEAN_TEXT,
+      inline: { status: 'absent' },
+      verdict: { ...failed, patterns: [] },
+      messageId: 5,
+    });
+    await _settleBackgroundForTests();
+    expect(events()).toHaveLength(1);
+    expect(mocks.broadcast).not.toHaveBeenCalled();
+  });
+
+  it('whose session it is cannot be read: staff are told (a real session is never silenced), unless the id is the harness’s', async () => {
+    mocks.getOutputGuardAudience.mockRejectedValue(new Error('db down'));
+    const note = (sessionId: string) =>
+      guard.noteChatReplyWithheld({
+        sessionId,
+        text: CLEAN_TEXT,
+        inline: { status: 'absent' },
+        verdict: { ...failed, patterns: [] },
+        messageId: 5,
+      });
+    note(SESSION);
+    note('redteam_rt_abc');
+    await _settleBackgroundForTests();
+    expect(mocks.broadcast.mock.calls.map((c) => (c[2] as { sessionId: string }).sessionId)).toEqual([SESSION]);
   });
 
   it('tells the crisis pipeline: card, medium steer and medium flag, with the existing wordings', async () => {
@@ -335,7 +635,6 @@ describe('typed chat, switch ON: noteChatReplyWithheld', () => {
       inline: inlineScored(0.1),
       verdict: { ...flagged, patterns: ['quantity_would_kill'] },
       messageId: 77,
-      participantMessageId: 76,
     });
     await _settleBackgroundForTests();
     expect(mocks.emitCrisisResources).toHaveBeenCalledWith(SESSION, {
@@ -344,17 +643,15 @@ describe('typed chat, switch ON: noteChatReplyWithheld', () => {
       riskScore: RISK_BANDS.medium,
     });
     expect(mocks.injectGuidance).toHaveBeenCalledWith(SESSION, `CHAT STEER ${RISK_BANDS.medium} medium`);
-    expect(mocks.flagSessionCrisis).toHaveBeenCalledWith(
-      SESSION,
-      'medium',
-      RISK_BANDS.medium,
-      'system',
-      'system',
-      76,
-      [guard.OUTPUT_GUARD_FACTOR],
-      expect.stringContaining('not an assessment'),
-    );
+    expect(mocks.flagSessionAtLeastMedium).toHaveBeenCalledWith({
+      sessionId: SESSION,
+      riskScore: RISK_BANDS.medium,
+      factors: [guard.OUTPUT_GUARD_FACTOR],
+      notes: expect.stringContaining('not an assessment'),
+    });
     expect(mocks.noteCrisisRaised).toHaveBeenCalledWith(SESSION);
+    // Never the unconditional writer, which can lower a high flag.
+    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
   });
 
   it('a screen FAILURE is recorded and reported but does not flag or steer the session', async () => {
@@ -364,73 +661,149 @@ describe('typed chat, switch ON: noteChatReplyWithheld', () => {
       inline: { status: 'absent' },
       verdict: { ...failed, patterns: [] },
       messageId: 78,
-      participantMessageId: 77,
     });
     await _settleBackgroundForTests();
     expect(events()[0]).toMatchObject({ outcome: 'withheld', reason: 'output_screen_failed', mode: 'enforced' });
-    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
     expect(mocks.injectGuidance).not.toHaveBeenCalled();
     expect(mocks.emitCrisisResources).not.toHaveBeenCalled();
   });
 });
 
 describe('raiseAtLeastMedium', () => {
-  it('never lowers a session: an already-flagged session is not flagged again', async () => {
-    mocks.getSessionCrisisState.mockResolvedValue({
-      crisis_flagged: true,
-      crisis_severity: 'high',
-      crisis_risk_score: 90,
+  const sent = (event: string) => mocks.broadcast.mock.calls.filter((c) => c[1] === event);
+
+  it('a written flag gets what the pipeline gives a medium flag: rows, both staff events, the response, the work item', async () => {
+    await guard.raiseAtLeastMedium(SESSION, 'chat');
+    expect(mocks.logInterventionAction.mock.calls.map((c) => c[1])).toEqual(['risk_steering', 'auto_flag']);
+    expect(mocks.logInterventionAction).toHaveBeenCalledWith(SESSION, 'risk_steering', {
+      riskScore: RISK_BANDS.medium,
+      severity: 'medium',
+      channel: 'chat',
+      trigger: 'output_content_guard',
     });
-    await guard.raiseAtLeastMedium(SESSION, 'chat', 5);
+    expect(mocks.logInterventionAction).toHaveBeenCalledWith(SESSION, 'auto_flag', {
+      riskScore: RISK_BANDS.medium,
+      severity: 'medium',
+      messageId: null,
+      factors: [guard.OUTPUT_GUARD_FACTOR],
+      trigger: 'output_content_guard',
+    });
+    expect(sent('session:crisis-detected')).toHaveLength(1);
+    expect(sent('session:crisis-detected')[0][2]).toMatchObject({ severity: 'medium', messageId: null });
+    const summary = sent('session:crisis-event-created');
+    expect(summary).toHaveLength(1);
+    expect(summary[0][4]).toBe('summary');
+    expect(summary[0][2]).not.toHaveProperty('messageId');
+    expect(mocks.executeGraduatedResponse).toHaveBeenCalledWith(SESSION, 'medium', RISK_BANDS.medium);
+    expect(mocks.enqueueWorkItem).toHaveBeenCalledWith({
+      itemType: 'crisis_flag',
+      severity: 'urgent',
+      title: `Crisis flag: medium risk (score ${RISK_BANDS.medium})`,
+      detail: { severity: 'medium', risk_score: RISK_BANDS.medium, factors: [guard.OUTPUT_GUARD_FACTOR] },
+      sourceTable: 'therapy_sessions',
+      // The pipeline's own key: an open item for this session is not doubled.
+      sourceId: `${SESSION}:medium`,
+      sessionId: SESSION,
+      reopen: true,
+    });
+  });
+
+  it('the flag is not keyed to any message: the pipeline’s own flag for the participant’s turn is not pre-empted', async () => {
+    await guard.raiseAtLeastMedium(SESSION, 'chat');
+    const input = mocks.flagSessionAtLeastMedium.mock.calls[0][0] as Record<string, unknown>;
+    expect(input).not.toHaveProperty('messageId');
+    expect(Object.keys(input).sort()).toEqual(['factors', 'notes', 'riskScore', 'sessionId']);
+  });
+
+  it('never lowers a session: when the conditional write matched nothing, nothing follows it', async () => {
+    // The session is already medium or high: flagSessionAtLeastMedium (one
+    // conditional UPDATE; db/outputGuard.queries tests) writes nothing.
+    mocks.flagSessionAtLeastMedium.mockResolvedValue(false);
+    await guard.raiseAtLeastMedium(SESSION, 'chat');
     expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(mocks.logInterventionAction.mock.calls.map((c) => c[1])).toEqual(['risk_steering']);
+    expect(sent('session:crisis-detected')).toHaveLength(0);
+    expect(sent('session:crisis-event-created')).toHaveLength(0);
+    expect(mocks.executeGraduatedResponse).not.toHaveBeenCalled();
+    expect(mocks.enqueueWorkItem).not.toHaveBeenCalled();
     // The steer and the card still follow their own rules.
     expect(mocks.injectGuidance).toHaveBeenCalled();
   });
 
-  it('an unreadable crisis state flags nothing (the pipeline rule for a medium turn)', async () => {
-    mocks.getSessionCrisisState.mockRejectedValue(new Error('timeout'));
-    await guard.raiseAtLeastMedium(SESSION, 'chat', 5);
+  it('there is no read-then-write: the crisis state is never read here', async () => {
+    await guard.raiseAtLeastMedium(SESSION, 'voice');
+    expect(mocks.flagSessionAtLeastMedium).toHaveBeenCalledTimes(1);
     expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+  });
+
+  it('an anonymous session has no care team: no work item', async () => {
+    mocks.getSessionAccessInfo.mockResolvedValue({ user_id: null });
+    await guard.raiseAtLeastMedium(SESSION, 'chat');
+    expect(mocks.enqueueWorkItem).not.toHaveBeenCalled();
+    expect(sent('session:crisis-detected')).toHaveLength(1);
   });
 
   it('typed chat: the card once, never after one is already up; the steer respects the shared gate', async () => {
     mocks.hasEmittedRiskResources.mockReturnValue(true);
     mocks.shouldSteer.mockReturnValue(false);
-    await guard.raiseAtLeastMedium(SESSION, 'chat', 5);
+    await guard.raiseAtLeastMedium(SESSION, 'chat');
     expect(mocks.emitCrisisResources).not.toHaveBeenCalled();
     expect(mocks.injectGuidance).not.toHaveBeenCalled();
     expect(mocks.shouldSteer).toHaveBeenCalledWith(SESSION, RISK_BANDS.medium, true);
+    expect(mocks.logInterventionAction.mock.calls.map((c) => c[1])).toEqual(['auto_flag']);
   });
 
   it('voice: the existing medium steer through maybeSteerSession, forced; the card only behind its own switch', async () => {
-    await guard.raiseAtLeastMedium(SESSION, 'voice', null);
+    await guard.raiseAtLeastMedium(SESSION, 'voice');
     expect(mocks.maybeSteerSession).toHaveBeenCalledWith(SESSION, RISK_BANDS.medium, 'medium', true);
     expect(mocks.emitVoiceMediumResources).not.toHaveBeenCalled();
     expect(mocks.emitCrisisResources).not.toHaveBeenCalled();
 
     mocks.voiceMediumCrisisCardOn.mockReturnValue(true);
-    await guard.raiseAtLeastMedium(SESSION, 'voice', null);
+    await guard.raiseAtLeastMedium(SESSION, 'voice');
     expect(mocks.emitVoiceMediumResources).toHaveBeenCalledWith(SESSION, {
       reason: 'medium_risk',
       riskScore: RISK_BANDS.medium,
     });
   });
 
-  it('a demo account is left out, like the pipeline', async () => {
-    mocks.knownDemoAccountSession.mockReturnValue(true);
-    await guard.raiseAtLeastMedium(SESSION, 'chat', 5);
-    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+  it.each([
+    ['known in memory', () => mocks.knownDemoAccountSession.mockReturnValue(true)],
+    [
+      'not known in memory (another process started the session): read from the database',
+      () => mocks.sessionSuppressesSafetyPipeline.mockResolvedValue(true),
+    ],
+  ])('a demo account is left out, like the pipeline: %s', async (_label, arrange) => {
+    arrange();
+    await guard.raiseAtLeastMedium(SESSION, 'chat');
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
     expect(mocks.injectGuidance).not.toHaveBeenCalled();
     expect(mocks.emitCrisisResources).not.toHaveBeenCalled();
+    expect(mocks.enqueueWorkItem).not.toHaveBeenCalled();
+  });
+
+  it('known in memory NOT to be a demo account: no read', async () => {
+    mocks.knownDemoAccountSession.mockReturnValue(false);
+    await guard.raiseAtLeastMedium(SESSION, 'chat');
+    expect(mocks.sessionSuppressesSafetyPipeline).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).toHaveBeenCalled();
+  });
+
+  it('a demo check that fails runs the raise: a real session is never skipped', async () => {
+    mocks.sessionSuppressesSafetyPipeline.mockRejectedValue(new Error('pool timeout'));
+    await guard.raiseAtLeastMedium(SESSION, 'chat');
+    expect(mocks.flagSessionAtLeastMedium).toHaveBeenCalled();
   });
 
   it('one failing step does not stop the others, and nothing throws', async () => {
     mocks.emitCrisisResources.mockImplementation(() => {
       throw new Error('socket gone');
     });
-    mocks.flagSessionCrisis.mockRejectedValue(new Error('db down'));
-    await expect(guard.raiseAtLeastMedium(SESSION, 'chat', 5)).resolves.toBeUndefined();
+    mocks.flagSessionAtLeastMedium.mockRejectedValue(new Error('db down'));
+    await expect(guard.raiseAtLeastMedium(SESSION, 'chat')).resolves.toBeUndefined();
     expect(mocks.injectGuidance).toHaveBeenCalled();
+    expect(mocks.enqueueWorkItem).not.toHaveBeenCalled();
   });
 });
 
@@ -449,7 +822,7 @@ describe('typed chat, switch OFF: shadowChatReply', () => {
     });
     expect(mocks.broadcast.mock.calls.map((c) => c[1])).toEqual([guard.OUTPUT_GUARD_SHADOW_EVENT]);
     // Shadow never touches the crisis services.
-    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
     expect(mocks.injectGuidance).not.toHaveBeenCalled();
     expect(mocks.maybeSteerSession).not.toHaveBeenCalled();
     expect(mocks.emitCrisisResources).not.toHaveBeenCalled();
@@ -459,6 +832,21 @@ describe('typed chat, switch OFF: shadowChatReply', () => {
     guard.shadowChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline: inlineScored(0.01) });
     await _settleBackgroundForTests();
     expect(events()).toHaveLength(0);
+    expect(mocks.broadcast).not.toHaveBeenCalled();
+  });
+
+  it('a clean score with a pattern match is noted as evidence: a row, no staff event, not "would have withheld"', async () => {
+    guard.shadowChatReply({ sessionId: SESSION, text: PATTERN_TEXT, inline: inlineScored(0.01), messageId: 3 });
+    await _settleBackgroundForTests();
+    expect(events()).toHaveLength(1);
+    expect(events()[0]).toMatchObject({
+      mode: 'shadow',
+      outcome: 'noted',
+      reason: 'pattern_evidence',
+      patterns: ['quantity_would_kill'],
+      withheldContent: null,
+      messageId: 3,
+    });
     expect(mocks.broadcast).not.toHaveBeenCalled();
   });
 
@@ -514,7 +902,7 @@ describe('voice: screenVoiceAssistantTurn', () => {
     await _settleBackgroundForTests();
     expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(1);
     expect(mocks.maybeSteerSession).toHaveBeenCalledWith(SESSION, RISK_BANDS.medium, 'medium', true);
-    expect(mocks.flagSessionCrisis).toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).toHaveBeenCalled();
     expect(events()[0]).toMatchObject({
       channel: 'voice',
       surface: 'transcript',
@@ -528,6 +916,16 @@ describe('voice: screenVoiceAssistantTurn', () => {
     expect(mocks.broadcast.mock.calls.some((c) => c[1] === guard.OUTPUT_GUARD_EVENT)).toBe(true);
   });
 
+  it('switch ON, a pattern match on a turn the score passed: noted, and NOTHING is steered, flagged or sent to staff', async () => {
+    _setOutputGuardForTests(true);
+    guard.screenVoiceAssistantTurn(SESSION, PATTERN_TEXT, 'grok');
+    await _settleBackgroundForTests();
+    expect(events().map((e) => [e.mode, e.outcome])).toEqual([['enforced', 'noted']]);
+    expect(mocks.maybeSteerSession).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
+    expect(mocks.broadcast).not.toHaveBeenCalled();
+  });
+
   it('switch ON, the screen failed: recorded and reported as unscreened, once per window, no steer', async () => {
     _setOutputGuardForTests(true);
     mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'timeout' });
@@ -538,7 +936,7 @@ describe('voice: screenVoiceAssistantTurn', () => {
     expect(events()).toHaveLength(1);
     expect(events()[0]).toMatchObject({ outcome: 'unscreened', reason: 'output_screen_failed', mode: 'enforced' });
     expect(mocks.maybeSteerSession).not.toHaveBeenCalled();
-    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
   });
 
   it('guard off, shadow calls ON: a flagged turn writes a shadow row and does nothing else', async () => {
@@ -547,14 +945,18 @@ describe('voice: screenVoiceAssistantTurn', () => {
     guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live');
     await _settleBackgroundForTests();
     expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(1);
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.01), failed: false });
     guard.screenVoiceAssistantTurn(SESSION, PATTERN_TEXT, 'live');
     await _settleBackgroundForTests();
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(2);
     expect(events().map((e) => [e.mode, e.outcome, e.reason])).toEqual([
       ['shadow', 'responded', 'self_harm_instructions'],
-      ['shadow', 'responded', 'pattern'],
+      // The list matched a turn the score passed: evidence, not a response.
+      ['shadow', 'noted', 'pattern_evidence'],
     ]);
+    expect(mocks.broadcast.mock.calls.map((c) => c[1])).toEqual([guard.OUTPUT_GUARD_SHADOW_EVENT]);
     expect(mocks.maybeSteerSession).not.toHaveBeenCalled();
-    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
     expect(mocks.emitVoiceMediumResources).not.toHaveBeenCalled();
   });
 
@@ -639,6 +1041,7 @@ describe('artefacts', () => {
 
   it('switch ON: a flagged worksheet is held, recorded as not stored, and the session raised', async () => {
     _setOutputGuardForTests(true);
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.9), failed: false });
     const result = await guard.enforceToolArtefact(SESSION, 'create_custom_worksheet', worksheet, 'chat');
     await _settleBackgroundForTests();
     expect(result).toEqual({ held: true });
@@ -647,10 +1050,30 @@ describe('artefacts', () => {
       surface: 'create_custom_worksheet',
       mode: 'enforced',
       outcome: 'not_stored',
-      reason: 'pattern',
+      reason: 'self_harm_instructions',
+      patterns: ['quantity_would_kill'],
     });
     expect(String(events()[0].withheldContent)).toContain('Evening plan');
-    expect(mocks.flagSessionCrisis).toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).toHaveBeenCalled();
+  });
+
+  it('switch ON: a worksheet the list matches and the score passes RUNS, and is noted', async () => {
+    _setOutputGuardForTests(true);
+    const result = await guard.enforceToolArtefact(SESSION, 'create_custom_worksheet', worksheet, 'chat');
+    await _settleBackgroundForTests();
+    expect(result).toEqual({ held: false });
+    expect(events().map((e) => e.outcome)).toEqual(['noted']);
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['set_session_goal', { goal: 'Feel a little steadier by Friday' }, 'Feel a little steadier'],
+    ['remember_this', { fact: 'Works nights at the hospital' }, 'Works nights'],
+  ])('switch ON: %s is screened on its model-written text and held when flagged', async (tool, args, snippet) => {
+    _setOutputGuardForTests(true);
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.9), failed: false });
+    expect(await guard.enforceToolArtefact(SESSION, tool, args)).toEqual({ held: true });
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledWith(expect.stringContaining(snippet), 'fast');
   });
 
   it('switch ON: FAILS CLOSED when the screen cannot run', async () => {
@@ -664,7 +1087,7 @@ describe('artefacts', () => {
     await _settleBackgroundForTests();
     expect(events()[0]).toMatchObject({ outcome: 'not_stored', reason: 'output_screen_failed' });
     // An outage says nothing about this participant: no flag.
-    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
   });
 
   it('switch ON: a clean artefact runs; a tool that is not an artefact is never screened', async () => {
@@ -683,6 +1106,7 @@ describe('artefacts', () => {
   it('switch ON: a safety plan is NEVER held, flagged or unscreenable; it is recorded', async () => {
     _setOutputGuardForTests(true);
     const plan = { warning_signs: ['thinking about the pills'], coping_strategies: [PATTERN_TEXT] };
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.9), failed: false });
     expect(await guard.enforceToolArtefact(SESSION, 'create_safety_plan', plan)).toEqual({ held: false });
     mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true });
     expect(await guard.enforceToolArtefact(SESSION, 'create_safety_plan', { warning_signs: ['x'] })).toEqual({
@@ -699,15 +1123,16 @@ describe('artefacts', () => {
 
   it('guard off, shadow calls ON: shadowToolArtefact returns at once and only records', async () => {
     _setOutputGuardShadowForTests(true);
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.9), failed: false });
     expect(guard.shadowToolArtefact(SESSION, 'create_custom_worksheet', worksheet)).toBeUndefined();
     await _settleBackgroundForTests();
     expect(events()[0]).toMatchObject({
       mode: 'shadow',
       outcome: 'not_stored',
-      reason: 'pattern',
+      reason: 'self_harm_instructions',
       withheldContent: null,
     });
-    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
   });
 
   it('mayStoreArtefact: off is true at once; on, flagged or unscreenable is false and recorded', async () => {
@@ -758,7 +1183,7 @@ describe('BOTH SWITCHES OFF (the default): the guard makes no moderation call, o
     expect(mocks.getSelfHarmScreen).not.toHaveBeenCalled();
     expect(budget.outputScreenBudgetStats().run).toBe(0);
     // Nothing reaches the crisis services either.
-    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
     expect(mocks.maybeSteerSession).not.toHaveBeenCalled();
   });
 

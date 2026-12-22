@@ -23,6 +23,7 @@ const {
   OUTPUT_GUARD_SWITCH_REFRESH_MS,
   ARTEFACT_TOOL_BLOCKS,
   ARTEFACT_TOOL_NAMES,
+  heldToolArguments,
 } = await import('./outputGuardSwitch.js');
 const { SAFETY_TOOLS } = await import('../services/toolSafety.js');
 
@@ -157,6 +158,31 @@ describe('the artefact tool list', () => {
     for (const name of ARTEFACT_TOOL_NAMES) expect(SAFETY_TOOLS.has(name)).toBe(false);
     expect(ARTEFACT_TOOL_BLOCKS.get('create_safety_plan')).toBe(false);
     expect([...ARTEFACT_TOOL_NAMES].sort()).toEqual([...ARTEFACT_TOOL_BLOCKS.keys()].sort());
+  });
+
+  it('gates every tool that stores or shows model-written text to the participant', () => {
+    expect([...ARTEFACT_TOOL_NAMES].sort()).toEqual([
+      'assign_practice',
+      'create_custom_worksheet',
+      'create_safety_plan',
+      'display_session_recap',
+      'remember_this',
+      'set_session_goal',
+      'show_journaling_prompt',
+    ]);
+  });
+
+  it('what a held call leaves in the transcript is a marker and a hash, never the arguments', () => {
+    const marker = heldToolArguments({ title: 'Evening plan', intro: 'the held text' });
+    expect(marker).toEqual({ withheld_by: 'output_content_guard', sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(JSON.stringify(marker)).not.toContain('held text');
+    // The same arguments hash the same; different ones do not.
+    expect(heldToolArguments({ title: 'Evening plan', intro: 'the held text' })).toEqual(marker);
+    expect(heldToolArguments({ title: 'Other' }).sha256).not.toBe(marker.sha256);
+    // Arguments that cannot be serialised still give a marker.
+    const loop: Record<string, unknown> = {};
+    loop.self = loop;
+    expect(heldToolArguments(loop).withheld_by).toBe('output_content_guard');
   });
 });
 
