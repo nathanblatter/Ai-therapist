@@ -678,8 +678,10 @@ What keeps content from a socket that is not on duty:
   recorded. Each process removes its own sockets when asked
   (`feed:duty-ending`) and keeps them out until it is told the end is on
   record, so a re-check that raced the end cannot put one back. With the gate
-  on this request takes about half a second, and up to 2.5 s when another
-  process does not answer.
+  on this request takes about half a second; when another process does not
+  answer it is not waited for past 2.5 s for the end and 2 s for the record
+  (about 4.5 s at worst), and that process's sockets follow at its next
+  re-check.
 - A duty read that fails is "not on duty": the socket comes out and keeps
   receiving every event with content withheld.
 - **Between server processes.** A declaration is announced to the other
@@ -687,7 +689,7 @@ What keeps content from a socket that is not on duty:
   is answered only when each has put that account's sockets where the duty
   says, or 2 s have passed. A crisis event is announced the same way
   (`feed:crisis-signal`, not waited for), so every process reads that
-  session's state again instead of trusting its 2 s cache.
+  session's state again instead of trusting its 3 s cache.
 - Every socket re-reads its duty every 15 seconds. That is how the switch
   being turned on reaches it, and the fallback when an announcement did not
   arrive (at most 15 seconds late, in the withholding direction).
