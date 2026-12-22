@@ -56,17 +56,26 @@ export async function insertMemorySuppression(
   }
 }
 
-/** A participant's requests, newest first. Empty when the table is missing. */
-export async function getUserMemorySuppressions(userId: number, limit = 20): Promise<MemorySuppression[]> {
+/**
+ * A participant's requests, newest first: ALL of them. Empty when the table is
+ * missing.
+ *
+ * No LIMIT, on purpose (ai-therapist-492). Every reader needs the whole set:
+ * the facts a request suppressed are listed on its row, so a row left out of
+ * the read is a forgotten fact back in memory; the hide-everything-older rule
+ * needs every unapplied request; and the post-session check needs every topic.
+ * It used to read the newest 20. One row per request and an indexed user_id:
+ * the set is small.
+ */
+export async function getUserMemorySuppressions(userId: number): Promise<MemorySuppression[]> {
   try {
     const result = await pool.query<MemorySuppression>(
       `SELECT suppression_id::int AS suppression_id, user_id, session_id, topic, source, suppressed_memory_ids,
               created_at, applied_at
          FROM memory_suppressions
         WHERE user_id = $1
-        ORDER BY created_at DESC
-        LIMIT $2`,
-      [userId, limit],
+        ORDER BY created_at DESC`,
+      [userId],
     );
     return result.rows;
   } catch (err) {
@@ -76,6 +85,36 @@ export async function getUserMemorySuppressions(userId: number, limit = 20): Pro
     }
     throw err;
   }
+}
+
+/**
+ * Was a forget request recorded in THIS session (forget_this was called)?
+ * For the voice re-grounding recap, which summarises the session's raw
+ * transcript. False when the table is missing: nothing can have been recorded.
+ * Any other error is thrown, and the caller treats that as "yes" (unknown is
+ * not safe).
+ */
+export async function sessionHasForgetRequest(sessionId: string): Promise<boolean> {
+  try {
+    const result = await pool.query('SELECT 1 FROM memory_suppressions WHERE session_id = $1 LIMIT 1', [sessionId]);
+    return (result.rowCount ?? 0) > 0;
+  } catch (err) {
+    if (isMissingTable(err)) {
+      warnMissing();
+      return false;
+    }
+    throw err;
+  }
+}
+
+/** Everything the participant has said in a session, oldest first: the text
+ *  the recap's forget check reads for a request the model did not record. */
+export async function getSessionParticipantTexts(sessionId: string): Promise<string[]> {
+  const result = await pool.query<{ content: string | null }>(
+    `SELECT content FROM messages WHERE session_id = $1 AND role = 'user' ORDER BY created_at ASC`,
+    [sessionId],
+  );
+  return result.rows.map((r) => r.content ?? '').filter((c) => c.length > 0);
 }
 
 /**
