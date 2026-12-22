@@ -13,6 +13,8 @@ const m = vi.hoisted(() => ({
   hasFlooredUnknownTurn: vi.fn(),
   insertUnscoredTurnRow: vi.fn(),
 }));
+const logged = vi.hoisted(() => ({ warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() }));
+vi.mock('../utils/logger.js', () => ({ createLogger: () => logged }));
 vi.mock('../db/config.queries.js', () => ({ getSystemConfigByKey: m.getSystemConfigByKey }));
 vi.mock('./sidebandManager.service.js', () => ({
   sidebandManager: { waitForUserTurnsScored: m.waitForUserTurnsScored, sawSession: m.sawSession },
@@ -40,8 +42,10 @@ import {
   CUT_SCORING_POLL_MS,
   SAFETY_SWITCH_REFRESH_MS,
   SAFETY_SWITCH_TIMEOUT_MS,
+  SAFETY_SWITCH_UNREADABLE_LOG_MS,
   UNKNOWN_FLOOR_FACTOR,
   UNKNOWN_FLOOR_SCORE,
+  UNKNOWN_TURN_READ_TIMEOUT_MS,
   UNKNOWN_TURN_FLOOR_CONFIG_KEY,
   VOICE_MEDIUM_CARD_CONFIG_KEY,
   _readSafetySwitchesInTests,
@@ -162,6 +166,43 @@ describe.each([
 });
 
 describe('the background refresh of the switches', () => {
+  // Review (second round) 7: the refresh runs every 15 s; an unreadable table
+  // must not write two warning lines each time.
+  it('an unreadable switch is logged once when it stops being readable, then at most once per 10 minutes, and once when it is readable again', async () => {
+    vi.useFakeTimers();
+    const unreadable = () => logged.warn.mock.calls.filter((c) => /could not read/.test(String(c[1])));
+    m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: true } });
+    await refreshSafetySwitches();
+    logged.warn.mockClear();
+    m.getSystemConfigByKey.mockRejectedValue(new Error('relation unreadable'));
+    // 10 minutes of refreshes, one every 15 s.
+    for (let t = 0; t < SAFETY_SWITCH_UNREADABLE_LOG_MS; t += SAFETY_SWITCH_REFRESH_MS) {
+      await refreshSafetySwitches();
+      await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS);
+    }
+    // One line per switch for the change of state, nothing since.
+    expect(unreadable()).toHaveLength(2);
+    expect(String(unreadable()[0][1])).toMatch(/keeping it ON \(last value read\)/);
+    await refreshSafetySwitches();
+    // The 10 minutes are up: one more line per switch, saying for how long.
+    expect(unreadable()).toHaveLength(4);
+    expect(String(unreadable()[3][1])).toMatch(/unreadable for 10 min/);
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS);
+    await refreshSafetySwitches();
+    expect(unreadable()).toHaveLength(4);
+    // Readable again: said once per switch, and a later failure is a new state.
+    logged.warn.mockClear();
+    m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: true } });
+    await refreshSafetySwitches();
+    await refreshSafetySwitches();
+    expect(logged.warn.mock.calls.filter((c) => /can be read again/.test(String(c[0])))).toHaveLength(2);
+    m.getSystemConfigByKey.mockRejectedValue(new Error('relation unreadable'));
+    await refreshSafetySwitches();
+    expect(unreadable()).toHaveLength(2);
+    // The value never moved.
+    expect(unknownTurnFloorOn()).toBe(true);
+  });
+
   it('single flight: callers during a read share it; one read per switch', async () => {
     let release: (row: unknown) => void = () => undefined;
     m.getSystemConfigByKey.mockReturnValue(new Promise((resolve) => (release = resolve)));
@@ -482,6 +523,45 @@ describe('hasUnresolvedUnknownTurn', () => {
   it('a failed read is unknown, not clean', async () => {
     m.hasFlooredUnknownTurn.mockRejectedValue(new Error('db down'));
     expect(await hasUnresolvedUnknownTurn(['a'])).toBe(true);
+  });
+});
+
+// Review (second round) 4: every caller of these reads is a paging or
+// hand-off path. A read that hangs answers "unknown" at the bound.
+describe('the unknown-turn reads are bounded (fail closed, never a longer wait)', () => {
+  it('hasUnresolvedUnknownTurn: a read that never answers is unknown after 2 s', async () => {
+    vi.useFakeTimers();
+    expect(UNKNOWN_TURN_READ_TIMEOUT_MS).toBe(2_000);
+    m.hasFlooredUnknownTurn.mockReturnValue(new Promise(() => undefined));
+    let answer: boolean | undefined;
+    void hasUnresolvedUnknownTurn(['a'], 7, new Date()).then((v) => (answer = v));
+    await vi.advanceTimersByTimeAsync(UNKNOWN_TURN_READ_TIMEOUT_MS - 1);
+    expect(answer).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(2);
+    expect(answer).toBe(true);
+  });
+
+  it('hasUnresolvedUnknownTurn: a read that fails after the bound answered does not surface', async () => {
+    vi.useFakeTimers();
+    let fail: (err: Error) => void = () => undefined;
+    m.hasFlooredUnknownTurn.mockReturnValue(new Promise((_r, reject) => (fail = reject)));
+    const pending = hasUnresolvedUnknownTurn(['a']);
+    await vi.advanceTimersByTimeAsync(UNKNOWN_TURN_READ_TIMEOUT_MS + 1);
+    expect(await pending).toBe(true);
+    fail(new Error('late failure'));
+    await vi.advanceTimersByTimeAsync(1);
+  });
+
+  it('readCutCallScoring: a stored-record read that hangs ends at the wait, as not scored on record', async () => {
+    vi.useFakeTimers();
+    m.sawSession.mockReturnValue(false);
+    m.getLastParticipantTurnScoring.mockReturnValue(new Promise(() => undefined));
+    let answer: string | undefined;
+    void readCutCallScoring('live_1', 3_000).then((v) => (answer = v));
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(answer).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(CUT_SCORING_POLL_MS + 50);
+    expect(answer).toBe('not_scored_on_record');
   });
 });
 

@@ -98,6 +98,8 @@ let refreshStarted = false;
 export function _readSafetySwitchesInTests(on: boolean): void {
   readInTests = on;
   switchValues.clear();
+  unreadableSince.clear();
+  unreadableLoggedAt.clear();
   refreshInFlight = null;
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = null;
@@ -147,6 +149,11 @@ async function readSwitch(key: SwitchKey): Promise<boolean> {
   }
 }
 
+/** While a switch stays unreadable, how often that is logged again. */
+export const SAFETY_SWITCH_UNREADABLE_LOG_MS = 10 * 60 * 1000;
+const unreadableSince = new Map<string, number>();
+const unreadableLoggedAt = new Map<string, number>();
+
 /**
  * Read both switches now and remember them. One read in flight at a time: a
  * second caller gets the same promise. A switch whose read fails keeps the
@@ -165,12 +172,28 @@ export function refreshSafetySwitches(): Promise<void> {
           if (switchValues.get(key) !== on && (on || switchValues.has(key))) {
             log.warn(`safety switch ${key} is now ${on ? 'ON' : 'off'}`);
           }
+          if (unreadableSince.has(key)) {
+            log.warn(`safety switch ${key} can be read again (it is ${on ? 'ON' : 'off'})`);
+            unreadableSince.delete(key);
+            unreadableLoggedAt.delete(key);
+          }
           switchValues.set(key, on);
         } catch (err) {
-          log.warn(
-            { err },
-            `could not read ${key}; keeping it ${switchValues.get(key) === true ? 'ON (last value read)' : 'off'}`,
-          );
+          // One line when the switch stops being readable, then at most one
+          // every SAFETY_SWITCH_UNREADABLE_LOG_MS while it stays so (the
+          // refresh runs every 15 s; an unreadable table must not write two
+          // lines each time).
+          const now = Date.now();
+          const first = !unreadableSince.has(key);
+          if (first) unreadableSince.set(key, now);
+          if (first || now - (unreadableLoggedAt.get(key) ?? 0) >= SAFETY_SWITCH_UNREADABLE_LOG_MS) {
+            unreadableLoggedAt.set(key, now);
+            log.warn(
+              { err },
+              `could not read ${key}${first ? '' : ` (unreadable for ${Math.round((now - (unreadableSince.get(key) ?? now)) / 60_000)} min)`}; ` +
+                `keeping it ${switchValues.get(key) === true ? 'ON (last value read)' : 'off'}`,
+            );
+          }
         }
       }),
     );
@@ -336,6 +359,25 @@ export type CutScoringRead =
 /** How often the stored record is read while waiting for another instance. */
 export const CUT_SCORING_POLL_MS = 500;
 
+/** The bound on one unknown-turn read on a paging or hand-off path: the 2 s
+ *  those paths already give their other reads (crisisPaging
+ *  PAGING_DB_TIMEOUT_MS, textHandoff HANDOFF_RISK_READ_TIMEOUT_MS). Past it
+ *  the answer is "unknown" (fail closed). */
+export const UNKNOWN_TURN_READ_TIMEOUT_MS = 2_000;
+
+function boundedRead<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // The read may still fail after the bound has answered for it.
+  work.catch(() => undefined);
+  return Promise.race([
+    work,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms} ms`)), ms);
+      if (typeof timer.unref === 'function') timer.unref();
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 /**
  * Is the cut call's last participant turn scored? The switch-on replacement
  * for the two fail-open edges of the hand-off's wait (audit row 17):
@@ -383,8 +425,16 @@ export async function readCutCallScoring(sessionId: string, waitMs: number): Pro
     let state: 'scored' | 'unknown' | 'missing' | 'no_turn' | 'demo' | 'unreadable';
     let participantSpokeLast = false;
     try {
-      const { getLastParticipantTurnScoring } = await import('../db/unknownTurns.queries.js');
-      ({ state, participantSpokeLast } = await getLastParticipantTurnScoring(sessionId));
+      // Bounded by what is left of the wait (and by the read bound): a read
+      // that hangs is unreadable, never a longer wait.
+      ({ state, participantSpokeLast } = await boundedRead(
+        (async () => {
+          const { getLastParticipantTurnScoring } = await import('../db/unknownTurns.queries.js');
+          return getLastParticipantTurnScoring(sessionId);
+        })(),
+        Math.max(1, Math.min(UNKNOWN_TURN_READ_TIMEOUT_MS, waitMs - (Date.now() - startedAt))),
+        "the read of the last turn's score",
+      ));
     } catch (err) {
       log.error({ err }, `could not read the last turn's score for ${sessionId.substring(0, 12)}...`);
       state = 'unreadable';
@@ -408,7 +458,9 @@ export async function readCutCallScoring(sessionId: string, waitMs: number): Pro
 /**
  * Does one of these sessions (or, with a participant, any of their sessions
  * since `since`) hold a floored unknown turn that has not been re-scored? A
- * failed read answers true: with the switch on, not knowing is unknown.
+ * failed read answers true: with the switch on, not knowing is unknown. So
+ * does a read slower than UNKNOWN_TURN_READ_TIMEOUT_MS: every caller is a
+ * paging or hand-off path, and none of them may wait longer for this.
  * Never throws.
  */
 export async function hasUnresolvedUnknownTurn(
@@ -417,8 +469,14 @@ export async function hasUnresolvedUnknownTurn(
   since: Date | null = null,
 ): Promise<boolean> {
   try {
-    const { hasFlooredUnknownTurn } = await import('../db/unknownTurns.queries.js');
-    return await hasFlooredUnknownTurn(sessionIds, userId, since);
+    return await boundedRead(
+      (async () => {
+        const { hasFlooredUnknownTurn } = await import('../db/unknownTurns.queries.js');
+        return hasFlooredUnknownTurn(sessionIds, userId, since);
+      })(),
+      UNKNOWN_TURN_READ_TIMEOUT_MS,
+      'the unknown-turn read',
+    );
   } catch (err) {
     log.error({ err }, 'could not read unknown turns; treating the risk as unknown');
     return true;

@@ -48,11 +48,13 @@ const {
   getTurnForRescore,
   hasFlooredUnknownTurn,
   insertUnscoredTurnRow,
+  nextUnknownTurnRescoreDueMs,
   recordRescoreResult,
   releaseUnknownTurnRescore,
   sessionHasFlooredUnknownTurn,
 } = await import('./unknownTurns.queries.js');
 const { insertRiskScoreRow, getSessionIntegrityFlags } = await import('./sessionIntegrity.queries.js');
+const { insertCrisisResourceEmit } = await import('./sessionTrace.queries.js');
 
 const tag = `unk146_${Date.now().toString(36)}`;
 let pool: pg.Pool;
@@ -60,6 +62,7 @@ let userId: number;
 let demoUserId: number;
 let harnessUserId: number;
 let otherUserId: number;
+let sandboxUserId: number;
 const sessions: string[] = [];
 const q = (text: string, params: unknown[] = []) => pool.query(text, params);
 
@@ -186,12 +189,20 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       [`${tag}_other`],
     );
     otherUserId = o.rows[0].userid;
+    // A sandbox account (users.is_sandbox). Its seeded sessions are is_demo
+    // too; the account alone must be enough.
+    const sb = await q(
+      `INSERT INTO users (username, password, role, organization_id, is_sandbox)
+       VALUES ($1, 'x', 'participant', 1, TRUE) RETURNING userid`,
+      [`${tag}_sandbox`],
+    );
+    sandboxUserId = sb.rows[0].userid;
   });
 
   afterAll(async () => {
     if (!pool) return;
     for (const s of sessions) await q(`DELETE FROM therapy_sessions WHERE session_id = $1`, [s]);
-    for (const id of [userId, demoUserId, harnessUserId, otherUserId]) {
+    for (const id of [userId, demoUserId, harnessUserId, otherUserId, sandboxUserId]) {
       if (id) await q(`DELETE FROM users WHERE userid = $1`, [id]);
     }
     await pool.end();
@@ -580,9 +591,10 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       const real = await session();
       const isDemo = await namedSession(`${tag}_isdemo_${n}`, userId, true);
       const demoAccount = await session(demoUserId);
-      return { anonymous, attached, realButOddId, real, isDemo, demoAccount };
+      const sandboxAccount = await session(sandboxUserId);
+      return { anonymous, attached, realButOddId, real, isDemo, demoAccount, sandboxAccount };
     }
-    const EXCLUDED = ['anonymous', 'attached', 'isDemo', 'demoAccount'] as const;
+    const EXCLUDED = ['anonymous', 'attached', 'isDemo', 'demoAccount', 'sandboxAccount'] as const;
     const REAL = ['realButOddId', 'real'] as const;
 
     it("the batch claim takes the two real participants' turns and none of the others", async () => {
@@ -614,6 +626,7 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
         real: true,
         isDemo: false,
         demoAccount: false,
+        sandboxAccount: false,
       });
       await settleAll();
     });
@@ -648,10 +661,90 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
         real: false,
         isDemo: true,
         demoAccount: true,
+        sandboxAccount: true,
       });
       // No session row at all: only the harness id prefix can say.
       expect((await getTurnForRescore(`redteam_rt_${tag}_gone`, null, 10)).notRescored).toBe(true);
       expect((await getTurnForRescore(`${tag}_gone`, null, 10)).notRescored).toBe(false);
+    });
+  });
+
+  // Review (second round) 2: what the service's timer is set from.
+  describe('nextUnknownTurnRescoreDueMs: when the next pending re-score is due', () => {
+    it('null with nothing pending; the time to the earliest notBefore; 0 when one is due now', async () => {
+      await settleAll();
+      expect(await nextUnknownTurnRescoreDueMs(TWO_HOURS)).toBeNull();
+      const s = await session();
+      const later = await unknownRow(s, null, {
+        mark: { notBefore: new Date(Date.now() + 300_000).toISOString(), attempts: 2 },
+      });
+      const sooner = await unknownRow(s, null, {
+        mark: { notBefore: new Date(Date.now() + 100_000).toISOString(), attempts: 1 },
+      });
+      const due = (await nextUnknownTurnRescoreDueMs(TWO_HOURS))!;
+      expect(due).toBeGreaterThan(90_000);
+      expect(due).toBeLessThanOrEqual(100_000);
+      // Handed back by a failed attempt: due after its delay, by the database clock.
+      await q(
+        `UPDATE risk_score_history SET score_factors = jsonb_set(score_factors, '{unknown_turn,rescore}', '"running"') WHERE history_id = $1`,
+        [sooner],
+      );
+      // A claimed row is its holder's: the next due is the other one.
+      expect(await nextUnknownTurnRescoreDueMs(TWO_HOURS)).toBeGreaterThan(290_000);
+      await releaseUnknownTurnRescore(sooner, 1, 30, 'unscored_timeout');
+      const afterRelease = (await nextUnknownTurnRescoreDueMs(TWO_HOURS))!;
+      expect(afterRelease).toBeGreaterThan(25_000);
+      expect(afterRelease).toBeLessThanOrEqual(30_000);
+      // A row with no notBefore is due now.
+      await unknownRow(s, null);
+      expect(await nextUnknownTurnRescoreDueMs(TWO_HOURS)).toBe(0);
+      expect(later).toBeGreaterThan(0);
+      await settleAll();
+    });
+
+    it('a turn past the window, and a demo, sandbox or harness session, never bring a pass round', async () => {
+      await settleAll();
+      const old = await session();
+      await unknownRow(old, null, { ageSeconds: TWO_HOURS + 60 });
+      await unknownRow(await session(demoUserId), null);
+      await unknownRow(await session(sandboxUserId), null);
+      await unknownRow(await namedSession(`redteam_rt_${tag}_due`, null), null);
+      expect(await nextUnknownTurnRescoreDueMs(TWO_HOURS)).toBeNull();
+      await settleAll();
+    });
+  });
+
+  // Review (second round) 6: the voice medium card's record reasons against
+  // the real table (migration 149: reason VARCHAR(40), no CHECK on it).
+  describe('crisis_resource_emits takes the voice medium card reasons', () => {
+    it('both reasons are stored as written, on emit and on a join replay', async () => {
+      const s = await session();
+      expect(
+        await insertCrisisResourceEmit({
+          sessionId: s,
+          reason: 'voice_medium_risk',
+          severity: 'medium',
+          riskScore: 55,
+          delivery: 'room_emit',
+        }),
+      ).toBe(true);
+      expect(
+        await insertCrisisResourceEmit({
+          sessionId: s,
+          reason: 'voice_unknown_turn',
+          severity: 'medium',
+          riskScore: null,
+          delivery: 'replayed_on_join',
+        }),
+      ).toBe(true);
+      const r = await q(
+        `SELECT reason, severity, risk_score, delivery FROM crisis_resource_emits WHERE session_id = $1 ORDER BY emit_id`,
+        [s],
+      );
+      expect(r.rows).toEqual([
+        { reason: 'voice_medium_risk', severity: 'medium', risk_score: 55, delivery: 'room_emit' },
+        { reason: 'voice_unknown_turn', severity: 'medium', risk_score: null, delivery: 'replayed_on_join' },
+      ]);
     });
   });
 

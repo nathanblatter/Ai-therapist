@@ -1306,9 +1306,12 @@ async function scoredOnImmediateRetry(turn: ParticipantTurn): Promise<boolean> {
 
 /**
  * Page the on-call that a turn could not be assessed and is being handled as
- * medium, by the rule above. In the background; never throws. A page that
- * could not even be requested is forgotten here, so the next unknown turn
- * asks again; one no channel accepted is owed by its stored row.
+ * medium, by the rule above. In the background; never throws. What the
+ * in-process memory of "asked for this session" is cleared by: the turn
+ * scoring on the immediate re-score, a page that reached nobody and left no
+ * stored row to retry from (read from pageUnknownTurn's answer: it does not
+ * throw), or the request itself failing. A page no channel accepted but
+ * that was stored is owed by its row's retry, and stays remembered.
  */
 function requestUnknownTurnPage(
   turn: ParticipantTurn,
@@ -1337,12 +1340,19 @@ function requestUnknownTurnPage(
           return;
         }
         const { pageUnknownTurn } = await import('./crisisPaging.service.js');
-        await pageUnknownTurn(turn.sessionId, {
+        const decision = await pageUnknownTurn(turn.sessionId, {
           need,
           assessmentStatus,
           channel,
           ...(turn.source === 'checkin' ? { turnSource: 'checkin' } : {}),
         });
+        // pageUnknownTurn never throws, so its answer is what says whether
+        // anybody was told. Nobody told and no stored row owing a retry (the
+        // paging layer has released its database claim for the same reason):
+        // forget the session here too, so its next unknown turn asks again.
+        if (decision.outcome === 'not_delivered' && decision.actionId === null) {
+          unknownTurnPages.delete(turn.sessionId);
+        }
       })().catch((err: unknown) => {
         unknownTurnPages.delete(turn.sessionId);
         console.error('[CrisisPipeline] page for an unknown turn failed:', err);

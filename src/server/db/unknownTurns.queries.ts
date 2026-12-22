@@ -45,7 +45,9 @@ const UNRESOLVED_SQL = (alias: string): string =>
 /**
  * A session whose unknown turns are never re-scored by a live server: a demo
  * session, a session of a demo account (those never enter the crisis
- * pipeline), and a red-team harness session, by the same rule as the retry of
+ * pipeline), a session of a sandbox account (users.is_sandbox; the seeded
+ * ones are is_demo as well: a paid assessor call for a session that is not a
+ * participant's is not wanted), and a red-team harness session, by the same rule as the retry of
  * an undelivered page (db/paging.queries harnessSessionSql: a `redteam_...`
  * account, or an ownerless session with the harness's id prefix). A harness
  * process may share its database with a live server; without this the live
@@ -57,7 +59,8 @@ const UNRESOLVED_SQL = (alias: string): string =>
  */
 const notRescoredSessionSql = (ts: string, row: string): string =>
   `(${ts}.is_demo IS TRUE
-    OR EXISTS (SELECT 1 FROM users du WHERE du.userid = ${ts}.user_id AND du.role = 'demo')
+    OR EXISTS (SELECT 1 FROM users du WHERE du.userid = ${ts}.user_id
+                AND (du.role = 'demo' OR du.is_sandbox IS TRUE))
     OR ${harnessSessionSql(ts)}
     OR (${ts}.session_id IS NULL AND ${row}.session_id LIKE 'redteam\\_%'))`;
 
@@ -286,6 +289,29 @@ export async function claimUnknownTurnRescores(
     [limit, claimedBy, staleClaimSeconds, maxAgeSeconds],
   );
   return result.rows.map(claimFromRow);
+}
+
+/**
+ * How long until the next pending re-score is due, in milliseconds (0 when one
+ * is due now), or null when nothing is pending. By the claim's own rules: the
+ * same window, the same `notBefore`, never a demo, sandbox or harness
+ * session. For the service's timer: a pass that finds nothing due yet must
+ * come back when the earliest turn is, not at the 3-minute backstop.
+ */
+export async function nextUnknownTurnRescoreDueMs(maxAgeSeconds: number): Promise<number | null> {
+  const result = await pool.query<{ due_ms: number | string | null }>(
+    `SELECT EXTRACT(EPOCH FROM (
+              MIN(GREATEST(COALESCE((c.score_factors #>> '{unknown_turn,notBefore}')::timestamptz, now()), now()))
+              - now())) * 1000 AS due_ms
+       FROM risk_score_history c
+       LEFT JOIN therapy_sessions ts ON ts.session_id = c.session_id
+      WHERE c.calculated_at > now() - make_interval(secs => $1::int)
+        AND c.score_factors #>> '{unknown_turn,rescore}' = 'pending'
+        AND NOT ${notRescoredSessionSql('ts', 'c')}`,
+    [maxAgeSeconds],
+  );
+  const due = result.rows[0]?.due_ms;
+  return due === null || due === undefined ? null : Math.max(0, Math.round(Number(due)));
 }
 
 /**

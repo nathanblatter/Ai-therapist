@@ -1626,7 +1626,17 @@ const ASSESSOR_TIMEOUT_MS = 10_000;
  * per session) and raises one staff signal when the outage is sustained.
  * Never throws; the only thing awaited is that one small per-session insert.
  */
-async function recordAssessorFailure(err: unknown, sessionId: string | null): Promise<OpenAIErrorInfo> {
+async function recordAssessorFailure(
+  err: unknown,
+  sessionId: string | null,
+  /** A re-score of an unknown turn (unknownTurnRescore.service): a second
+   *  attempt at a turn whose first failure is already counted. It must not
+   *  count again, or one failed turn plus its immediate re-score would read
+   *  as a sustained outage (SUSTAINED_FAILURES is 2) and page the incident
+   *  that takes two failed turns without the floor. A re-score that succeeds
+   *  still clears the counter (noteAssessorSuccess). */
+  isRescore = false,
+): Promise<OpenAIErrorInfo> {
   const info = classifyOpenAIError(err);
   if (info.kind === 'quota') {
     void import('./crisisAlert.service.js')
@@ -1637,7 +1647,7 @@ async function recordAssessorFailure(err: unknown, sessionId: string | null): Pr
   // 'degraded' row, and on a slow database that write would hold the
   // fallback verdict, and the page after it, for a pool timeout. The failure
   // counter is updated synchronously when this is called.
-  trackBackground(noteAssessorFailure(sessionId, info));
+  if (!isRescore) trackBackground(noteAssessorFailure(sessionId, info));
   return info;
 }
 
@@ -2574,7 +2584,7 @@ export async function analyzeMessageRisk(
         // below 90 so a screen alone cannot mimic the very top band.
         // The sweep counter is deliberately NOT reset: a failed sweep is
         // retried on the participant's next message.
-        const failure = await recordAssessorFailure(err, message.session_id);
+        const failure = await recordAssessorFailure(err, message.session_id, message.rescore === true);
         llmErrorKind = failure.kind;
         // Keyword-free turn in a session that already holds medium-or-higher
         // risk, carrying a strong signal of intent / goodbye / means: with no

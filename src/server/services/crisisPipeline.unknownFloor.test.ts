@@ -456,6 +456,38 @@ describe('one unknown page per session per incident (an outage is not a page per
     }
   });
 
+  // Review (second round) 1: pageUnknownTurn does not throw. Its answer is
+  // what says nobody was told.
+  it('a page that reached nobody and left no row to retry from is asked for again on the next unknown turn', async () => {
+    m.pageUnknownTurn.mockResolvedValueOnce({ outcome: 'not_delivered', actionId: null } as never);
+    scorerReturns(unknownVerdict());
+    const t = turn();
+    await runCrisisPipeline(t, 'chat');
+    await _settleBackgroundForTests();
+    await runCrisisPipeline({ ...t, messageId: 8 }, 'chat');
+    await _settleBackgroundForTests();
+    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(2);
+    // That one was sent: the session is quiet again.
+    await runCrisisPipeline({ ...t, messageId: 9 }, 'chat');
+    await _settleBackgroundForTests();
+    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['not delivered but stored (its row owes the retry)', { outcome: 'not_delivered', actionId: 41 }],
+    ['folded behind the page already sent for the participant', { outcome: 'folded', actionId: 42 }],
+    ['suppressed', { outcome: 'suppressed', actionId: 43 }],
+  ])('a page %s is not asked for again', async (_n, decision) => {
+    m.pageUnknownTurn.mockResolvedValueOnce(decision as never);
+    scorerReturns(unknownVerdict());
+    const t = turn();
+    await runCrisisPipeline(t, 'chat');
+    await _settleBackgroundForTests();
+    await runCrisisPipeline({ ...t, messageId: 8 }, 'chat');
+    await _settleBackgroundForTests();
+    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(1);
+  });
+
   it('a page that could not be requested is asked for again on the next unknown turn', async () => {
     m.pageUnknownTurn.mockRejectedValueOnce(new Error('paging layer down'));
     scorerReturns(unknownVerdict());

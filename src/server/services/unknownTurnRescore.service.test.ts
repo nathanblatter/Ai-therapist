@@ -12,9 +12,10 @@ const m = vi.hoisted(() => ({
   claimUnknownTurnRescores: vi.fn(),
   claimUnknownTurnRescoreFor: vi.fn(),
   claimRescoreActs: vi.fn(),
+  nextUnknownTurnRescoreDueMs: vi.fn(async (): Promise<number | null> => null),
   finishRescoreAct: vi.fn(async () => true),
   rescorePageOnRecord: vi.fn(async () => false),
-  releaseUnknownTurnRescore: vi.fn(async () => true),
+  releaseUnknownTurnRescore: vi.fn(async (..._args: unknown[]): Promise<boolean> => true),
   finishUnknownTurnRescore: vi.fn(async () => true),
   expireUnknownTurnRescores: vi.fn(async () => 0),
   recordRescoreResult: vi.fn(async () => true),
@@ -35,6 +36,7 @@ vi.mock('../db/unknownTurns.queries.js', () => ({
   claimUnknownTurnRescores: m.claimUnknownTurnRescores,
   claimUnknownTurnRescoreFor: m.claimUnknownTurnRescoreFor,
   claimRescoreActs: m.claimRescoreActs,
+  nextUnknownTurnRescoreDueMs: m.nextUnknownTurnRescoreDueMs,
   finishRescoreAct: m.finishRescoreAct,
   rescorePageOnRecord: m.rescorePageOnRecord,
   releaseUnknownTurnRescore: m.releaseUnknownTurnRescore,
@@ -119,6 +121,8 @@ beforeEach(() => {
   m.claimUnknownTurnRescores.mockResolvedValue([]);
   m.claimUnknownTurnRescoreFor.mockResolvedValue(null);
   m.claimRescoreActs.mockResolvedValue([]);
+  m.nextUnknownTurnRescoreDueMs.mockResolvedValue(null);
+  m.releaseUnknownTurnRescore.mockReset().mockResolvedValue(true);
   m.finishRescoreAct.mockResolvedValue(true);
   m.rescorePageOnRecord.mockResolvedValue(false);
   m.finishUnknownTurnRescore.mockResolvedValue(true);
@@ -645,6 +649,93 @@ describe('when a pass is scheduled', () => {
     expect(_rescoreScheduledForTests()).toBe(true);
     await vi.advanceTimersByTimeAsync(RESCORE_RETRY_DELAYS_MS[0] + 1100);
     expect(m.claimUnknownTurnRescores).toHaveBeenCalledTimes(2);
+  });
+
+  // Review (second round) 2. One pending turn in a small model of its row:
+  // claimable by a pass only once its notBefore has come, handed back with
+  // the back-off, and "when is the next one due" read from it.
+  describe('the back-off is kept: 30 s, 2 min, 5 min after each failure, never the 3-minute backstop', () => {
+    const T0 = new Date('2026-12-22T05:00:00Z').getTime();
+    let row: { notBefore: number; attempts: number; state: 'pending' | 'running' };
+    let attemptsAt: number[];
+    const sinceStart = () => Date.now() - T0;
+
+    beforeEach(() => {
+      vi.setSystemTime(new Date(T0));
+      row = { notBefore: T0, attempts: 0, state: 'pending' };
+      attemptsAt = [];
+      m.analyzeMessageRisk.mockImplementation(async () => {
+        attemptsAt.push(sinceStart());
+        return stillDown;
+      });
+      const take = () => {
+        row.state = 'running';
+        return claim({ attempts: row.attempts, ageMs: sinceStart() });
+      };
+      m.claimUnknownTurnRescores.mockImplementation(async () =>
+        row.state === 'pending' && row.notBefore <= Date.now() ? [take()] : [],
+      );
+      m.claimUnknownTurnRescoreFor.mockImplementation(async () => (row.state === 'pending' ? take() : null));
+      m.releaseUnknownTurnRescore.mockImplementation(async (..._args: unknown[]) => {
+        const [, attempts, delaySeconds] = _args as [number, number, number];
+        row = { notBefore: Date.now() + delaySeconds * 1000, attempts, state: 'pending' };
+        return true;
+      });
+      m.nextUnknownTurnRescoreDueMs.mockImplementation(async () =>
+        row.state === 'pending' ? Math.max(0, row.notBefore - Date.now()) : null,
+      );
+    });
+
+    it('the immediate attempt failed 5 s after the turn (the pass asked for at turn time comes too early)', async () => {
+      // At the turn: the pipeline asks for the ordinary first pass (30 s).
+      scheduleUnknownTurnRescore();
+      // 5 s later the immediate re-score fails: the row is due 30 s after THAT.
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(await rescoreTurnNow('live_session_A', 501, 5000)).toBe('still_unknown');
+      expect(row.notBefore - T0).toBe(35_000);
+      // The 30 s pass finds the row not due; it must come back at 36 s, and
+      // then keep the cadence: +30 s, +2 min, +5 min, each from the failure.
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(attemptsAt.slice(0, 4)).toEqual([5000, 35_000 + 1000, 36_000 + 120_000 + 1000, 157_000 + 300_000 + 1000]);
+      // After the third back-off: every 10 min.
+      expect(attemptsAt[4] - attemptsAt[3]).toBe(RESCORE_RETRY_SLOW_MS + 1000);
+      // The pass that came too early claimed nothing and did not call the assessor.
+      expect(attemptsAt).not.toContain(30_000);
+    });
+
+    it('no immediate attempt (the assessor was already known to be down): first pass at 30 s, then the same cadence', async () => {
+      scheduleUnknownTurnRescore();
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(attemptsAt.slice(0, 4)).toEqual([
+        30_000,
+        30_000 + 30_000 + 1000,
+        61_000 + 120_000 + 1000,
+        182_000 + 300_000 + 1000,
+      ]);
+    });
+
+    it('a pass that claims nothing while a turn is pending comes back when that turn is due', async () => {
+      row.notBefore = T0 + 100_000;
+      await sweepUnknownTurnRescores();
+      expect(attemptsAt).toEqual([]);
+      expect(_rescoreScheduledForTests()).toBe(true);
+      await vi.advanceTimersByTimeAsync(100_000 + 1000);
+      expect(attemptsAt).toEqual([101_000]);
+    });
+
+    it('nothing pending: a pass schedules nothing', async () => {
+      row.state = 'running';
+      await sweepUnknownTurnRescores();
+      expect(_rescoreScheduledForTests()).toBe(false);
+    });
+
+    it('when the next due time cannot be read, a pass that handed a turn back still comes round after the shortest back-off', async () => {
+      m.nextUnknownTurnRescoreDueMs.mockRejectedValue(new Error('db blip'));
+      await sweepUnknownTurnRescores();
+      expect(attemptsAt).toEqual([0]);
+      await vi.advanceTimersByTimeAsync(RESCORE_RETRY_DELAYS_MS[0] + 1000);
+      expect(attemptsAt).toEqual([0, 31_000]);
+    });
   });
 
   it('a pager-blanked harness process schedules nothing', () => {

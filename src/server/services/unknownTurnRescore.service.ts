@@ -9,13 +9,16 @@
 // The same shape as the thread-message path, where an indeterminate scan is
 // left `scan_failed` for the sweeper (messageSafety.service).
 //
-// WHO is never re-scored here: a demo session, a demo account's session, and
-// a red-team harness session (db notRescoredSessionSql, the rule of the
-// undelivered-page retry). The harness may share its database with a live
+// WHO is never re-scored here: a demo session, a demo account's session, a
+// sandbox account's session (users.is_sandbox; the seeded ones are is_demo
+// too), and a red-team harness session (db notRescoredSessionSql, the rule
+// of the undelivered-page retry). The harness may share its database with a live
 // server; its rows are left alone by the claim, and the session is checked
-// again before the assessor is called or anything is acted on. A sandbox
-// account's turns are re-scored like its live turns (its pipeline is real);
-// its pages are suppressed by the paging layer as always.
+// again before the assessor is called or anything is acted on. A paid
+// assessor call for a session that is not a participant's is not wanted, so
+// a sandbox turn that could not be scored stays unknown on record (expired
+// after the window). Trying the re-score on stage therefore needs an account
+// that is neither sandbox nor demo nor named `redteam_...`.
 //
 // WHEN a pass runs:
 //   - at once for one turn, before the on-call is paged that its risk is
@@ -89,6 +92,8 @@ export const RESCORE_STALE_CLAIM_MS = 3 * 60 * 1000;
 /** Turns re-scored per pass (each is one assessor call). */
 export const RESCORE_BATCH = 10;
 /** How far back a pass looks for debts to mark expired. */
+/** A pass is scheduled this long after a row's notBefore, so the row is due when it runs. */
+export const RESCORE_DUE_MARGIN_MS = 1000;
 const RESCORE_EXPIRY_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 /** Turns of conversation the assessor is shown (the live pipeline's window). */
 const HISTORY_WINDOW = 10;
@@ -275,11 +280,12 @@ export async function sweepUnknownTurnRescores(): Promise<RescoreSweep> {
             `${done.stillUnknown} still unknown, ${done.ended} ended without a score`,
         );
       }
-      // A full batch, or a turn still owed: come round again without waiting
-      // for the backstop tick (a second past the shortest back-off, so the
-      // turn handed back is due when the pass runs).
-      if (done.stillUnknown > 0) scheduleUnknownTurnRescore(RESCORE_RETRY_DELAYS_MS[0] + 1000);
-      else if (claims.length === RESCORE_BATCH) scheduleUnknownTurnRescore(RESCORE_AFTER_RECOVERY_MS);
+      // Come round again when the next pending turn is due, not at the
+      // backstop tick: a turn handed back after a failure (30 s, 2 min,
+      // 5 min, ...), a turn whose immediate attempt failed after this pass
+      // was already scheduled (this pass then claimed nothing: its row was
+      // not due yet), or the rest of a full batch.
+      await scheduleForNextDue(db, done.stillUnknown > 0);
     } catch (err) {
       log.error({ err }, '[rescore] pass failed; the debts stay on their rows for the next one');
     }
@@ -289,6 +295,25 @@ export async function sweepUnknownTurnRescores(): Promise<RescoreSweep> {
     return await running;
   } finally {
     running = null;
+  }
+}
+
+/**
+ * Schedule the next pass for the moment the earliest pending re-score is due
+ * (a second past it, so the row is due when the pass runs). If that cannot be
+ * read and this pass handed a turn back, fall back to the shortest back-off.
+ * Never throws.
+ */
+async function scheduleForNextDue(
+  db: typeof import('../db/unknownTurns.queries.js'),
+  handedBack: boolean,
+): Promise<void> {
+  try {
+    const dueMs = await db.nextUnknownTurnRescoreDueMs(RESCORE_MAX_AGE_MS / 1000);
+    if (dueMs !== null) scheduleUnknownTurnRescore(dueMs + RESCORE_DUE_MARGIN_MS);
+  } catch (err) {
+    log.error({ err }, '[rescore] could not read when the next re-score is due');
+    if (handedBack) scheduleUnknownTurnRescore(RESCORE_RETRY_DELAYS_MS[0] + RESCORE_DUE_MARGIN_MS);
   }
 }
 
@@ -527,6 +552,10 @@ async function rescoreOne(claim: ClaimedRescore): Promise<RescoreOutcome> {
       return 'ended';
     }
     await db.releaseUnknownTurnRescore(claim.historyId, attempts, delayMs / 1000, verdict.assessmentStatus ?? null);
+    // The next attempt is due at the row's notBefore: ask for a pass then.
+    // (A pass already scheduled for earlier is kept; it finds this row not
+    // due and reschedules from the database, scheduleForNextDue.)
+    scheduleUnknownTurnRescore(delayMs + RESCORE_DUE_MARGIN_MS);
     return 'still_unknown';
   }
 

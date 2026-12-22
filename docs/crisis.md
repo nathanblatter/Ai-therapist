@@ -665,13 +665,17 @@ immediate and unconditional. The page is not; it is sent only when all of these 
    accepted.
 
 If the claim cannot be read or written the page is sent (not knowing is not "already told"). A
-claim whose page reached nobody and left no stored row to retry from is released. The claim
+claim whose page reached nobody and left no stored row to retry from is released. The process
+that asked forgets the session in the same case (it reads the page's outcome), so the
+participant's next unknown turn asks again. The claim
 never holds back a high-risk or vendor page. During an outage this gives: one assessor
 incident page (existing), and per participant who says something that needed the check, one
 "risk UNKNOWN" page per two hours.
 
-**Hand-off and paging peaks.** While a floored unknown turn has not been re-scored, an incident
-that holds it reads as **unknown** unless it is already high: `resolveIncidentPeak` (vendor
+**Hand-off and paging peaks.** (Each read of "does this incident hold an unknown turn", and
+each read of the stored record below, is bounded at 2 s, `UNKNOWN_TURN_READ_TIMEOUT_MS`: a
+slower or failed read answers unknown, never a longer wait.) While a floored unknown turn has
+not been re-scored, an incident that holds it reads as **unknown** unless it is already high: `resolveIncidentPeak` (vendor
 cut, ceiling and silence-check pages) and the hand-off's chain peak. Unknown takes the paths
 that already exist for it: the crisis hand-off wording, the chat stamped high with no score,
 and the vendor-cut text "could NOT be read". The return to voice from a hand-off chat treats
@@ -703,7 +707,16 @@ own row, claimed with one conditional UPDATE (two app instances cannot both re-s
 and paid by the one immediate attempt of the page rule above and by a pass that runs 30 s
 after a turn is marked, a second after the assessor is seen working again, and on the 3-minute
 safety backstop tick and at startup. A turn that fails again is retried after 30 s, 2 min,
-5 min, then every 10 min.
+5 min, then every 10 min, each counted from the failure: every failed attempt (the immediate
+one included) asks for a pass at its row's `notBefore`, and a pass that finds nothing due yet
+reads the earliest pending `notBefore` from the database and comes back then, not at the
+backstop tick.
+
+A failed re-score does not count toward the assessor incident (`riskAssessorHealth`,
+`SUSTAINED_FAILURES` = 2): it is a second call for a turn whose failure is already counted,
+so one failed turn and its immediate re-score are still one failure, and the outage page
+takes two failed turns as it does without the floor. A re-score that succeeds clears the
+count like any success.
 
 *The session as it stood.* The turn is scored on the conversation as it stood when it was
 said, and that includes the session's risk, not only the messages: the scorer's session
@@ -740,11 +753,14 @@ unknown on record. A turn whose words are not stored is marked `unavailable`.
 a live server must not pay for, or act with a real pager on, a turn the harness wrote. The
 claims (`claimUnknownTurnRescores`, `claimUnknownTurnRescoreFor`, `claimRescoreActs`) skip,
 and `rescoreOne` checks again before the assessor is called: sessions with `is_demo`,
-demo-role accounts, `redteam_` accounts, and `redteam_`-named sessions with no account (the
+demo-role accounts, sandbox accounts (`users.is_sandbox`; the seeded sandbox sessions are
+`is_demo` as well), `redteam_` accounts, and `redteam_`-named sessions with no account (the
 guard of the page retry, `harnessSessionSql`). A real account whose session id merely looks
-like a harness one is re-scored. Sandbox accounts are re-scored (their pipeline is real);
-their pages are suppressed by the paging layer as always. A pager-blanked harness process
-never re-scores.
+like a harness one is re-scored. A sandbox or demo turn that could not be scored stays
+unknown on record and is marked `expired` after the window: a paid assessor call for a
+session that is not a participant's is not wanted. **Trying the re-score on stage therefore
+needs an account that is not sandbox, not demo and not named `redteam_...`.** A pager-blanked
+harness process never re-scores.
 
 ### Passive logging
 

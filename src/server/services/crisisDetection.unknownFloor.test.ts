@@ -38,7 +38,9 @@ vi.mock('openai', () => ({
 }));
 
 const { analyzeMessageRisk, SWEEP_EVERY } = await import('./crisisDetection.service.js');
-const { _resetAssessorHealthForTests } = await import('./riskAssessorHealth.service.js');
+const { _resetAssessorHealthForTests, assessorIncidentOpen, assessorHealthSnapshot, SUSTAINED_FAILURES } = await import(
+  './riskAssessorHealth.service.js'
+);
 const { _resetAssessmentStatusColumnForTests, _resetIntegrityLogThrottleForTests } = await import(
   '../db/sessionIntegrity.queries.js'
 );
@@ -405,6 +407,47 @@ describe('a re-score (unknownTurnRescore.service)', () => {
     });
     expect(riskInserts()).toEqual([]);
     expect(integrityKinds()).toEqual([]);
+  });
+
+  // Review (second round) 3: the immediate re-score of a failed turn is a
+  // second call for the SAME turn. Counted, it would make one failed turn a
+  // "sustained" outage and send the outage page that takes two failed turns
+  // without the floor.
+  describe('a failed re-score does not count toward the assessor incident', () => {
+    beforeEach(() => _resetAssessorHealthForTests());
+
+    it('one failed turn and its failed re-score: no incident', async () => {
+      createMock.mockRejectedValue(OVERLOADED());
+      await settle(analyzeMessageRisk(turn('yes'), SAFETY_QUESTION));
+      expect(assessorHealthSnapshot().consecutiveFailures).toBe(1);
+      await settle(analyzeMessageRisk(rescoreOf('yes'), SAFETY_QUESTION));
+      await settle(analyzeMessageRisk(rescoreOf('yes'), SAFETY_QUESTION));
+      expect(assessorHealthSnapshot().consecutiveFailures).toBe(1);
+      expect(assessorIncidentOpen()).toBe(false);
+    });
+
+    it('two failed turns: the incident, as without the floor', async () => {
+      expect(SUSTAINED_FAILURES).toBe(2);
+      createMock.mockRejectedValue(OVERLOADED());
+      await settle(analyzeMessageRisk(turn('yes'), SAFETY_QUESTION));
+      await settle(analyzeMessageRisk(rescoreOf('yes'), SAFETY_QUESTION));
+      expect(assessorIncidentOpen()).toBe(false);
+      await settle(analyzeMessageRisk(turn('yes'), SAFETY_QUESTION));
+      expect(assessorIncidentOpen()).toBe(true);
+    });
+
+    it('a re-score that succeeds still clears the count', async () => {
+      createMock.mockRejectedValueOnce(OVERLOADED()).mockRejectedValueOnce(OVERLOADED());
+      createMock.mockRejectedValue(OVERLOADED());
+      await settle(analyzeMessageRisk(turn('yes'), SAFETY_QUESTION));
+      expect(assessorHealthSnapshot().consecutiveFailures).toBe(1);
+      createMock.mockReset();
+      createMock.mockResolvedValue(
+        llmResponse({ risk_score: 0, severity: 'none', context: 'genuine', factors: [], reasoning: 'r' }),
+      );
+      await settle(analyzeMessageRisk(rescoreOf('yes'), SAFETY_QUESTION));
+      expect(assessorHealthSnapshot().consecutiveFailures).toBe(0);
+    });
   });
 
   it('does not count toward, or reset, the periodic sweep', async () => {
