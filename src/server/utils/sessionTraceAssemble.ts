@@ -999,6 +999,18 @@ function buildDrafts(records: TraceRecords): Built {
         extra =
           ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} when declared`}` +
           `; ${detail.enforced === true ? 'the session was ended as unmonitored' : 'recorded and staff alerted, the call kept running'})`;
+      } else if (kind === 'sideband_gap' && str(row.reason) === 'reattached_after_gap') {
+        const gap = num(detail.gap_ms);
+        extra =
+          ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} before this attach: speech in this window was not transcribed or scored`}` +
+          `; ${detail.met_declare_rule === true ? 'the session had risk on record or an owed safety steer, staff alerted' : 'no risk on record and no owed steer'})`;
+      } else if (kind === 'sideband_gap' && str(row.reason) === 'declared_after_call_finished') {
+        const gap = num(detail.gap_ms);
+        const before = num(detail.call_finished_ms_before_declared);
+        extra =
+          ` (declared after ${gap === null ? 'a time that was not recorded' : formatDuration(gap / 1000)} without a heartbeat` +
+          `${before === null ? '' : `; the call had finished ${formatDuration(before / 1000)} before that`}` +
+          `; ${detail.enforced === true ? 'the session was ended as unmonitored on the declaration' : 'nothing else was done on the declaration'})`;
       } else if (kind === 'sideband_gap') {
         extra =
           away === null

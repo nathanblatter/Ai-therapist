@@ -15,6 +15,12 @@ const db = vi.hoisted(() => ({
   watch: new Map<string, unknown>(),
   /** Sessions with a medium or high turn on record. */
   risk: new Set<string>(),
+  /** The database refuses the write that a call finished. */
+  closeFails: false,
+  /** `sideband_gap` / `unmonitored` events on record, by session, with when. */
+  declaredAt: new Map<string, number>(),
+  /** Sessions whose declaration a late close corrected. */
+  corrected: [] as string[],
 }));
 const m = vi.hoisted(() => ({
   noteIntegrityEvent: vi.fn(),
@@ -75,15 +81,32 @@ vi.mock('../db/harnessState.queries.js', () => ({
     }
     return [];
   }),
-  markSidebandWatchClosed: vi.fn(async (id: string, reason: string) => {
-    const row = watch().get(id);
-    if (!row) watch().set(id, { seen_at: Date.now(), closed: reason, unmonitored: false });
-    else {
-      row.closed ??= reason;
-      row.unmonitored = false;
-    }
-    return true;
-  }),
+  GAP_MAX_AGE_SECONDS: 7200,
+  closeSidebandWatch: vi.fn(
+    async (id: string, reason: string, opts: { finishedMsAgo?: number; correct?: boolean } = {}) => {
+      if (db.closeFails) return { outcome: 'failed', corrected: [] };
+      const row = watch().get(id);
+      if (!row) watch().set(id, { seen_at: Date.now(), closed: reason, unmonitored: false });
+      else {
+        row.closed ??= reason;
+        row.unmonitored = false;
+      }
+      // A late write: a declaration made after the call finished was false.
+      const finishedAt = Date.now() - (opts.finishedMsAgo ?? 0);
+      const declared = db.declaredAt.get(id);
+      if (opts.correct && declared !== undefined && declared >= finishedAt) {
+        db.declaredAt.delete(id);
+        db.corrected.push(id);
+        return { outcome: 'written', corrected: [{ gapMs: 60_000, enforced: false, declaredAt: new Date(declared) }] };
+      }
+      return { outcome: 'written', corrected: [] };
+    },
+  ),
+  takeAttachGaps: vi.fn(async () => []),
+  getEnforcementPending: vi.fn(async () => []),
+  claimEnforcement: vi.fn(async () => false),
+  recordInstanceBoot: vi.fn(async () => true),
+  instanceBootedWithin: vi.fn(async () => false),
   getGapCandidates: vi.fn(async (afterSeconds: number) =>
     [...watch()]
       .filter(
@@ -101,6 +124,7 @@ vi.mock('../db/harnessState.queries.js', () => ({
     const r = watch().get(input.sessionId);
     if (!r || r.closed !== null || r.unmonitored || Date.now() - r.seen_at <= input.afterSeconds * 1000) return null;
     r.unmonitored = true;
+    db.declaredAt.set(input.sessionId, Date.now());
     return { gapMs: Date.now() - r.seen_at };
   }),
   getUnmonitoredNow: vi.fn(async () => {
@@ -110,7 +134,14 @@ vi.mock('../db/harnessState.queries.js', () => ({
 }));
 
 import { sidebandManager } from './sidebandManager.service.js';
-import { runSidebandGapWatch, startSidebandGapWatch, stopSidebandGapWatch } from './sidebandGapWatch.service.js';
+import {
+  declareUnmonitored,
+  runSidebandGapWatch,
+  startSidebandGapWatch,
+  stopSidebandGapWatch,
+  _pendingCloseCountForTests,
+  _resetSidebandGapWatchForTests,
+} from './sidebandGapWatch.service.js';
 import { _forceHarnessStateSwitchForTests, SIDEBAND_GAP_ENFORCEMENT_CONFIG_KEY } from './harnessStateSwitches.js';
 import { vendorHealthSnapshot, _resetVendorHealthForTests, noteVendorSuccess } from './vendorHealth.service.js';
 
@@ -154,6 +185,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   watch().clear();
   db.risk.clear();
+  db.closeFails = false;
+  db.declaredAt.clear();
+  db.corrected.length = 0;
+  _resetSidebandGapWatchForTests();
   _resetVendorHealthForTests();
   noteVendorSuccess('sideband');
   (global as unknown as { io: unknown }).io = { to: () => ({ emit: vi.fn() }) };
@@ -186,13 +221,6 @@ describe.each([false, true])('a call that ended normally, session row still acti
     // And it stays that way.
     expect((await aMinuteLater()).declared).toBe(0);
   };
-
-  it('the participant closed the tab: the socket closes normally (1000), no session.closed', async () => {
-    const id = await riskCall();
-    await sb.handleClose(id, 1000, Buffer.from(''));
-    await flush();
-    await nothingDeclared(id, 'socket_closed');
-  });
 
   it('the call ended normally: the server ended it (disconnect)', async () => {
     const id = await riskCall();
@@ -280,9 +308,10 @@ describe('REAL sideband loss is still a gap', () => {
 
   it('a new attach after a finished call is a live call again, and its loss is judged', async () => {
     const id = await riskCall();
+    await sb.handleEvent(id, { type: 'session.closed', reason: 'completed' });
     await sb.handleClose(id, 1000, Buffer.from(''));
     await flush();
-    expect(watch().get(id)).toMatchObject({ closed: 'socket_closed' });
+    expect(watch().get(id)).toMatchObject({ closed: 'vendor_closed' });
     await sidebandManager.connect(id, `live_${id}_2`, 'sk-test', { model: 'gpt-live', backendModel: 'gpt-backend' });
     await sb.handleOpen(id, `live_${id}_2`);
     await flush();
@@ -302,8 +331,152 @@ describe('a process that does not run the watch (the red-team harness child, a u
     });
     await sb.handleOpen(id, `live_${id}`);
     await flush();
-    await sb.handleClose(id, 1000, Buffer.from(''));
+    const ending = sidebandManager.disconnect(id, { graceMs: 0 });
+    await flush();
+    await ending;
     await flush();
     expect(watch().has(id)).toBe(false);
+  });
+});
+
+// Review R2: a socket that closes WITHOUT session.closed does not confirm
+// the session ended (docs/gpt-live.md), whatever its close code. Such a call
+// is not marked finished: the gap watch, its backstop, keeps judging it.
+describe('R2: a socket close with no session.closed is "state unknown", whatever the code', () => {
+  it.each([1000, 1001, 1005, 1006, 1011])(
+    'close code %i: not finished, the row stays open, and the watch declares it',
+    async (code) => {
+      const id = await riskCall();
+      vi.spyOn(sidebandManager, 'connect').mockRejectedValue(new Error('vendor unreachable'));
+      await sb.handleClose(id, code, Buffer.from(''));
+      await flush();
+      expect(sidebandManager.callFinished(id)).toBe(false);
+      expect(watch().get(id)).toMatchObject({ closed: null });
+      const out = await aMinuteLater();
+      expect(out.declared).toBe(1);
+      expect(gapEvents()[0][0]).toMatchObject({ sessionId: id, reason: 'unmonitored' });
+      expect(gapNotices()).toHaveLength(1);
+    },
+  );
+
+  it('a bare 1000 still schedules NO reconnect (unchanged), and says loudly that the state is unknown', async () => {
+    const id = await riskCall();
+    const connect = vi.spyOn(sidebandManager, 'connect').mockRejectedValue(new Error('should not be called'));
+    await sb.handleClose(id, 1000, Buffer.from(''));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(connect).not.toHaveBeenCalled();
+    expect(vi.mocked(console.error).mock.calls.map((c) => String(c[0])).join('\n')).toContain(
+      'closed normally (1000) WITHOUT session.closed',
+    );
+  });
+
+  it.each([1001, 1005, 1006, 1011])('close code %i with no session.closed still schedules the reconnect', async (code) => {
+    const id = await riskCall();
+    const connect = vi.spyOn(sidebandManager, 'connect').mockRejectedValue(new Error('vendor unreachable'));
+    await sb.handleClose(id, code, Buffer.from(''));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(connect).toHaveBeenCalled();
+  });
+
+  it.each([1000, 1001, 1005, 1006, 1011])(
+    'close code %i AFTER session.closed: finished, never declared, no reconnect',
+    async (code) => {
+      const id = await riskCall();
+      const connect = vi.spyOn(sidebandManager, 'connect').mockRejectedValue(new Error('should not be called'));
+      await sb.handleEvent(id, { type: 'session.closed', reason: 'completed' });
+      await sb.handleClose(id, code, Buffer.from(''));
+      await flush();
+      expect(sidebandManager.callFinished(id)).toBe(true);
+      expect(watch().get(id)).toMatchObject({ closed: 'vendor_closed' });
+      expect((await aMinuteLater()).declared).toBe(0);
+      expect(connect).not.toHaveBeenCalled();
+    },
+  );
+});
+
+// Review R1: "the call finished" reaches the database through a write that
+// can fail. The instance that saw it finish never declares it; the write is
+// retried until it lands; and a declaration another instance made in the
+// meantime is corrected when it does.
+describe('R1: the write that the call finished FAILS', () => {
+  /** Another app instance: it holds no socket for the call and saw nothing. */
+  const otherInstance = {
+    isConnected: () => false,
+    callFinished: () => false,
+    endUnmonitoredSession: vi.fn(async () => undefined),
+  } as unknown as Parameters<typeof declareUnmonitored>[1];
+  const candidateFor = (id: string) => ({
+    session_id: id,
+    gap_ms: Date.now() - watch().get(id)!.seen_at,
+    risk_on_record: true,
+    steer_owed: false,
+  });
+
+  it.each([false, true])(
+    'SAME INSTANCE (enforcement %s): session.closed seen, write fails, the sweep runs: nothing is declared, ended or paged',
+    async (enforced) => {
+      _forceHarnessStateSwitchForTests(SIDEBAND_GAP_ENFORCEMENT_CONFIG_KEY, enforced);
+      const id = await riskCall();
+      db.closeFails = true;
+      await sb.handleEvent(id, { type: 'session.closed', reason: 'completed' });
+      await sb.handleClose(id, 1006, Buffer.from(''));
+      await flush();
+      // The database still shows an open row.
+      expect(watch().get(id)).toMatchObject({ closed: null });
+      expect(sidebandManager.callFinished(id)).toBe(true);
+      for (let i = 0; i < 3; i++) {
+        const out = await aMinuteLater();
+        expect(out.declared).toBe(0);
+      }
+      expect(gapEvents()).toEqual([]);
+      expect(gapNotices()).toEqual([]);
+      expect(m.sendCrisisAlert).not.toHaveBeenCalled();
+      expect(_pendingCloseCountForTests()).toBe(1);
+      // The database is back: the retry lands and the row is closed.
+      db.closeFails = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(watch().get(id)).toMatchObject({ closed: 'vendor_closed' });
+      expect(_pendingCloseCountForTests()).toBe(0);
+    },
+  );
+
+  it('the disconnect that follows a failed write does not start a second write, and the first is still retried', async () => {
+    const id = await riskCall();
+    db.closeFails = true;
+    await sb.handleEvent(id, { type: 'session.closed', reason: 'completed' });
+    const ending = sidebandManager.disconnect(id, { graceMs: 0 });
+    await flush();
+    await ending;
+    await flush();
+    expect(_pendingCloseCountForTests()).toBe(1);
+    db.closeFails = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(watch().get(id)).toMatchObject({ closed: 'vendor_closed' });
+  });
+
+  it('ANOTHER INSTANCE declares it, then the write lands: the declaration is corrected, staff are told, the health reading clears', async () => {
+    const id = await riskCall();
+    db.closeFails = true;
+    await sb.handleEvent(id, { type: 'session.closed', reason: 'completed' });
+    await sb.handleClose(id, 1006, Buffer.from(''));
+    await flush();
+    // The other instance sees an open row with no heartbeat for a minute.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await declareUnmonitored(candidateFor(id), otherInstance)).toBe(true);
+    expect(gapEvents()).toHaveLength(1);
+    expect(gapEvents()[0][0]).toMatchObject({ sessionId: id, reason: 'unmonitored' });
+    expect(watch().get(id)).toMatchObject({ unmonitored: true, closed: null });
+    await runSidebandGapWatch({ judge: false });
+    expect(vendorHealthSnapshot().status).toBe('degraded');
+    // The write of the instance that saw the call finish lands.
+    db.closeFails = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(watch().get(id)).toMatchObject({ unmonitored: false, closed: 'vendor_closed' });
+    expect(db.corrected).toEqual([id]);
+    const corrections = gapNotices().filter((c) => c[2].outcome === 'corrected');
+    expect(corrections).toHaveLength(1);
+    expect(corrections[0][2].message).toContain('its call had already finished when that was declared');
+    await runSidebandGapWatch({ judge: true });
+    expect(vendorHealthSnapshot().status).toBe('ok');
   });
 });

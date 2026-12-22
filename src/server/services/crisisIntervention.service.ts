@@ -128,6 +128,12 @@ const riskCheckUndeliveredNotedAt = new Map<string, number>();
 /** Sessions already flagged for a ladder left incomplete past its window
  *  (once per requirement). */
 const ladderPastWindowFlagged = new Set<string>();
+/** With enforcement off, the ladder of a requirement whose window ran out is
+ *  judged off the turn's path. How many of those reads a session has had for
+ *  its current requirement, and which sessions have one running. */
+export const LADDER_PAST_WINDOW_READS_MAX = 3;
+const ladderPastWindowReads = new Map<string, number>();
+const ladderPastWindowReading = new Set<string>();
 
 /**
  * With system_config.ladder_completion_enforced on, the most times the ladder
@@ -313,14 +319,31 @@ function flagLadderPastWindow(sessionId: string, judgement: LadderJudgement, cha
  *  turn's path, so it is flagged for staff. Never throws, never awaited. */
 function checkLadderPastWindowInBackground(sessionId: string, channel: 'realtime' | 'chat'): void {
   if (ladderPastWindowFlagged.has(sessionId)) return;
+  // Capped: one read settles it (flagged, or complete and never read again
+  // for this requirement); a read that FAILS is tried again on a later turn,
+  // LADDER_PAST_WINDOW_READS_MAX times in all, and one at a time.
+  const reads = ladderPastWindowReads.get(sessionId) ?? 0;
+  if (reads >= LADDER_PAST_WINDOW_READS_MAX || ladderPastWindowReading.has(sessionId)) return;
+  ladderPastWindowReads.set(sessionId, reads + 1);
+  ladderPastWindowReading.add(sessionId);
+  if (ladderPastWindowReads.size > 2000) {
+    for (const id of ladderPastWindowReads.keys()) {
+      if (ladderPastWindowReads.size <= 1000) break;
+      ladderPastWindowReads.delete(id);
+    }
+  }
   trackBackground(
     (async () => {
       const { getRiskCheckSteps } = await import('../db/index.js');
       const judgement = judgeLadder(await getRiskCheckSteps(sessionId));
+      // Settled either way: no further read for this requirement.
+      ladderPastWindowReads.set(sessionId, LADDER_PAST_WINDOW_READS_MAX);
       if (judgement.status !== 'complete') flagLadderPastWindow(sessionId, judgement, channel);
-    })().catch((err: unknown) => {
-      console.error('[crisis] could not judge the risk ladder past its window (not flagged):', err);
-    }),
+    })()
+      .catch((err: unknown) => {
+        console.error('[crisis] could not judge the risk ladder past its window (not flagged):', err);
+      })
+      .finally(() => ladderPastWindowReading.delete(sessionId)),
   );
 }
 
@@ -391,6 +414,7 @@ export async function maybeRequireRiskCheck(
       if (judgement.status === 'complete') {
         riskCheckRequiredAt.delete(sessionId);
         ladderPastWindowFlagged.delete(sessionId);
+    ladderPastWindowReads.delete(sessionId);
         ladderRequirementsSent.delete(sessionId);
         ladderCapFlagged.delete(sessionId);
         clearLadderOwed(sessionId);
@@ -421,6 +445,7 @@ export async function maybeRequireRiskCheck(
     riskCheckRequiredAt.set(sessionId, now);
     windowSetHere = true;
     ladderPastWindowFlagged.delete(sessionId);
+    ladderPastWindowReads.delete(sessionId);
     if (riskCheckRequiredAt.size > 500) {
       const cutoff = Date.now() - 60 * 60 * 1000;
       for (const [id, ts] of riskCheckRequiredAt) {
@@ -586,6 +611,7 @@ export function clearSteeringState(sessionId: string): void {
   riskCheckRequiredAt.delete(sessionId);
   riskCheckUndeliveredNotedAt.delete(sessionId);
   ladderPastWindowFlagged.delete(sessionId);
+    ladderPastWindowReads.delete(sessionId);
   ladderRequirementsSent.delete(sessionId);
   ladderCapFlagged.delete(sessionId);
   clearLadderOwed(sessionId);
@@ -818,25 +844,55 @@ export function _pendingSteerCountForTests(): number {
  * (sidebandGapWatch.service). Returns true when a risk or safety-protocol
  * steer was delivered. Never throws.
  *
- * MEMORY FIRST. The copy this process holds is sent at once, exactly as it
- * was before the debts were stored: nothing about the database (a slow read,
- * an outage) stands between a socket that has just opened and the steer.
- * Only then are the stored debts (owedSteers.service) looked at: the row of
- * the steer just sent is closed, and whatever else is owed (a debt of
- * another app instance or of a process that no longer exists, the ladder
- * requirement, a held copy that failed to send) is claimed and delivered.
+ * MEMORY FIRST, AND NEVER IN A QUEUE. The copy this process holds is sent at
+ * once, exactly as it was before the debts were stored: nothing about the
+ * database (a slow read, an outage, another delivery of this session that is
+ * stuck on it) stands between a socket that has just opened and the steer.
+ * Taking the copy out of the Map is synchronous, so two callers cannot both
+ * send it.
  *
- * One delivery at a time per session, so the sweep and an attach cannot both
- * send the same steer.
+ * Only then are the stored debts (owedSteers.service) looked at, ONE
+ * delivery at a time per session (so the sweep and an attach cannot both
+ * send the same row): the row of the steer just sent is closed, and whatever
+ * else is owed (a debt of another app instance or of a process that no
+ * longer exists, the ladder requirement, a held copy that failed to send) is
+ * claimed and delivered. A stored delivery that was already under way when
+ * the memory copy went out does not send the same debt again: it asks
+ * (sentFromMemory) at the last moment before its send.
  */
 const deliveriesInFlight = new Map<string, Promise<boolean>>();
+
+/** The held copy this process last sent, by session: its rank, when it was
+ *  held and when it was sent. Read by a stored delivery so the same debt is
+ *  not sent twice. */
+const memoryDeliveries = new Map<string, { rank: 1 | 2; heldAt: number; at: number }>();
+/** The clocks of this process and of the database are compared: allow this much. */
+const SAME_DEBT_SKEW_MS = 5_000;
+
+/** Is this stored row the debt whose held copy this process has just sent
+ *  (or one the protocol it sent covers)? */
+function sentFromMemory(sessionId: string, row: { kind: string; requested_at: Date }): boolean {
+  const sent = memoryDeliveries.get(sessionId);
+  if (!sent) return false;
+  if (Date.now() - sent.at > PENDING_STEER_TTL_MS) {
+    memoryDeliveries.delete(sessionId);
+    return false;
+  }
+  const rank = row.kind === 'safety_protocol' ? 2 : row.kind === 'risk_steering' ? 1 : 0;
+  if (rank === 0 || rank > sent.rank) return false;
+  // Asked for no later than the copy that was sent: a newer request is a new debt.
+  return row.requested_at.getTime() <= sent.heldAt + SAME_DEBT_SKEW_MS;
+}
 
 export function deliverPendingSteer(
   sessionId: string,
   trigger: OwedDeliveryTrigger = 'socket_ready',
 ): Promise<boolean> {
+  // 1. The held copy: started NOW, behind nothing.
+  const fromMemory = deliverHeldCopy(sessionId, trigger);
+  // 2. The stored debts: one delivery at a time per session.
   const prior = deliveriesInFlight.get(sessionId) ?? Promise.resolve(false);
-  const run = () => deliverPendingSteerNow(sessionId, trigger);
+  const run = async () => deliverStoredDebts(sessionId, trigger, await fromMemory);
   const next = prior.then(run, run);
   deliveriesInFlight.set(sessionId, next);
   void next.finally(() => {
@@ -845,36 +901,53 @@ export function deliverPendingSteer(
   return next;
 }
 
-async function deliverPendingSteerNow(sessionId: string, trigger: OwedDeliveryTrigger): Promise<boolean> {
-  // 1. The held copy, at once.
+/** Send the copy this process holds, if any. Never throws. */
+async function deliverHeldCopy(
+  sessionId: string,
+  trigger: OwedDeliveryTrigger,
+): Promise<'safety_protocol' | 'risk_steering' | null> {
   let fromMemory: 'safety_protocol' | 'risk_steering' | null = null;
+  // Taken out synchronously: the copy has one sender.
   const held = pendingSteers.get(sessionId);
-  if (held) {
-    pendingSteers.delete(sessionId);
-    if (Date.now() - held.at <= PENDING_STEER_TTL_MS) {
-      try {
-        const { sidebandManager } = await import('./sidebandManager.service.js');
-        const delivered = await sidebandManager.tryInject(sessionId, 'system', held.text, false);
-        await logInterventionAction(sessionId, held.rank === 2 ? 'safety_protocol' : 'risk_steering', {
-          riskScore: held.riskScore,
-          severity: held.severity,
-          delivered,
-          deliveredOn: trigger,
-          heldForMs: Date.now() - held.at,
-          ...(held.subject ? { subject: held.subject } : {}),
-          ...(delivered && held.crisisLine ? { crisisLine: 'requested' } : {}),
-        });
-        if (delivered && held.crisisLine) markVoiceCrisisLineRequested(sessionId);
-        if (delivered) steeringLastSent.set(sessionId, Date.now());
-        if (delivered) fromMemory = held.rank === 2 ? 'safety_protocol' : 'risk_steering';
-      } catch (error) {
-        console.error('[crisis] delivering the held steer failed:', error);
+  if (!held) return null;
+  pendingSteers.delete(sessionId);
+  if (Date.now() - held.at > PENDING_STEER_TTL_MS) return null;
+  try {
+    const { sidebandManager } = await import('./sidebandManager.service.js');
+    const delivered = await sidebandManager.tryInject(sessionId, 'system', held.text, false);
+    if (delivered) {
+      memoryDeliveries.set(sessionId, { rank: held.rank, heldAt: held.at, at: Date.now() });
+      if (memoryDeliveries.size > 1000) {
+        const cutoff = Date.now() - PENDING_STEER_TTL_MS;
+        for (const [id, sent] of memoryDeliveries) if (sent.at < cutoff) memoryDeliveries.delete(id);
       }
+      if (held.crisisLine) markVoiceCrisisLineRequested(sessionId);
+      steeringLastSent.set(sessionId, Date.now());
+      fromMemory = held.rank === 2 ? 'safety_protocol' : 'risk_steering';
     }
+    await logInterventionAction(sessionId, held.rank === 2 ? 'safety_protocol' : 'risk_steering', {
+      riskScore: held.riskScore,
+      severity: held.severity,
+      delivered,
+      deliveredOn: trigger,
+      heldForMs: Date.now() - held.at,
+      ...(held.subject ? { subject: held.subject } : {}),
+      ...(delivered && held.crisisLine ? { crisisLine: 'requested' } : {}),
+    });
+  } catch (error) {
+    console.error('[crisis] delivering the held steer failed:', error);
   }
+  return fromMemory;
+}
 
-  // 2. The stored debts. The row of the steer just sent is the same debt:
-  //    closed, never sent again (a held protocol also covers a stored steer).
+/** The stored debts of the session, after its held copy. Never throws. */
+async function deliverStoredDebts(
+  sessionId: string,
+  trigger: OwedDeliveryTrigger,
+  fromMemory: 'safety_protocol' | 'risk_steering' | null,
+): Promise<boolean> {
+  // The row of the steer just sent is the same debt: closed, never sent
+  // again (a held protocol also covers a stored steer).
   let steered = false;
   try {
     if (fromMemory) await closeOwedAfterMemoryDelivery(sessionId, fromMemory);
@@ -885,6 +958,7 @@ async function deliverPendingSteerNow(sessionId: string, trigger: OwedDeliveryTr
         const judgement = judgeLadder(await getRiskCheckSteps(sessionId));
         return ladderCompletionEnforcedOn() ? judgement.status !== 'complete' : judgement.status === 'not_started';
       },
+      sentFromMemory: (row) => sentFromMemory(sessionId, row),
     });
     if (stored !== 'unavailable') {
       for (const row of stored.delivered) {
@@ -899,6 +973,13 @@ async function deliverPendingSteerNow(sessionId: string, trigger: OwedDeliveryTr
         steered = true;
         if (row.detail.crisisLine === true) markVoiceCrisisLineRequested(sessionId);
         steeringLastSent.set(sessionId, Date.now());
+        // The copy this process still holds of that same debt (it was held
+        // after this delivery took its turn) is not sent on top of it.
+        const held = pendingSteers.get(sessionId);
+        const rank = row.kind === 'safety_protocol' ? 2 : 1;
+        if (held && held.rank <= rank && held.at <= row.requested_at.getTime() + SAME_DEBT_SKEW_MS) {
+          pendingSteers.delete(sessionId);
+        }
       }
     }
   } catch (error) {

@@ -223,6 +223,10 @@ const REASON_LINE: Record<string, string> = {
     'Safety steer never injected: a steer the crisis pipeline asked for never reached the model',
   'sideband_gap:unmonitored':
     'Session unmonitored: no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer',
+  'sideband_gap:reattached_after_gap':
+    'Monitoring gap found on re-attach: no server instance held a monitoring connection, and the gap was not declared while it was open',
+  'sideband_gap:declared_after_call_finished':
+    'Corrected: the session was declared unmonitored, but its call had already finished (not a monitoring gap; it does not set the flag)',
   'handoff_incomplete_read:steer_never_injected':
     'Hand-off after a call that was owed a safety steer that never reached the model',
   'handoff_incomplete_read:unmonitored_gap': 'Hand-off after a call with a declared monitoring gap',

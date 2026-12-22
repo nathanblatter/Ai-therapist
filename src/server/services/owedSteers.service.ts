@@ -119,6 +119,16 @@ async function settleOwnWrites(sessionId: string): Promise<void> {
   clearTimeout(timer);
 }
 
+/** Did this process see the session's vendor call finish? False when unknown. Never throws. */
+async function callFinishedHere(sessionId: string): Promise<boolean> {
+  try {
+    const { sidebandManager } = await import('./sidebandManager.service.js');
+    return (sidebandManager as { callFinished?: (id: string) => boolean }).callFinished?.(sessionId) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The pipeline asked for this steer and it did not reach the model. Stored in
  * the background: never awaited by the caller, never throws.
@@ -132,6 +142,10 @@ export function oweSteer(input: OweSteerInput): void {
   if (storeDisabled()) return;
   try {
     chain(input.sessionId, async () => {
+      // Never to a call THIS process saw finish, whatever the database says
+      // (the record of the finish may not have landed yet): asked here as
+      // well as by the callers, so no path stores a debt for a finished call.
+      if (await callFinishedHere(input.sessionId)) return;
       const id = await upsertOwedSteer(input);
       // A newer request cancels older debts of a lower level at the moment
       // it is made (the same level is replaced by the upsert itself): once
@@ -291,13 +305,23 @@ export interface OwedDeliveryResult {
  * Of the safety protocol and an ordinary risk steer only the more serious is
  * sent (the other is closed as superseded), as the in-memory hold has always
  * done; the ladder requirement is sent besides, unless `ladderStillOwed`
- * says the ladder has moved on. A row older than OWED_STEER_MAX_AGE_MS is
+ * says the ladder has moved on, and a row `sentFromMemory` says this process
+ * has already sent is closed without a second send. A row older than OWED_STEER_MAX_AGE_MS is
  * closed as expired instead. Never throws.
  */
 export async function deliverOwedSteers(
   sessionId: string,
   trigger: OwedDeliveryTrigger,
-  opts: { ladderStillOwed?: () => Promise<boolean> } = {},
+  opts: {
+    ladderStillOwed?: () => Promise<boolean>;
+    /**
+     * This process has already sent this very debt from the copy it held in
+     * memory (crisisIntervention sends that copy without waiting for a
+     * delivery that is busy with the database): the row is closed as
+     * injected and NOT sent a second time.
+     */
+    sentFromMemory?: (row: OwedSteerRow) => boolean;
+  } = {},
 ): Promise<OwedDeliveryResult | 'unavailable'> {
   if (storeDisabled()) return 'unavailable';
   try {
@@ -348,6 +372,11 @@ export async function deliverOwedSteers(
         continue;
       }
       if (!(await claimOwedSteer(row.owed_id, INSTANCE, OWED_STEER_CLAIM_SECONDS))) continue;
+      // Asked after the claim, at the last moment before the send.
+      if (opts.sentFromMemory?.(row) === true) {
+        await markOwedSteerInjected(row.owed_id);
+        continue;
+      }
       let injected = false;
       try {
         injected = await sidebandManager.tryInject(sessionId, 'system', row.steer_text, false);

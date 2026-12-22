@@ -35,12 +35,48 @@
 --    finished call is never judged, even while the therapy session row is
 --    still active (a participant who closed the tab). Only a call the vendor
 --    may still consider live, or whose state nobody saw, can be a gap.
---    Numbers and timestamps only.
+--    Numbers and timestamps only. enforce_pending marks a declaration whose
+--    enforcement (ending the session, with sideband_gap_enforcement on) is
+--    waiting for the restart grace: an app instance booted moments ago and
+--    may be about to re-attach to the call.
 --
--- 3. Two switch rows in system_config, seeded OFF. The code treats an absent
+-- 3. app_instance_boots: one row per app instance (host:pid) with when it
+--    started its sideband watch. Read by the gap watch only: with
+--    sideband_gap_enforcement on, a call is not ended as unmonitored while an
+--    instance booted within the restart grace, because that instance re-attaches
+--    to live calls a few seconds after it boots. Rows older than a day are
+--    pruned by the next boot. No participant data.
+--
+-- 4. The session_integrity_flags view (migration 141, as redefined by 147) is
+--    redefined with ONE change: a sideband_gap event whose reason is
+--    'declared_after_call_finished' does not set the sideband_gap flag. That
+--    reason is written when a gap was declared on a call that an instance had
+--    in fact seen finish (its record of the finish could not be written in
+--    time): the declaration is kept on the record, corrected, and is not a
+--    monitoring gap. Every other column and term is 147's, text for text
+--    (src/server/db/harnessState.view.test.ts fails if they drift). A later
+--    migration that redefines the view must keep this term. Requires 141 and
+--    147 and refuses to run without them.
+--
+-- 5. Two switch rows in system_config, seeded OFF. The code treats an absent
 --    row exactly like these. Never overwrites an existing row.
 
 BEGIN;
+
+DO $requires$
+BEGIN
+  IF to_regclass('session_integrity_flags') IS NULL OR to_regclass('session_integrity_events') IS NULL THEN
+    RAISE EXCEPTION 'migration 154 needs session_integrity_flags: apply 141_session_integrity.sql first';
+  END IF;
+  IF to_regclass('session_config_records') IS NULL THEN
+    RAISE EXCEPTION 'migration 154 needs session_config_records: apply 140 and 147 first';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_name = 'session_integrity_flags' AND column_name = 'version_record_missing') THEN
+    RAISE EXCEPTION 'migration 154 needs the version_record_missing flag: apply 147_version_record_missing_flag.sql first';
+  END IF;
+END
+$requires$;
 
 CREATE TABLE IF NOT EXISTS owed_safety_steers (
   owed_id          BIGSERIAL PRIMARY KEY,
@@ -91,8 +127,10 @@ CREATE TABLE IF NOT EXISTS sideband_watch (
   recovered_at     TIMESTAMPTZ,
   last_gap_ms      BIGINT,
   closed_at        TIMESTAMPTZ,
-  closed_reason    VARCHAR(24)
+  closed_reason    VARCHAR(24),
+  enforce_pending  BOOLEAN NOT NULL DEFAULT FALSE
 );
+ALTER TABLE sideband_watch ADD COLUMN IF NOT EXISTS enforce_pending BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_sideband_watch_seen_at ON sideband_watch (seen_at);
 CREATE INDEX IF NOT EXISTS idx_sideband_watch_unmonitored
@@ -100,6 +138,112 @@ CREATE INDEX IF NOT EXISTS idx_sideband_watch_unmonitored
 
 COMMENT ON TABLE sideband_watch IS
   'Harness PRD row 18: when any app instance last held an open monitoring connection for a voice session (heartbeat), and whether a sustained gap on a session with risk on record or an owed steer was declared unmonitored. Numbers and timestamps only.';
+
+CREATE TABLE IF NOT EXISTS app_instance_boots (
+  instance   VARCHAR(80) PRIMARY KEY,
+  booted_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_app_instance_boots_booted_at ON app_instance_boots (booted_at);
+
+COMMENT ON TABLE app_instance_boots IS
+  'Harness PRD row 18: when each app instance (host:pid) started its sideband watch. With sideband_gap_enforcement on, a call is not ended as unmonitored while an instance booted within the restart grace. No participant data.';
+
+CREATE OR REPLACE VIEW session_integrity_flags AS
+SELECT
+  s.session_id,
+  (ia.vendor_cut OR ev.vendor_cut OR lu.vendor_cut)                AS vendor_cut,
+  (rs.n_unscored + ev.n_unscored) > 0                              AS unscored_turn,
+  rs.n_degraded > 0                                                AS assessor_degraded,
+  ms.n_failed > 0                                                  AS redaction_failed,
+  (ia.handoff_incomplete OR ev.handoff_incomplete)                 AS handoff_incomplete,
+  (ia.risk_check_undelivered OR ev.risk_check_undelivered)         AS risk_check_undelivered,
+  ev.sideband_gap                                                  AS sideband_gap,
+  ev.pipeline_error                                                AS pipeline_error,
+  (ia.vendor_cut OR ev.vendor_cut OR lu.vendor_cut
+   OR (rs.n_unscored + ev.n_unscored) > 0
+   OR rs.n_degraded > 0
+   OR ms.n_failed > 0
+   OR ia.handoff_incomplete OR ev.handoff_incomplete
+   OR ia.risk_check_undelivered OR ev.risk_check_undelivered
+   OR ev.sideband_gap
+   OR ev.pipeline_error
+   OR vr.missing)                                                  AS any_flag,
+  (rs.n_unscored + ev.n_unscored)::int                             AS n_unscored_turns,
+  rs.n_degraded::int                                               AS n_degraded_turns,
+  ms.n_failed::int                                                 AS n_redaction_failed_messages,
+  vr.missing                                                       AS version_record_missing
+FROM therapy_sessions s
+CROSS JOIN LATERAL (
+  SELECT
+    COALESCE(bool_or(
+      a.action_type = 'external_api_called'
+      AND (a.action_details->>'event' IN ('moderation_stopped_generation', 'moderation_terminated_session',
+                                          'moderation_stop_handed_off', 'session_expired_in_crisis')
+           OR (a.action_details->>'event' = 'voice_cut_text_handoff' AND a.action_details->>'role' = 'cut_session'))
+    ), false) AS vendor_cut,
+    COALESCE(bool_or(
+      a.action_type = 'external_api_called'
+      AND a.action_details->>'event' = 'voice_cut_text_handoff'
+      AND (a.action_details->>'scoringSettled' = 'false' OR a.action_details->>'severity' = 'unknown')
+    ), false) AS handoff_incomplete,
+    COALESCE(bool_or(
+      a.action_type = 'risk_steering'
+      AND a.action_details->>'trigger' = 'risk_check_required'
+      AND a.action_details->>'delivered' = 'false'
+    ), false) AS risk_check_undelivered
+  FROM intervention_actions a
+  WHERE a.session_id = s.session_id
+) ia
+CROSS JOIN LATERAL (
+  SELECT
+    COALESCE(bool_or(e.kind IN ('vendor_cut_assistant_turn', 'vendor_cut_participant_turn')), false) AS vendor_cut,
+    COUNT(*) FILTER (
+      WHERE e.kind IN ('turn_unscored', 'score_not_recorded')
+         OR (e.kind = 'vendor_cut_participant_turn' AND e.reason = 'untranscribed')
+    ) AS n_unscored,
+    COALESCE(bool_or(e.kind = 'handoff_incomplete_read'), false) AS handoff_incomplete,
+    COALESCE(bool_or(e.kind = 'risk_check_undelivered'), false) AS risk_check_undelivered,
+    COALESCE(bool_or(e.kind = 'sideband_gap' AND e.reason IS DISTINCT FROM 'declared_after_call_finished'), false) AS sideband_gap,
+    COALESCE(bool_or(e.kind = 'pipeline_error_after_scoring'), false) AS pipeline_error
+  FROM session_integrity_events e
+  WHERE e.session_id = s.session_id
+) ev
+CROSS JOIN LATERAL (
+  SELECT
+    COUNT(*) FILTER (
+      WHERE r.assessment_status IN ('unscored_error', 'unscored_timeout')
+         OR (r.assessment_status IS NULL AND r.score_factors @> '{"assessment_degraded": true}'::jsonb AND r.risk_score = 0)
+    ) AS n_unscored,
+    COUNT(*) FILTER (
+      WHERE r.assessment_status IN ('degraded_fallback', 'unscored_error', 'unscored_timeout')
+         OR (r.assessment_status IS NULL AND r.score_factors @> '{"assessment_degraded": true}'::jsonb)
+    ) AS n_degraded
+  FROM risk_score_history r
+  WHERE r.session_id = s.session_id
+) rs
+CROSS JOIN LATERAL (
+  SELECT COUNT(*) FILTER (
+    WHERE (COALESCE(m.metadata, '{}'::jsonb) ? 'redaction_error')
+       OR (m.content IS NOT NULL AND m.content_redacted IS NULL
+           AND s.status = 'ended' AND s.ended_at < NOW() - INTERVAL '30 minutes')
+       OR (((COALESCE(m.metadata->'redaction_check'->>'flagged', 'false') = 'true') OR (COALESCE(m.metadata->'redaction_check'->>'status', '') = 'errored' OR COALESCE(m.metadata->'redaction_check' ? 'error', false))) AND NOT (COALESCE(m.metadata->'redaction_check'->>'reviewed', 'false') = 'true'))
+  ) AS n_failed
+  FROM messages m
+  WHERE m.session_id = s.session_id
+    AND (m.role IN ('user', 'assistant') OR m.message_type LIKE 'tool_event_%')
+) ms
+CROSS JOIN LATERAL (
+  SELECT COALESCE(bool_or(u.close_reason = 'content'), false) AS vendor_cut
+  FROM live_usage u
+  WHERE u.session_id = s.session_id
+) lu
+CROSS JOIN LATERAL (
+  SELECT COALESCE(
+    (SELECT c.status <> 'recorded' FROM session_config_records c WHERE c.session_id = s.session_id),
+    s.created_at >= (SELECT MIN(c.recorded_at) FROM session_config_records c),
+    false
+  ) AS missing
+) vr;
 
 INSERT INTO system_config (config_key, config_value, description) VALUES
 (

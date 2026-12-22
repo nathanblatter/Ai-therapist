@@ -491,6 +491,12 @@ export async function getSteerDebt(sessionIds: string[]): Promise<SteerDebt | nu
 // Sideband watch
 // ---------------------------------------------------------------------------
 
+/** Medium or high risk on record for the session (the flag, or a scored turn). */
+const riskOnRecordSql = (ts: string): string =>
+  `((${ts}.crisis_flagged IS TRUE AND ${ts}.crisis_severity IN ('medium', 'high'))
+                 OR EXISTS (SELECT 1 FROM risk_score_history r
+                             WHERE r.session_id = ${ts}.session_id AND r.severity IN ('medium', 'high')))`;
+
 export interface RecoveredGap {
   session_id: string;
   gap_ms: number;
@@ -548,38 +554,166 @@ export async function beatSidebandWatch(
   }
 }
 
+/** A gap declaration this close found to be false: the call had finished before it was made. */
+export interface CorrectedDeclaration {
+  /** The length the declaration recorded; null when it was not on the event. */
+  gapMs: number | null;
+  /** The session was ended as unmonitored on that declaration. */
+  enforced: boolean;
+  declaredAt: Date;
+}
+
+export interface SidebandCloseResult {
+  /**
+   *   written         the row says the call is finished
+   *   not_applicable  nothing to write: not a participant's voice session
+   *   missing         migration 154 is not applied
+   *   failed          the write (or the correction below) did not land: retry
+   */
+  outcome: 'written' | 'not_applicable' | 'missing' | 'failed';
+  corrected: CorrectedDeclaration[];
+}
+
 /**
  * The server saw this session's vendor call FINISH (the vendor's
- * session.closed, a normal socket close, or the server ending the call): the
- * row is closed and never judged, an open declaration on it is resolved, and
- * no steer is owed to it from now on. A call that finished before its first
- * heartbeat gets a closed row, so "the call is over" is on record for every
- * instance. Never throws.
+ * session.closed, or the server ending the call), `finishedMsAgo` ago: the
+ * row is closed as of that moment and never judged, an open declaration on
+ * it is resolved, and no steer is owed to it from now on. A call that
+ * finished before its first heartbeat gets a closed row, so "the call is
+ * over" is on record for every instance.
+ *
+ * With `correct` (a write that is landing LATE: an earlier attempt failed),
+ * a gap that another instance declared in the meantime, after the call had
+ * finished, was never a monitoring gap: its integrity event is kept and
+ * re-labelled `declared_after_call_finished` (which no longer sets the
+ * session's sideband_gap flag, migration 154) with when and why, and it is
+ * returned so staff can be told. Idempotent: a retry corrects nothing twice.
+ * Never throws.
  */
-export async function markSidebandWatchClosed(sessionId: string, reason: string): Promise<boolean> {
-  if (knownMissing()) return false;
+export async function closeSidebandWatch(
+  sessionId: string,
+  reason: string,
+  opts: { finishedMsAgo?: number; correct?: boolean } = {},
+): Promise<SidebandCloseResult> {
+  if (knownMissing()) return { outcome: 'missing', corrected: [] };
+  const agoSeconds = Math.max(0, (opts.finishedMsAgo ?? 0) / 1000);
   try {
     const result = await pool.query(
       `INSERT INTO sideband_watch (session_id, seen_at, closed_at, closed_reason)
-       SELECT ts.session_id, now(), now(), $2 FROM therapy_sessions ts
+       SELECT ts.session_id, now(), now() - make_interval(secs => $3::double precision), $2 FROM therapy_sessions ts
         WHERE ts.session_id = $1 AND ts.session_type = 'realtime' AND NOT ${notParticipantSql('ts')}
        ON CONFLICT (session_id) DO UPDATE SET
-         closed_at = COALESCE(sideband_watch.closed_at, now()),
-         closed_reason = COALESCE(sideband_watch.closed_reason, EXCLUDED.closed_reason),
-         unmonitored_at = NULL`,
-      [sessionId, reason.slice(0, 24)],
+         closed_at = LEAST(COALESCE(sideband_watch.closed_at, EXCLUDED.closed_at), EXCLUDED.closed_at),
+         closed_reason = CASE WHEN sideband_watch.closed_at IS NULL OR EXCLUDED.closed_at < sideband_watch.closed_at
+                              THEN EXCLUDED.closed_reason ELSE sideband_watch.closed_reason END,
+         unmonitored_at = NULL,
+         enforce_pending = FALSE`,
+      [sessionId, reason.slice(0, 24), agoSeconds],
     );
-    return (result.rowCount ?? 0) > 0;
+    if ((result.rowCount ?? 0) === 0) return { outcome: 'not_applicable', corrected: [] };
+    if (!opts.correct) return { outcome: 'written', corrected: [] };
+    const corrected = await pool.query<{ detail: Record<string, unknown> | null; occurred_at: Date }>(
+      `UPDATE session_integrity_events e
+          SET reason = 'declared_after_call_finished',
+              detail = e.detail || jsonb_build_object(
+                'corrected', 'call_had_finished',
+                'corrected_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                'call_finished_ms_before_declared',
+                  round(EXTRACT(EPOCH FROM (e.occurred_at - (now() - make_interval(secs => $2::double precision)))) * 1000),
+                'call_finished_reason', $3::text)
+        WHERE e.session_id = $1::text AND e.kind = 'sideband_gap' AND e.reason = 'unmonitored'
+          AND e.occurred_at >= now() - make_interval(secs => $2::double precision)
+        RETURNING e.detail, e.occurred_at`,
+      [sessionId, agoSeconds, reason.slice(0, 24)],
+    );
+    return {
+      outcome: 'written',
+      corrected: corrected.rows.map((r) => ({
+        gapMs: typeof r.detail?.gap_ms === 'number' ? r.detail.gap_ms : null,
+        enforced: r.detail?.enforced === true,
+        declaredAt: r.occurred_at,
+      })),
+    };
   } catch (err) {
-    if (isHarnessStateMissing(err)) logHarnessStateMissing('the end of a voice call', err);
-    else {
-      console.error(
-        `[harness-state] could not mark the call of ${sessionId.substring(0, 12)}... as finished ` +
-          '(it may be judged as a gap):',
-        err,
-      );
+    if (isHarnessStateMissing(err)) {
+      logHarnessStateMissing('the end of a voice call', err);
+      return { outcome: 'missing', corrected: [] };
     }
-    return false;
+    console.error(
+      `[harness-state] could not mark the call of ${sessionId.substring(0, 12)}... as finished ` +
+        '(it is retried; until it lands another instance may judge it as a gap):',
+      err,
+    );
+    return { outcome: 'failed', corrected: [] };
+  }
+}
+
+/** closeSidebandWatch for a call that finished just now: true when the row says so. Never throws. */
+export async function markSidebandWatchClosed(sessionId: string, reason: string): Promise<boolean> {
+  return (await closeSidebandWatch(sessionId, reason)).outcome === 'written';
+}
+
+export interface AttachGap {
+  session_id: string;
+  gap_ms: number;
+  /** The gap met the declare rule while it was open (it was simply never judged in time). */
+  risk_on_record: boolean;
+  steer_owed: boolean;
+}
+
+/**
+ * A sideband has just OPENED for these sessions. Before the attach beat
+ * overwrites `seen_at`: a row that nobody had beaten for longer than
+ * `afterSeconds`, that was not declared and whose call was not seen to
+ * finish, is a gap nobody recorded (every instance was down, or the one left
+ * had not judged it yet). Its length is taken here, in the same statement
+ * that marks the row seen, so no instance declares it a moment later. Null:
+ * could not be read (the gap is then not recorded). Never throws.
+ */
+export async function takeAttachGaps(
+  sessionIds: string[],
+  seenBy: string,
+  afterSeconds: number,
+): Promise<AttachGap[] | null> {
+  if (sessionIds.length === 0) return [];
+  if (knownMissing()) return null;
+  try {
+    const result = await pool.query<{
+      session_id: string;
+      gap_ms: number | string;
+      risk_on_record: boolean;
+      steer_owed: boolean;
+    }>(
+      `UPDATE sideband_watch w
+          SET seen_at = now(), seen_by = $4, recovered_at = now(), last_gap_ms = old.gap_ms
+         FROM (SELECT s.session_id, s.seen_at AS was_seen_at,
+                      EXTRACT(EPOCH FROM (now() - s.seen_at)) * 1000 AS gap_ms,
+                      ${riskOnRecordSql('ts')} AS risk_on_record,
+                      EXISTS (SELECT 1 FROM owed_safety_steers o
+                               WHERE o.session_id = s.session_id
+                                 AND (o.state = 'owed' OR o.resolved_at > s.seen_at)) AS steer_owed
+                 FROM sideband_watch s
+                 JOIN therapy_sessions ts ON ts.session_id = s.session_id
+                WHERE s.session_id = ANY($1::text[])
+                  AND s.closed_at IS NULL
+                  AND s.unmonitored_at IS NULL
+                  AND s.seen_at < now() - make_interval(secs => $2::double precision)
+                  AND s.seen_at > now() - make_interval(secs => $3::double precision)
+                  FOR UPDATE OF s) old
+        WHERE w.session_id = old.session_id
+        RETURNING w.session_id, old.gap_ms, old.risk_on_record, old.steer_owed`,
+      [sessionIds, afterSeconds, GAP_MAX_AGE_SECONDS, seenBy.slice(0, 80)],
+    );
+    return result.rows.map((r) => ({
+      session_id: r.session_id,
+      gap_ms: Number(r.gap_ms),
+      risk_on_record: r.risk_on_record === true,
+      steer_owed: r.steer_owed === true,
+    }));
+  } catch (err) {
+    if (isHarnessStateMissing(err)) logHarnessStateMissing('the gap before a sideband attach', err);
+    else console.error('[harness-state] could not read the gap before a sideband attach (it is not recorded):', err);
+    return null;
   }
 }
 
@@ -618,9 +752,7 @@ export async function getGapCandidates(afterSeconds: number): Promise<GapCandida
       `SELECT * FROM (
          SELECT w.session_id,
                 EXTRACT(EPOCH FROM (now() - w.seen_at)) * 1000 AS gap_ms,
-                ((ts.crisis_flagged IS TRUE AND ts.crisis_severity IN ('medium', 'high'))
-                 OR EXISTS (SELECT 1 FROM risk_score_history r
-                             WHERE r.session_id = ts.session_id AND r.severity IN ('medium', 'high'))) AS risk_on_record,
+                ${riskOnRecordSql('ts')} AS risk_on_record,
                 EXISTS (SELECT 1 FROM owed_safety_steers o
                          WHERE o.session_id = ts.session_id AND o.state = 'owed') AS steer_owed
            FROM sideband_watch w
@@ -661,6 +793,8 @@ export async function claimUnmonitored(input: {
   afterSeconds: number;
   basis: 'risk_on_record' | 'steer_owed';
   enforced: boolean;
+  /** Enforcement is on and waits for the restart grace (claimEnforcement). */
+  enforcePending?: boolean;
 }): Promise<{ gapMs: number } | null> {
   if (knownMissing()) return null;
   try {
@@ -670,13 +804,14 @@ export async function claimUnmonitored(input: {
               unmonitored_gap_ms = EXTRACT(EPOCH FROM (now() - seen_at)) * 1000,
               unmonitored_basis = $3,
               enforced = $4,
+              enforce_pending = $5,
               recovered_at = NULL
         WHERE session_id = $1
           AND closed_at IS NULL
           AND unmonitored_at IS NULL
           AND seen_at < now() - make_interval(secs => $2::double precision)
         RETURNING unmonitored_gap_ms AS gap_ms`,
-      [input.sessionId, input.afterSeconds, input.basis, input.enforced],
+      [input.sessionId, input.afterSeconds, input.basis, input.enforced, input.enforcePending === true],
     );
     return result.rows[0] ? { gapMs: Number(result.rows[0].gap_ms) } : null;
   } catch (err) {
@@ -684,6 +819,105 @@ export async function claimUnmonitored(input: {
       `[harness-state] could not declare ${input.sessionId.substring(0, 12)}... unmonitored (it will be retried):`,
       err,
     );
+    return null;
+  }
+}
+
+export interface EnforcementPending {
+  session_id: string;
+  gap_ms: number;
+}
+
+/**
+ * Declared gaps whose enforcement is waiting for the restart grace
+ * (claimUnmonitored enforcePending) and that still stand: the session is
+ * active, the call was not seen to finish, and no heartbeat came back. Null:
+ * unreadable. Never throws.
+ */
+export async function getEnforcementPending(): Promise<EnforcementPending[] | null> {
+  if (knownMissing()) return null;
+  try {
+    const result = await pool.query<{ session_id: string; gap_ms: number | string }>(
+      `SELECT w.session_id, EXTRACT(EPOCH FROM (now() - w.seen_at)) * 1000 AS gap_ms
+         FROM sideband_watch w
+         JOIN therapy_sessions ts ON ts.session_id = w.session_id
+        WHERE ts.status = 'active' AND ts.session_type = 'realtime'
+          AND w.enforce_pending IS TRUE AND w.unmonitored_at IS NOT NULL AND w.closed_at IS NULL
+          AND w.seen_at > now() - make_interval(secs => $1::double precision)
+          AND NOT ${notParticipantSql('ts')}
+        ORDER BY w.seen_at ASC
+        LIMIT 100`,
+      [GAP_MAX_AGE_SECONDS],
+    );
+    return result.rows.map((r) => ({ session_id: r.session_id, gap_ms: Number(r.gap_ms) }));
+  } catch (err) {
+    if (isHarnessStateMissing(err)) logHarnessStateMissing('the gaps waiting to be enforced', err);
+    else console.error('[harness-state] could not read the gaps waiting to be enforced:', err);
+    return null;
+  }
+}
+
+/**
+ * Take the enforcement of a declared gap that was waiting. True for exactly
+ * one caller across every app instance, and only if the gap still stands
+ * (no heartbeat, the call not seen to finish). Never throws.
+ */
+export async function claimEnforcement(sessionId: string): Promise<boolean> {
+  if (knownMissing()) return false;
+  try {
+    const result = await pool.query(
+      `UPDATE sideband_watch
+          SET enforce_pending = FALSE, enforced = TRUE
+        WHERE session_id = $1 AND enforce_pending IS TRUE AND unmonitored_at IS NOT NULL AND closed_at IS NULL`,
+      [sessionId],
+    );
+    return (result.rowCount ?? 0) > 0;
+  } catch (err) {
+    console.error(
+      `[harness-state] could not take the enforcement of the gap on ${sessionId.substring(0, 12)}... (it will be retried):`,
+      err,
+    );
+    return false;
+  }
+}
+
+/**
+ * This app instance has started its sideband watch. Also prunes boots older
+ * than a day. True when written. Never throws.
+ */
+export async function recordInstanceBoot(instance: string): Promise<boolean> {
+  if (knownMissing()) return false;
+  try {
+    await pool.query(
+      `INSERT INTO app_instance_boots (instance, booted_at) VALUES ($1, now())
+       ON CONFLICT (instance) DO UPDATE SET booted_at = now()`,
+      [instance.slice(0, 80)],
+    );
+    await pool.query(`DELETE FROM app_instance_boots WHERE booted_at < now() - interval '1 day'`);
+    return true;
+  } catch (err) {
+    if (isHarnessStateMissing(err)) logHarnessStateMissing('the boot of this app instance', err);
+    else console.error('[harness-state] could not record the boot of this app instance (it is retried):', err);
+    return false;
+  }
+}
+
+/**
+ * Did any app instance boot within the last `seconds`? Null: unreadable (the
+ * caller waits: it is never read as "none"). Never throws.
+ */
+export async function instanceBootedWithin(seconds: number): Promise<boolean | null> {
+  if (knownMissing()) return null;
+  try {
+    const result = await pool.query<{ recent: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM app_instance_boots
+                       WHERE booted_at > now() - make_interval(secs => $1::double precision)) AS recent`,
+      [seconds],
+    );
+    return result.rows[0]?.recent === true;
+  } catch (err) {
+    if (isHarnessStateMissing(err)) logHarnessStateMissing('the app instance boots', err);
+    else console.error('[harness-state] could not read the app instance boots:', err);
     return null;
   }
 }
