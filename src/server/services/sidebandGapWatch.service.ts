@@ -115,9 +115,12 @@ import { noteSidebandGapSessions, noteSidebandGapUnreadable } from './vendorHeal
 import {
   forgetEarlierUnmonitoredEnd,
   forgetUnmonitoredEnd,
+  hasFailedEnding,
   noteMonitoringBackHere,
+  retryEndingHere,
   settleUnmonitoredEnd,
   unmonitoredEndDue,
+  type UnmonitoredEndOutcome,
 } from './unmonitoredEnding.service.js';
 import { sweepOwedSteers } from './owedSteers.service.js';
 import { readRecoveredEnding } from '../db/unmonitoredEnd.queries.js';
@@ -137,6 +140,8 @@ import {
   instanceBootedWithin,
   markCallStateUnknown,
   recordInstanceBoot,
+  requeueEnforcement,
+  sessionParticipation,
   settleEnforcement,
   takeAttachGaps,
   type GapCandidate,
@@ -241,24 +246,48 @@ async function endDeclaredGap(
   // What this process remembers of an EARLIER gap (another instance saw it
   // end) says nothing about this one: neither its page nor its backoff.
   forgetEarlierUnmonitoredEnd(sessionId, input.gapMs);
+  const end = (retry: boolean): Promise<UnmonitoredEndOutcome> =>
+    sideband.endUnmonitoredSession(sessionId, input.reason, { retry });
   try {
-    outcome = await sideband.endUnmonitoredSession(sessionId, input.reason);
+    outcome = await end(hasFailedEnding(sessionId));
   } catch (err) {
     // Written never to throw; an outcome that is not known is not "ended".
     log.error({ err }, `[gap-watch] ending ${sessionId.substring(0, 12)}... as unmonitored threw`);
     outcome = undefined;
   }
-  const settled = await settleUnmonitoredEnd({
+  const said = {
     sessionId,
-    outcome,
     what: input.what,
     detail: { gap_ms: Math.round(input.gapMs), ...(input.basis ? { basis: input.basis } : {}) },
-    source: 'gap_watch',
-  });
+    source: 'gap_watch' as const,
+  };
+  const settled = await settleUnmonitoredEnd({ ...said, outcome });
   const result = settled.outcome.result;
+  if (result === 'ended') {
+    await settleEnforcement(sessionId, true);
+    return true;
+  }
   // `not_active`: the session ended by another path first; nothing is queued.
-  if (result !== 'not_active') await settleEnforcement(sessionId, result === 'ended');
-  return result === 'ended';
+  if (result === 'not_active') return false;
+  // Staff were just told it is tried again. When the queue could not be
+  // written (the database that refused the ending refuses this too) no
+  // instance would: this process keeps the retry until it can be, or until
+  // the ending works, within the attempt limit.
+  if ((await requeueEnforcement(sessionId)) === 'failed') {
+    retryEndingHere(
+      {
+        ...said,
+        end: async () =>
+          sideband.isConnected(sessionId)
+            ? { result: 'not_active', page: 'not_attempted', why: 'monitoring_back' }
+            : end(true),
+        handOver: async () => !sidebandGapEnforcementOn() || (await requeueEnforcement(sessionId)) !== 'failed',
+        onEnded: () => settleEnforcement(sessionId, true),
+      },
+      settled.retryInMs,
+    );
+  }
+  return false;
 }
 
 /**
@@ -691,6 +720,9 @@ export function noteSidebandAttached(sessionId: string): void {
   cancelPendingClose(sessionId);
   closesWritten.delete(sessionId);
   statesUnknown.delete(sessionId);
+  // Whose session it is, asked while the database answers: an ending that
+  // fails because it does not must still know a demo from a participant.
+  void warmParticipation(sessionId);
   // A failed ending this process is retrying is about a gap that is over.
   const told = noteMonitoringBackHere(sessionId).catch(() => false);
   // Only a process that runs the watch beats. The red-team harness's child
@@ -705,6 +737,14 @@ export function noteSidebandAttached(sessionId: string): void {
       await noteRecovered(r, { told: await told });
     }
   })().catch((err: unknown) => log.error({ err }, '[gap-watch] beat on attach failed'));
+}
+
+async function warmParticipation(sessionId: string): Promise<void> {
+  try {
+    await sessionParticipation(sessionId);
+  } catch {
+    // Asked again when it matters.
+  }
 }
 
 /** A sideband attached after a gap nobody had declared: on the record, with its length. Never throws. */

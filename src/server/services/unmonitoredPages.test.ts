@@ -24,6 +24,11 @@ const h = await vi.hoisted(async () => {
     process: new AsyncLocalStorage<typeof import('./unmonitoredEnding.service.js')>(),
     row,
     store: { available: true },
+    /** This process's pager is blanked (a red-team child). */
+    blanked: { value: false },
+    serverReason: { value: null as string | null },
+    staffAccount: { value: false },
+    unknownEvent: vi.fn(async (..._a: unknown[]) => true),
     kind: { value: 'participant' as 'participant' | 'not_participant' | 'unknown' },
     session: { status: 'active', endedBy: null as string | null, statusReadable: true },
     openedElsewhere: { value: false },
@@ -44,7 +49,8 @@ vi.mock('./unmonitoredEnding.service.js', () => {
     return found;
   };
   return {
-    pageUnmonitoredOnce: (id: string, message: string) => mine().pageUnmonitoredOnce(id, message),
+    pageUnmonitoredOnce: (id: string, message: string, opts: { retry?: boolean }) =>
+      mine().pageUnmonitoredOnce(id, message, opts),
     handleSidebandEnding: (
       input: { sessionId: string; reason: string; outcome: unknown },
       end: Parameters<typeof import('./unmonitoredEnding.service.js').handleSidebandEnding>[1],
@@ -62,7 +68,6 @@ vi.mock('../db/index.js', () => ({
     if (!h.session.statusReadable) throw new Error('db down');
     return { status: h.session.status };
   },
-  getSession: async () => ({ ended_by: h.session.endedBy }),
 }));
 vi.mock('../db/liveUsage.queries.js', () => ({ recordLiveUsage: vi.fn() }));
 vi.mock('./crisisPipeline.service.js', () => ({ runCrisisPipeline: vi.fn() }));
@@ -79,12 +84,16 @@ vi.mock('./sessionIntegrity.service.js', () => ({ noteIntegrityEvent: h.noteInte
 vi.mock('./sessionLifecycle.service.js', () => ({ serverEndSession: h.serverEndSession }));
 vi.mock('./crisisIntervention.service.js', () => ({ deliverPendingSteer: vi.fn(async () => false) }));
 vi.mock('./sidebandGapWatch.service.js', () => ({ noteSidebandAttached: vi.fn(), noteSidebandCallOver: vi.fn() }));
-vi.mock('../db/harnessState.queries.js', () => ({ sessionParticipation: async () => h.kind.value }));
+vi.mock('../db/harnessState.queries.js', () => ({
+  sessionParticipation: async () => h.kind.value,
+  insertStateUnknownEvent: h.unknownEvent,
+}));
+vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess: () => h.blanked.value }));
 // The rules of db/unmonitoredEnd.queries on one row.
 vi.mock('../db/unmonitoredEnd.queries.js', () => {
   const r = h.row;
   // A demo, sandbox or red-team session has no watch row.
-  const usable = () => h.store.available && r.exists && h.kind.value === 'participant';
+  const usable = () => h.store.available && r.exists && h.kind.value !== 'not_participant';
   const current = () => r.incidentAt !== null && r.incidentAt >= r.seenAt;
   const open = () => {
     if (current()) return;
@@ -98,17 +107,35 @@ vi.mock('../db/unmonitoredEnd.queries.js', () => {
       nextAt: null,
     });
   };
+  const END_PAGE_CLAIM_MS = 30_000;
+  const take = (resendRefused: boolean) => {
+    const stale = r.pagedAt !== null && r.delivered === null && Date.now() - r.pagedAt >= END_PAGE_CLAIM_MS;
+    if (r.pagedAt === null || stale || (r.delivered === false && resendRefused)) {
+      r.pagedAt = Date.now();
+      r.delivered = null;
+      return { claim: 'taken', seenAgoMs: Date.now() - r.seenAt, incident: String(r.incidentAt) };
+    }
+    if (r.delivered === null) return { claim: 'sending', incident: String(r.incidentAt) };
+    return { claim: r.delivered ? 'delivered' : 'refused' };
+  };
   return {
-    claimEndPage: async () => {
+    END_PAGE_CLAIM_MS,
+    claimEndPage: async (_id: string, opts: { resendRefused: boolean }) => {
       if (!usable()) return { claim: 'unavailable' };
       open();
-      if (r.pagedAt !== null) return { claim: 'already', delivered: r.delivered };
-      r.pagedAt = Date.now();
-      return { claim: 'taken', seenAgoMs: Date.now() - r.seenAt };
+      return take(opts.resendRefused);
     },
-    recordEndPage: async (_id: string, delivered: boolean) => {
+    reclaimEndPage: async (_id: string, incident: string) =>
+      usable() && String(r.incidentAt) === incident ? take(true) : { claim: 'unavailable' },
+    readEndedBy: async () => ({
+      endedBy: h.session.endedBy,
+      staffAccount: h.staffAccount.value,
+      serverReason: h.serverReason.value,
+    }),
+    recordEndPage: async (_id: string, delivered: boolean, of: { incident?: string }) => {
       if (!usable()) return false;
-      open();
+      if (of.incident === undefined) open();
+      else if (of.incident !== String(r.incidentAt)) return false;
       r.pagedAt ??= Date.now();
       r.delivered = r.delivered === true || delivered;
       return true;
@@ -140,7 +167,12 @@ vi.mock('../db/unmonitoredEnd.queries.js', () => {
       !usable()
         ? null
         : current()
-          ? { attempts: r.attempts, paged: r.pagedAt !== null, delivered: r.delivered === true }
+          ? {
+              attempts: r.attempts,
+              paged: r.pagedAt !== null,
+              delivered: r.delivered === true,
+              sending: r.pagedAt !== null && r.delivered === null && Date.now() - r.pagedAt < END_PAGE_CLAIM_MS,
+            }
           : { attempts: 0, paged: false, delivered: false },
   };
 });
@@ -196,13 +228,27 @@ const notices = () =>
   h.broadcast.mock.calls
     .filter((c) => c[1] === 'session:crisis-harness-state')
     .map((c) => c[2] as { status: string; message: string });
-const reasons = () => h.noteIntegrityEvent.mock.calls.map((c) => (c[0] as { reason: string }).reason);
+/** Every event, in order; those that set the research flag are marked. */
+const reasons = () =>
+  [
+    ...h.noteIntegrityEvent.mock.calls.map((c, i) => ({
+      at: h.noteIntegrityEvent.mock.invocationCallOrder[i],
+      what: `FLAG ${(c[0] as { reason: string }).reason}`,
+    })),
+    ...h.unknownEvent.mock.calls.map((c, i) => ({
+      at: h.unknownEvent.mock.invocationCallOrder[i],
+      what: String(c[2]),
+    })),
+  ]
+    .sort((a, b) => a.at - b.at)
+    .map((e) => e.what);
 const run = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 const endingWorks = () =>
   h.serverEndSession.mockImplementation(async () => {
     if (h.session.status !== 'active') return false;
     h.session.status = 'ended';
     h.session.endedBy = 'system';
+    h.serverReason.value = 'sideband_lost';
     return true;
   });
 
@@ -224,6 +270,10 @@ beforeEach(() => {
   });
   h.store.available = true;
   h.kind.value = 'participant';
+  h.blanked.value = false;
+  h.serverReason.value = null;
+  h.staffAccount.value = false;
+  h.unknownEvent.mockResolvedValue(true);
   h.openedElsewhere.value = false;
   Object.assign(h.session, { status: 'active', endedBy: null, statusReadable: true });
   h.sendCrisisAlert.mockResolvedValue(true);
@@ -262,10 +312,11 @@ describe('one process', () => {
     expect(pages()).toEqual([1, 0]);
     await run(15_000);
     expect(pages()).toEqual([1, 1]);
-    expect(texts()[1]).toMatch(/The server keeps trying; end it from Live Monitoring/);
+    expect(texts()[1]).toMatch(/could NOT be ended automatically.*End it from Live Monitoring/);
+    expect(texts()[1]).not.toMatch(/trying/);
     await run(3 * 60 * 60_000);
     expect(pages()).toEqual([1, 1]);
-    expect(notices().at(-1)!.message).toMatch(/The server has stopped trying/);
+    expect(notices().at(-1)!.message).toMatch(/This server instance has stopped trying/);
   });
 
   it('a second trigger while the retry runs: no second page, and what became of it is recorded', async () => {
@@ -340,7 +391,8 @@ describe('two instances', () => {
     expect(h.session.status).toBe('active');
     expect(h.serverEndSession).toHaveBeenCalledTimes(1);
     expect(pages()).toEqual([1, 0]);
-    expect(reasons()).toEqual(['unmonitored_end_failed', 'monitoring_back']);
+    // The call was running after all: now it is known to have been a gap.
+    expect(reasons()).toEqual(['unmonitored_end_failed', 'FLAG monitoring_back']);
     expect(notices().at(-1)!.message).toMatch(
       /Monitoring is back.*stopped trying to end it.*paged that it had been ended: it was not/,
     );
@@ -384,6 +436,113 @@ describe('every channel fails', () => {
     expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
     expect(notices().every((n) => /The on-call page was NOT delivered/.test(n.message))).toBe(true);
   });
+
+  it.each([true, false])(
+    'then a second trigger, then a restart: each sends it again, as main does; delivered once, never again (row available: %s)',
+    async (available) => {
+      h.store.available = available;
+      h.sendCrisisAlert.mockResolvedValue(false);
+      const a = await instance();
+      await a.trigger();
+      await run(5_000);
+      await a.trigger('attach rejected with HTTP 404');
+      expect(h.sendCrisisAlert).toHaveBeenCalledTimes(2);
+      a.die();
+      h.sendCrisisAlert.mockResolvedValue(true);
+      const b = await instance();
+      await b.trigger();
+      expect(h.sendCrisisAlert).toHaveBeenCalledTimes(3);
+      await b.trigger();
+      await (await instance()).trigger();
+      expect(h.sendCrisisAlert).toHaveBeenCalledTimes(available ? 3 : 4);
+    },
+  );
+
+  it('two triggers of one process at the same moment, the first refused: the second sends it itself', async () => {
+    h.sendCrisisAlert.mockResolvedValueOnce(false).mockResolvedValue(true);
+    const a = await instance();
+    await Promise.all([a.trigger(), a.trigger('attach rejected with HTTP 404')]);
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(2);
+    expect(h.row.delivered).toBe(true);
+  });
+});
+
+describe('the page is claimed and its sender has not answered', () => {
+  const claimedBySomebodyDead = () =>
+    Object.assign(h.row, { incidentAt: Date.now(), pagedAt: Date.now(), delivered: null });
+
+  it.each([true, false])(
+    'the claimant died before the send: the trigger that found it busy sends it at 30 s (its ending worked: %s)',
+    async (works) => {
+      claimedBySomebodyDead();
+      if (works) endingWorks();
+      const b = await instance();
+      await b.trigger();
+      expect(pages()).toEqual([0, 0]);
+      expect(notices().some((n) => /NOT delivered/.test(n.message))).toBe(false);
+      await run(36_000);
+      expect(pages()).toEqual([1, 0]);
+      await run(3 * 60 * 60_000);
+      expect(pages()[0]).toBe(1);
+      expect(notices().some((n) => /NOT delivered/.test(n.message))).toBe(false);
+    },
+  );
+
+  it('monitoring came back meanwhile: the page is still owed, and sent (as main would have)', async () => {
+    claimedBySomebodyDead();
+    const b = await instance();
+    await b.trigger();
+    await run(2_000);
+    beat();
+    await run(40_000);
+    expect(pages()).toEqual([1, 0]);
+  });
+
+  it('the row cannot be read afterwards: sent within a minute (a possible duplicate, never a missed page)', async () => {
+    claimedBySomebodyDead();
+    endingWorks();
+    const b = await instance();
+    await b.trigger();
+    h.store.available = false;
+    await run(66_000);
+    expect(pages()).toEqual([1, 0]);
+  });
+
+  it('two instances at the same moment, a slow pager: ONE page, and nobody is told it was not delivered', async () => {
+    h.sendCrisisAlert.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(true), 8_000)));
+    const a = await instance();
+    const b = await instance();
+    const both = Promise.all([a.trigger(), b.trigger()]);
+    await run(9_000);
+    await both;
+    await run(3 * 60 * 60_000);
+    expect(pages()).toEqual([1, 1]);
+    expect(notices().some((n) => /Another server instance is sending the on-call page/.test(n.message))).toBe(true);
+    expect(notices().some((n) => /NOT delivered/.test(n.message))).toBe(false);
+  });
+
+  it('the gap watch ended it while the other instance is sending: said as that, then with the answer', async () => {
+    claimedBySomebodyDead();
+    endingWorks();
+    const b = await instance();
+    await b.gapWatch();
+    expect(notices().map((n) => n.status)).toEqual(['unmonitored_ended_page_pending']);
+    h.row.delivered = true;
+    await run(6_000);
+    expect(pages()).toEqual([0, 0]);
+    expect(notices().map((n) => n.status)).toEqual(['unmonitored_ended_page_pending', 'unmonitored_ended']);
+  });
+
+  it('the other instance was refused by every channel: this trigger sends it, as its own trigger did on main', async () => {
+    claimedBySomebodyDead();
+    endingWorks();
+    const b = await instance();
+    await b.gapWatch();
+    h.row.delivered = false;
+    await run(6_000);
+    expect(pages()).toEqual([1, 0]);
+    expect(notices().at(-1)!.status).toBe('unmonitored_ended');
+  });
 });
 
 describe('a session that is not a participant (demo, sandbox, red-team)', () => {
@@ -398,6 +557,57 @@ describe('a session that is not a participant (demo, sandbox, red-team)', () => 
   });
 });
 
+describe('whose session it is, when the database cannot say', () => {
+  it.each([
+    ['a pager-blanked harness process', () => (h.blanked.value = true)],
+    ['known from the attach to be a demo', () => (h.kind.value = 'not_participant')],
+  ])('%s: no notice and no event', async (_n, arrange) => {
+    h.kind.value = 'unknown';
+    h.store.available = false;
+    arrange();
+    const a = await instance();
+    await a.trigger();
+    await run(60 * 60_000);
+    expect(pages()).toEqual([1, 0]);
+    expect(notices()).toEqual([]);
+    expect(reasons()).toEqual([]);
+  });
+
+  it('truly unknown: treated as a participant (page, notice, event)', async () => {
+    h.kind.value = 'unknown';
+    const a = await instance();
+    await a.trigger();
+    expect(pages()).toEqual([1, 0]);
+    expect(notices()).toHaveLength(1);
+    expect(reasons()).toEqual(['unmonitored_end_failed']);
+  });
+
+  it('the harness id prefix decides without asking', async () => {
+    h.kind.value = 'unknown';
+    const { ending } = await instance();
+    await (ending as typeof import('./unmonitoredEnding.service.js')).settleUnmonitoredEnd({
+      sessionId: 'redteam_rt_1',
+      outcome: { result: 'failed', page: 'delivered', failure: 'end_failed' },
+      what: 'w',
+      source: 'sideband',
+    });
+    expect(notices()).toEqual([]);
+    expect(reasons()).toEqual([]);
+  });
+});
+
+describe('a guessed gap sets no research flag', () => {
+  it('a boot re-attach answered 404, then a failed status read, then it works: nothing that sets the flag', async () => {
+    h.session.statusReadable = false;
+    const a = await instance();
+    await a.trigger('attach rejected with HTTP 404');
+    h.session.statusReadable = true;
+    endingWorks();
+    await run(60_000);
+    expect(reasons()).toEqual(['unmonitored_end_failed', 'unmonitored_ended']);
+  });
+});
+
 describe('the row is not available (migration 154 or 159 not applied)', () => {
   beforeEach(() => {
     h.store.available = false;
@@ -409,7 +619,7 @@ describe('the row is not available (migration 154 or 159 not applied)', () => {
     await a.trigger();
     await run(3 * 60 * 60_000);
     expect(pages()).toEqual([1, 0]);
-    expect(notices().at(-1)!.message).toMatch(/The server has stopped trying/);
+    expect(notices().at(-1)!.message).toMatch(/This server instance has stopped trying/);
   });
 
   it('two instances: one page per trigger, which is what main sends', async () => {
@@ -433,21 +643,50 @@ describe('the row is not available (migration 154 or 159 not applied)', () => {
 
 describe('somebody else ended it', () => {
   it.each([
-    ['user', 'by the participant'],
-    ['system', 'by another path of the server'],
-    ['41', 'by a member of staff'],
-    [null, 'by whom is not known'],
-  ])('ended_by %s, found on the retry: said truthfully, in place of the alarming notice', async (by, words) => {
+    ['user', false, null, 'by the participant'],
+    ['model', false, null, 'by the voice model'],
+    ['account_changed', false, null, "by a change to the participant's account"],
+    ['system', false, 'duration_limit', 'by the server for another reason'],
+    ['dr_lee', true, null, 'by a member of staff'],
+    ['something_else', false, null, 'by whom is not known'],
+    [null, false, null, 'by whom is not known'],
+  ])(
+    'ended_by %s (staff %s, reason %s): said truthfully, in place of the alarming notice',
+    async (by, staff, why, words) => {
+      const a = await instance();
+      await a.trigger();
+      h.staffAccount.value = staff;
+      h.serverReason.value = why;
+      Object.assign(h.session, { status: 'ended', endedBy: by });
+      await run(60 * 60_000);
+      expect(pages()).toEqual([1, 0]);
+      expect(reasons()).toEqual(['unmonitored_end_failed', 'unmonitored_already_ended']);
+      const last = notices().at(-1)!;
+      expect(last.status).toBe('unmonitored_already_ended');
+      expect(last.message).toContain(`It had already ended (${words}) when the server went to end it`);
+      expect(last.message).not.toMatch(/It was ended as an unmonitored session/);
+    },
+  );
+
+  it("this server's own attempt landed though it looked failed: the server ended it", async () => {
     const a = await instance();
     await a.trigger();
-    Object.assign(h.session, { status: 'ended', endedBy: by });
+    // The status change was committed; the answer was lost.
+    Object.assign(h.session, { status: 'ended', endedBy: 'system' });
     await run(60 * 60_000);
-    expect(pages()).toEqual([1, 0]);
-    expect(reasons()).toEqual(['unmonitored_end_failed', 'unmonitored_already_ended']);
-    const last = notices().at(-1)!;
-    expect(last.status).toBe('unmonitored_already_ended');
-    expect(last.message).toContain(`It had already ended (${words}) when the server went to end it`);
-    expect(last.message).not.toMatch(/It was ended as an unmonitored session/);
+    expect(reasons()).toEqual(['unmonitored_end_failed', 'unmonitored_ended']);
+    expect(notices().at(-1)!.message).toMatch(
+      /It was ended as an unmonitored session \(on attempt 2\) and the on-call/,
+    );
+  });
+
+  it('nothing here had tried to end it: "by the server", and no claim that it was this path', async () => {
+    h.session.statusReadable = false;
+    const a = await instance();
+    await a.trigger();
+    Object.assign(h.session, { status: 'ended', endedBy: 'system', statusReadable: true });
+    await run(60_000);
+    expect(notices().at(-1)!.message).toContain('It had already ended (by the server) when');
   });
 
   it('between the page and the ending (serverEndSession false): not "ended by the server"', async () => {

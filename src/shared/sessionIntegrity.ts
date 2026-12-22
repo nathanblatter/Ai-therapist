@@ -160,7 +160,11 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 delivered_late or not_delivered)
  *   monitoring_state_unknown      the monitoring socket of a voice call closed
  *                                 normally and the vendor never said the call
- *                                 had ended (reason: socket_closed_no_word):
+ *                                 had ended (reason: socket_closed_no_word),
+ *                                 or the sideband went to end the session on
+ *                                 a rejected attach or a lost reconnect
+ *                                 (unmonitored_ended, _end_failed,
+ *                                 _already_ended; the gap was not measured):
  *                                 it may simply have ended. Sets no flag. A
  *                                 sideband that attaches to it later proves
  *                                 it was a gap, and that is a sideband_gap
@@ -290,6 +294,12 @@ const REASON_LINE: Record<string, string> = {
     'Monitoring is back: the server stopped trying to end the session as unmonitored (what was said in the gap was not transcribed or scored)',
   'monitoring_state_unknown:socket_closed_no_word':
     'Call state unknown: the monitoring connection closed normally and the voice service never said the call had ended, so it is not known whether the call went on unmonitored (it sets no flag)',
+  'monitoring_state_unknown:unmonitored_ended':
+    'Session ended as unmonitored after its monitoring connection was lost; whether the call was still running is not known (it sets no flag)',
+  'monitoring_state_unknown:unmonitored_end_failed':
+    'Session NOT ended: its monitoring connection was lost and the server could not end it; whether the call was still running is not known (it sets no flag)',
+  'monitoring_state_unknown:unmonitored_already_ended':
+    'The session had already ended when the server went to end it as unmonitored; whether the call ran on without monitoring is not known (it sets no flag)',
   'monitoring_state_unknown:declared_after_call_finished': 'Call state known after all: the call had already finished',
   'pipeline_error_after_scoring:safety_steer_not_stored':
     'Safety steer not stored: a steer the crisis pipeline asked for could not be put in the owed-steer store and was held in one server process only',

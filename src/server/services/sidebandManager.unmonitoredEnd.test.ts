@@ -25,6 +25,14 @@ vi.mock('ws', () => {
   return { default: ctor };
 });
 vi.mock('../config/db.js', () => ({ pool: { query: vi.fn(async () => ({ rows: [], rowCount: 0 })) } }));
+const unknownEvent = vi.hoisted(() =>
+  vi.fn(async (_id: string, _detail: Record<string, unknown>, _reason: string) => true),
+);
+vi.mock('../db/harnessState.queries.js', () => ({
+  sessionParticipation: async () => 'participant',
+  insertStateUnknownEvent: unknownEvent,
+}));
+vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess: () => false }));
 vi.mock('../db/index.js', () => ({
   getSessionOfferedToolNames: vi.fn(async () => null),
   getSessionAccessInfo: m.getSessionAccessInfo,
@@ -59,8 +67,11 @@ const end = () => sidebandManager.endUnmonitoredSession(ID, 'no monitoring for 4
 const staffEvents = (name: string) => m.broadcast.mock.calls.filter((c) => c[1] === name);
 const notices = () =>
   staffEvents('session:crisis-harness-state').map((c) => c[2] as { status: string; message: string });
-const events = () =>
-  m.noteIntegrityEvent.mock.calls.map((c) => c[0] as { reason: string; detail: Record<string, unknown> });
+// The sideband's own endings are recorded as "state unknown" until monitoring is back.
+const events = () => [
+  ...unknownEvent.mock.calls.map(([, detail, reason]) => ({ reason, detail })),
+  ...m.noteIntegrityEvent.mock.calls.map((c) => c[0] as { reason: string; detail: Record<string, unknown> }),
+];
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -206,7 +217,7 @@ describe("the sideband's own callers (attach rejected, reconnect exhausted)", ()
     expect(m.getSessionAccessInfo).toHaveBeenCalledTimes(UNMONITORED_END_MAX_ATTEMPTS);
     expect(events()).toHaveLength(UNMONITORED_END_MAX_ATTEMPTS);
     expect(events().at(-1)!.detail).toMatchObject({ attempts: UNMONITORED_END_MAX_ATTEMPTS, retry_in_s: null });
-    expect(notices().at(-1)!.message).toMatch(/The server has stopped trying/);
+    expect(notices().at(-1)!.message).toMatch(/This server instance has stopped trying/);
     // No page was ever delivered (the status could not be read), so there is nothing to correct.
     expect(m.sendCrisisAlert).not.toHaveBeenCalled();
     expect(notices().at(-1)!.message).toMatch(/The on-call page was NOT delivered/);

@@ -35,10 +35,7 @@ vi.mock('../config/db.js', () => ({
     return h.pool;
   },
 }));
-vi.mock('./index.js', () => ({
-  getSession: async (id: string) =>
-    (await (h.pool as pg.Pool).query(`SELECT ended_by FROM therapy_sessions WHERE session_id = $1`, [id])).rows[0],
-}));
+vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess: () => false }));
 vi.mock('../services/crisisAlert.service.js', () => ({ sendCrisisAlert: h.sendCrisisAlert }));
 vi.mock('../services/harnessStateNotice.js', () => ({ emitHarnessStateNotice: h.notice }));
 vi.mock('../services/sessionIntegrity.service.js', () => ({ noteIntegrityEvent: h.event }));
@@ -56,6 +53,11 @@ let sandboxId: number;
 const sessions: string[] = [];
 const q = (text: string, params: unknown[] = []) => pool.query(text, params);
 
+/** The incident a claim was made for. */
+const incidentOf = async (s: string) => ({
+  incident: (await q(`SELECT end_incident_at::text AS i FROM sideband_watch WHERE session_id = $1`, [s])).rows[0]
+    .i as string,
+});
 /** A live voice session whose last heartbeat was `ago` seconds ago. */
 async function lostCall(ago = 45, owner = userId): Promise<string> {
   const s = (
@@ -89,8 +91,8 @@ async function process_(): Promise<Ending> {
   return import('../services/unmonitoredEnding.service.js');
 }
 /** One attempt that pages and then fails, as sidebandManager makes it. */
-async function failOnce(p: Ending, s: string) {
-  const page = await p.pageUnmonitoredOnce(s, 'voice session was ended automatically');
+async function failOnce(p: Ending, s: string, retry = false) {
+  const page = await p.pageUnmonitoredOnce(s, 'voice session was ended automatically', { retry });
   return p.settleUnmonitoredEnd({
     sessionId: s,
     outcome: { result: 'failed', page, failure: 'end_failed' },
@@ -144,17 +146,121 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
       }),
     );
     expect(claims.filter((c) => c.claim === 'taken')).toHaveLength(1);
-    expect(claims.filter((c) => c.claim === 'already')).toHaveLength(15);
-    await uq.recordEndPage(s, true);
+    // Not "not delivered": it is being sent.
+    expect(claims.filter((c) => c.claim === 'sending')).toHaveLength(15);
+    await uq.recordEndPage(s, true, await incidentOf(s));
     // A caller that thinks nothing was delivered does not take that back.
-    await uq.recordEndPage(s, false);
-    expect(await uq.claimEndPage(s)).toEqual({ claim: 'already', delivered: true });
+    await uq.recordEndPage(s, false, await incidentOf(s));
+    expect(await uq.claimEndPage(s)).toEqual({ claim: 'delivered' });
+    await age(s, 3_600);
+    expect(await uq.claimEndPage(s)).toEqual({ claim: 'delivered' });
+  });
+
+  it('a claim with no answer is taken again after 30 s, by one caller; a refused page by a trigger, not by a retry', async () => {
+    const s = await lostCall();
+    const first = await uq.claimEndPage(s);
+    expect(first).toMatchObject({ claim: 'taken' });
+    await age(s, 25);
+    expect(await uq.claimEndPage(s)).toMatchObject({ claim: 'sending' });
+    await age(s, 6);
+    const again = await Promise.all([uq.claimEndPage(s, { resendRefused: false }), uq.claimEndPage(s)]);
+    expect(again.map((c) => c.claim).sort()).toEqual(['sending', 'taken']);
+    await uq.recordEndPage(s, false, await incidentOf(s));
+    expect(await uq.claimEndPage(s, { resendRefused: false })).toEqual({ claim: 'refused' });
+    expect(await uq.claimEndPage(s, { resendRefused: true })).toMatchObject({ claim: 'taken' });
+  });
+
+  it('a page is recorded on the gap it was sent for, never on the next one', async () => {
+    const s = await lostCall();
+    const old = await incidentOf(s).catch(() => null);
+    expect(old?.incident ?? null).toBeNull();
+    await uq.claimEndPage(s);
+    const first = await incidentOf(s);
+    await hs.beatSidebandWatch([s], 'b', { attach: true });
+    await q(`UPDATE sideband_watch SET seen_at = clock_timestamp() WHERE session_id = $1`, [s]);
+    // Sent without a claim before the heartbeat: not this gap's page.
+    expect(await uq.recordEndPage(s, true, { sentMs: 60_000 })).toBe(false);
+    await uq.claimEndPage(s);
+    expect(await uq.recordEndPage(s, true, first)).toBe(false);
+    expect(await uq.reclaimEndPage(s, first.incident)).toEqual({ claim: 'unavailable' });
+    expect(await uq.claimEndPage(s)).toMatchObject({ claim: 'sending' });
+  });
+
+  it('PAGES, the claimant died before the send: a trigger that finds it busy sends it once the claim is 30 s old', async () => {
+    const s = await lostCall();
+    await uq.claimEndPage(s);
+    const b = await process_();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      expect(await b.pageUnmonitoredOnce(s, 'voice session was ended automatically')).toBe('in_progress');
+      expect(h.sendCrisisAlert).not.toHaveBeenCalled();
+      await age(s, 31);
+      vi.advanceTimersByTime(5_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(async () => expect((await row(s)).end_page_delivered).toBe(true));
+    expect(pages()).toEqual([1, 0]);
+    await failOnce(await process_(), s);
+    expect(pages()).toEqual([1, 0]);
+  });
+
+  it('a boot re-attach answered 404 and a failed status read: recorded, and the research flag is NOT set', async () => {
+    const s = await lostCall();
+    const a = await process_();
+    await a.settleUnmonitoredEnd({
+      sessionId: s,
+      outcome: { result: 'failed', page: 'not_attempted', failure: 'status_unreadable' },
+      what: 'attach rejected with HTTP 404',
+      source: 'sideband',
+    });
+    await a.settleUnmonitoredEnd({
+      sessionId: s,
+      outcome: { result: 'ended', page: 'delivered' },
+      what: 'attach rejected with HTTP 404',
+      source: 'sideband',
+    });
+    const events = async () =>
+      (await q(`SELECT kind, reason FROM session_integrity_events WHERE session_id = $1 ORDER BY event_id`, [s])).rows;
+    await vi.waitFor(async () => expect(await events()).toHaveLength(2));
+    expect(await events()).toEqual([
+      { kind: 'monitoring_state_unknown', reason: 'unmonitored_end_failed' },
+      { kind: 'monitoring_state_unknown', reason: 'unmonitored_ended' },
+    ]);
+    expect(h.event).not.toHaveBeenCalled();
+    expect(
+      (await q(`SELECT sideband_gap, any_flag FROM session_integrity_flags WHERE session_id = $1`, [s])).rows[0],
+    ).toEqual({ sideband_gap: false, any_flag: false });
+    // Unknown is not safe: a hand-off with enforcement on still counts it.
+    expect(await hs.hasMonitoringGapOnRecord([s], null, null)).toBe(true);
+  });
+
+  it('who ended it: the stored value, whether it is a staff account, and the recorded reason', async () => {
+    const s = await lostCall();
+    const end = (by: string | null) =>
+      q(`UPDATE therapy_sessions SET status = 'ended', ended_by = $2 WHERE session_id = $1`, [s, by]);
+    await q(`UPDATE users SET role = 'researcher' WHERE userid = $1`, [sandboxId]);
+    try {
+      await end(`${tag}_s`);
+      expect(await uq.readEndedBy(s)).toEqual({ endedBy: `${tag}_s`, staffAccount: true, serverReason: null });
+    } finally {
+      await q(`UPDATE users SET role = 'participant' WHERE userid = $1`, [sandboxId]);
+    }
+    await end(`${tag}_p`);
+    expect(await uq.readEndedBy(s)).toMatchObject({ staffAccount: false });
+    await end('system');
+    await q(
+      `INSERT INTO session_endings (session_id, category, reason, source, detail)
+       VALUES ($1, 'technical', 'connection_lost', 'server', '{"server_reason": "sideband_lost"}'::jsonb)`,
+      [s],
+    );
+    expect(await uq.readEndedBy(s)).toEqual({ endedBy: 'system', staffAccount: false, serverReason: 'sideband_lost' });
   });
 
   it('a heartbeat ends the incident: the next gap has its own page, attempts and correction', async () => {
     const s = await lostCall();
     await uq.claimEndPage(s);
-    await uq.recordEndPage(s, true);
+    await uq.recordEndPage(s, true, await incidentOf(s));
     await uq.recordEndFailure(s, 10_000, 300_000);
     await hs.beatSidebandWatch([s], 'b', { attach: true });
     expect(await uq.claimEndAttempt(s, 30_000)).toEqual({ claim: 'back' });
@@ -181,7 +287,7 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
     const s = await lostCall();
     await hs.claimUnmonitored({ sessionId: s, afterSeconds: 30, basis: 'risk_on_record', enforced: false });
     await uq.recordEndFailure(s, 10_000, 300_000);
-    await hs.settleEnforcement(s, false);
+    expect(await hs.requeueEnforcement(s)).toBe('queued');
     const queued = async () => ((await hs.getEnforcementPending()) ?? []).some((p) => p.session_id === s);
     expect(await queued()).toBe(false);
     expect(await hs.claimEnforcement(s)).toBe(false);
@@ -193,9 +299,9 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
   it('the correction: once, only for a delivered page, only while the session is active', async () => {
     const s = await lostCall();
     await uq.claimEndPage(s);
-    await uq.recordEndPage(s, false);
+    await uq.recordEndPage(s, false, await incidentOf(s));
     expect(await uq.claimEndCorrection(s)).toBe(false);
-    await uq.recordEndPage(s, true);
+    await uq.recordEndPage(s, true, await incidentOf(s));
     await q(`UPDATE therapy_sessions SET status = 'ended' WHERE session_id = $1`, [s]);
     expect(await uq.claimEndCorrection(s)).toBe(false);
     await q(`UPDATE therapy_sessions SET status = 'active' WHERE session_id = $1`, [s]);
@@ -224,15 +330,28 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
     expect((await row(s)).end_attempts).toBe(6);
   });
 
-  it('PAGES, no channel accepts it: one try for the incident, whoever tries to end it', async () => {
+  it('PAGES, no channel accepts it: once per trigger (a second one, a restart), not per retry; accepted, never again', async () => {
     h.sendCrisisAlert.mockResolvedValue(false);
     const s = await lostCall();
-    for (let i = 0; i < 4; i++) {
-      await failOnce(await process_(), s);
+    const a = await process_();
+    await failOnce(a, s);
+    for (let i = 0; i < 3; i++) {
       await age(s, 100);
+      await failOnce(a, s, true);
     }
     expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
+    await failOnce(a, s);
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(2);
+    const b = await process_();
+    await failOnce(b, s);
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(3);
     expect(h.notice.mock.calls.every((c) => /page was NOT delivered/.test(String(c[2])))).toBe(true);
+    h.sendCrisisAlert.mockClear();
+    h.sendCrisisAlert.mockResolvedValue(true);
+    await failOnce(await process_(), s);
+    await failOnce(await process_(), s);
+    await failOnce(b, s);
+    expect(pages()[0]).toBe(1);
   });
 
   it('PAGES, a sandbox session: the first page as before, no correction, no notice, no event, no row', async () => {
@@ -249,8 +368,8 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
   it('a session whose beats never landed still has one page (its row is made then)', async () => {
     const s = await lostCall();
     await q(`DELETE FROM sideband_watch WHERE session_id = $1`, [s]);
-    expect(await uq.claimEndPage(s)).toEqual({ claim: 'taken', seenAgoMs: null });
-    expect(await uq.claimEndPage(s)).toMatchObject({ claim: 'already' });
+    expect(await uq.claimEndPage(s)).toMatchObject({ claim: 'taken', seenAgoMs: null });
+    expect(await uq.claimEndPage(s)).toMatchObject({ claim: 'sending' });
   });
 
   it('WITHOUT migration 159: every answer is "not available", the rest of the watch works, one page per process', async () => {
@@ -272,7 +391,7 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
       };
       expect(await uq.claimEndPage(s)).toEqual({ claim: 'unavailable' });
       uq._resetEndStateMissingForTests();
-      expect(await uq.recordEndPage(s, true)).toBe(false);
+      expect(await uq.recordEndPage(s, true, { sentMs: 0 })).toBe(false);
       uq._resetEndStateMissingForTests();
       expect(await uq.recordEndFailure(s, 1, 1)).toBeNull();
       uq._resetEndStateMissingForTests();
@@ -281,6 +400,7 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
       expect(await uq.claimEndCorrection(s)).toBe(false);
       uq._resetEndStateMissingForTests();
       expect(await uq.readEndState(s)).toBeNull();
+      expect(await hs.requeueEnforcement(s)).toBe('gap_over');
       const a = await process_();
       for (let i = 0; i < 3; i++) await failOnce(a, s);
       expect(pages()).toEqual([1, 0]);
@@ -334,6 +454,9 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
     try {
       await client.query('BEGIN');
       const before = await kinds();
+      expect(FILE('159_unmonitored_end_state.sql')).toMatch(
+        /^BEGIN;[\s\S]*^SET LOCAL lock_timeout = '3s';[\s\S]*^ALTER TABLE/m,
+      );
       await client.query(strip(FILE('159_unmonitored_end_state.sql')));
       expect(await kinds()).toBe(before);
       expect(await columns()).toBe(7);

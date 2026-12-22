@@ -5,6 +5,11 @@
 -- absent (see the migration's header).
 BEGIN;
 
+-- The heartbeat of every live voice call writes sideband_watch. An ALTER that
+-- waits behind one long read makes every write queue behind the ALTER, and
+-- calls would read as unmonitored. Give up instead; run it again.
+SET LOCAL lock_timeout = '3s';
+
 ALTER TABLE IF EXISTS sideband_watch DROP COLUMN IF EXISTS end_paged_at;
 ALTER TABLE IF EXISTS sideband_watch DROP COLUMN IF EXISTS end_page_delivered;
 ALTER TABLE IF EXISTS sideband_watch DROP COLUMN IF EXISTS end_correction_at;

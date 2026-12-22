@@ -53,7 +53,12 @@ export const HARNESS_STATE_STATUSES = {
   unmonitored_end_failed: {
     topic: 'monitoring',
     alarming: true,
-    line: 'UNMONITORED voice session: no monitoring connection, and ending it FAILED. The call may still be running with no crisis detection. The server keeps trying; end the session from Live Monitoring.',
+    line: 'UNMONITORED voice session: no monitoring connection, and ending it FAILED. The call may still be running with no crisis detection. End the session from Live Monitoring.',
+  },
+  unmonitored_ended_page_pending: {
+    topic: 'monitoring',
+    alarming: true,
+    line: 'UNMONITORED voice session: no monitoring connection. It was ended as an unmonitored session. Another server instance is sending the on-call page. Review the session.',
   },
   unmonitored_already_ended: {
     topic: 'monitoring',

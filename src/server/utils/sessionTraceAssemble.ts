@@ -1015,12 +1015,12 @@ function buildDrafts(records: TraceRecords): Built {
           })`;
       } else if (
         (kind === 'sideband_gap' && str(row.reason) === 'unmonitored_no_risk') ||
-        kind === 'monitoring_state_unknown'
+        (kind === 'monitoring_state_unknown' && str(row.reason) === 'socket_closed_no_word')
       ) {
         const gap = num(detail.gap_ms);
         extra = ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} when recorded`})`;
       } else if (
-        kind === 'sideband_gap' &&
+        (kind === 'sideband_gap' || kind === 'monitoring_state_unknown') &&
         ['unmonitored_ended', 'unmonitored_end_failed', 'unmonitored_already_ended', 'monitoring_back'].includes(
           str(row.reason) ?? '',
         )
@@ -1029,9 +1029,9 @@ function buildDrafts(records: TraceRecords): Built {
         const retry = num(detail.retry_in_s);
         extra =
           ` (attempt ${attempts === null ? 'not recorded' : attempts}` +
-          `; on-call page ${detail.page === 'delivered' ? 'delivered' : 'NOT delivered'}` +
+          `; on-call page ${detail.page === 'delivered' ? 'delivered' : detail.page === 'in_progress' ? 'being sent by another server instance' : 'NOT delivered'}` +
           (str(row.reason) === 'unmonitored_end_failed'
-            ? `; ${retry === null ? 'the server did not try again' : `tried again after ${formatDuration(retry)}`}`
+            ? `; ${retry === null ? 'this server instance did not try again' : `tried again after ${formatDuration(retry)}`}`
             : '') +
           ')';
       } else if (

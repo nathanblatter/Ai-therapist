@@ -44,6 +44,11 @@
 
 BEGIN;
 
+-- The heartbeat of every live voice call writes sideband_watch. An ALTER that
+-- waits behind one long read makes every write queue behind the ALTER, and
+-- calls would read as unmonitored. Give up instead; run it again.
+SET LOCAL lock_timeout = '3s';
+
 DO $$
 BEGIN
   IF to_regclass('public.sideband_watch') IS NULL THEN

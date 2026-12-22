@@ -92,7 +92,7 @@ describe('ending a session the gap watch declared unmonitored', () => {
     expect(await sidebandManager.endUnmonitoredSession('s-unmonitored', 'no monitoring connection for 41 s')).toBe(
       outcome,
     );
-    expect(failClosed.mock.calls).toEqual([['s-unmonitored', 'no monitoring connection for 41 s']]);
+    expect(failClosed.mock.calls).toEqual([['s-unmonitored', 'no monitoring connection for 41 s', {}]]);
     failClosed.mockRestore();
   });
 });

@@ -65,49 +65,125 @@ async function openIncident(sessionId: string): Promise<void> {
   );
 }
 
+/** A page claimed this long ago with no answer on record was never sent, or
+ *  its sender died: another caller may take it. */
+export const END_PAGE_CLAIM_MS = 30_000;
+
 export type EndPageClaim =
-  /** This caller sends the page. `seenAgoMs`: the age of the last heartbeat (null: there was none). */
-  | { claim: 'taken'; seenAgoMs: number | null }
-  /** The page of this incident was taken before (`delivered` null: not known). */
-  | { claim: 'already'; delivered: boolean | null }
+  /** This caller sends the page. `seenAgoMs`: the age of the last heartbeat
+   *  (null: there was none). `incident` names the gap it is for. */
+  | { claim: 'taken'; seenAgoMs: number | null; incident: string }
+  /** A channel accepted this incident's page. Never sent again. */
+  | { claim: 'delivered' }
+  /** No channel accepted it, and this caller is a retry: it does not send again. */
+  | { claim: 'refused' }
+  /** Somebody else took it a moment ago and has not said what became of it. */
+  | { claim: 'sending'; incident: string }
   | { claim: 'unavailable' };
 
-/** Take the one on-call page of this incident: exactly one caller, ever, gets 'taken'. */
-export async function claimEndPage(sessionId: string): Promise<EndPageClaim> {
+/** What makes a page takeable: nobody took it, its taker never answered, or
+ *  (a new trigger, `$2`) every channel refused it. */
+const pageTakeableSql = `(end_paged_at IS NULL
+            OR (end_page_delivered IS NULL AND end_paged_at <= now() - make_interval(secs => ${END_PAGE_CLAIM_MS / 1000}))
+            OR (end_page_delivered IS FALSE AND $2::boolean))`;
+
+async function takePage(sessionId: string, resendRefused: boolean, incident: string | null): Promise<EndPageClaim> {
+  const taken = await pool.query<{ seen_ago_ms: number | string | null; incident: string }>(
+    `UPDATE sideband_watch SET end_paged_at = now(), end_page_delivered = NULL
+      WHERE session_id = $1 AND ${pageTakeableSql} AND ($3::text IS NULL OR end_incident_at::text = $3)
+      RETURNING end_incident_at::text AS incident,
+                CASE WHEN seen_by IS NULL THEN NULL
+                     ELSE EXTRACT(EPOCH FROM (now() - seen_at)) * 1000 END AS seen_ago_ms`,
+    [sessionId, resendRefused, incident],
+  );
+  const row = taken.rows[0];
+  if (row) {
+    return {
+      claim: 'taken',
+      seenAgoMs: row.seen_ago_ms === null ? null : Number(row.seen_ago_ms),
+      incident: row.incident,
+    };
+  }
+  const prior = (
+    await pool.query<{ end_page_delivered: boolean | null; incident: string | null }>(
+      `SELECT end_page_delivered, end_incident_at::text AS incident FROM sideband_watch WHERE session_id = $1`,
+      [sessionId],
+    )
+  ).rows[0];
+  if (!prior || prior.incident === null || (incident !== null && prior.incident !== incident)) {
+    return { claim: 'unavailable' };
+  }
+  if (prior.end_page_delivered === true) return { claim: 'delivered' };
+  if (prior.end_page_delivered === false) return { claim: 'refused' };
+  return { claim: 'sending', incident: prior.incident };
+}
+
+/**
+ * Take the first on-call page of this incident. One caller at a time gets
+ * 'taken', until a channel has accepted the page; after that nobody does.
+ * `resendRefused`: a new trigger sends again a page no channel accepted (as
+ * every trigger did before there was a record); a retry of the same ending
+ * does not.
+ */
+export async function claimEndPage(
+  sessionId: string,
+  opts: { resendRefused: boolean } = { resendRefused: true },
+): Promise<EndPageClaim> {
   if (unavailable()) return { claim: 'unavailable' };
   try {
     await openIncident(sessionId);
-    const taken = await pool.query<{ seen_ago_ms: number | string | null }>(
-      `UPDATE sideband_watch SET end_paged_at = now()
-        WHERE session_id = $1 AND end_paged_at IS NULL
-        RETURNING CASE WHEN seen_by IS NULL THEN NULL
-                       ELSE EXTRACT(EPOCH FROM (now() - seen_at)) * 1000 END AS seen_ago_ms`,
-      [sessionId],
-    );
-    const row = taken.rows[0];
-    if (row) return { claim: 'taken', seenAgoMs: row.seen_ago_ms === null ? null : Number(row.seen_ago_ms) };
-    const prior = await pool.query<{ end_page_delivered: boolean | null }>(
-      `SELECT end_page_delivered FROM sideband_watch WHERE session_id = $1`,
-      [sessionId],
-    );
-    if (!prior.rows[0]) return { claim: 'unavailable' };
-    return { claim: 'already', delivered: prior.rows[0].end_page_delivered ?? null };
+    return await takePage(sessionId, opts.resendRefused, null);
   } catch (err) {
     noteFailure('the on-call page of an unmonitored session could not be claimed', err);
     return { claim: 'unavailable' };
   }
 }
 
-/** The page of this incident was sent (claimed or not) and this is what became of it. */
-export async function recordEndPage(sessionId: string, delivered: boolean): Promise<boolean> {
+/**
+ * The page of `incident` was being sent by somebody else: is it still? Takes
+ * it over when its sender never answered or every channel refused it. The
+ * incident may be over by now (monitoring back): the page was still owed.
+ */
+export async function reclaimEndPage(sessionId: string, incident: string): Promise<EndPageClaim> {
+  if (unavailable()) return { claim: 'unavailable' };
+  try {
+    return await takePage(sessionId, true, incident);
+  } catch (err) {
+    noteFailure('the on-call page another instance was sending could not be read', err);
+    return { claim: 'unavailable' };
+  }
+}
+
+/**
+ * The page of this incident was sent and this is what became of it. With the
+ * `incident` it was claimed for, or, sent without a claim, `sentMs` ago: then
+ * only when no heartbeat came since, so that the page of one gap is never put
+ * on the next.
+ */
+export async function recordEndPage(
+  sessionId: string,
+  delivered: boolean,
+  of: { incident: string } | { sentMs: number },
+): Promise<boolean> {
   if (unavailable()) return false;
   try {
-    await openIncident(sessionId);
+    const incident = 'incident' in of ? of.incident : null;
+    const sentMs = 'incident' in of ? 0 : of.sentMs;
+    if (incident === null) {
+      const beaten = await pool.query(
+        `SELECT 1 FROM sideband_watch
+          WHERE session_id = $1 AND seen_by IS NOT NULL
+            AND seen_at > now() - make_interval(secs => $2::double precision / 1000)`,
+        [sessionId, sentMs],
+      );
+      if (beaten.rows.length > 0) return false;
+      await openIncident(sessionId);
+    }
     const result = await pool.query(
-      `UPDATE sideband_watch SET end_paged_at = COALESCE(end_paged_at, now()), 
+      `UPDATE sideband_watch SET end_paged_at = COALESCE(end_paged_at, now()),
               end_page_delivered = COALESCE(end_page_delivered, false) OR $2::boolean
-        WHERE session_id = $1`,
-      [sessionId, delivered],
+        WHERE session_id = $1 AND ($3::text IS NULL OR end_incident_at::text = $3)`,
+      [sessionId, delivered, incident],
     );
     return (result.rowCount ?? 0) > 0;
   } catch (err) {
@@ -255,7 +331,44 @@ export async function readRecoveredEnding(sessionId: string, gapMs: number): Pro
   }
 }
 
+export interface EndedBy {
+  /** therapy_sessions.ended_by as stored. */
+  endedBy: string | null;
+  /** That value is the username of a staff account. */
+  staffAccount: boolean;
+  /** Why the server ended it, when it recorded that (session_endings). */
+  serverReason: string | null;
+}
+
+/** Who ended this session, as far as it is on record. Null: not readable. */
+export async function readEndedBy(sessionId: string): Promise<EndedBy | null> {
+  try {
+    const row = (
+      await pool.query<{ ended_by: string | null; staff: boolean }>(
+        `SELECT ts.ended_by,
+                EXISTS (SELECT 1 FROM users u WHERE u.username = ts.ended_by
+                          AND u.role IN ('therapist', 'researcher', 'caseworker')) AS staff
+           FROM therapy_sessions ts WHERE ts.session_id = $1`,
+        [sessionId],
+      )
+    ).rows[0];
+    if (!row) return null;
+    // Its own statement: the table is not on every database (migration 144).
+    const ending = await pool
+      .query<{
+        reason: string | null;
+      }>(`SELECT detail->>'server_reason' AS reason FROM session_endings WHERE session_id = $1`, [sessionId])
+      .catch(() => null);
+    return { endedBy: row.ended_by, staffAccount: row.staff === true, serverReason: ending?.rows[0]?.reason ?? null };
+  } catch (err) {
+    noteFailure('who ended a session could not be read', err);
+    return null;
+  }
+}
+
 export interface EndState {
+  /** The page is claimed and its sender has not answered yet. */
+  sending?: boolean;
   attempts: number;
   paged: boolean;
   delivered: boolean;
@@ -266,8 +379,10 @@ export async function readEndState(sessionId: string): Promise<EndState | null> 
   if (unavailable()) return null;
   try {
     const row = (
-      await pool.query<{ attempts: number | null; paged: boolean; delivered: boolean | null }>(
-        `SELECT w.end_attempts AS attempts, w.end_paged_at IS NOT NULL AS paged, w.end_page_delivered AS delivered
+      await pool.query<{ attempts: number | null; paged: boolean; delivered: boolean | null; sending: boolean | null }>(
+        `SELECT w.end_attempts AS attempts, w.end_paged_at IS NOT NULL AS paged, w.end_page_delivered AS delivered,
+                (w.end_page_delivered IS NULL
+                 AND w.end_paged_at > now() - make_interval(secs => ${END_PAGE_CLAIM_MS / 1000})) AS sending
            FROM sideband_watch w WHERE w.session_id = $1 AND ${currentSql('w')}`,
         [sessionId],
       )
@@ -276,6 +391,7 @@ export async function readEndState(sessionId: string): Promise<EndState | null> 
       attempts: Number(row?.attempts ?? 0),
       paged: row?.paged === true,
       delivered: row?.delivered === true,
+      sending: row?.sending === true,
     };
   } catch (err) {
     noteFailure('what was done about ending an unmonitored session could not be read', err);

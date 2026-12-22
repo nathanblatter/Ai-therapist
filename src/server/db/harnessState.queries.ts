@@ -607,12 +607,15 @@ const jsonNumberSql = (e: string, key: string): string =>
  * declared, or its MEASURED length is longer than the vendor's replay
  * (`coveredMs`, a parameter). The `reattach` event every live session gets
  * on every deploy measures nothing and does not count; nor does the
- * correction of a false declaration.
+ * correction of a false declaration. An ending the sideband went for on a
+ * guess (kind `monitoring_state_unknown`) sets no flag, and counts here:
+ * unknown is not safe.
  */
 const gapEventSql = (e: string, coveredMs: string): string =>
   `(${e}.kind = 'sideband_gap' AND ${e}.reason IS DISTINCT FROM 'declared_after_call_finished'
     AND (${e}.reason IN ('unmonitored', 'unmonitored_ended', 'unmonitored_end_failed')
-         OR COALESCE(${jsonNumberSql(e, 'gap_ms')}, ${jsonNumberSql(e, 'away_ms')}, 0) > ${coveredMs}))`;
+         OR COALESCE(${jsonNumberSql(e, 'gap_ms')}, ${jsonNumberSql(e, 'away_ms')}, 0) > ${coveredMs})
+    OR ${e}.kind = 'monitoring_state_unknown' AND ${e}.reason IN ('unmonitored_ended', 'unmonitored_end_failed'))`;
 
 /**
  * What these sessions still owe, or never delivered: the facts the typed
@@ -926,7 +929,7 @@ export async function closeSidebandWatch(
         `UPDATE session_integrity_events e
             SET detail = e.detail || jsonb_build_object('was', e.reason, 'corrected', 'call_had_finished'),
                 reason = 'declared_after_call_finished'
-          WHERE e.session_id = $1::text AND e.kind = 'sideband_gap'
+          WHERE e.session_id = $1::text AND e.kind IN ('sideband_gap', 'monitoring_state_unknown')
             AND e.reason IN ('unmonitored_ended', 'unmonitored_end_failed', 'unmonitored_already_ended',
                              'monitoring_back')
             AND e.occurred_at >= now() - make_interval(secs => $2::double precision)`,
@@ -1030,18 +1033,19 @@ export async function markCallStateUnknown(sessionId: string): Promise<boolean> 
 export async function insertStateUnknownEvent(
   sessionId: string,
   detail: Record<string, string | number | boolean | null>,
+  reason: string = 'socket_closed_no_word',
 ): Promise<boolean> {
   try {
     await pool.query(
       `INSERT INTO session_integrity_events (session_id, kind, reason, detail)
-       VALUES ($1::text, 'monitoring_state_unknown', 'socket_closed_no_word', $2::jsonb)`,
-      [sessionId, JSON.stringify(detail)],
+       VALUES ($1::text, 'monitoring_state_unknown', $3::text, $2::jsonb)`,
+      [sessionId, JSON.stringify(detail), reason],
     );
     return true;
   } catch (err) {
     if ((err as { code?: string } | null)?.code === '23514') {
       console.warn(
-        `[harness-state] the unknown call state of ${sessionId.substring(0, 12)}... is on the watch row only: ` +
+        `[harness-state] the unknown call state of ${sessionId.substring(0, 12)}... (${reason}) is not in the event record: ` +
           'migration 159 is not applied on this database.',
       );
       return false;
@@ -1406,6 +1410,32 @@ export async function settleEnforcement(sessionId: string, ended: boolean): Prom
       err,
     );
     return false;
+  }
+}
+
+/**
+ * Put a declared gap whose ending failed back in the queue every instance
+ * reads. 'gap_over': monitoring came back or the call was seen to finish, so
+ * nothing is owed. 'failed': NOT stored; the caller still owes the retry.
+ * Never throws.
+ */
+export async function requeueEnforcement(sessionId: string): Promise<'queued' | 'gap_over' | 'failed'> {
+  if (knownMissing()) return 'failed';
+  try {
+    const result = await pool.query(
+      `UPDATE sideband_watch
+          SET enforce_pending = TRUE, enforced = FALSE
+        WHERE session_id = $1 AND unmonitored_at IS NOT NULL AND closed_at IS NULL`,
+      [sessionId],
+    );
+    return (result.rowCount ?? 0) > 0 ? 'queued' : 'gap_over';
+  } catch (err) {
+    console.error(
+      `[harness-state] the failed ending of ${sessionId.substring(0, 12)}... could not be queued for every instance; ` +
+        'this one keeps trying:',
+      err,
+    );
+    return 'failed';
   }
 }
 

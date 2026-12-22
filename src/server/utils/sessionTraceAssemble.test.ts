@@ -1339,7 +1339,7 @@ describe('other shapes', () => {
         'the call may have gone on unmonitored (attempt 2; on-call page NOT delivered; tried again after 20 s)',
     );
     expect(line('unmonitored_end_failed', { attempts: 7, page: 'delivered', retry_in_s: null })).toContain(
-      '(attempt 7; on-call page delivered; the server did not try again)',
+      '(attempt 7; on-call page delivered; this server instance did not try again)',
     );
     expect(line('unmonitored_no_risk', { gap_ms: 45_000, basis: 'no_risk' })).toMatch(
       /^Monitoring gap: .*\(no monitoring connection for 45 s when recorded\)$/,

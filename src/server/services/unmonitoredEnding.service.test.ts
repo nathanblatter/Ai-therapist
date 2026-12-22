@@ -10,8 +10,15 @@ vi.mock('./crisisAlert.service.js', () => ({ sendCrisisAlert: m.sendCrisisAlert 
 
 // The row is not available here (no migration 159): this process's memory
 // alone. With it: unmonitoredPages.test.ts.
-vi.mock('../db/harnessState.queries.js', () => ({ sessionParticipation: async () => 'participant' }));
+vi.mock('../db/harnessState.queries.js', () => ({
+  sessionParticipation: async () => 'participant',
+  insertStateUnknownEvent: async () => true,
+}));
+vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess: () => false }));
 vi.mock('../db/unmonitoredEnd.queries.js', () => ({
+  END_PAGE_CLAIM_MS: 30_000,
+  readEndedBy: async () => null,
+  reclaimEndPage: async () => ({ claim: 'unavailable' }),
   claimEndPage: async () => ({ claim: 'unavailable' }),
   recordEndPage: async () => false,
   claimEndCorrection: async () => false,
