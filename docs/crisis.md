@@ -1879,12 +1879,87 @@ assessor was called and failed).
 One row per crisis resource card sent to a participant's browser (`session:crisis-emergency`,
 `services/crisisResources.ts`): `session_id`, `reason`, `severity`, `risk_score`, `delivery`
 (`room_emit`, or `replayed_on_join` when the card was held for a participant who had not
-joined yet), `emitted_at`. A repeat dropped by the dedupe writes nothing. "Sent" is all the
-row means: the browser does not acknowledge the event. Record only; read by the session
-trace. See "Session trace". The voice medium card (`session:crisis-resources`, behind
+joined yet), `emitted_at`. A repeat dropped by the dedupe writes nothing. Since migration 153
+the row also says whether the card was shown (see "Crisis card delivery" below); before it,
+"sent" is all the row means. The voice medium card (`session:crisis-resources`, behind
 `voice_medium_crisis_card`) is recorded the same way, on the emit and on a join replay, under
 its own reasons `voice_medium_risk` and `voice_unknown_turn`, so the trace does not read it
 as the typed-chat medium card or as the card of a high verdict.
+
+### Crisis card delivery: sent, shown, not confirmed shown (migration 153)
+
+A socket emit is not a card on a screen. Each card (`session:crisis-emergency`, and the voice
+medium card `session:crisis-resources`) carries an `emitId`, stored as
+`crisis_resource_emits.emit_key`, and is delivered until the participant's browser confirms
+it. `src/shared/crisisCardDelivery.ts` holds the protocol and every number below;
+`src/server/services/crisisCardDelivery.service.ts` the server side;
+`src/client/main/lib/crisisCardDelivery.ts` the browser side.
+
+**Confirmation.** The browser confirms a card when the crisis numbers are really drawn: the
+tab is visible and an element marked `data-crisis-numbers` is the topmost element at two of
+three points across it (`crisisNumbersOnScreen`). The markers are on the card itself, the
+safety plan's crisis lines, the pinned hand-off card, the content-filter recovery screen, the
+ending screen's crisis lines and the status / signed-out screens. The confirmation is the
+socket event `session:crisis-card-shown` `{sessionId, emitIds, surface}` with an answer, or
+`POST /api/sessions/:id/crisis-cards/ack` when the socket does not answer; both are accepted
+only from the session's participant (`isSessionOwner`; on the socket, only for a session the
+socket joined as its participant). It writes `shown_at` and `ack_source`
+(`socket:card`, `http:recovery_screen`, ...). Confirming a card also settles older cards of
+the same or lower rank (high > vendor stop > medium) as `covered_by_later_card`. A card shown
+again is confirmed again; the first time recorded is kept.
+
+**Dismissal.** A card the participant closes is confirmed with surface `dismissed`, counts as
+shown, and is never sent or opened again.
+
+**Redelivery.** While a card is unconfirmed the server re-sends the SAME event (same
+`emitId`) directly to the participant's sockets: on every join or rejoin, and on a timer
+while one is connected (2, 4, 8, 16, 30, 30, 30, 30 s after the emit or the join, then it
+stops until the next join). Only the most serious unconfirmed card of a session is re-sent,
+so a high card supersedes a pending medium one. Pending is derived from the rows
+(`getPendingCrisisCards`), with the process's memory as the fast path: a join on another
+instance, or after a restart, reads the rows, and a sweep every 10 s picks up a card another
+instance emitted for a socket connected here. The server stops when the card is confirmed,
+when the session has ended, or at the cap. Only sockets whose `session:join` carried
+`cardAck: 1` are re-sent to; a browser on an older bundle gets the single first-join replay it
+always got. The dedup in `crisisResources.ts` is unchanged: it still refuses a SECOND card
+for the same severity, and never sees a re-send.
+
+**The browser's fallback.** While its socket is down (every 5 s, every 10 s after a minute),
+and whenever the tab becomes visible again, the page asks
+`GET /api/sessions/:id/crisis-cards/pending` (owner only) and handles a card it never
+received exactly as the socket event.
+
+**Not confirmed.** A HIGH card unconfirmed 20 s after it was sent
+(`CARD_NOT_SHOWN_AFTER_MS`; the reasoning is in the shared file) is claimed once across
+instances (`not_shown_at`, `not_shown_reason`) and, for a real session, raises a
+`card_not_shown` integrity event (reason `not_acknowledged`: a confirming browser was
+connected and silent; or `participant_unreachable`) and a sticky staff notice on the
+monitoring dashboards (`session:page-decision`, outcome `card_not_shown`, through
+`broadcastAdminEventForSession`). It does not page: the high flag that sent the card already
+paged. A room holding only an older browser is recorded as `legacy_client`, a demo or
+red-team harness session as `harness_or_demo`; neither alerts. Re-sending continues after
+the alert, and a later confirmation tells staff (`card_shown`). A medium or vendor-stop card
+is re-sent the same way but never alerts.
+
+**What staff see.** The session trace's crisis card step and the "Crisis card" panel on the
+session detail and crisis management screens (`GET /admin/api/sessions/:id/crisis-cards`)
+say one of: "Shown at <time>" (and how it was confirmed), "NOT CONFIRMED SHOWN" (staff were
+alerted), "Sent, not confirmed shown", "Sent, cannot be confirmed" (older browser), or that
+display is not recorded (before migration 153). A failed write of the confirmation is
+retried and then logged as `NOT RECORDED`.
+
+**The switch.** All of the above changes nothing for a participant whose connection works and
+is unconditional. `system_config.crisis_card_redelivery` (seeded off, the study owner's
+decision) gates the two parts a participant could see: the crisis card is drawn above every
+other overlay except the two that carry the numbers themselves (`CRISIS_CARD_RAISED_Z`), and a
+card the page received but never managed to show is opened again when it is re-sent. With it
+off, a covered or unopened card is not forced onto the screen; it stays unconfirmed and staff
+are told.
+
+**Not covered.** The model's own `show_resource_card` tool call is drawn by the browser from
+the realtime data channel (or the chat reply), not from this socket event; it writes no
+`crisis_resource_emits` row and is not re-sent. Its card (when it lists 988) is a surface
+that confirms a pending code-sent card.
 
 ### `human_handoffs`
 
@@ -2077,7 +2152,8 @@ kill-switched tool, invalid arguments, a tool that was not offered).
 **The crisis card.** Sent cards are rows in `crisis_resource_emits` (migration 149). On a
 database without the migration, or for a session from before it, a high-risk step reads
 "crisis card: no record that it was sent". The card may well have been sent; the record
-cannot say.
+cannot say. With migration 153 the step also says whether the card was shown: "Shown at
+<time>", "NOT CONFIRMED SHOWN", or "Sent, not confirmed shown" (see "Crisis card delivery").
 
 **Order** (also returned by the API as `ordering`). By time. A row that names the message
 it is about never sorts before that message, whatever the two clocks say. A browser-clock

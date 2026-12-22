@@ -264,14 +264,29 @@ export async function getTraceIntegrityEvents(sessionIds: string[]): Promise<Row
   }
 }
 
-/** Crisis cards sent for these sessions. Null: not recorded on this database (migration 149). */
+/**
+ * Crisis cards sent for these sessions, with what is known about whether
+ * each was shown (migration 153). The display columns are read through
+ * to_jsonb, so a database without them answers NULL for each and
+ * `display_recorded` false instead of failing the read. Null: not recorded on
+ * this database (migration 149).
+ */
 export async function getTraceCrisisCards(sessionIds: string[]): Promise<Row[] | null> {
   try {
     const result = await pool.query<Row>(
-      `SELECT emit_id, session_id, reason, severity, risk_score, delivery, emitted_at
-         FROM crisis_resource_emits
-        WHERE session_id = ANY($1::text[])
-        ORDER BY emitted_at ASC, emit_id ASC`,
+      `SELECT c.emit_id, c.session_id, c.reason, c.severity, c.risk_score, c.delivery, c.emitted_at,
+              to_jsonb(c) ? 'shown_at' AS display_recorded,
+              to_jsonb(c)->>'emit_key' AS emit_key,
+              (to_jsonb(c)->>'shown_at')::timestamptz AS shown_at,
+              to_jsonb(c)->>'ack_source' AS ack_source,
+              (to_jsonb(c)->>'send_count')::int AS send_count,
+              (to_jsonb(c)->>'last_sent_at')::timestamptz AS last_sent_at,
+              to_jsonb(c)->>'last_sent_via' AS last_sent_via,
+              (to_jsonb(c)->>'not_shown_at')::timestamptz AS not_shown_at,
+              to_jsonb(c)->>'not_shown_reason' AS not_shown_reason
+         FROM crisis_resource_emits c
+        WHERE c.session_id = ANY($1::text[])
+        ORDER BY c.emitted_at ASC, c.emit_id ASC`,
       [sessionIds],
     );
     return result.rows;
@@ -294,6 +309,7 @@ export async function getTraceLiveUsage(
 // ---- the crisis card record (migration 149) ---------------------------------
 
 let lastMissingLogAt = 0;
+let lastMissingDisplayLogAt = 0;
 
 export interface CrisisResourceEmitInput {
   sessionId: string;
@@ -301,39 +317,73 @@ export interface CrisisResourceEmitInput {
   severity: string | null;
   riskScore: number | null;
   delivery: 'room_emit' | 'replayed_on_join';
+  /** The id the browser confirms the card with (migration 153). Absent for a
+   *  legacy replay row, which is not a card of its own. */
+  emitKey?: string | null;
+}
+
+function logEmitNotRecorded(input: CrisisResourceEmitInput, err: unknown): void {
+  if (isMissing(err)) {
+    const now = Date.now();
+    if (now - lastMissingLogAt >= 60_000) {
+      lastMissingLogAt = now;
+      console.error(
+        '[CrisisResources] the crisis card send is NOT RECORDED: migration 149 (149_crisis_resource_emits.sql) is ' +
+          'not applied on this database. The card itself was sent.',
+      );
+    }
+  } else {
+    console.error(
+      `[CrisisResources] FAILED to record the crisis card sent for ${input.sessionId.substring(0, 12)}... ` +
+        '(the card itself was sent):',
+      err,
+    );
+  }
 }
 
 /**
  * Record that a crisis card was sent to a participant's browser. Returns true
  * when the row was written. Never throws: recording must not touch the crisis
  * path it records. On a database without the table (migration 149 not
- * applied) the write is dropped with one loud line a minute.
+ * applied) the write is dropped with one loud line a minute. On a database
+ * without the display columns (migration 153 not applied) the row is written
+ * as migration 149 knew it, without the id, and one loud line a minute says
+ * that the card's display cannot be recorded there.
  */
 export async function insertCrisisResourceEmit(input: CrisisResourceEmitInput): Promise<boolean> {
-  try {
-    await pool.query(
+  const legacy = () =>
+    pool.query(
       `INSERT INTO crisis_resource_emits (session_id, reason, severity, risk_score, delivery)
        VALUES ($1, $2, $3, $4, $5)`,
       [input.sessionId, input.reason, input.severity, input.riskScore, input.delivery],
     );
-    return true;
-  } catch (err) {
-    if (isMissing(err)) {
+  try {
+    if (!input.emitKey) {
+      await legacy();
+      return true;
+    }
+    try {
+      await pool.query(
+        `INSERT INTO crisis_resource_emits (session_id, reason, severity, risk_score, delivery, emit_key)
+         VALUES ($1, $2, $3, $4, $5, $6::uuid)`,
+        [input.sessionId, input.reason, input.severity, input.riskScore, input.delivery, input.emitKey],
+      );
+      return true;
+    } catch (err) {
+      if ((err as { code?: string } | null)?.code !== UNDEFINED_COLUMN) throw err;
       const now = Date.now();
-      if (now - lastMissingLogAt >= 60_000) {
-        lastMissingLogAt = now;
+      if (now - lastMissingDisplayLogAt >= 60_000) {
+        lastMissingDisplayLogAt = now;
         console.error(
-          '[CrisisResources] the crisis card send is NOT RECORDED: migration 149 (149_crisis_resource_emits.sql) is ' +
-            'not applied on this database. The card itself was sent.',
+          '[CrisisResources] whether the crisis card was SHOWN is NOT RECORDED: migration 153 ' +
+            '(153_crisis_card_shown.sql) is not applied on this database. The card was sent and its send is recorded.',
         );
       }
-    } else {
-      console.error(
-        `[CrisisResources] FAILED to record the crisis card sent for ${input.sessionId.substring(0, 12)}... ` +
-          '(the card itself was sent):',
-        err,
-      );
+      await legacy();
+      return true;
     }
+  } catch (err) {
+    logEmitNotRecorded(input, err);
     return false;
   }
 }
@@ -341,4 +391,5 @@ export async function insertCrisisResourceEmit(input: CrisisResourceEmitInput): 
 /** Test hook: forget the log throttle. */
 export function _resetCrisisResourceEmitLogForTests(): void {
   lastMissingLogAt = 0;
+  lastMissingDisplayLogAt = 0;
 }

@@ -502,6 +502,33 @@ nothing else). Verified on a scratch database built by the bootstrap: applied tw
 back twice, applied again; SQL exercised by
 `SESSION_TRACE_SQL_DATABASE_URL=... npx vitest run src/server/db/sessionTrace.queries.live.test.ts`.
 
+
+## Crisis card display (`crisis_resource_emits`, migration 153, harness PRD wave 3)
+
+Additive columns on the card record: `emit_key` UUID (the id the browser confirms; unique
+where not null; NULL on rows from before and on legacy join-replay rows), `shown_at`,
+`ack_source` (`<socket|http>:<surface>`, or `covered_by_later_card`), `send_count` (1 + the
+re-sends), `last_sent_at`, `last_sent_via` (`join`, `timer`, `sweep`, `poll`), `not_shown_at`
+and `not_shown_reason` (`not_acknowledged`, `participant_unreachable`, `legacy_client`,
+`harness_or_demo`). A partial index covers unconfirmed rows. The migration also widens
+`session_integrity_events_kind_check` with `card_not_shown` by editing the stored
+definition, so kinds added by other migrations are kept, and seeds
+`crisis_card_redelivery` `{"enabled": false}`. Queries:
+`src/server/db/crisisCardDelivery.queries.ts` (pending cards, the confirmation, the
+once-only "not shown" claim, the overdue sweep); each answers `null` on a database without
+the migration (42P01 / 42703), and `insertCrisisResourceEmit` then writes the row as
+migration 149 knew it with a loud, throttled `NOT RECORDED: migration 153` log. Delivery
+itself does not depend on the columns: it then runs from the process's memory.
+
+A later migration that drops and re-creates `session_integrity_events_kind_check` from a
+fixed list must include `card_not_shown`.
+
+Rollback: `153_crisis_card_shown_rollback.sql` drops the columns and indexes and the switch
+row, and narrows the CHECK only when no `card_not_shown` event is stored. Verified on a
+scratch database built by the bootstrap: applied, applied again, rolled back, applied again;
+SQL exercised by `src/server/db/crisisCardDelivery.queries.live.test.ts`
+(`CARD_DELIVERY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
+
 ## Audit tables and their read surfaces
 
 Four append-only accountability tables record who did what to participant

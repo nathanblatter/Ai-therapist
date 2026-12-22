@@ -140,6 +140,11 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
   },
   { key: 'voice_medium_crisis_card', field: 'enabled', what: 'crisis card on a medium voice turn (P5)' },
   {
+    key: 'crisis_card_redelivery',
+    field: 'enabled',
+    what: 'crisis card drawn above other overlays and re-opened when re-sent unshown (card delivery)',
+  },
+  {
     key: 'video_input_prototype',
     field: 'enabled',
     what: 'camera input prototype (stage only, demo and sandbox accounts; not part of the study)',

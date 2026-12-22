@@ -19,6 +19,12 @@ import { orgIdFor } from '../middleware/org.js';
 import { joinStaffRooms, type StaffRoomState } from '../utils/staffSocketRooms.js';
 import { researcherViewOfSession } from '../services/researcherRedactionGate.service.js';
 import { noteParticipantJoined } from '../services/crisisResources.js';
+import {
+  acknowledgeCards,
+  onParticipantJoined as cardDeliveryJoined,
+  onParticipantLeft as cardDeliveryLeft,
+} from '../services/crisisCardDelivery.service.js';
+import { CARD_ACK_CAPABILITY, CARD_ACK_EVENT } from '../../shared/crisisCardDelivery.js';
 import { replayVideoGrantBlock } from '../services/videoPrototype.service.js';
 import { noteSessionActivity, scheduleAbandonCheck } from '../services/sessionLifecycle.service.js';
 import { createLogger } from '../utils/logger.js';
@@ -142,7 +148,12 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
     // in their handshake cookie (set by /api/chat/start, /api/live/session
     // or /api/grok/session before the socket connects) or, for logged-in users,
     // the session row's user_id.
-    socket.on('session:join', async ({ sessionId }: { sessionId?: string }) => {
+    // The sessions this socket joined AS THEIR PARTICIPANT (never set for
+    // staff). Also on socket.data, where every instance can read it
+    // (crisisCardDelivery.service participantSockets).
+    const participantSessions = new Set<string>();
+
+    socket.on('session:join', async ({ sessionId, cardAck }: { sessionId?: string; cardAck?: unknown } = {}) => {
       if (typeof sessionId !== 'string' || !sessionId) return;
 
       if (isAdmin) {
@@ -222,7 +233,17 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
         noteSessionActivity(sessionId);
         // A pre-session check-in can be flagged high before this socket is in
         // the room; the crisis resource card emitted then reached nobody.
-        noteParticipantJoined(sessionId, (event, data) => socket.emit(event, data));
+        // A browser that confirms cards (it says so in the join) is sent
+        // every unconfirmed card on this and each later join, and again on a
+        // timer until it confirms. A page from before that takes the old
+        // first-join replay, unchanged.
+        const confirms = cardAck === CARD_ACK_CAPABILITY;
+        participantSessions.add(sessionId);
+        const data = socket.data as { participantSessions?: string[]; cardAck?: boolean };
+        data.participantSessions = [...participantSessions];
+        data.cardAck = confirms;
+        noteParticipantJoined(sessionId, (event, data) => socket.emit(event, data), undefined, confirms);
+        if (confirms) cardDeliveryJoined(sessionId, socket.id, (event, data) => socket.emit(event, data));
         // Video prototype (stage only): a call closed to camera grants says so
         // again to a socket that was away when it was first said. A Map miss,
         // and nothing sent, on every call outside the prototype.
@@ -233,7 +254,36 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
     socket.on('session:leave', ({ sessionId }) => {
       socketLog.info(`User leaving session ${sessionId}`);
       socket.leave(`session:${sessionId}`);
+      if (typeof sessionId === 'string' && participantSessions.delete(sessionId)) {
+        (socket.data as { participantSessions?: string[] }).participantSessions = [...participantSessions];
+        cardDeliveryLeft(sessionId, socket.id);
+      }
     });
+
+    // The participant's browser confirms that crisis cards are on its screen
+    // (shared/crisisCardDelivery.ts). Only for a session this socket joined
+    // as its participant: staff in the room cannot confirm for them, and a
+    // socket cannot confirm a card of a session it does not own.
+    socket.on(
+      CARD_ACK_EVENT,
+      (
+        payload: { sessionId?: unknown; emitIds?: unknown; surface?: unknown } | undefined,
+        reply?: (answer: { ok: boolean; recorded: boolean }) => void,
+      ) => {
+        const sessionId = payload?.sessionId;
+        const answer = typeof reply === 'function' ? reply : () => {};
+        if (typeof sessionId !== 'string' || !participantSessions.has(sessionId)) {
+          answer({ ok: false, recorded: false });
+          return;
+        }
+        void acknowledgeCards({
+          sessionId,
+          emitIds: payload?.emitIds,
+          surface: payload?.surface,
+          channel: 'socket',
+        }).then((result) => answer({ ok: result.accepted, recorded: result.recorded }));
+      },
+    );
 
     // Handle admin request for sideband connections (admin only)
     socket.on('admin:get-sideband-connections', async () => {
@@ -388,6 +438,9 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
           scheduleAbandonCheck(sessionId);
         }
       }
+      // The re-send timer of a crisis card runs only while a participant
+      // socket is connected; the card stays pending for the next join.
+      for (const sessionId of participantSessions) cardDeliveryLeft(sessionId, socket.id);
     });
 
     // Disconnect handler

@@ -78,8 +78,8 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
 // ---- integrity events -------------------------------------------------------
 
 /**
- * session_integrity_events.kind (CHECK constraint in migration 141: a new kind
- * needs a migration).
+ * session_integrity_events.kind (CHECK constraint in migration 141, widened
+ * by migration 153 for card_not_shown: a new kind needs a migration).
  *   turn_unscored                 a participant turn has no risk score at all
  *                                 (reason: scorer_exception, pipeline_exception)
  *   score_not_recorded            the turn was scored and acted on, and its
@@ -104,6 +104,14 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 for longer than the vendor replays, so
  *                                 speech in the gap was never transcribed or
  *                                 scored (reason: reconnect, reattach)
+ *   card_not_shown                the crisis card of a HIGH turn was sent and
+ *                                 the participant's browser did not confirm
+ *                                 it was on screen in time; staff were
+ *                                 alerted (reason: not_acknowledged = a
+ *                                 browser was connected; participant_unreachable
+ *                                 = none was). Migration 153; on a database
+ *                                 without it the write fails loudly and the
+ *                                 alert is still raised.
  */
 export const INTEGRITY_EVENT_KINDS = [
   'turn_unscored',
@@ -114,6 +122,7 @@ export const INTEGRITY_EVENT_KINDS = [
   'vendor_cut_assistant_turn',
   'vendor_cut_participant_turn',
   'sideband_gap',
+  'card_not_shown',
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
@@ -126,6 +135,7 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   vendor_cut_assistant_turn: 'Assistant reply cut by the voice service',
   vendor_cut_participant_turn: 'Participant turn cut by the voice service',
   sideband_gap: 'Server detached from the call',
+  card_not_shown: "Crisis card not confirmed on the participant's screen",
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -144,6 +154,8 @@ const REASON_LABEL: Record<string, string> = {
   untranscribed: 'the filter acted on speech that was never transcribed',
   reconnect: 'speech during the gap was not transcribed or scored',
   reattach: 'reattached after a restart; the length of the gap is not known',
+  not_acknowledged: "the participant's browser was connected and did not confirm the card",
+  participant_unreachable: 'no participant browser was connected to receive the card',
 };
 
 /** "Unknown" lines are built from a fixed vocabulary only: never free text. */

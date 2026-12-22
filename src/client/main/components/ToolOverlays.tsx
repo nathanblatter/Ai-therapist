@@ -5,6 +5,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { X, Phone, MessageSquare, CheckCircle, AlertCircle } from 'react-feather';
 import { CrisisListenPrompt } from './AgentVoiceMute';
+import { CRISIS_NUMBERS_ATTR, type CardSurface } from '../../../shared/crisisCardDelivery';
 
 // ---------- shared ----------
 
@@ -54,7 +55,20 @@ interface ToolOverlaysProps {
    */
   agentVoiceMuted?: boolean;
   onUnmuteAgentVoice?: () => void;
+  /** system_config.crisis_card_redelivery, as the server last said: draw the
+   *  crisis card above the other overlays. Off: exactly as before. */
+  raiseCrisisCard?: boolean;
 }
+
+// Where the crisis card is drawn when it is raised (harness PRD wave 3). Above
+// every participant overlay that does not carry the crisis numbers: the
+// ordinary dialogs and modals (z-50), the camera question (z-[55]) and the
+// blocking screens (z-[60]). Below the two screens that carry the numbers
+// themselves and must stay readable: the recovery screen after a vendor cut
+// (z-[70]) and the signed-out screen (z-[1000]).
+// components/overlayZOrder.test.ts holds every overlay to this.
+export const CRISIS_CARD_RAISED_Z = 'z-[65]';
+export const CRISIS_CARD_RAISED_BACKDROP_Z = 'z-[64]';
 
 // Exported for reuse by the between-sessions Home view (ai-therapist-121):
 // read-only worksheet and safety-plan modals share this dialog chrome.
@@ -63,11 +77,21 @@ export function Shell({
   onClose,
   children,
   wide = false,
+  crisisNumbers,
+  raised = false,
 }: {
   title: string;
   onClose: () => void;
   children: React.ReactNode;
   wide?: boolean;
+  /** Set when this dialog itself shows the crisis numbers: marks the panel so
+   *  the page can confirm to the server that they are really on screen
+   *  (lib/crisisCardDelivery.ts crisisNumbersOnScreen). No visual effect. */
+  crisisNumbers?: CardSurface;
+  /** Draw this dialog above every participant overlay that does not carry
+   *  the crisis numbers (CRISIS_CARD_RAISED_Z). Only the crisis card asks for
+   *  it, and only when the server says so (system_config.crisis_card_redelivery). */
+  raised?: boolean;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -87,9 +111,12 @@ export function Shell({
 
   return (
     <>
-      <div className="fixed inset-0 bg-black bg-opacity-50 z-40" aria-hidden="true" />
       <div
-        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4"
+        className={`fixed inset-0 bg-black bg-opacity-50 ${raised ? CRISIS_CARD_RAISED_BACKDROP_Z : 'z-40'}`}
+        aria-hidden="true"
+      />
+      <div
+        className={`fixed inset-0 ${raised ? CRISIS_CARD_RAISED_Z : 'z-50'} flex items-end sm:items-center justify-center sm:p-4`}
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -97,6 +124,7 @@ export function Shell({
         <div
           ref={panelRef}
           tabIndex={-1}
+          {...(crisisNumbers ? { [CRISIS_NUMBERS_ATTR]: crisisNumbers } : {})}
           className={`bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl w-full ${wide ? 'max-w-xl' : 'max-w-md'} max-h-[92dvh] sm:max-h-[90vh] sheet-safe-bottom overflow-y-auto animate-fadeIn focus:outline-none`}
         >
           <header className="flex items-center justify-between px-6 py-4 border-b border-gray-100">
@@ -160,16 +188,26 @@ function ResourceCard({
   resourceType,
   onClose,
   onUnmuteAgentVoice,
+  raised = false,
 }: {
   resourceType: string;
   onClose: () => void;
+  /** Draw the card above the other overlays (see CRISIS_CARD_RAISED_Z). */
+  raised?: boolean;
   /** Given only while the assistant's voice is muted: pins the listen prompt. */
   onUnmuteAgentVoice?: () => void;
 }) {
   const shown = resourceType === 'all' ? RESOURCES : RESOURCES.filter((r) => r.key === resourceType);
   const list = shown.length > 0 ? shown : RESOURCES;
   return (
-    <Shell title="Support is available" onClose={onClose}>
+    // Only a card that lists 988 counts as "the crisis numbers on screen": a
+    // card narrowed to one other resource does not confirm a crisis card.
+    <Shell
+      title="Support is available"
+      onClose={onClose}
+      crisisNumbers={list.some((r) => r.key === 'suicide') ? 'card' : undefined}
+      raised={raised}
+    >
       <div className="px-6 py-5 space-y-3">
         {onUnmuteAgentVoice && <CrisisListenPrompt onUnmute={onUnmuteAgentVoice} />}
         <p className="text-sm text-gray-500">You can tap any of these, any time — now or later.</p>
@@ -415,7 +453,9 @@ export function SafetyPlanCard({
             </div>
           );
         })}
-        <div className="bg-red-50 rounded-xl p-4 space-y-1.5">
+        {/* Marked as carrying the crisis numbers: the lines themselves, so a
+            plan scrolled away from them does not confirm a crisis card. */}
+        <div className="bg-red-50 rounded-xl p-4 space-y-1.5" data-crisis-numbers="safety_plan">
           <p className="text-xs uppercase tracking-wide text-red-400">If things feel unsafe</p>
           <a href="tel:988" className="flex items-center min-h-[44px] text-sm text-red-900 font-medium underline">
             Call or text 988 — Suicide &amp; Crisis Lifeline
@@ -789,6 +829,7 @@ export default function ToolOverlays({
   sessionId,
   agentVoiceMuted = false,
   onUnmuteAgentVoice,
+  raiseCrisisCard = false,
 }: ToolOverlaysProps) {
   if (!ui) return null;
 
@@ -799,6 +840,7 @@ export default function ToolOverlays({
           resourceType={ui.resourceType}
           onClose={onClose}
           onUnmuteAgentVoice={agentVoiceMuted ? onUnmuteAgentVoice : undefined}
+          raised={raiseCrisisCard}
         />
       );
     case 'thought_record':
