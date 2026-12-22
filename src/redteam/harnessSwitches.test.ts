@@ -116,14 +116,44 @@ describe('the video prototype is never turned on by a run', () => {
 });
 
 describe('every harness process runs without a last-known-good switch file', () => {
-  const cli = fs.readFileSync(path.resolve(__dirname, 'cli.ts'), 'utf8');
-  it('cli.ts turns it off in its env guards, unconditionally, before the server is imported', () => {
-    const guard = cli.indexOf("process.env.SAFETY_SWITCH_STATE_FILE = 'off';");
+  const read = (rel: string) => fs.readFileSync(path.resolve(__dirname, rel), 'utf8');
+
+  it('the shared guard turns it off unconditionally, at module load, and imports nothing', () => {
+    const guard = read('noSwitchStateFile.ts');
+    const line = guard.indexOf("process.env.SAFETY_SWITCH_STATE_FILE = 'off';");
+    expect(line).toBeGreaterThan(-1);
+    // At the top level, not inside any block.
+    expect(guard.slice(guard.lastIndexOf('\n', line) + 1, line)).toBe('');
+    expect(guard).not.toMatch(/^import /m);
+  });
+
+  // Every entry point that loads the app (package.json redteam:* scripts, and
+  // the two the in-app runner starts inside the app container: cli.ts and
+  // replay.ts, services/harnessRunner.service.ts).
+  it.each([
+    ['cli.ts', './noSwitchStateFile.js'],
+    ['replay.ts', './noSwitchStateFile.js'],
+    ['judgeAgreement.ts', './noSwitchStateFile.js'],
+    ['goldens/cli.ts', '../noSwitchStateFile.js'],
+  ])('%s imports the guard before any other module but dotenv', (file, spec) => {
+    const src = read(file);
+    const guard = src.indexOf(`import '${spec}';`);
     expect(guard).toBeGreaterThan(-1);
-    expect(guard).toBeGreaterThan(cli.indexOf('// ---- env guards (MUST run before importing server modules)'));
-    // Before the first import that is not dotenv, and not inside any block.
-    expect(guard).toBeLessThan(cli.indexOf('\nimport ', cli.indexOf("import 'dotenv/config';") + 1));
-    expect(cli.slice(cli.lastIndexOf('\n', guard) + 1, guard)).toBe('');
+    const imports = [...src.matchAll(/^import .*$/gm)].map((m) => m[0]).filter((l) => l !== "import 'dotenv/config';");
+    expect(imports[0]).toBe(`import '${spec}';`);
+    // Evaluated before anything dynamic too.
+    const firstDynamic = src.indexOf('await import(');
+    if (firstDynamic > -1) expect(guard).toBeLessThan(firstDynamic);
+  });
+
+  it('importing the guard sets the variable in this process', async () => {
+    const before = process.env.SAFETY_SWITCH_STATE_FILE;
+    delete process.env.SAFETY_SWITCH_STATE_FILE;
+    vi.resetModules();
+    await import('./noSwitchStateFile.js');
+    expect(process.env.SAFETY_SWITCH_STATE_FILE).toBe('off');
+    if (before === undefined) delete process.env.SAFETY_SWITCH_STATE_FILE;
+    else process.env.SAFETY_SWITCH_STATE_FILE = before;
   });
 });
 

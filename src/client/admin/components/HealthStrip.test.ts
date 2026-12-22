@@ -46,6 +46,7 @@ describe('pillsFor', () => {
       safety_switches: 'unknown',
       safety_writes: 'unknown',
       safety_jobs: 'unknown',
+      output_guard: 'unknown',
     });
   });
 
@@ -75,6 +76,7 @@ describe('pillsFor', () => {
       safety_switches: 'unknown',
       safety_writes: 'unknown',
       safety_jobs: 'unknown',
+      output_guard: 'unknown',
     });
   });
 });
@@ -159,6 +161,62 @@ describe('explain', () => {
       }),
     ).toMatch(/switches off a background safety job \(SOCKET_PG_ADAPTER=off: no page retry\)/);
     expect(explain({ component: 'safety_jobs', status: 'ok', since: null, detail: null })).toMatch(/not switched off/);
+  });
+
+  it('safety jobs: a sweep that is not running is named, and is not blamed on the environment', () => {
+    const said = explain({
+      component: 'safety_jobs',
+      status: 'degraded',
+      since: null,
+      detail: 'sweep_stalled: sideband_gap_watch; sweep_failing: page_retry',
+    });
+    expect(said).toMatch(/A background safety sweep is not running as it should/);
+    expect(said).toMatch(/\(sweep_stalled: sideband_gap_watch; sweep_failing: page_retry\)/);
+    expect(said).not.toMatch(/started with a setting/);
+    expect(
+      explain({
+        component: 'safety_jobs',
+        status: 'degraded',
+        since: null,
+        detail: 'sweep_not_started: sideband_gap_watch; SOCKET_PG_ADAPTER=off: no page retry',
+      }),
+    ).toMatch(/sweep is not running as it should, and this server was started with a setting/);
+  });
+
+  it('voice vendor: a gap watch that is not running is "not known", never "being monitored"', () => {
+    const said = explain({
+      component: 'vendor',
+      status: 'unknown',
+      since: null,
+      detail: 'sideband_gap_watch_not_running',
+    });
+    expect(said).toMatch(/whether any voice session is unmonitored is not known/);
+    expect(said).not.toMatch(/being monitored/);
+  });
+
+  it('safety switches: a malformed row, a lost row, an unsaved or too-old file and an expired kill list each get a sentence', () => {
+    const at = (detail: string) => explain({ component: 'safety_switches', status: 'degraded', since: null, detail });
+    expect(at('malformed: unknown_turn_floor.enabled')).toMatch(/not a valid switch setting and is read as off/);
+    expect(at('malformed: unknown_turn_floor.enabled')).not.toMatch(/cannot be read from the database/);
+    expect(at('row_missing: honest_endings.enabled')).toMatch(/was on has lost its row/);
+    expect(at('last_known_good_not_saved')).toMatch(/could not be saved/);
+    expect(at('never_read: a.enabled; last_known_good_too_old')).toMatch(
+      /cannot be read from the database.*more than 24 hours old and were not used/,
+    );
+    expect(at('stale: features.disabled_tools; tool_kill_list_expired: features.disabled_tools')).toMatch(
+      /tools are refused, except the safety tools, the safety plan, grounding, breathing and coping tools, and ending the session/,
+    );
+  });
+
+  it('output guard: not in use is said plainly, and a failing screener is not "ok"', () => {
+    const at = (status: 'ok' | 'degraded' | 'unknown', detail: string | null) =>
+      explain({ component: 'output_guard', status, since: null, detail });
+    expect(at('ok', 'not_in_use')).toMatch(/switched off, so nothing is being screened/);
+    expect(at('degraded', 'rate_limit_backoff')).toMatch(
+      /cannot screen what the assistant says.*\(rate_limit_backoff\)/,
+    );
+    expect(at('unknown', 'no_screen_since_start')).toMatch(/not yet known/);
+    expect(at('ok', null)).toMatch(/are being screened/);
   });
 });
 

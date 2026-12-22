@@ -11,9 +11,14 @@ import { CRISIS_READ_DEADLINE_MS, withReadDeadline } from '../utils/readDeadline
 import { FORGET_SAFETY_EXCEPTION } from '../utils/memoryScreen.js';
 import { isSystemConfigUnavailable } from '../utils/systemConfigFallback.js';
 import { checkToolArgs } from './toolArgs.js';
-import { SAFETY_TOOLS } from './toolSafety.js';
+import { CRISIS_SUPPORT_TOOLS, END_SESSION_TOOL, SAFETY_TOOLS } from './toolSafety.js';
 import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
-import { safetySwitch, safetySwitchKnown } from '../utils/safetySwitches.js';
+import {
+  TOOL_KILL_LIST_MAX_AGE_MS,
+  safetySwitch,
+  safetySwitchKnown,
+  toolKillListExpired,
+} from '../utils/safetySwitches.js';
 // Static on purpose: it stands on escalate_to_human's path, where a lazy
 // module load would be one more thing between the call and the page.
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
@@ -195,6 +200,8 @@ const STOP_REQUEST_REREAD_AFTER_MS = 600;
 /** After a kill-switch read that failed or was slow, how long tool calls
  *  answer from the last config in memory before another read is tried. */
 const KILL_SWITCH_RETRY_AFTER_MS = 5_000;
+/** The strict end_session guard's switch in the substrate (utils/endSessionGuard.ts). */
+const STRICT_GUARD_SWITCH_ID = 'end_session_crisis_guard_strict.enabled';
 /** The kill switch in the safety switch substrate (utils/safetySwitches.ts). */
 const KILL_SWITCH_ID = 'features.disabled_tools';
 
@@ -202,6 +209,8 @@ interface DisabledToolsRead {
   /** False when no config could be read. */
   known: boolean;
   names: string[];
+  /** The list is the substrate's and older than TOOL_KILL_LIST_MAX_AGE_MS. */
+  expired?: boolean;
 }
 
 /** features.disabled_tools as a list of names; missing or malformed is none. */
@@ -347,28 +356,60 @@ export class ToolRegistry {
    * only when this process has reason to believe a ladder is owed
    * (utils/ladderRequirementMemory); otherwise the end goes through as
    * before. With the switch off nothing here is read or changed.
+   *
+   * A strict switch that is not KNOWN (third audit row 6, "cold-read"). The
+   * fail-open branch above is what the strict switch was read as off to
+   * allow. A process that has never read that switch and has no last known
+   * good for it (utils/safetySwitches safetySwitchKnown) was told nothing: it
+   * does not know the study left the strict guard off. There, a crisis state
+   * that cannot be read (or a ladder that cannot be read) is handled as the
+   * strict guard handles it: the end is refused, with the same intervention
+   * row and staff notice, marked `strictSwitch: 'never_read'`. The crisis
+   * read gets the strict deadline, so a hung read cannot hold the answer.
+   * With the switch known (on or off) nothing here differs from the above,
+   * and a readable state on an unknown switch is the legacy guard.
+   *
+   * Under the strict guard an unreadable ladder refuses the end whether or
+   * not this process remembers a requirement (a restart forgets it; the
+   * strict guard already treats an unreadable crisis state as a crisis).
    */
   private async refuseCrisisEnd(
     sessionId: string,
     participantRequested: boolean,
   ): Promise<Record<string, unknown> | null> {
     const { endSessionGuardStrict } = await import('../utils/endSessionGuard.js');
-    const strict = await endSessionGuardStrict();
+    const switchOn = await endSessionGuardStrict();
+    // Known: read by this process or restored from last known good. An
+    // unknown switch is neither "on" nor "the study left it off".
+    const switchKnown = switchOn || safetySwitchKnown(STRICT_GUARD_SWITCH_ID);
+    // The rules in force for this call: the strict ones when the switch is on,
+    // and from the moment an unknown switch meets a state it cannot read.
+    let strict = switchOn;
 
     let crisis: { crisis_flagged: boolean; crisis_severity: string | null; crisis_risk_score: number | null } | null =
       null;
     let stateKnown = true;
     try {
       const { getSessionCrisisState } = await import('../db/index.js');
-      crisis = strict
-        ? await withReadDeadline(getSessionCrisisState(sessionId), 'end_session crisis state')
-        : await getSessionCrisisState(sessionId);
+      crisis =
+        strict || !switchKnown
+          ? await withReadDeadline(getSessionCrisisState(sessionId), 'end_session crisis state')
+          : await getSessionCrisisState(sessionId);
     } catch (err) {
-      if (!strict) {
+      if (!strict && switchKnown) {
         console.error('[end_session] crisis state lookup failed; allowing the end:', err);
         return null;
       }
-      console.error('[end_session] crisis state lookup failed; treating the session as in crisis:', err);
+      if (!strict) {
+        console.error(
+          '[end_session] crisis state lookup failed and the strict guard switch has never been read; ' +
+            'treating the session as in crisis:',
+          err,
+        );
+        strict = true;
+      } else {
+        console.error('[end_session] crisis state lookup failed; treating the session as in crisis:', err);
+      }
       stateKnown = false;
     }
 
@@ -402,6 +443,16 @@ export class ToolRegistry {
         const { ladderOwedHere } = await import('../utils/ladderRequirementMemory.js');
         if (ladderOwedHere(sessionId)) {
           console.error('[end_session] ladder state lookup failed for a session known to owe a ladder; refusing:', err);
+          basis = 'ladder_unknown';
+        } else if (strict || !switchKnown) {
+          // Under the strict guard (or a strict switch nobody has read) an
+          // unreadable ladder is not "no ladder owed": this process may simply
+          // have restarted since the requirement reached the model.
+          console.error(
+            `[end_session] ladder state lookup failed under the strict guard${switchKnown ? '' : ' (switch never read)'}; refusing:`,
+            err,
+          );
+          strict = true;
           basis = 'ladder_unknown';
         } else {
           console.error('[end_session] ladder state lookup failed; no ladder is known to be owed, not refusing:', err);
@@ -439,6 +490,7 @@ export class ToolRegistry {
             riskScore: crisis?.crisis_risk_score ?? undefined,
             severity: crisis?.crisis_severity ?? undefined,
             ...(strict ? { verified: true, basis } : {}),
+            ...(strict && !switchOn ? { strictSwitch: 'never_read' } : {}),
             ...(ladderBasis && !strict ? { basis } : {}),
           });
         } catch (err) {
@@ -468,6 +520,7 @@ export class ToolRegistry {
         severity: crisis?.crisis_severity ?? undefined,
         participantRequested,
         ...(strict ? { strict: true, basis } : {}),
+        ...(strict && !switchOn ? { strictSwitch: 'never_read' } : {}),
         ...(ladderBasis ? { basis, ladder: basis === 'ladder_unknown' ? 'unknown' : 'incomplete', ladderNext } : {}),
       });
     } catch (err) {
@@ -541,11 +594,18 @@ export class ToolRegistry {
     // 1. Admin kill switch (features.disabled_tools) also guards execution, in
     // case a session was minted before the tool was disabled. Bounded
     // (ai-therapist-369): on a cache miss it is a database read, and it stands
-    // in front of escalate_to_human's page. A fresh read that failed or was
-    // slow falls back to the config this process last read, whatever its age
-    // (ai-therapist-497): a database blip must not take every tool away. Only
-    // a process that has never read a config knows nothing: there a safety
-    // tool runs anyway and every other tool is refused for this call.
+    // in front of escalate_to_human's page. The list is answered from memory
+    // (utils/safetySwitches.ts); a refresh that failed or was slow leaves the
+    // last list read in force (ai-therapist-497): a database blip must not
+    // take every tool away. Three cases follow, in this order:
+    //   a. a tool the list names is refused, at any age of the list;
+    //   b. a process that has NEVER read the list knows nothing: a safety
+    //      tool runs anyway and every other tool is refused for this call
+    //      (end_session and the crisis-support tools included, as always);
+    //   c. a list that was read and has not been confirmed for
+    //      TOOL_KILL_LIST_MAX_AGE_MS (10 minutes): still (a), and beyond it
+    //      only the safety tools, the crisis-support tools and end_session
+    //      run; every other tool is refused.
     const disabled = await this.disabledToolsForExecution();
     if (disabled.known && disabled.names.includes(name)) {
       console.warn(`[ToolRegistry] Blocked disabled tool: ${name}`);
@@ -555,6 +615,20 @@ export class ToolRegistry {
       console.error(
         `[ToolRegistry] Kill switch unknown (no system config has been read by this process); refusing ${name} for this call (fail closed)`,
       );
+      return { error: `The ${name} tool is temporarily unavailable. Continue the conversation without it.` };
+    }
+    // (c) A list that could not be confirmed for TOOL_KILL_LIST_MAX_AGE_MS: a
+    // tool an administrator disabled since then may be missing from it, so
+    // the ordinary tools stop, with the line the model is given for a
+    // never-read list. Not everything stops (services/toolSafety.ts): the
+    // safety tools run; the crisis-support tools (safety plan, grounding,
+    // breathing, coping strategies) run, because an outage is when a
+    // participant may need them and the last known list did not name them;
+    // and end_session goes on to its own guard, which fails closed by itself
+    // (refused here, a participant who asked to stop would be told goodbye on
+    // a call that stays open).
+    if (disabled.expired && !safety && name !== END_SESSION_TOOL && !CRISIS_SUPPORT_TOOLS.has(name)) {
+      this.noteKillListExpiredRefusal(name);
       return { error: `The ${name} tool is temporarily unavailable. Continue the conversation without it.` };
     }
 
@@ -675,6 +749,18 @@ export class ToolRegistry {
     }
   }
 
+  private killListExpiredLoggedAt = 0;
+  /** One line a minute, not one per refused call. */
+  private noteKillListExpiredRefusal(name: string): void {
+    const now = Date.now();
+    if (now - this.killListExpiredLoggedAt < 60_000) return;
+    this.killListExpiredLoggedAt = now;
+    console.error(
+      `[ToolRegistry] The tool kill list has not been confirmed for over ${TOOL_KILL_LIST_MAX_AGE_MS / 60_000} min; ` +
+        `refusing ${name} and every other tool but the safety tools, the crisis-support tools and end_session until it is read again`,
+    );
+  }
+
   /** The one fresh config read in flight, shared by every tool call that
    *  arrives while it runs (single flight). */
   private killSwitchRefresh: Promise<DisabledToolsRead> | null = null;
@@ -706,6 +792,9 @@ export class ToolRegistry {
         const { getFeatureOverrides } = await import('../utils/sessionHelpers.js');
         return {
           known: true,
+          // Still the names it holds (a tool it disables stays refused), and
+          // too old to let an ordinary tool run (executeTool, case c).
+          expired: toolKillListExpired(),
           names: disabledToolNames({
             disabled_tools: safetySwitch(KILL_SWITCH_ID).value,
             ...(getFeatureOverrides() ?? {}),

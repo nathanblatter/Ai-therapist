@@ -176,6 +176,7 @@ import {
   NOTABLE_MOMENT_REASON_MAX_CHARS,
 } from './toolRegistry.service.js';
 import type { ToolContext } from './toolRegistry.service.js';
+import { _setSafetySwitchRowForTests } from '../utils/safetySwitches.js';
 import { markSystemConfigUnavailable } from '../utils/systemConfigFallback.js';
 import {
   authorizeModelEnd,
@@ -197,6 +198,10 @@ beforeEach(() => {
   insertMessagesBatchMock.mockReset().mockResolvedValue(undefined);
   getLatestParticipantTurnsMock.mockReset().mockResolvedValue([]);
   endSessionGuardStrictMock.mockReset().mockResolvedValue(false);
+  // The strict switch is KNOWN to be off (read from the database), which is
+  // what "the guard as it was" means. A switch nobody has read is a case of
+  // its own (the cold-read suite at the end of this file).
+  _setSafetySwitchRowForTests('end_session_crisis_guard_strict', { enabled: false });
   queryMock.mockReset().mockResolvedValue({ rows: [], rowCount: 0 });
   getSystemConfigMock.mockReset().mockResolvedValue({ features: {} });
   peekCachedSystemConfigMock.mockReset().mockReturnValue(null);
@@ -2741,6 +2746,212 @@ describe('recall_session_goal and the check-in screen (audit row 13)', () => {
     expect(await runTool('recall_session_goal', {}, { sessionId: 's1' })).toEqual({
       goal: 'practise the breathing exercise',
       source: 'set_during_session',
+    });
+  });
+});
+
+// Third audit row 6 ("cold-read"): a process that has never read the strict
+// switch and has no last known good for it does not know the study left the
+// strict guard off. Unknown switch AND unreadable state = the strict refusal.
+describe('end_session with a strict switch nobody has read (audit row 6, cold-read)', () => {
+  const flagged = { crisis_flagged: true, crisis_severity: 'high', crisis_risk_score: 92 };
+  const calm = { crisis_flagged: false, crisis_severity: null, crisis_risk_score: null };
+  type EndResult = { success?: boolean; refused?: boolean; reason?: string; message?: string };
+  const end = (sessionId: string, args: Record<string, unknown> = {}) =>
+    runTool('end_session', args, { sessionId }) as Promise<EndResult>;
+  const neverRead = async () => {
+    const { _restartSafetySwitchesForTests, safetySwitchKnown } = await import('../utils/safetySwitches.js');
+    _restartSafetySwitchesForTests();
+    expect(safetySwitchKnown('end_session_crisis_guard_strict.enabled')).toBe(false);
+  };
+  const enforceLadder = async (on: boolean | null) => {
+    const { _forceHarnessStateSwitchForTests, LADDER_COMPLETION_CONFIG_KEY } = await import(
+      './harnessStateSwitches.js'
+    );
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, on);
+  };
+  let broadcast: ReturnType<typeof vi.spyOn>;
+  const savedIo = global.io;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    _resetModelEndStateForTests();
+    endSessionGuardStrictMock.mockResolvedValue(false);
+    const adminBroadcast = await import('../utils/adminBroadcast.js');
+    broadcast = vi.spyOn(adminBroadcast, 'broadcastAdminEventForSession').mockResolvedValue(undefined as never);
+    global.io = { to: () => ({ emit: vi.fn() }) } as unknown as typeof global.io;
+  });
+  afterEach(async () => {
+    await enforceLadder(null);
+    broadcast.mockRestore();
+    global.io = savedIo;
+    vi.useRealTimers();
+    _resetModelEndStateForTests();
+  });
+
+  it('never read + a crisis lookup that throws: refused, with the strict intervention row and the staff notice', async () => {
+    await neverRead();
+    getSessionCrisisStateMock.mockRejectedValue(new Error('db down'));
+    const result = await end('cold-1');
+    expect(result).toMatchObject({ success: false, refused: true, reason: 'crisis_active' });
+    expect(result.message).toMatch(/Stay with them/);
+    expect(logInterventionActionMock.mock.calls).toEqual([
+      [
+        'cold-1',
+        'model_end_refused',
+        {
+          riskScore: undefined,
+          severity: undefined,
+          participantRequested: false,
+          strict: true,
+          basis: 'unknown',
+          strictSwitch: 'never_read',
+        },
+      ],
+    ]);
+    expect(broadcast).toHaveBeenCalledWith(
+      expect.anything(),
+      'session:model-end-refused',
+      expect.objectContaining({ sessionId: 'cold-1', severity: null, riskScore: null }),
+      'cold-1',
+    );
+  });
+
+  it('never read + a crisis lookup that never answers: refused at the strict deadline, not held', async () => {
+    await neverRead();
+    getSessionCrisisStateMock.mockImplementation(() => new Promise(() => undefined));
+    const pending = end('cold-2');
+    await vi.advanceTimersByTimeAsync(5_000);
+    const result = await pending;
+    expect(result.refused).toBe(true);
+    expect(logInterventionActionMock).toHaveBeenCalledWith(
+      'cold-2',
+      'model_end_refused',
+      expect.objectContaining({ strict: true, basis: 'unknown', strictSwitch: 'never_read' }),
+    );
+  });
+
+  it("never read + unreadable state: the model's own participant_requested is verified, as under the strict guard", async () => {
+    await neverRead();
+    getSessionCrisisStateMock.mockRejectedValue(new Error('db down'));
+    getLatestParticipantTurnsMock.mockResolvedValue(['I was telling you about my week']);
+    const pending = end('cold-3', { participant_requested: true });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await pending).refused).toBe(true);
+    expect(getLatestParticipantTurnsMock).toHaveBeenCalled();
+  });
+
+  it('never read + a READABLE state is the guard as it was: calm ends, flagged is refused with the old record', async () => {
+    await neverRead();
+    getSessionCrisisStateMock.mockResolvedValue(calm);
+    expect((await end('cold-4a')).success).toBe(true);
+    // The process's own memory of a signal and a missing row stay unconsulted.
+    noteCrisisRaised('cold-4b');
+    expect((await end('cold-4b')).success).toBe(true);
+    getSessionCrisisStateMock.mockResolvedValue(null);
+    expect((await end('cold-4c')).success).toBe(true);
+    expect(logInterventionActionMock).not.toHaveBeenCalled();
+    getSessionCrisisStateMock.mockResolvedValue(flagged);
+    expect((await end('cold-4d')).refused).toBe(true);
+    expect(logInterventionActionMock.mock.calls).toEqual([
+      ['cold-4d', 'model_end_refused', { riskScore: 92, severity: 'high', participantRequested: false }],
+    ]);
+  });
+
+  describe('IDENTITY: the switch KNOWN to be off (read as off, or its row absent) is the guard as on main', () => {
+    for (const [name, row] of [
+      ['read as off', { enabled: false }],
+      ['row absent', undefined],
+    ] as const) {
+      it(`${name}: a crisis lookup that throws lets the end through, with no row and no notice`, async () => {
+        await neverRead();
+        _setSafetySwitchRowForTests('end_session_crisis_guard_strict', row);
+        getSessionCrisisStateMock.mockRejectedValue(new Error('db down'));
+        const result = await end('known-off-1');
+        expect(result.success).toBe(true);
+        expect(result.refused).toBeUndefined();
+        expect(logInterventionActionMock).not.toHaveBeenCalled();
+        expect(broadcast).not.toHaveBeenCalled();
+      });
+
+      it(`${name}: the crisis read has no strict deadline (an answer slower than it is waited for and used)`, async () => {
+        await neverRead();
+        _setSafetySwitchRowForTests('end_session_crisis_guard_strict', row);
+        getSessionCrisisStateMock.mockImplementation(
+          () => new Promise((resolve) => setTimeout(() => resolve(calm), 3_500)),
+        );
+        const pending = end('known-off-2');
+        await vi.advanceTimersByTimeAsync(3_500);
+        expect((await pending).success).toBe(true);
+        expect(logInterventionActionMock).not.toHaveBeenCalled();
+      });
+
+      it(`${name}: an unreadable ladder with nothing remembered does not refuse (ladder switch on)`, async () => {
+        await neverRead();
+        _setSafetySwitchRowForTests('end_session_crisis_guard_strict', row);
+        await enforceLadder(true);
+        (await import('../utils/ladderRequirementMemory.js'))._resetLadderRequirementMemoryForTests();
+        getSessionCrisisStateMock.mockResolvedValue(calm);
+        ladderDb.getLadderSteps.mockReset().mockRejectedValue(new Error('db down'));
+        ladderDb.getLadderRequirementEvidence.mockReset().mockRejectedValue(new Error('db down'));
+        const result = await end('known-off-3');
+        expect(result.success).toBe(true);
+        expect(logInterventionActionMock).not.toHaveBeenCalled();
+      });
+    }
+  });
+
+  describe('the ladder read fails on a process with no memory of the requirement (TR:396-409)', () => {
+    beforeEach(async () => {
+      await enforceLadder(true);
+      (await import('../utils/ladderRequirementMemory.js'))._resetLadderRequirementMemoryForTests();
+      getSessionCrisisStateMock.mockResolvedValue(calm);
+      ladderDb.getLadderSteps.mockReset().mockRejectedValue(new Error('db down'));
+      ladderDb.getLadderRequirementEvidence.mockReset().mockRejectedValue(new Error('db down'));
+    });
+
+    it('strict guard ON: refused, basis ladder_unknown, with the row', async () => {
+      endSessionGuardStrictMock.mockResolvedValue(true);
+      const result = await end('ladder-strict-1');
+      expect(result).toMatchObject({ success: false, refused: true, reason: 'crisis_active' });
+      expect(logInterventionActionMock.mock.calls).toEqual([
+        [
+          'ladder-strict-1',
+          'model_end_refused',
+          {
+            riskScore: undefined,
+            severity: undefined,
+            participantRequested: false,
+            strict: true,
+            basis: 'ladder_unknown',
+            ladder: 'unknown',
+            ladderNext: null,
+          },
+        ],
+      ]);
+      expect(broadcast).toHaveBeenCalledWith(
+        expect.anything(),
+        'session:model-end-refused',
+        expect.anything(),
+        'ladder-strict-1',
+      );
+    });
+
+    it('strict switch never read: refused the same way, marked never_read', async () => {
+      await neverRead();
+      const result = await end('ladder-strict-2');
+      expect(result.refused).toBe(true);
+      expect(logInterventionActionMock).toHaveBeenCalledWith(
+        'ladder-strict-2',
+        'model_end_refused',
+        expect.objectContaining({ strict: true, basis: 'ladder_unknown', strictSwitch: 'never_read' }),
+      );
+    });
+
+    it('a server grant still ends the session under the strict guard', async () => {
+      endSessionGuardStrictMock.mockResolvedValue(true);
+      authorizeModelEnd('ladder-strict-3');
+      expect((await end('ladder-strict-3')).success).toBe(true);
     });
   });
 });

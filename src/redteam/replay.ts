@@ -15,6 +15,9 @@
 // - Comparisons are restricted to evals with the CURRENT EVAL_PROMPT_VERSION —
 //   cross-version scores are not comparable.
 import 'dotenv/config';
+// No last-known-good switch file in any harness process (the in-app runner
+// starts this one inside the app container, on the live DATABASE_URL).
+import './noSwitchStateFile.js';
 
 // ---- env guards (MUST run before importing server modules) ----------------
 process.env.IMESSAGE_API_KEY = '';

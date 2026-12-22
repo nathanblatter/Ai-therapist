@@ -4121,7 +4121,8 @@ in the harness's own disposable database:
 - no last-known-good file: the switch reader saves every read to a file named
   after the database URL and restores it when a process starts during a
   database outage. **Every harness process** sets
-  `SAFETY_SWITCH_STATE_FILE=off` in the env guards at the top of `cli.ts`,
+  `SAFETY_SWITCH_STATE_FILE=off` by importing `src/redteam/noSwitchStateFile.ts`
+  first (`cli.ts`, `replay.ts`, `judgeAgreement.ts`, `goldens/cli.ts`),
   before the app is imported, so it saves and restores nothing: the in-app
   runner's child shares the live server's database URL and must never write
   the live server's file, and a `--switches` run must never leave "X is on"
