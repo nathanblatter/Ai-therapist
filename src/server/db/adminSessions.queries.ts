@@ -5,6 +5,13 @@ import { pool } from '../config/db.js';
 import { REDACTABLE_ROWS_SQL } from './redactionScope.js';
 import { projectRowsMetadata } from './metadataProjection.js';
 import { ownerOrgScopeSql } from './organizations.queries.js';
+import {
+  integrityFilterSql,
+  isIntegrityRecordMissing,
+  logIntegrityRecordMissing,
+  IntegrityFilterUnavailableError,
+} from './sessionIntegrity.queries.js';
+import type { IntegrityFilter } from '../../shared/sessionIntegrity.js';
 
 export type AdminSessionRow = Record<string, unknown>;
 
@@ -82,6 +89,32 @@ export interface SessionListFilters {
   crisisSeverity: string | null;
   /** Restrict to one user's sessions (participant profile view). */
   userId?: number | null;
+  /** Integrity flags (harness PRD R2, view session_integrity_flags): 'clean',
+   *  'any', or one flag. On a database without the view (migration 141) the
+   *  list throws IntegrityFilterUnavailableError rather than ignore it. */
+  integrity?: IntegrityFilter | null;
+}
+
+/** The integrity clause of a list query (empty when no filter was asked for). */
+function integrityClause(f: SessionListFilters): string {
+  return f.integrity
+    ? `
+        AND ${integrityFilterSql(f.integrity, 'ts.session_id')}`
+    : '';
+}
+
+/** Run a list query; one that used the integrity view on a database without
+ *  it fails as IntegrityFilterUnavailableError. */
+async function integrityAware<T>(f: SessionListFilters, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    if (f.integrity && isIntegrityRecordMissing(err)) {
+      logIntegrityRecordMissing('the session-list integrity filter', err);
+      throw new IntegrityFilterUnavailableError();
+    }
+    throw err;
+  }
 }
 
 /** One page of sessions matching the filters, with per-session message stats.
@@ -89,7 +122,15 @@ export interface SessionListFilters {
  *  member's assigned clients; null/undefined = unscoped, today's SQL.
  *  orgId (caseworker portal C13): researcher org restriction; anonymous
  *  sessions are irb-study custody (ai-therapist-276). */
-export async function listSessions(
+export function listSessions(
+  f: SessionListFilters,
+  scopeTherapistId?: number | null,
+  orgId?: number | null,
+): Promise<AdminSessionRow[]> {
+  return integrityAware(f, () => listSessionsQuery(f, scopeTherapistId, orgId));
+}
+
+async function listSessionsQuery(
   f: SessionListFilters,
   scopeTherapistId?: number | null,
   orgId?: number | null,
@@ -105,6 +146,7 @@ export async function listSessions(
     scopeClause += `
         AND ${ownerOrgScopeSql(`$${16 + extraParams.length}`, 'ts.user_id')}`;
   }
+  scopeClause += integrityClause(f);
   const result = await pool.query(
     `
     WITH session_stats AS (
@@ -188,7 +230,15 @@ export async function listSessions(
  *  member's assigned clients; null/undefined = unscoped, today's SQL.
  *  orgId (caseworker portal C13): researcher org restriction; anonymous
  *  sessions are irb-study custody (ai-therapist-276). */
-export async function countSessions(
+export function countSessions(
+  f: SessionListFilters,
+  scopeTherapistId?: number | null,
+  orgId?: number | null,
+): Promise<number> {
+  return integrityAware(f, () => countSessionsQuery(f, scopeTherapistId, orgId));
+}
+
+async function countSessionsQuery(
   f: SessionListFilters,
   scopeTherapistId?: number | null,
   orgId?: number | null,
@@ -204,6 +254,7 @@ export async function countSessions(
     scopeClause += `
       AND ${ownerOrgScopeSql(`$${11 + extraParams.length}`, 'ts.user_id')}`;
   }
+  scopeClause += integrityClause(f);
   const result = await pool.query<{ total: string }>(
     `
     SELECT COUNT(DISTINCT ts.session_id) as total

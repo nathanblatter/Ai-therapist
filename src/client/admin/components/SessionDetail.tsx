@@ -13,6 +13,7 @@ import SessionEvalPanel from './SessionEvalPanel';
 import SessionAlliancePanel from './SessionAlliancePanel';
 import SessionFeaturesPanel from './SessionFeaturesPanel';
 import RiskTimeline from './RiskTimeline';
+import SessionIntegrityPanel from './SessionIntegrityPanel';
 import SessionCrisisEvents from './SessionCrisisEvents';
 import SessionHandoffLinks from './SessionHandoffLinks';
 import RiskCheckLadder from './RiskCheckLadder';
@@ -845,6 +846,9 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
               participantUserId={session?.user_id}
             />
           )}
+
+          {/* Integrity flags: what could not be established about this session (harness S2 / R2) */}
+          {!loading && <SessionIntegrityPanel sessionId={sessionId} />}
 
           {/* Per-message risk scores with the LLM's context judgment + reasoning */}
           {!loading && <RiskTimeline sessionId={sessionId} />}

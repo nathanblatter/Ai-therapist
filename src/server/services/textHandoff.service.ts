@@ -32,6 +32,7 @@
 import { createLogger } from '../utils/logger.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { buildVoiceContinuationGuidance } from '../utils/openingLine.js';
+import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import {
   getHandoffRecord,
   hasOrdinaryOpeningLine,
@@ -306,6 +307,46 @@ function maxPeak(a: Peak, b: Peak): Peak {
   return { severity, riskScore };
 }
 
+/**
+ * Did this process attach to the voice session? `waitForUserTurnsScored`
+ * answers "nothing pending" for a session it has no record of, which is also
+ * what it answers after a restart, or when the hand-off request reaches the
+ * other app instance during a deploy while the first is still scoring. Only a
+ * definite "no" counts: a manager without the method is treated as knowing.
+ */
+function sidebandKnowsSession(manager: unknown, sessionId: string): boolean {
+  try {
+    const sawSession = (manager as { sawSession?: (id: string) => boolean }).sawSession;
+    return typeof sawSession !== 'function' || sawSession.call(manager, sessionId) !== false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Record, on both sessions, that the hand-off was decided without a complete
+ * read of the cut call (harness PRD S2 / R2). In the background; changes
+ * nothing about the hand-off.
+ */
+function noteIncompleteHandoffRead(
+  chatSessionId: string,
+  continuedFrom: string,
+  reason: 'wait_timed_out' | 'wait_failed' | 'not_this_process' | 'risk_read_failed',
+): void {
+  noteIntegrityEvent({
+    sessionId: continuedFrom,
+    kind: 'handoff_incomplete_read',
+    reason,
+    detail: { role: 'cut_session', to: chatSessionId },
+  });
+  noteIntegrityEvent({
+    sessionId: chatSessionId,
+    kind: 'handoff_incomplete_read',
+    reason,
+    detail: { role: 'continuation', from: continuedFrom },
+  });
+}
+
 export interface PrepareHandoffInput {
   chatSessionId: string;
   /** The voice session the vendor just ended. */
@@ -346,12 +387,19 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
 
   // The cut call's last words may still be with the risk assessor.
   let scored = true;
+  // How complete the read of the cut call was (harness PRD S2, audit row 17).
+  // Recorded only: `scored` and everything decided from it are as before.
+  let scoringRead: 'settled' | 'wait_timed_out' | 'wait_failed' | 'not_this_process' = 'settled';
   try {
     const { sidebandManager } = await import('./sidebandManager.service.js');
     scored = await sidebandManager.waitForUserTurnsScored(continuedFrom, HANDOFF_SCORING_WAIT_MS);
+    if (!scored) scoringRead = 'wait_timed_out';
+    else if (!sidebandKnowsSession(sidebandManager, continuedFrom)) scoringRead = 'not_this_process';
   } catch (err) {
     log.error({ err }, `[handoff] could not wait for ${short}... to finish scoring`);
+    scoringRead = 'wait_failed';
   }
+  if (scoringRead !== 'settled') noteIncompleteHandoffRead(input.chatSessionId, continuedFrom, scoringRead);
 
   // This call's own risk: what the app may say.
   let call: Peak;
@@ -360,6 +408,7 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
   } catch (err) {
     log.error({ err }, `[handoff] could not read the risk in ${short}...'s chain; treating it as unknown`);
     call = { severity: 'unknown', riskScore: null };
+    noteIncompleteHandoffRead(input.chatSessionId, continuedFrom, 'risk_read_failed');
   }
   if (!scored && call.severity !== 'high') {
     log.warn(`[handoff] ${short}... still had a participant turn being scored; risk treated as unknown`);

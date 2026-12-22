@@ -266,6 +266,7 @@ describe('the shadow scorer never changes the crisis pipeline', () => {
       factors: ['f'],
       flagged: false,
       steeringGuidance: null,
+      assessmentStatus: 'scored',
     });
     expect(m.flagSessionCrisis).not.toHaveBeenCalled();
     expect(m.pageHighRisk).not.toHaveBeenCalled();

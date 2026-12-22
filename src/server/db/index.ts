@@ -11,6 +11,12 @@ export * from './analytics.queries.js';
 export * from './export.queries.js';
 export * from './rateLimits.queries.js';
 export * from './adminSessions.queries.js';
+export {
+  getSessionIntegrityFlags,
+  getSessionIntegrityEvents,
+  IntegrityFilterUnavailableError,
+  type IntegrityEventRow,
+} from './sessionIntegrity.queries.js';
 export * from './sideband.queries.js';
 export * from './users.queries.js';
 export * from './studyStatus.queries.js';

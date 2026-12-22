@@ -20,6 +20,7 @@ import {
   RISK_CHECK_STEP_SUMMARY_FIELDS,
 } from '../../utils/tierScrub.js';
 import { dataTierFor } from '../../../shared/roles.js';
+import { storedAssessmentStatus } from '../../../shared/sessionIntegrity.js';
 import {
   sessionExists,
   getSessionCrisisFlag,
@@ -394,7 +395,14 @@ export default function crisisRoutes(): Router {
     async (req, res) => {
       try {
         const { getSessionRiskHistory } = await import('../../services/crisisDetection.service.js');
-        const history = await getSessionRiskHistory(req.params.sessionId);
+        const stored = await getSessionRiskHistory(req.params.sessionId);
+        // Each row says whether its score is an assessment (harness PRD S2):
+        // the stored status, or for rows from before migration 141 the
+        // assessment_degraded marker in score_factors. Null = not recorded.
+        const history = (stored as Record<string, unknown>[]).map((row) => ({
+          ...row,
+          assessment_status: storedAssessmentStatus(row),
+        }));
         // Caseworker scrub (spec section 2): scores/severity/timestamps only —
         // score_factors carries the stage-2 LLM's reasoning, which can quote
         // participant messages.

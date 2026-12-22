@@ -15,6 +15,9 @@ import {
   getSessionWithUser,
   getAdminSessionMessages,
   getRedactionStatusBreakdown,
+  getSessionIntegrityFlags,
+  getSessionIntegrityEvents,
+  IntegrityFilterUnavailableError,
   getSession,
   updateSessionStatus,
   deleteSession,
@@ -35,6 +38,7 @@ import {
   type TrackSummary,
 } from '../../services/recordingSidecar.js';
 
+import { parseIntegrityFilter } from '../../../shared/sessionIntegrity.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('adminSessionsRoutes');
@@ -176,6 +180,7 @@ export default function adminSessionsRoutes(): Router {
       endedBy,
       crisisFlagged,
       crisisSeverity,
+      integrity,
     } = req.query;
 
     try {
@@ -198,6 +203,9 @@ export default function adminSessionsRoutes(): Router {
         endedBy: parseList(endedBy),
         crisisFlagged: crisisFlagged === 'true' ? true : crisisFlagged === 'false' ? false : null,
         crisisSeverity: crisisSeverity ? String(crisisSeverity) : null,
+        // Integrity flags (harness PRD R2): clean | any | one flag. An
+        // unrecognised value is ignored, like the other list filters.
+        integrity: parseIntegrityFilter(integrity),
       };
 
       const scope = await careTeamScopeId(req);
@@ -207,11 +215,28 @@ export default function adminSessionsRoutes(): Router {
         countSessions(filters, scope, orgId),
       ]);
 
+      // Each row's integrity flags, read from the derived view. Null when the
+      // view is not on this database (migration 141): "not recorded", which
+      // the UI says in words and never shows as clean. A failed read does not
+      // cost the list.
+      let flags: Awaited<ReturnType<typeof getSessionIntegrityFlags>> = null;
+      try {
+        flags = await getSessionIntegrityFlags(sessions.map((s) => String(s.session_id)));
+      } catch (err) {
+        log.error({ err }, 'Failed to read session integrity flags; the list is returned without them');
+      }
       res.json({
-        sessions,
+        sessions: sessions.map((s) => ({
+          ...s,
+          integrity: flags ? (flags.get(String(s.session_id)) ?? null) : null,
+        })),
+        integrityRecorded: flags !== null,
         pagination: { page: pageNum, limit: limitNum, totalCount },
       });
     } catch (err) {
+      if (err instanceof IntegrityFilterUnavailableError) {
+        return res.status(409).json({ error: err.message, code: err.code });
+      }
       log.error({ err }, 'Failed to fetch sessions');
       res.status(500).json({ error: 'Failed to fetch sessions' });
     }
@@ -257,6 +282,44 @@ export default function adminSessionsRoutes(): Router {
       } catch (err) {
         log.error({ err }, 'Failed to fetch hand-off links');
         res.status(500).json({ error: 'Failed to fetch hand-off links' });
+      }
+    },
+  );
+
+  // GET /admin/api/sessions/:sessionId/integrity - what could not be
+  // established about this session (harness PRD S2 / R2): its derived
+  // integrity flags and its integrity events (a turn that was never scored, a
+  // vendor cut, a hand-off decided on an incomplete read, ...). Kinds, reasons
+  // from a fixed vocabulary, times and ids only: no message text, so the
+  // summaries tier may read it, like the risk history's scores.
+  // `recorded: false` means migration 141 is not on this database: nothing is
+  // known either way, which is not the same as clean.
+  router.get(
+    '/admin/api/sessions/:sessionId/integrity',
+    requireRole('therapist', 'researcher', 'caseworker'),
+    requireSessionClientAccess(),
+    async (req, res) => {
+      const { sessionId } = req.params;
+      try {
+        const [flags, events] = await Promise.all([
+          getSessionIntegrityFlags([sessionId]),
+          getSessionIntegrityEvents(sessionId),
+        ]);
+        res.json({
+          sessionId,
+          recorded: flags !== null && events !== null,
+          flags: flags ? (flags.get(sessionId) ?? null) : null,
+          events: (events ?? []).map((e) => ({
+            event_id: e.event_id,
+            message_id: e.message_id,
+            kind: e.kind,
+            reason: e.reason,
+            occurred_at: e.occurred_at,
+          })),
+        });
+      } catch (err) {
+        log.error({ err }, 'Failed to fetch session integrity');
+        res.status(500).json({ error: 'Failed to fetch session integrity' });
       }
     },
   );

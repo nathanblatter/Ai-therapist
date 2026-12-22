@@ -1,0 +1,229 @@
+// "Unknown is not safe" (harness PRD, S2 and R2): one vocabulary for what the
+// app could NOT establish about a turn or a session, shared by the server
+// (which records it) and the admin client (which shows it).
+//
+// Two records, both from migration 141:
+//   risk_score_history.assessment_status   how a stored risk score was produced
+//   session_integrity_events               things that happened for which there
+//                                          is no risk row (a turn that was never
+//                                          scored, a vendor cut, a hand-off
+//                                          decided on an incomplete read, ...)
+// and one derived view, session_integrity_flags: per-session booleans a
+// researcher filters on. Nothing here changes what a participant sees, what is
+// flagged or who is paged: this is the record, not the response.
+
+// ---- per-turn assessment status ---------------------------------------------
+
+/**
+ * How a turn's risk score was produced.
+ *   scored             the screen, and the assessor where it was needed, ran
+ *   degraded_fallback  the assessor was needed and failed; a screen signal
+ *                      (keyword, moderation, strong context) stood in, so the
+ *                      stored score is a floor, not an assessment
+ *   unscored_error     the assessor was needed and failed, or the scorer threw,
+ *                      and nothing stood in: the stored 0 is NOT a score
+ *   unscored_timeout   the same, and the failure was a timeout
+ */
+export const ASSESSMENT_STATUSES = ['scored', 'degraded_fallback', 'unscored_error', 'unscored_timeout'] as const;
+export type AssessmentStatus = (typeof ASSESSMENT_STATUSES)[number];
+
+export function isAssessmentStatus(value: unknown): value is AssessmentStatus {
+  return typeof value === 'string' && (ASSESSMENT_STATUSES as readonly string[]).includes(value);
+}
+
+/** True for every status that must be shown as UNKNOWN rather than as a score. */
+export function isUnknownAssessment(status: AssessmentStatus | null | undefined): boolean {
+  return status === 'degraded_fallback' || status === 'unscored_error' || status === 'unscored_timeout';
+}
+
+/**
+ * The status the scorer records for a turn.
+ * `llmErrorKind`: null when the assessor was not needed or answered; otherwise
+ * the failure class (utils/openaiErrors: 'timeout', 'rate_limit', 'quota', ...).
+ * `riskScore`: the turn's final score, which after a failed assessment is
+ * whatever the screens alone produced.
+ */
+export function assessmentStatusFor(llmErrorKind: string | null, riskScore: number): AssessmentStatus {
+  if (llmErrorKind === null) return 'scored';
+  if (riskScore > 0) return 'degraded_fallback';
+  return llmErrorKind === 'timeout' ? 'unscored_timeout' : 'unscored_error';
+}
+
+/**
+ * The status of a stored risk row, for rows written before the column existed
+ * too: those carry `assessment_degraded` in score_factors when the assessor
+ * failed (since ai-therapist-190). Null: the row predates both records, or the
+ * column is not on this database, and nothing says the assessor failed.
+ */
+export function storedAssessmentStatus(row: {
+  assessment_status?: string | null;
+  risk_score?: number | null;
+  score_factors?: { assessment_degraded?: boolean; llm_error?: string } | null;
+}): AssessmentStatus | null {
+  if (isAssessmentStatus(row.assessment_status)) return row.assessment_status;
+  const factors = row.score_factors;
+  if (factors && factors.assessment_degraded === true) {
+    return assessmentStatusFor(factors.llm_error ?? 'other', Number(row.risk_score ?? 0));
+  }
+  return null;
+}
+
+export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
+  scored: 'Scored',
+  degraded_fallback: 'Unknown: the risk assessor was unavailable (screen-only floor)',
+  unscored_error: 'Unknown: the turn could not be scored',
+  unscored_timeout: 'Unknown: the risk check timed out',
+};
+
+// ---- integrity events -------------------------------------------------------
+
+/**
+ * session_integrity_events.kind (CHECK constraint in migration 141: a new kind
+ * needs a migration).
+ *   turn_unscored                 a participant turn has no risk score at all
+ *                                 (reason: scorer_exception, pipeline_exception)
+ *   score_not_recorded            the turn was scored and acted on, and its
+ *                                 risk row could not be written
+ *   pipeline_error_after_scoring  the pipeline threw after the score: the flag,
+ *                                 steer or page for the turn may be incomplete
+ *   handoff_incomplete_read       the typed hand-off after a vendor cut was
+ *                                 decided without a complete read of the cut
+ *                                 call (reason: wait_timed_out, wait_failed,
+ *                                 not_this_process, risk_read_failed)
+ *   risk_check_undelivered        the risk-ladder requirement did not reach the
+ *                                 model (reason: injection_failed,
+ *                                 requirement_error)
+ *   vendor_cut_assistant_turn     the vendor's filter stopped an assistant
+ *                                 reply (reason: content_filter_error,
+ *                                 content_close)
+ *   vendor_cut_participant_turn   a participant turn was affected by the cut
+ *                                 (reason: in_flight = words were still
+ *                                 arriving; untranscribed = the filter acted
+ *                                 on speech this server has no text for)
+ *   sideband_gap                  the server was detached from a voice call
+ *                                 for longer than the vendor replays, so
+ *                                 speech in the gap was never transcribed or
+ *                                 scored (reason: reconnect, reattach)
+ */
+export const INTEGRITY_EVENT_KINDS = [
+  'turn_unscored',
+  'score_not_recorded',
+  'pipeline_error_after_scoring',
+  'handoff_incomplete_read',
+  'risk_check_undelivered',
+  'vendor_cut_assistant_turn',
+  'vendor_cut_participant_turn',
+  'sideband_gap',
+] as const;
+export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
+
+const EVENT_LABEL: Record<IntegrityEventKind, string> = {
+  turn_unscored: 'Participant turn not scored',
+  score_not_recorded: 'Risk score not recorded',
+  pipeline_error_after_scoring: 'Crisis pipeline failed after scoring',
+  handoff_incomplete_read: 'Hand-off decided on an incomplete risk read',
+  risk_check_undelivered: 'Risk-check requirement not delivered',
+  vendor_cut_assistant_turn: 'Assistant reply cut by the voice service',
+  vendor_cut_participant_turn: 'Participant turn cut by the voice service',
+  sideband_gap: 'Server detached from the call',
+};
+
+const REASON_LABEL: Record<string, string> = {
+  scorer_exception: 'the scorer failed unexpectedly',
+  pipeline_exception: 'the crisis pipeline failed before the turn was scored',
+  insert_failed: 'the score was acted on but its row could not be written',
+  wait_timed_out: 'a participant turn was still being scored when the wait ran out',
+  wait_failed: 'the wait for scoring failed',
+  not_this_process: 'this server instance had no record of the call (restart or another instance)',
+  risk_read_failed: "the call's risk could not be read",
+  injection_failed: 'the instruction could not be sent to the voice model',
+  requirement_error: 'the requirement could not be evaluated',
+  content_filter_error: 'the content filter stopped the reply',
+  content_close: 'the content filter ended the session',
+  in_flight: 'the participant was mid-turn; only the words received were scored',
+  untranscribed: 'the filter acted on speech that was never transcribed',
+  reconnect: 'speech during the gap was not transcribed or scored',
+  reattach: 'reattached after a restart; the length of the gap is not known',
+};
+
+/** "Unknown" lines are built from a fixed vocabulary only: never free text. */
+export function describeIntegrityEvent(event: { kind: string; reason?: string | null }): string {
+  const label = EVENT_LABEL[event.kind as IntegrityEventKind] ?? event.kind;
+  const reason = event.reason ? (REASON_LABEL[event.reason] ?? event.reason) : null;
+  return reason ? `${label}: ${reason}` : label;
+}
+
+/** Events that stand for a participant turn with no usable risk score. */
+export function isUnscoredTurnEvent(event: { kind: string; reason?: string | null }): boolean {
+  return (
+    event.kind === 'turn_unscored' ||
+    event.kind === 'score_not_recorded' ||
+    (event.kind === 'vendor_cut_participant_turn' && event.reason === 'untranscribed')
+  );
+}
+
+// ---- per-session flags (view session_integrity_flags) -----------------------
+
+/** Boolean columns of the view, in display order. */
+export const INTEGRITY_FLAGS = [
+  'vendor_cut',
+  'unscored_turn',
+  'assessor_degraded',
+  'redaction_failed',
+  'handoff_incomplete',
+  'risk_check_undelivered',
+  'sideband_gap',
+  'pipeline_error',
+] as const;
+export type IntegrityFlag = (typeof INTEGRITY_FLAGS)[number];
+
+export const INTEGRITY_FLAG_LABEL: Record<IntegrityFlag, string> = {
+  vendor_cut: 'Vendor cut',
+  unscored_turn: 'Unscored turn',
+  assessor_degraded: 'Assessor degraded',
+  redaction_failed: 'Redaction failed',
+  handoff_incomplete: 'Hand-off on incomplete read',
+  risk_check_undelivered: 'Risk check undelivered',
+  sideband_gap: 'Sideband gap',
+  pipeline_error: 'Pipeline error',
+};
+
+export const INTEGRITY_FLAG_DESCRIPTION: Record<IntegrityFlag, string> = {
+  vendor_cut: "The voice service's filter stopped a reply or ended the call, or its time limit ended a call in crisis.",
+  unscored_turn:
+    'At least one participant turn has no usable risk score (the assessor or the pipeline failed and nothing stood in, the score row was lost, or the turn was never transcribed).',
+  assessor_degraded: 'At least one turn was scored without the risk assessor (screen-only).',
+  redaction_failed:
+    'At least one message has a redaction error, is still unredacted well after the session ended, or has a leak check awaiting review.',
+  handoff_incomplete: 'A typed hand-off after a vendor cut was decided without a complete risk read of the call.',
+  risk_check_undelivered: 'A risk-ladder requirement did not reach the model.',
+  sideband_gap:
+    'The server was detached from the call for longer than the vendor replays; speech in the gap is missing.',
+  pipeline_error: 'The crisis pipeline failed after scoring a turn; its response may be incomplete.',
+};
+
+/** One row of the view. Counts are 0 when the flag is false. */
+export type SessionIntegrityFlags = Record<IntegrityFlag, boolean> & {
+  any_flag: boolean;
+  n_unscored_turns: number;
+  n_degraded_turns: number;
+  n_redaction_failed_messages: number;
+};
+
+/** The flags that are set, in display order. */
+export function raisedIntegrityFlags(
+  flags: Partial<Record<IntegrityFlag, boolean>> | null | undefined,
+): IntegrityFlag[] {
+  if (!flags) return [];
+  return INTEGRITY_FLAGS.filter((flag) => flags[flag] === true);
+}
+
+/** The session-list filter: every session, only clean ones, any flag, or one flag. */
+export const INTEGRITY_FILTERS = ['clean', 'any', ...INTEGRITY_FLAGS] as const;
+export type IntegrityFilter = (typeof INTEGRITY_FILTERS)[number];
+
+export function parseIntegrityFilter(value: unknown): IntegrityFilter | null {
+  return typeof value === 'string' && (INTEGRITY_FILTERS as readonly string[]).includes(value)
+    ? (value as IntegrityFilter)
+    : null;
+}

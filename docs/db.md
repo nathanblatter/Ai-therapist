@@ -442,6 +442,42 @@ the row:
   absent row = defaults. No migration needed.
 
 
+## Session integrity (migration 141, harness PRD S2 and R2)
+
+Record and show only: nothing the crisis pipeline, the hand-off or the paging reads. Kinds,
+statuses and flag definitions are in `docs/crisis.md` ("Fallback behavior"); the vocabulary is
+`src/shared/sessionIntegrity.ts` and a unit test fails when the migration and that file drift
+apart.
+
+- **`risk_score_history.assessment_status`** `VARCHAR(24)` NULL, CHECK in (`scored`,
+  `degraded_fallback`, `unscored_error`, `unscored_timeout`). NULL = a row from before the
+  migration. Written by `insertRiskScoreRow` (`src/server/db/sessionIntegrity.queries.ts`).
+- **`session_integrity_events`**: `event_id` BIGSERIAL, `session_id` (FK, ON DELETE CASCADE),
+  `message_id` BIGINT NULL (FK, ON DELETE SET NULL: the event outlives a deleted message), `kind` (CHECK),
+  `reason`, `detail` JSONB (never message text), `occurred_at`. Indexed on `session_id` and on
+  `message_id` where present. Written only by `insertIntegrityEvent`, which never throws.
+- **`session_integrity_flags`** (view): one row per `therapy_sessions` row; booleans
+  `vendor_cut`, `unscored_turn`, `assessor_degraded`, `redaction_failed`,
+  `handoff_incomplete`, `risk_check_undelivered`, `sideband_gap`, `pipeline_error`, `any_flag`
+  and counts `n_unscored_turns`, `n_degraded_turns`, `n_redaction_failed_messages`. Read by
+  `getSessionIntegrityFlags`, by the session-list filter (`integrityFilterSql`) and by the
+  dataset export. It repeats two SQL predicates from the code (`redactableRowsSql`,
+  `leakCheckNeedsReviewSql`); when either changes, the view needs a new migration (the unit
+  test says so). A later flag (for example a missing version record) is one more column via
+  `CREATE OR REPLACE VIEW` (appended last) plus one entry in `INTEGRITY_FLAGS`.
+
+The view computes per session with lateral aggregates over indexed `session_id` lookups. The
+list filter runs it once per candidate session; on a much larger database, measure the
+filtered list before relying on it.
+
+Code tolerates the migration not being applied (SQLSTATE 42703 / 42P01): writes fall back to
+the old insert or are dropped with a loud `NOT RECORDED: migration 141` log, reads answer
+"not recorded". Rollback: `141_session_integrity_rollback.sql` (drops the view, the table and
+the column; the recorded statuses and events are lost, nothing else).
+
+Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
+(`INTEGRITY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
+
 ## Audit tables and their read surfaces
 
 Four append-only accountability tables record who did what to participant
