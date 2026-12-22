@@ -35,6 +35,8 @@ export const SAFETY_WRITERS = [
   'crisis_card_shown',
   'owed_steer',
   'output_guard_event',
+  // Harness wave 4: the record of how a session ended (sessionEnding.service).
+  'session_ending',
 ] as const;
 export type SafetyWriter = (typeof SAFETY_WRITERS)[number];
 

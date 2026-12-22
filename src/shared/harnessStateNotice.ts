@@ -1,6 +1,7 @@
 // Staff notices about state the harness keeps for a session (harness PRD
 // rows 18 and 19): a voice call with no monitoring connection, a safety steer
-// that never reached the model, a required risk ladder left incomplete.
+// that never reached the model, a required risk ladder left incomplete; and
+// (row 21) an under-18 check that could not be completed.
 //
 // Their own event and their own list on the dashboards, NEVER the paging
 // notice (`session:page-decision`): that notice is one sticky line, and one
@@ -18,7 +19,7 @@
 // replaces anything.
 export const HARNESS_STATE_EVENT = 'session:crisis-harness-state';
 
-export type HarnessStateTopic = 'monitoring' | 'steer' | 'ladder';
+export type HarnessStateTopic = 'monitoring' | 'steer' | 'ladder' | 'eligibility';
 
 interface StatusFacts {
   topic: HarnessStateTopic;
@@ -78,6 +79,14 @@ export const HARNESS_STATE_STATUSES = {
     topic: 'ladder',
     alarming: true,
     line: 'This session ended with the structured risk check it required not complete. On-call NOT paged. Review the session.',
+  },
+  // The age gate (services/ageConfirmFailure.ts): the pattern screen matched
+  // and the confirmation could not be obtained. The session continues by
+  // design; this is so a person reads the transcript.
+  age_confirm_failed: {
+    topic: 'eligibility',
+    alarming: true,
+    line: "UNDER-18 CHECK NOT COMPLETED: the participant's words matched the age screen and the confirmation could not be obtained. The session was NOT ended and continues. On-call NOT paged. Review the transcript.",
   },
 } as const satisfies Record<string, StatusFacts>;
 

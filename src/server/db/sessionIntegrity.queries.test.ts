@@ -31,6 +31,7 @@ import {
   INTEGRITY_EVENT_KINDS,
   INTEGRITY_EVENT_KINDS_141,
   INTEGRITY_EVENT_KINDS_156,
+  INTEGRITY_EVENT_KINDS_160,
   INTEGRITY_FILTERS,
   INTEGRITY_FLAGS,
   isOptionalIntegrityFlag,
@@ -371,6 +372,21 @@ describe('migration 141 agrees with the code', () => {
     // Built from the constraint as it stands, not from a fixed list.
     expect(sql156).toContain('pg_get_constraintdef');
     expect(sql156).not.toMatch(/CHECK \(kind IN \('turn_unscored'/);
+  });
+
+  it('migration 160 adds exactly its own three kinds, from the constraint as it stands; its rollback names the same three', () => {
+    const name = '160_wave4_ending_and_output_integrity_kinds';
+    const read = (file: string) =>
+      readFileSync(fileURLToPath(new URL(`../../database/migrations/${file}`, import.meta.url)), 'utf8');
+    const sql160 = read(`${name}.sql`);
+    const wanted = /wanted TEXT\[\] := ARRAY\[([^\]]+)\]/.exec(sql160);
+    expect(wanted).not.toBeNull();
+    expect(wanted![1].split(',').map((v) => v.trim())).toEqual(quotedList(INTEGRITY_EVENT_KINDS_160));
+    expect(INTEGRITY_EVENT_KINDS).toEqual(expect.arrayContaining([...INTEGRITY_EVENT_KINDS_160]));
+    expect(sql160).toContain('pg_get_constraintdef');
+    expect(sql160).not.toMatch(/CHECK \(kind IN \('turn_unscored'/);
+    const rollback = read(`${name}_rollback.sql`);
+    for (const kind of INTEGRITY_EVENT_KINDS_160) expect(rollback).toContain(`'${kind}'`);
   });
 
   it('a kind a later migration adds is added to the constraint as it stands', () => {

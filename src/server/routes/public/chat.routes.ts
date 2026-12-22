@@ -695,12 +695,16 @@ export default function chatRoutes(): Router {
           return req.session?.userRole === 'demo' || req.session?.isSandbox === true;
         });
       if (detectMinorDisclosurePatterns(message).matched && !(await synthetic())) {
+        // Whether the confirmation itself answered: what the failure record
+        // below says went wrong.
+        let minorVerdictObtained = false;
         try {
           const { confirmMinorDisclosure, handleConfirmedMinor, MINOR_ELIGIBILITY_MESSAGE } = await import(
             '../../services/minorSafeguard.service.js'
           );
           const history = await getRecentSessionMessages(sessionId, 10);
           const verdict = await confirmMinorDisclosure(message, history, sessionId);
+          minorVerdictObtained = true;
           if (verdict.isMinor && verdict.confidence !== 'low') {
             // Score the turn for crisis BEFORE ending the session.
             //
@@ -772,6 +776,21 @@ export default function chatRoutes(): Router {
           }
         } catch (err) {
           log.error({ err }, '[MinorSafeguard] confirm failed (fail-open)');
+          // The turn is handled normally (unchanged, the owner's rule). The
+          // failure is an integrity event and a staff notice (harness wave 4,
+          // audit row 21), in the background.
+          void import('../../services/ageConfirmFailure.js')
+            .then((m) =>
+              m.noteAgeConfirmFailed({
+                sessionId,
+                channel: 'chat',
+                reason: minorVerdictObtained ? 'handling_error' : 'confirm_error',
+                attempts: 1,
+              }),
+            )
+            .catch((noteErr: unknown) =>
+              log.error({ err: noteErr }, '[MinorSafeguard] could not record the failed confirmation'),
+            );
         }
       }
 
@@ -1162,7 +1181,8 @@ export default function chatRoutes(): Router {
       const noteEnding = async () => {
         try {
           const { recordClientEnding } = await import('../../services/sessionEnding.service.js');
-          await recordClientEnding(sessionId, (req.body as { cause?: unknown } | undefined)?.cause);
+          const body = req.body as { cause?: unknown; crisisActive?: unknown } | undefined;
+          await recordClientEnding(sessionId, body?.cause, body?.crisisActive);
         } catch (e) {
           log.error({ err: e }, 'could not record how the chat session ended');
         }

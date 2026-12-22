@@ -102,6 +102,8 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
     'rule',
     'repeated',
     'count',
+    // A boolean: a crisis reply the guard could not screen and that was shown.
+    'unscreenedCrisisReply',
   ),
   'session:output-guard-shadow': fields('patterns', 'scores'),
   // A raw vendor error object, or a refusal line quoting the model's words.

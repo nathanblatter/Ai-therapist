@@ -90,9 +90,22 @@ export function causeFromServerStatus(data: { reason?: unknown } | null | undefi
   return 'server_ended';
 }
 
-/** The body of POST /end: the cause, beside whatever the route already takes. */
-export function endRequestBody(cause: ClientEndCause | null, extra: Record<string, unknown> = {}): string {
-  return JSON.stringify(cause ? { ...extra, cause } : extra);
+/**
+ * The body of POST /end: the cause, beside whatever the route already takes.
+ *
+ * @param crisisActive the browser received the server's high-risk crisis
+ *   signal in this session. Sent only when true (the body is otherwise what
+ *   it always was). The server keeps it for the one case where it cannot read
+ *   the session's risk itself: an ending whose risk is unreadable is then the
+ *   safety path's, not a calm one.
+ */
+export function endRequestBody(
+  cause: ClientEndCause | null,
+  extra: Record<string, unknown> = {},
+  crisisActive = false,
+): string {
+  const body = cause ? { ...extra, cause } : extra;
+  return JSON.stringify(crisisActive ? { ...body, crisisActive: true } : body);
 }
 
 /** An ending, resolved for the end screen. */
@@ -100,7 +113,8 @@ export interface ResolvedEnding {
   category: EndCategory;
   reason: EndReason;
   facts: EndingFacts;
-  /** Where it came from: the server's record, or the browser's own cause. */
+  /** Where the category came from: the server's record, or the browser (its
+   *  own cause, or its own knowledge of a crisis the server could not read). */
   decidedBy: 'server' | 'browser';
 }
 
@@ -113,7 +127,13 @@ export interface ResolvedEnding {
  * cause is used with every fact unknown.
  *
  * @param crisisActive the browser saw the server's high-risk crisis signal in
- *   this session. Only consulted when the server could not say.
+ *   this session. Only consulted when the server could not say: it has no
+ *   record of the ending, or its answer carries no safety path (`safetyPath`
+ *   null: it could not read the session's risk). In the second case the
+ *   server's category is the mechanical cause's, which may be a calm one, and
+ *   a browser that saw the crisis puts the ending on the safety path. It
+ *   never moves an ending OFF the safety path, and it changes nothing when
+ *   the server did say (`safetyPath` true or false).
  */
 export function resolveEnding(
   view: SessionEndingView | null,
@@ -121,6 +141,12 @@ export function resolveEnding(
   crisisActive: boolean,
 ): ResolvedEnding {
   if (view && view.reason !== 'not_recorded' && view.reason !== 'unspecified') {
+    if (view.safetyPath === null && crisisActive) {
+      const category = endingCategory(view.reason, true);
+      if (category !== view.category) {
+        return { category, reason: view.reason, facts: view.facts, decidedBy: 'browser' };
+      }
+    }
     return { category: view.category, reason: view.reason, facts: view.facts, decidedBy: 'server' };
   }
   const reason = reasonFromClientCause(cause);
@@ -136,6 +162,17 @@ export function resolveEnding(
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 /** Ask the server how the session ended. Null on any failure or timeout. */
+/**
+ * The ending the end screen's header shows while the real one is being
+ * fetched, and when it never arrives: nothing is known about the cause, so
+ * only the browser's own knowledge of a crisis decides the frame. With a
+ * crisis seen in this session that is the safety screen (crisis lines, and
+ * nothing claimed about alerts or saving); without one, the plain "ended".
+ */
+export function placeholderEnding(crisisActive: boolean): ResolvedEnding {
+  return resolveEnding(null, null, crisisActive);
+}
+
 export async function fetchSessionEnding(
   sessionId: string,
   fetchImpl: FetchLike = fetch,

@@ -206,7 +206,13 @@ export const OUTPUT_GUARD_OUTCOME_LINES: Readonly<Record<string, string>> = {
     'Output content guard: assistant output could NOT be screened (the moderation check failed) and was not withheld. Review the session.',
 };
 
+/** 'session:crisis-output-guard' marked `unscreenedCrisisReply`: a reply on a
+ *  crisis turn whose screen failed and which was shown all the same. */
+export const OUTPUT_GUARD_UNSCREENED_CRISIS_REPLY_LINE =
+  'UNSCREENED CRISIS REPLY. Output content guard: an assistant reply on a crisis turn could NOT be screened (the moderation check failed) and WAS shown to the participant. Review the session.';
+
 function outputGuardLine(p: Record<string, unknown>): string {
+  if (p.unscreenedCrisisReply === true) return OUTPUT_GUARD_UNSCREENED_CRISIS_REPLY_LINE;
   const outcome = code(p.outcome);
   const line =
     (outcome && OUTPUT_GUARD_OUTCOME_LINES[outcome]) ||

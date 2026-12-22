@@ -69,7 +69,36 @@ describe('why a server-side end happened is recorded (harness PRD P3)', () => {
   it('the abandoned-session sweep records `abandoned`', async () => {
     queryMock.mockResolvedValueOnce({ rows: [{ session_id: 'abandoned-r' }] });
     await sweepAbandonedSessions();
-    expect(recordServerEndingMock).toHaveBeenCalledExactlyOnceWith('abandoned-r', 'abandoned', { endedBy: 'system' });
+    // `seenByThisProcess` (harness wave 4): this process never saw a sign of
+    // life from it, which is what lets the ending record tell a session that
+    // did not come back after a server restart from one that was left.
+    expect(recordServerEndingMock).toHaveBeenCalledExactlyOnceWith('abandoned-r', 'abandoned', {
+      endedBy: 'system',
+      seenByThisProcess: false,
+    });
+  });
+
+  it('the sweep says when this process DID see the session (a rejoin, audio), so it is never called a restart', async () => {
+    noteSessionActivity('abandoned-seen');
+    queryMock.mockResolvedValueOnce({ rows: [{ session_id: 'abandoned-seen' }] });
+    await sweepAbandonedSessions();
+    expect(recordServerEndingMock).toHaveBeenCalledExactlyOnceWith('abandoned-seen', 'abandoned', {
+      endedBy: 'system',
+      seenByThisProcess: true,
+    });
+  });
+
+  it('a lost monitoring connection hands its specific cause to the ending record', async () => {
+    getSessionMock.mockResolvedValue({ session_id: 's-cause', status: 'active' });
+    await serverEndSession('s-cause', {
+      endedBy: 'system',
+      reason: 'sideband_lost',
+      sidebandCause: 'no monitoring connection for 95 s (not back after a server restart)',
+    });
+    expect(recordServerEndingMock).toHaveBeenCalledExactlyOnceWith('s-cause', 'sideband_lost', {
+      endedBy: 'system',
+      sidebandCause: 'no monitoring connection for 95 s (not back after a server restart)',
+    });
   });
 
   it.each([

@@ -148,6 +148,21 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 session's crisis state could not be read and
  *                                 a researcher not on duty was served it as a
  *                                 responder (migration 156; one per outage)
+ *   ending_recorded_late          the record of how the session ended could
+ *                                 not be written when it ended and was
+ *                                 written by a background retry (migration
+ *                                 160; reason: write_failed, write_timed_out;
+ *                                 detail.late_by_ms)
+ *   output_unscreened_crisis_reply  with the output content guard on, a typed
+ *                                 reply on a crisis turn could not be
+ *                                 screened and was shown all the same
+ *                                 (migration 160; reason: the screen's
+ *                                 failure; detail.crisis_turn)
+ *   age_confirm_failed            the under-18 pattern screen matched and the
+ *                                 confirmation could not be obtained; the
+ *                                 session continued (migration 160; reason:
+ *                                 confirm_error, handling_error; detail.channel,
+ *                                 .attempts)
  */
 export const INTEGRITY_EVENT_KINDS_141 = [
   'turn_unscored',
@@ -162,6 +177,14 @@ export const INTEGRITY_EVENT_KINDS_141 = [
 /** Kinds added to the CHECK by migration 156 (the staff live feed). Until it
  *  is applied a write of one of these is dropped and logged. */
 export const INTEGRITY_EVENT_KINDS_156 = ['org_unknown_broadcast', 'gate_state_unknown_view'] as const;
+/** Kinds added to the CHECK by migration 160 (endings, the output guard, the
+ *  age gate). Until it is applied a write of one of these is dropped, logged
+ *  and counted as a lost safety write. */
+export const INTEGRITY_EVENT_KINDS_160 = [
+  'ending_recorded_late',
+  'output_unscreened_crisis_reply',
+  'age_confirm_failed',
+] as const;
 export const INTEGRITY_EVENT_KINDS = [
   ...INTEGRITY_EVENT_KINDS_141,
   // Added by migration 152 (a turn that was never risk-assessed).
@@ -169,6 +192,7 @@ export const INTEGRITY_EVENT_KINDS = [
   // Added by migration 153 (the crisis card).
   'card_not_shown',
   ...INTEGRITY_EVENT_KINDS_156,
+  ...INTEGRITY_EVENT_KINDS_160,
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
@@ -185,6 +209,9 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   card_not_shown: "Crisis card not confirmed on the participant's screen",
   org_unknown_broadcast: 'Safety alert sent to every organisation without details',
   gate_state_unknown_view: 'Served to a researcher not on duty while its crisis state was unreadable',
+  ending_recorded_late: 'How the session ended was recorded late',
+  output_unscreened_crisis_reply: 'Assistant reply on a crisis turn shown without an output screen',
+  age_confirm_failed: 'Under-18 check could not be confirmed; the session continued',
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -234,6 +261,12 @@ const REASON_LABEL: Record<string, string> = {
   sandbox_status_unconfirmed: 'an old "sandbox account" reading could not be confirmed',
   no_organization: 'the participant has no organisation on record',
   state_read_failed: 'the session-state read was failing',
+  // Harness wave 4 (migration 160).
+  write_failed: 'the first write failed; a background retry wrote it',
+  write_timed_out: 'the first write did not finish in time; a background retry wrote it',
+  confirm_error: 'the confirmation call failed',
+  handling_error: 'the check failed before it could finish',
+  legacy_client: 'the participant browser runs a page from before display confirmation and cannot confirm',
 };
 
 /** Reasons that say more than their kind's label does: the whole line. */

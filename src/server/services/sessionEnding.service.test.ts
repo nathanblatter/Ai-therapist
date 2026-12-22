@@ -60,6 +60,8 @@ const evidence = (over: Partial<EndingEvidence> = {}): EndingEvidence => ({
   flagIsRecoveryStampOnly: false,
   conversationMessages: 4,
   vendorEvents: [],
+  createdAt: null,
+  lastMessageAt: null,
   ...over,
 });
 const HIGH = { crisisFlagged: true, crisisSeverity: 'high' };

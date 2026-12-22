@@ -484,6 +484,23 @@ the column; the recorded statuses and events are lost, nothing else).
 Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
 (`INTEGRITY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
 
+**Migration 160** (harness wave 4) adds three kinds to the `kind` CHECK, built from the live
+definition so it does not depend on which earlier kind migrations are applied:
+`ending_recorded_late`, `output_unscreened_crisis_reply`, `age_confirm_failed`
+(`docs/crisis.md`). None of them sets a flag in the view. Until it is applied, a write of
+one of these kinds is refused by the CHECK, logged and counted as a lost safety write; the
+staff notices that go with them are sent regardless. Rollback:
+`160_wave4_ending_and_output_integrity_kinds_rollback.sql` deletes the rows of those three
+kinds (they cannot be regenerated) and restores the CHECK without them.
+
+`session_endings` gains no column in wave 4. Its `reason` may now be `server_restarted`
+(the column has no CHECK), and `detail` may carry `safety_path_from`,
+`risk_state_unreadable_at_end`, `reported_reason`, `reason_replaced_because`,
+`sideband_cause` (composed by server code, at most 200 characters, never vendor or
+participant text), `spanned_server_restart`, `server_process_started_at`,
+`client_crisis_active` and, on a row a background retry wrote, `recorded_late`,
+`recorded_late_by_ms`, `recorded_late_first_attempt`, `recorded_late_attempts`.
+
 ## Owed safety steers and the sideband watch (migration 154, harness PRD rows 18 and 19)
 
 - **`owed_safety_steers`**: `owed_id` BIGSERIAL, `session_id` (FK, ON DELETE CASCADE),
@@ -628,7 +645,9 @@ where not null; NULL on rows from before and on legacy join-replay rows), `shown
 `ack_source` (`<socket|http>:<surface>`, or `covered_by_later_card`), `send_count` (1 + the
 re-sends), `last_sent_at`, `last_sent_via` (`join`, `timer`, `sweep`), `not_shown_at`
 and `not_shown_reason` (the verdict: `not_acknowledged`, `participant_unreachable`,
-`room_unreadable`, `legacy_client`, `harness_or_demo`), `not_shown_alert_at` (the staff alert
+`room_unreadable`, `legacy_client`, `harness_or_demo`; for a card below high, which never
+alerts, `below_high_not_acknowledged`, `below_high_participant_unreachable`,
+`below_high_room_unreadable`, `below_high_legacy_client`), `not_shown_alert_at` (the staff alert
 was sent; the only column "staff were alerted" is read from), `not_shown_alert_try_at` (the
 30 s lease of the instance sending that alert) and `closed_unseen_at` (the participant
 closed the card while it was not on screen; not a confirmation). A partial index covers

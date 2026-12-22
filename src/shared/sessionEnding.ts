@@ -68,6 +68,11 @@ export const END_REASONS = [
   'start_failed',
   /** Any other server-side failure that ended the session. */
   'server_error',
+  /** A server restart or deploy: the server process that held the session
+   *  went away and the session did not come back on the one that replaced it
+   *  (see restartEvidence in services/sessionEnding.service.ts for exactly
+   *  what the server must hold to say so). */
+  'server_restarted',
   // ---- unknown ----
   /** The server swept the session up after a disconnect or long inactivity;
    *  it cannot tell a closed laptop from a dead network. */
@@ -135,6 +140,7 @@ const BASE_CATEGORY: Record<EndReason, EndCategory> = {
   voice_service_failed: 'paused_our_side',
   start_failed: 'paused_our_side',
   server_error: 'paused_our_side',
+  server_restarted: 'paused_our_side',
   abandoned: 'unknown',
   unspecified: 'unknown',
   not_recorded: 'unknown',
@@ -157,6 +163,15 @@ export function endingCategory(reason: EndReason, safetyPath: boolean): EndCateg
   if (safetyPath && !SAFETY_PATH_EXEMPT.has(reason)) return 'handed_to_person';
   return BASE_CATEGORY[reason];
 }
+
+/**
+ * What the sideband gap watch puts in the cause of an unmonitored ending that
+ * had waited for a restarted server to re-attach
+ * (services/sidebandGapWatch.service.ts enforceWaitingGaps: "... (not back
+ * after a server restart)"). The ending service reads it to name the ending
+ * `server_restarted`; a source-scan test holds the two files to this phrase.
+ */
+export const SIDEBAND_CAUSE_RESTART_MARKER = 'after a server restart';
 
 /** The reason a server-side end is stored as, from the `reason` string the
  *  server's own end paths already pass around. Unrecognised: `server_error`,

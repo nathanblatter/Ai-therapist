@@ -57,6 +57,7 @@ import {
   createEndCauseTracker,
   endRequestBody,
   fetchSessionEnding,
+  placeholderEnding,
   reportEndScreen,
   resolveEnding,
   screenShown,
@@ -2977,7 +2978,7 @@ export default function App() {
           await fetch(`/api/sessions/${endingSessionId}/end`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: endRequestBody(endCause),
+            body: endRequestBody(endCause, {}, crisisActiveRef.current),
           });
         } catch (error) {
           console.error('Failed to end session:', error);
@@ -3448,7 +3449,7 @@ export default function App() {
           await fetch('/api/chat/end', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: endRequestBody(endCause, { sessionId }),
+            body: endRequestBody(endCause, { sessionId }, crisisActiveRef.current),
           });
         } catch (error) {
           console.error('Failed to end chat session:', error);
@@ -3554,7 +3555,7 @@ export default function App() {
             await fetch(`/api/sessions/${endedSessionId}/end`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: endRequestBody(endCause),
+              body: endRequestBody(endCause, {}, crisisActiveRef.current),
             });
           } catch (error) {
             console.error('Failed to end session:', error);
@@ -3642,7 +3643,9 @@ export default function App() {
         type: 'application/json',
       });
       // `cause`: the participant closed or left the page (harness PRD P3).
-      const endBlob = new Blob([endRequestBody('page_closed', { sessionId })], { type: 'application/json' });
+      const endBlob = new Blob([endRequestBody('page_closed', { sessionId }, crisisActiveRef.current)], {
+        type: 'application/json',
+      });
 
       // The recording's unsent tail goes first, before the /end that finalises
       // it, inside what the browser's 64 KiB beacon budget leaves after the
@@ -4430,11 +4433,15 @@ export default function App() {
               onDismiss={() => setPostSessionData(null)}
               // P3 honest endings (switch on only): how this session ended, in
               // place of "Session complete". Never the old heading with the
-              // switch on: an ending nobody could resolve says only that.
+              // switch on: an ending nobody could resolve says only that,
+              // unless this browser saw the session's high-risk crisis
+              // signal: then the placeholder is the safety screen with the
+              // crisis lines, while the real ending is fetched and if it
+              // never arrives (lib/sessionEnding placeholderEnding).
               header={
                 surfaces.endingHeader ? (
                   <SessionEndingHeader
-                    ending={postSessionData.ending ?? resolveEnding(null, null, false)}
+                    ending={postSessionData.ending ?? placeholderEnding(crisisActiveRef.current)}
                     crisisContact={crisisContact}
                   />
                 ) : undefined

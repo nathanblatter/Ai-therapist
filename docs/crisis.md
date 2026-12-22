@@ -528,6 +528,9 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   | `vendor_cut_participant_turn` | At that cut, participant words were still arriving (`in_flight`: scored as far as heard), or the assistant had finished and nothing of the participant was transcribed (`untranscribed`: the filter acted on speech the server never saw) | as named |
   | `sideband_gap` | The sideband rejoined a call after longer than the vendor replays (`reconnect`, with `away_ms`), or after a server restart or on another container, so the gap length is unknown (`reattach`). Or no app instance held the sideband of a session with risk on record or an owed steer for 30 seconds (`unmonitored`, with `gap_ms`, `basis` and `enforced`; see "State that outlives a process"); a sideband attached after a gap nobody had declared (`reattached_after_gap`, with `gap_ms`); or a declaration corrected because the call had in fact finished (`declared_after_call_finished`: kept on the record, not a gap, does not set the flag) | as named |
   | `org_unknown_broadcast` | A safety-critical staff event was sent to every organization as a minimal payload because the session's organization could not be determined in time; `detail.outcome` says how the alert ended (`delivered`: the full event reached the owning organization; `sandbox_retracted`: the session was a sandbox account's and the alert was withdrawn; `irb_study_fallback`: nothing resolved and the full event went to the irb-study researchers), `detail.full_delivered` is true only for `delivered`, and `detail.alert_id` names the alert (`docs/caseload-rbac.md`). Migration 156 | `session_row_missing`, `session_lookup_failed`, `session_lookup_slow`, `organization_lookup_failed`, `organization_lookup_slow`, `sandbox_status_unconfirmed`, `no_organization` |
+  | `ending_recorded_late` | The first write of how the session ended failed or did not finish inside 1.5 s; a background retry wrote it. `detail.late_by_ms`, `detail.attempts`, `detail.ending_reason`. The ending row itself carries `detail.recorded_late`. Migration 160 | `write_failed`, `write_timed_out` |
+  | `output_unscreened_crisis_reply` | With the output content guard on, a typed reply on a crisis turn could not be screened and was shown (the rule above). Migration 160 | the screen's failure reason |
+  | `age_confirm_failed` | The under-18 pattern screen matched and the confirmation could not be obtained. The session was not ended or held (the gate ends sessions and must not on a guess); staff get one notice per session (`services/ageConfirmFailure.ts`). `detail.channel`, `detail.attempts`. Migration 160 | `confirm_error`, `handling_error` |
   | `gate_state_unknown_view` | With the researcher redaction gate on, the session's crisis state could not be read and a researcher not on duty was served it as a responder; one per session per outage, with `detail.views` and `detail.outage_ms` (`docs/data-access-boundary.md` §8.1). Migration 156 | `state_read_failed` |
 
   Recording is fire-and-forget and never throws into the pipeline. It is off under
@@ -2164,7 +2167,23 @@ calibrated against the account's real limit.
     shown**, recorded as `unscreened`, and staff are told. The pipeline has just steered the
     model into the safety protocol; replacing those questions with "try again" because the
     moderation endpoint was down takes the safety response away from the person who needs it.
-    **This is a default taken in code, for the study owner to confirm.**
+    **This is a default taken in code, for the study owner to confirm.** From harness wave 4
+    it is loud: an `output_unscreened_crisis_reply` integrity event on the session
+    (migration 160), the staff notice is marked `unscreenedCrisisReply` and reads
+    "UNSCREENED CRISIS REPLY", and the process counts it
+    (`utils/outputGuardCounts.ts` `outputGuardFailureSnapshot()`, the read function for the
+    health strip).
+- **A failed voice screen always writes its row** (harness wave 4). With the guard on, an
+  assistant voice turn whose screen failed is recorded every time; only the staff notice is
+  throttled (rows past the first in the window carry `detail.staff_notice: 'throttled'`).
+  Shadow mode is unchanged: its rows are capped per session.
+- **GPT-Live tool calls** go through the same gate as chat and Grok
+  (`services/liveToolArtefactGate.ts`, one call site in the sideband manager). A held call is
+  not run; its transcript row and staff events carry a marker and a hash, never the
+  arguments; the model gets the existing "nothing is on the participant's screen" result.
+  A display-only overlay the browser would otherwise draw by itself after 1.5 s
+  (`show_journaling_prompt`, `display_session_recap`) is screened with a 1 s bound and the
+  "hidden" outcome is sent the moment the verdict is known.
 - **The model's own history** holds `WITHHELD_HISTORY_MARKER` in place of a withheld reply:
   an internal note that the reply was not delivered. Not the fixed text: that sentence says
   the system could not be reached, which is untrue of the conversation and, repeated, teaches
@@ -2672,10 +2691,23 @@ and whenever the tab becomes visible again, the page asks
 - `participant_unreachable`: no participant browser was connected.
 - `room_unreadable`: who is connected could not be read (the socket adapter failed) for 60 s
   after the card (`CARD_ROOM_UNREADABLE_AFTER_MS`). Until then no verdict is written.
-- `legacy_client` (only an older browser in the room) and `harness_or_demo` (a demo or
-  red-team harness session): recorded, no alert.
+- `legacy_client`: only a browser from before display confirmation was in the room. That
+  page draws the card as it always did; it cannot confirm it and is not re-sent it on a
+  timer. From harness wave 4 this raises the staff notice too, once, with its own words
+  ("CRISIS CARD CANNOT BE CONFIRMED ON SCREEN").
+- `harness_or_demo` (a demo or red-team harness session): recorded, no alert.
 
-The first three raise a `card_not_shown` integrity event, once, and the staff alert.
+The first four raise a `card_not_shown` integrity event, once, and the staff alert.
+
+**Below high** (harness wave 4). A medium card or a vendor-stop card that is not confirmed
+within the same 20 s gets a verdict as well: `below_high_not_acknowledged`,
+`below_high_participant_unreachable`, `below_high_room_unreadable` or
+`below_high_legacy_client` (`recordCardUnconfirmedBelowHigh`). It is a record only: the
+session trace and the crisis panel read it; there is no staff alert and no integrity event
+below high (that rule is unchanged), the card keeps being re-sent, and a later confirmation
+is recorded after it. The verdict is written by the instance that emitted the card, on an
+in-process timer: it is not swept, so a restart inside those 20 s leaves the row with no
+verdict (it then reads "sent, not confirmed" as before).
 
 **Who may write a verdict.** Never a pager-blanked harness process
 (`utils/pagerBlankedProcess.ts`: `SOCKET_PG_ADAPTER=off`, `REDTEAM_HARNESS_PROCESS=1` or

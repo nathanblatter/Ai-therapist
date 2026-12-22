@@ -114,6 +114,16 @@ export interface EndingEvidence {
   conversationMessages: number;
   /** Vendor-termination events recorded against the session. */
   vendorEvents: string[];
+  /** When the session row was created. Null: not readable as a time. */
+  createdAt: Date | null;
+  /** The newest stored message of any kind; null when there is none. */
+  lastMessageAt: Date | null;
+}
+
+function asDate(value: unknown): Date | null {
+  if (value === null || value === undefined) return null;
+  const d = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(d.getTime()) ? null : d;
 }
 
 /** What the server already holds about a session that bears on how it ended.
@@ -129,8 +139,12 @@ export async function getEndingEvidence(sessionId: string): Promise<EndingEviden
     own_flag: boolean | null;
     conversation_messages: string | number;
     vendor_events: string[] | null;
+    created_at: Date | string | null;
+    last_message_at: Date | string | null;
   }>(
     `SELECT ts.status, ts.ended_by, ts.session_type, ts.crisis_flagged, ts.crisis_severity,
+            ts.created_at,
+            (SELECT max(m.created_at) FROM messages m WHERE m.session_id = ts.session_id) AS last_message_at,
             EXISTS (SELECT 1 FROM crisis_events ce
                      WHERE ce.session_id = ts.session_id
                        AND ce.event_type = 'flagged'
@@ -162,6 +176,8 @@ export async function getEndingEvidence(sessionId: string): Promise<EndingEviden
     flagIsRecoveryStampOnly: row.recovery_stamp === true && row.own_flag !== true,
     conversationMessages: Number(row.conversation_messages) || 0,
     vendorEvents: row.vendor_events ?? [],
+    createdAt: asDate(row.created_at),
+    lastMessageAt: asDate(row.last_message_at),
   };
 }
 

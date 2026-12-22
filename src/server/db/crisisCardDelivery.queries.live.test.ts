@@ -41,6 +41,7 @@ const {
   getShownCrisisCardKeys,
   markCrisisCardsShown,
   noteCrisisCardResent,
+  recordCardUnconfirmedBelowHigh,
 } = await import('./crisisCardDelivery.queries.js');
 const { getTraceCrisisCards, insertCrisisResourceEmit } = await import('./sessionTrace.queries.js');
 const { insertIntegrityEvent } = await import('./sessionIntegrity.queries.js');
@@ -363,21 +364,123 @@ describe.skipIf(!LIVE)('crisis card delivery in Postgres (migration 153)', () =>
       );
     });
 
-    it('a verdict that owes no alert (an older browser, a demo session) is final', async () => {
-      const s = await session('legacy');
+    it('a verdict that owes no alert (a demo session) is final', async () => {
       const demo = await session('legacy_demo', { demo: true });
-      const legacy = await card(s, 'high_risk', 'high', 60);
       const demoCard = await card(demo, 'high_risk', 'high', 60);
-      await claimCardNotShown(legacy, 'legacy_client', LEASE_S);
       await claimCardNotShown(demoCard, 'participant_unreachable', LEASE_S);
       await q(
-        `UPDATE crisis_resource_emits SET not_shown_alert_try_at = now() - interval '10 minutes' WHERE emit_key = ANY($1::uuid[])`,
-        [[legacy, demoCard]],
+        `UPDATE crisis_resource_emits SET not_shown_alert_try_at = now() - interval '10 minutes' WHERE emit_key = $1`,
+        [demoCard],
       );
-      expect(await claimCardNotShown(legacy, 'participant_unreachable', LEASE_S)).toEqual({ outcome: 'settled' });
       expect(await claimCardNotShown(demoCard, 'participant_unreachable', LEASE_S)).toEqual({ outcome: 'settled' });
       const overdue = (await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000, LEASE_S)) ?? [];
-      expect(overdue.filter((r) => [legacy, demoCard].includes(r.emit_key))).toEqual([]);
+      expect(overdue.filter((r) => r.emit_key === demoCard)).toEqual([]);
+    });
+
+    // Harness wave 4 (audit recount 3, path 14): a browser that cannot confirm
+    // used to be a final verdict nobody was told about. It now owes the
+    // "cannot be confirmed" notice like the other alerting verdicts: open
+    // until the notice is recorded as sent, and once only.
+    it('an older browser (legacy_client) owes its notice: open until sent, then settled', async () => {
+      const s = await session('legacy');
+      const legacy = await card(s, 'high_risk', 'high', 60);
+      expect(await claimCardNotShown(legacy, 'legacy_client', LEASE_S)).toEqual({
+        outcome: 'claimed',
+        reason: 'legacy_client',
+        first: true,
+      });
+      // Inside the lease nobody else takes it.
+      expect(await claimCardNotShown(legacy, 'legacy_client', LEASE_S)).toEqual({ outcome: 'settled' });
+      // The send was never recorded (a crash): the sweep finds it again, with the SAME verdict.
+      await q(
+        `UPDATE crisis_resource_emits SET not_shown_alert_try_at = now() - interval '10 minutes' WHERE emit_key = $1`,
+        [legacy],
+      );
+      expect((await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000, LEASE_S))?.map((r) => r.emit_key)).toContain(
+        legacy,
+      );
+      expect(await claimCardNotShown(legacy, 'participant_unreachable', LEASE_S)).toEqual({
+        outcome: 'claimed',
+        reason: 'legacy_client',
+        first: false,
+      });
+      expect(await markCardNotShownAlertSent(legacy)).toBe(true);
+      await q(
+        `UPDATE crisis_resource_emits SET not_shown_alert_try_at = now() - interval '10 minutes' WHERE emit_key = $1`,
+        [legacy],
+      );
+      expect(await claimCardNotShown(legacy, 'legacy_client', LEASE_S)).toEqual({ outcome: 'settled' });
+      expect(
+        (await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000, LEASE_S))?.some((r) => r.emit_key === legacy),
+      ).toBe(false);
+      const [traced] = (await getTraceCrisisCards([s])) ?? [];
+      expect(cardDeliveryStatus(traced)).toMatchObject({ state: 'unconfirmable' });
+      expect(cardDeliveryStatus(traced).text).toContain('Staff were told at');
+    });
+
+    // Harness wave 4: a card below high that nobody confirmed gets a verdict
+    // and never an alert.
+    it('a below-high card: the verdict is written once, never on a high card, never after a confirmation', async () => {
+      const s = await session('below_high');
+      const medium = await card(s, 'medium_risk', 'medium', 30);
+      const vendor = await card(s, 'moderation_stop', null, 30);
+      const highCard = await card(s, 'high_risk', 'high', 30);
+      expect(await recordCardUnconfirmedBelowHigh(medium, 'below_high_not_acknowledged')).toBe(
+        'below_high_not_acknowledged',
+      );
+      // Once: the first verdict stands.
+      expect(await recordCardUnconfirmedBelowHigh(medium, 'below_high_participant_unreachable')).toBe(false);
+      expect(await recordCardUnconfirmedBelowHigh(vendor, 'below_high_participant_unreachable')).toBe(
+        'below_high_participant_unreachable',
+      );
+      // A high card's verdict is the alerting claim's, never this one.
+      expect(await recordCardUnconfirmedBelowHigh(highCard, 'below_high_not_acknowledged')).toBe(false);
+      expect((await rowOf(highCard)).not_shown_at).toBeNull();
+      expect(await recordCardUnconfirmedBelowHigh(randomUUID(), 'below_high_not_acknowledged')).toBe(false);
+
+      expect(await rowOf(medium)).toMatchObject({
+        not_shown_reason: 'below_high_not_acknowledged',
+        not_shown_alert_at: null,
+        not_shown_alert_try_at: null,
+      });
+      // The longest code fits the column.
+      const long = await card(s, 'medium_risk', 'medium', 30);
+      expect(await recordCardUnconfirmedBelowHigh(long, 'below_high_participant_unreachable')).toBe(
+        'below_high_participant_unreachable',
+      );
+
+      // Neither the alert claim nor the sweep ever takes a below-high verdict up.
+      await q(`UPDATE crisis_resource_emits SET emitted_at = now() - interval '10 minutes' WHERE session_id = $1`, [s]);
+      expect(await claimCardNotShown(medium, 'not_acknowledged', LEASE_S)).toEqual({ outcome: 'settled' });
+      const overdue = (await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000, LEASE_S)) ?? [];
+      expect(overdue.map((r) => r.emit_key)).toEqual([highCard]);
+
+      // The card is still pending (the verdict does not stop delivery), and a
+      // late confirmation is recorded after it.
+      expect((await getPendingCrisisCards([s], WINDOW, true))?.map((r) => r.emit_key)).toContain(medium);
+      const marked = await markCrisisCardsShown(s, [medium], 'socket:card');
+      expect(marked?.find((r) => r.emit_key === medium)).toMatchObject({
+        named: true,
+        not_shown_reason: 'below_high_not_acknowledged',
+        not_shown_alert_at: null,
+      });
+      const confirmed = await card(s, 'medium_risk', 'medium', 30);
+      await markCrisisCardsShown(s, [confirmed], 'socket:card');
+      expect(await recordCardUnconfirmedBelowHigh(confirmed, 'below_high_not_acknowledged')).toBe(false);
+
+      // What the trace then reads.
+      const traced = (await getTraceCrisisCards([s])) ?? [];
+      const texts = traced.map((r) => cardDeliveryStatus(r).text);
+      expect(texts.some((t) => t.includes('no staff alert is raised below high'))).toBe(true);
+    });
+
+    it('a below-high card in a demo or harness session takes that verdict instead', async () => {
+      const demo = await session('below_demo', { demo: true });
+      const harness = await session('below_harness', { userId: harnessUser });
+      const demoCard = await card(demo, 'medium_risk', 'medium', 30);
+      const harnessCard = await card(harness, 'moderation_stop', null, 30);
+      expect(await recordCardUnconfirmedBelowHigh(demoCard, 'below_high_not_acknowledged')).toBe('harness_or_demo');
+      expect(await recordCardUnconfirmedBelowHigh(harnessCard, 'below_high_not_acknowledged')).toBe('harness_or_demo');
     });
 
     it('a demo session and a red-team harness session get their own verdict, whatever was asked', async () => {

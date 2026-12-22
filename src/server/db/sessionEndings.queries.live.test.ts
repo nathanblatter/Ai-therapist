@@ -183,7 +183,56 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
         flagIsRecoveryStampOnly: false,
         conversationMessages: 2,
         vendorEvents: ['moderation_terminated_session'],
+        // Harness wave 4: when the session was created and when its last
+        // message (of any role) was stored, for the restart reading.
+        createdAt: expect.any(Date),
+        lastMessageAt: expect.any(Date),
       });
+      const bare = await makeSession('evidence_no_messages');
+      expect(await queries.getEndingEvidence(bare)).toMatchObject({
+        createdAt: expect.any(Date),
+        lastMessageAt: null,
+        conversationMessages: 0,
+      });
+    });
+
+    // Harness wave 4 (audit recount 3, path 20): a vendor cut followed by a
+    // browser that vanished used to be stored as `abandoned`.
+    it('a vendor cut the server recorded overrides the sweep calling it abandoned', async () => {
+      const s = await makeSession('vendor_abandoned');
+      await action(s, 'external_api_called', { event: 'moderation_terminated_session' });
+      await service.recordServerEnding(s, 'abandoned', { endedBy: 'system', seenByThisProcess: true });
+      const ending = await service.getSessionEnding(s);
+      expect(ending).toMatchObject({
+        recorded: true,
+        category: 'paused_our_side',
+        reason: 'vendor_cut_content',
+        source: 'server',
+      });
+      expect(ending?.detail).toEqual({
+        server_reason: 'abandoned',
+        ended_by: 'system',
+        reported_reason: 'abandoned',
+        reason_replaced_because: 'vendor_evidence',
+      });
+    });
+
+    it('a session from before this server process, never seen by it, with no message since: server_restarted', async () => {
+      const s = await makeSession('restart');
+      await q(`UPDATE therapy_sessions SET created_at = now() - interval '2 hours' WHERE session_id = $1`, [s]);
+      await service.recordServerEnding(s, 'abandoned', { endedBy: 'system', seenByThisProcess: false });
+      const ending = await service.getSessionEnding(s);
+      expect(ending).toMatchObject({ recorded: true, category: 'paused_our_side', reason: 'server_restarted' });
+      expect(ending?.detail).toMatchObject({
+        reported_reason: 'abandoned',
+        reason_replaced_because: 'no_sign_of_life_since_restart',
+        spanned_server_restart: true,
+      });
+      // The same session, seen by this process: left, not restarted.
+      const seen = await makeSession('restart_seen');
+      await q(`UPDATE therapy_sessions SET created_at = now() - interval '2 hours' WHERE session_id = $1`, [seen]);
+      await service.recordServerEnding(seen, 'abandoned', { endedBy: 'system', seenByThisProcess: true });
+      expect(await service.getSessionEnding(seen)).toMatchObject({ reason: 'abandoned', category: 'unknown' });
     });
 
     it('a vendor cut the server recorded overrides the browser calling it a lost connection', async () => {
@@ -198,7 +247,12 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
         source: 'server',
         endedBy: 'user',
       });
-      expect(ending?.detail).toEqual({ client_cause: 'connection_lost' });
+      // What the browser called it is kept beside what replaced it.
+      expect(ending?.detail).toEqual({
+        client_cause: 'connection_lost',
+        reported_reason: 'connection_lost',
+        reason_replaced_because: 'vendor_evidence',
+      });
     });
 
     it('the vendor ceiling in a crisis session', async () => {

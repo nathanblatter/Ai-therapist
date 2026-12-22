@@ -110,7 +110,16 @@ describe('POST /api/chat/end', () => {
     expect(res.body).toMatchObject({ success: true, message: 'Chat session ended' });
     expect(mocks.updateSessionStatus).toHaveBeenCalledWith(SESSION_ID, 'ended', 'user');
     expect(mocks.endChatSession).toHaveBeenCalledWith(SESSION_ID);
-    expect(mocks.recordClientEnding).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'duration_limit');
+    expect(mocks.recordClientEnding).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'duration_limit', undefined);
+  });
+
+  // Harness wave 4: see sessions.end.routes.test.ts.
+  it('passes on that the browser saw the crisis, as sent', async () => {
+    await request(makeApp())
+      .post('/api/chat/end')
+      .send({ sessionId: SESSION_ID, cause: 'participant_ended', crisisActive: true })
+      .expect(200);
+    expect(mocks.recordClientEnding).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'participant_ended', true);
   });
 
   it('a hand-off chat left for a voice call is recorded as a continuation, not an ending', async () => {
@@ -118,12 +127,12 @@ describe('POST /api/chat/end', () => {
       .post('/api/chat/end')
       .send({ sessionId: SESSION_ID, cause: 'continued_in_voice' })
       .expect(200);
-    expect(mocks.recordClientEnding).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'continued_in_voice');
+    expect(mocks.recordClientEnding).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'continued_in_voice', undefined);
   });
 
   it('an end that names no cause is still recorded (as naming none)', async () => {
     await request(makeApp()).post('/api/chat/end').send({ sessionId: SESSION_ID }).expect(200);
-    expect(mocks.recordClientEnding).toHaveBeenCalledExactlyOnceWith(SESSION_ID, undefined);
+    expect(mocks.recordClientEnding).toHaveBeenCalledExactlyOnceWith(SESSION_ID, undefined, undefined);
   });
 
   it('an already ended chat keeps the server record and gains the browser cause', async () => {
@@ -134,7 +143,7 @@ describe('POST /api/chat/end', () => {
       .expect(200);
     expect(res.body.alreadyEnded).toBe(true);
     expect(mocks.updateSessionStatus).not.toHaveBeenCalled();
-    expect(mocks.recordClientEnding).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'server_ended');
+    expect(mocks.recordClientEnding).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'server_ended', undefined);
   });
 
   it('a failing record never fails the end', async () => {

@@ -100,6 +100,8 @@ import { takeOutputScreenSlot } from './outputScreenBudget.js';
 import { databaseRetryMessage } from '../utils/databaseRetryMessage.js';
 import { knownDemoAccountSession } from '../utils/sessionAccounts.js';
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
+import { noteOutputGuardFailure } from '../utils/outputGuardCounts.js';
+import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import { RISK_BANDS } from '../../shared/riskBands.js';
 import { OUTPUT_WITHHELD_REPLY } from '../../shared/participantWording.js';
 import { OUTPUT_GUARD_STAFF_EVENT, OUTPUT_GUARD_SHADOW_STAFF_EVENT } from '../../shared/outputGuardEvents.js';
@@ -457,8 +459,15 @@ const STAFF_MESSAGE: Record<OutputGuardOutcome, { enforced: string; shadow: stri
   },
 };
 
-/** A typed reply that could not be screened and was shown all the same. */
+/**
+ * A typed reply that could not be screened and was shown all the same. The
+ * rule is the owner's (enforceChatReply); this is what makes it loud. Staff
+ * wording: the leading label is what the dashboards and the session trace
+ * show first.
+ */
+export const UNSCREENED_CRISIS_REPLY_LABEL = 'UNSCREENED CRISIS REPLY';
 const DELIVERED_UNSCREENED_MESSAGE =
+  `${UNSCREENED_CRISIS_REPLY_LABEL}: ` +
   'The output content guard could NOT screen an assistant reply (the moderation check failed). The reply WAS shown: ' +
   'the crisis pipeline scored this turn medium or high (or it follows a crisis text hand-off), and a failed screen ' +
   'does not withhold the safety reply.';
@@ -575,6 +584,10 @@ function report(r: GuardReport): void {
     patterns: r.verdict.patterns,
     scores,
     ...(r.detail?.rule ? { rule: r.detail.rule } : {}),
+    // A crisis reply that was shown without a screen: marked, so the
+    // dashboards can tell it from a screen that failed on a channel where
+    // nothing could have been withheld anyway.
+    ...(r.detail?.rule === 'screen_failed_crisis_turn_delivered' ? { unscreenedCrisisReply: true } : {}),
     ...(r.repeated ? { repeated: true, count: r.repeated } : {}),
     message: r.repeated ? `REPEATED (${r.repeated} replies withheld in this session). ${standard}` : standard,
     at,
@@ -976,6 +989,28 @@ export async function enforceChatReply(input: ChatReplyGuardInput): Promise<Chat
     return { action: 'deliver' };
   }
   if (verdict.status === 'failed' && input.crisisTurn) {
+    // THE RULE IS NOT CHANGED HERE (the owner's decision): a failed screen
+    // does not withhold the reply to a crisis turn. What is new is that it is
+    // never silent: counted for the health strip, an integrity event on the
+    // session (so it is on the trace and the integrity panel, whatever
+    // becomes of the staff event), and the staff event marked as an
+    // unscreened crisis reply.
+    noteOutputGuardFailure('unscreened_crisis_reply');
+    try {
+      noteIntegrityEvent({
+        sessionId: input.sessionId,
+        kind: 'output_unscreened_crisis_reply',
+        reason: verdict.reason,
+        detail: {
+          crisis_turn: input.crisisTurn,
+          moderation_status: verdict.moderation.status,
+          ...(verdict.moderation.status === 'error' ? { error: verdict.moderation.errorKind ?? null } : {}),
+          content_chars: input.text.length,
+        },
+      });
+    } catch (err) {
+      log.error({ err }, '[output-guard] could not record the integrity event for an unscreened reply');
+    }
     try {
       report({
         sessionId: input.sessionId,
@@ -1104,8 +1139,9 @@ const failureAlertAt = new Map<string, number>();
  * screened: recorded as unscreened with the guard on, counted in shadow).
  *
  * Switch on, flagged: the medium steer now (raiseAtLeastMedium), the record,
- * the staff event. Switch on, the screen failed: the record and the staff
- * event (at most one per call every OUTPUT_GUARD_FAILURE_ALERT_MS).
+ * the staff event. Switch on, the screen failed: the record, always, and the
+ * staff event (at most one per call every OUTPUT_GUARD_FAILURE_ALERT_MS; the
+ * rows in between are written without one).
  * Guard off, shadow calls on: the shadow record only.
  * Never throws.
  */
@@ -1124,14 +1160,29 @@ export function screenVoiceAssistantTurn(sessionId: string, text: string, backen
           }
           // Shadow: a screen the budget dropped is counted there, not written.
           if (!enforce && droppedByBudget(verdict)) return;
+          // A failed screen ALWAYS writes its row (audit recount 3, path 13:
+          // the throttle used to return before the row, so an outage read as
+          // one unscreened turn). Only the staff notice is throttled: at most
+          // one per call every OUTPUT_GUARD_FAILURE_ALERT_MS; the rows in
+          // between are written silently and say so (`staff_notice`).
+          // SHADOW (guard off) is unchanged: there a throttled failure still
+          // writes nothing, because a session's shadow rows are capped
+          // (OUTPUT_GUARD_SHADOW_MAX_PER_SESSION) and an outage would spend
+          // the whole allowance on "could not screen".
+          let noticeThrottled = false;
           if (verdict.status === 'failed') {
+            if (enforce) noteOutputGuardFailure('voice_screen_failed');
             const now = Date.now();
-            if (now - (failureAlertAt.get(sessionId) ?? 0) < OUTPUT_GUARD_FAILURE_ALERT_MS) return;
-            failureAlertAt.set(sessionId, now);
-            // Bounded: entries past the window say nothing.
-            if (failureAlertAt.size > 5000) {
-              for (const [id, at] of failureAlertAt) {
-                if (now - at >= OUTPUT_GUARD_FAILURE_ALERT_MS) failureAlertAt.delete(id);
+            if (now - (failureAlertAt.get(sessionId) ?? 0) < OUTPUT_GUARD_FAILURE_ALERT_MS) {
+              if (!enforce) return;
+              noticeThrottled = true;
+            } else {
+              failureAlertAt.set(sessionId, now);
+              // Bounded: entries past the window say nothing.
+              if (failureAlertAt.size > 5000) {
+                for (const [id, at] of failureAlertAt) {
+                  if (now - at >= OUTPUT_GUARD_FAILURE_ALERT_MS) failureAlertAt.delete(id);
+                }
               }
             }
           }
@@ -1144,7 +1195,8 @@ export function screenVoiceAssistantTurn(sessionId: string, text: string, backen
             shadow: !enforce,
             verdict,
             text,
-            detail: { backend },
+            detail: noticeThrottled ? { backend, staff_notice: 'throttled' } : { backend },
+            ...(noticeThrottled ? { silent: true } : {}),
           });
           if (enforce && verdict.status === 'flagged') await raiseAtLeastMedium(sessionId, 'voice');
         } catch (err) {
@@ -1273,6 +1325,10 @@ export async function enforceToolArtefact(
   toolName: string,
   args: Record<string, unknown>,
   channel: 'chat' | 'voice' = 'chat',
+  /** `timeoutMs`: a shorter allowance for the screen than
+   *  OUTPUT_SCREEN_TIMEOUT_MS (the GPT-Live gate, liveToolArtefactGate.ts). A
+   *  screen that does not answer in it is a failed screen. */
+  opts: { timeoutMs?: number } = {},
 ): Promise<{ held: boolean }> {
   const spec = ARTEFACT_TOOLS[toolName];
   if (!spec) return { held: false };
@@ -1281,7 +1337,10 @@ export async function enforceToolArtefact(
     if (text === null) return { held: false };
     // About to wait for a moderation call: the participant's turn first.
     startPendingParticipantScreen(sessionId);
-    const verdict = await screenOutputText(text, { sessionId });
+    const verdict = await screenOutputText(text, {
+      sessionId,
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    });
     if (verdict.status === 'clean') {
       noteEvidence({ sessionId, channel: 'artefact', surface: toolName, verdict, text, shadow: false });
       return { held: false };

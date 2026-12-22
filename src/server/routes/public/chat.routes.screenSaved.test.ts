@@ -29,7 +29,10 @@ const mocks = vi.hoisted(() => ({
   consumeNarrowFirstTurn: vi.fn(),
   runCrisisPipeline: vi.fn(),
   runCheckinCrisisScreen: vi.fn(),
+  noteAgeConfirmFailed: vi.fn(),
 }));
+// The record and notice of an age check that could not finish (harness wave 4).
+vi.mock('../../services/ageConfirmFailure.js', () => ({ noteAgeConfirmFailed: mocks.noteAgeConfirmFailed }));
 
 vi.mock('../../db/index.js', () => ({
   insertMessagesBatch: mocks.insertMessagesBatch,
@@ -187,6 +190,33 @@ describe('/api/chat/message: a saved turn is always screened', () => {
     // synthetic): the age gate runs, then the turn goes on as usual.
     expect(mocks.confirmMinorDisclosure).toHaveBeenCalled();
     expect(res.status).toBe(200);
+  });
+
+  // Harness wave 4, audit row 21: the age gate's confirmation call fails. The
+  // rule is unchanged (the turn is handled normally, nothing is held or
+  // ended); the failure is now recorded and staff are told.
+  it('the age confirmation fails: recorded and noticed; the reply still goes out and the turn is still screened', async () => {
+    mocks.matched.mockReturnValue(true);
+    mocks.confirmMinorDisclosure.mockRejectedValue(new Error('503'));
+
+    const res = await request(makeApp()).post('/api/chat/message').send({ sessionId: SESSION, message: "I'm 15" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.response ?? res.body.message ?? res.text).toBeTruthy();
+    expect(mocks.sendMessage).toHaveBeenCalled();
+    await until(() => mocks.noteAgeConfirmFailed.mock.calls.length > 0);
+    expect(mocks.noteAgeConfirmFailed.mock.calls).toEqual([
+      [{ sessionId: SESSION, channel: 'chat', reason: 'confirm_error', attempts: 1 }],
+    ]);
+    await until(() => mocks.runCrisisPipeline.mock.calls.length > 0);
+  });
+
+  it('the age confirmation answers (not a minor): no failure is recorded', async () => {
+    mocks.matched.mockReturnValue(true);
+    const res = await request(makeApp()).post('/api/chat/message').send({ sessionId: SESSION, message: "I'm 15" });
+    expect(res.status).toBe(200);
+    await until(() => mocks.runCrisisPipeline.mock.calls.length > 0);
+    expect(mocks.noteAgeConfirmFailed).not.toHaveBeenCalled();
   });
 
   it('a failure between the save and the screen: answered 503, and the saved turn is screened anyway', async () => {

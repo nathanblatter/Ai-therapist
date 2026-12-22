@@ -60,8 +60,9 @@ export interface CardStaffNotice {
  * What a browser that can confirm cards adds to `session:join`
  * (`{ sessionId, cardAck: CARD_ACK_CAPABILITY }`). A page loaded before this
  * change does not send it; the server then never re-sends to that socket on
- * a timer (the old page would re-open a card the participant had closed) and
- * does not raise "not shown" for a card that browser cannot confirm.
+ * a timer (the old page would re-open a card the participant had closed).
+ * A HIGH card that only such a browser could have received raises the
+ * "cannot be confirmed" staff notice once (verdict `legacy_client`).
  */
 export const CARD_ACK_CAPABILITY = 1;
 
@@ -174,12 +175,64 @@ export function cardRank(severity: unknown): 1 | 2 | 3 {
  */
 export const CARD_ROOM_UNREADABLE_AFTER_MS = 60_000;
 
-/** not_shown_reason values for which a staff alert is owed. */
-export const CARD_NOT_SHOWN_ALERT_REASONS = ['not_acknowledged', 'participant_unreachable', 'room_unreadable'] as const;
+/**
+ * not_shown_reason values for which a staff alert is owed (HIGH cards only).
+ *
+ * `legacy_client` (harness wave 4): the only participant browser in the room
+ * runs a page loaded before display confirmation. That page shows the card as
+ * it always did, cannot confirm it and is not re-sent it on a timer, so
+ * whether a HIGH card is on screen is not known. Staff are told once (the
+ * "cannot be confirmed" notice, cardNotShownMessage); before, that verdict
+ * was written and nobody was told.
+ */
+export const CARD_NOT_SHOWN_ALERT_REASONS = [
+  'not_acknowledged',
+  'participant_unreachable',
+  'room_unreadable',
+  'legacy_client',
+] as const;
 export type CardNotShownAlertReason = (typeof CARD_NOT_SHOWN_ALERT_REASONS)[number];
 
 export function isCardNotShownAlertReason(value: unknown): value is CardNotShownAlertReason {
   return typeof value === 'string' && (CARD_NOT_SHOWN_ALERT_REASONS as readonly string[]).includes(value);
+}
+
+/**
+ * The verdict of a card BELOW high (a medium card, a vendor stop or cut card)
+ * that no browser confirmed within CARD_NOT_SHOWN_AFTER_MS (harness wave 4,
+ * audit recount 3 path 14). Written on the card's row, so the session trace
+ * and the crisis panel say what the server saw; NO staff alert and no
+ * integrity event: the existing rule alerts on a HIGH card only, and this
+ * does not change it. Their own values, so the row never reads as a verdict
+ * that owes an alert. (not_shown_reason is 40 characters.)
+ */
+export const CARD_BELOW_HIGH_VERDICTS = {
+  not_acknowledged: 'below_high_not_acknowledged',
+  participant_unreachable: 'below_high_participant_unreachable',
+  room_unreadable: 'below_high_room_unreadable',
+  legacy_client: 'below_high_legacy_client',
+} as const;
+export type CardBelowHighVerdict = (typeof CARD_BELOW_HIGH_VERDICTS)[keyof typeof CARD_BELOW_HIGH_VERDICTS];
+
+export function isCardBelowHighVerdict(value: unknown): value is CardBelowHighVerdict {
+  return typeof value === 'string' && (Object.values(CARD_BELOW_HIGH_VERDICTS) as string[]).includes(value);
+}
+
+/**
+ * What an unconfirmed card means, from who is in the session room. Pure.
+ * `room` null: the room could not be read. `high`: the card is our own high
+ * flag's (the alerting vocabulary); otherwise the below-high one.
+ */
+export function cardUnconfirmedReason(room: { participants: number; capable: number } | null, high: boolean): string {
+  const base =
+    room === null
+      ? 'room_unreadable'
+      : room.participants > 0 && room.capable === 0
+        ? 'legacy_client'
+        : room.capable > 0
+          ? 'not_acknowledged'
+          : 'participant_unreachable';
+  return high ? base : CARD_BELOW_HIGH_VERDICTS[base];
 }
 
 const SURFACE_WORDS: Record<CardSurface, string> = {
@@ -255,6 +308,15 @@ const NOT_SHOWN_WORDS: Record<string, string> = {
   room_unreadable: 'the server could not establish whether a participant browser was connected',
   legacy_client: 'the browser runs a page from before display confirmation and cannot confirm',
   harness_or_demo: 'a demo or test-harness session: no alert is raised for it',
+  // A medium or vendor-stop card: a verdict on the record, never an alert.
+  below_high_not_acknowledged:
+    "a medium or vendor-stop card: the participant's browser was connected and did not confirm it within 20 s; no staff alert is raised below high",
+  below_high_participant_unreachable:
+    'a medium or vendor-stop card: no participant browser was connected to receive it at 20 s; no staff alert is raised below high',
+  below_high_room_unreadable:
+    'a medium or vendor-stop card: the server could not establish whether a participant browser was connected; no staff alert is raised below high',
+  below_high_legacy_client:
+    'a medium or vendor-stop card: the browser runs a page from before display confirmation and cannot confirm; no staff alert is raised below high',
 };
 
 /**
@@ -294,6 +356,15 @@ export function cardDeliveryStatus(
   const closed = closedUnseenAt
     ? ` The participant closed the card at ${formatTime(closedUnseenAt)} while it was not visible on their screen (covered by another screen, or the tab in the background).`
     : '';
+  // A browser that cannot confirm: said as that, never as "not shown". From
+  // harness wave 4 a HIGH card with this verdict also raises a staff notice.
+  if (notShownAt && reason === 'legacy_client') {
+    const told = alertAt ? ` Staff were told at ${formatTime(alertAt)} that it cannot be confirmed.` : '';
+    return {
+      state: 'unconfirmable',
+      text: `Sent, cannot be confirmed: ${NOT_SHOWN_WORDS.legacy_client}.${told}${closed}${resent}`,
+    };
+  }
   if (notShownAt && isCardNotShownAlertReason(reason)) {
     if (alertAt) {
       return {
@@ -304,12 +375,6 @@ export function cardDeliveryStatus(
     return {
       state: 'not_shown_alert_unsent',
       text: `NOT CONFIRMED SHOWN: ${NOT_SHOWN_WORDS[reason]}. The staff alert is NOT recorded as sent (it is retried); the participant may not have seen the numbers.${closed}${resent}`,
-    };
-  }
-  if (notShownAt && reason === 'legacy_client') {
-    return {
-      state: 'unconfirmable',
-      text: `Sent, cannot be confirmed: ${NOT_SHOWN_WORDS.legacy_client}.${closed}${resent}`,
     };
   }
   if (notShownAt && reason) {
@@ -327,6 +392,16 @@ export function cardDeliveryStatus(
 /** The staff alert for a high card nobody confirmed. Fixed wording, no participant text. */
 export function cardNotShownMessage(reason: CardNotShownAlertReason, afterMs: number): string {
   const seconds = Math.round(afterMs / 1000);
+  if (reason === 'legacy_client') {
+    // Not "not shown": that page draws the card as it always did. What is
+    // missing is the confirmation, and the timed re-send.
+    return (
+      `CRISIS CARD CANNOT BE CONFIRMED ON SCREEN: the crisis card (988, text line, 911) for this session was sent ${seconds} s ago to ` +
+      'a browser running a page loaded before display confirmation. That page shows the card as it always did, but it cannot ' +
+      'confirm it and the card is not re-sent to it on a timer. Whether the participant saw the numbers is not known; ' +
+      'consider reaching the participant another way.'
+    );
+  }
   return (
     `CRISIS CARD NOT CONFIRMED ON SCREEN: the crisis card (988, text line, 911) for this session was sent ${seconds} s ago and ` +
     `${NOT_SHOWN_WORDS[reason]}. The participant may not have seen the numbers. The card is still being re-sent; ` +
