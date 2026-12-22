@@ -169,17 +169,28 @@ export default function exportRoutes(): Router {
     try {
       // Researcher redaction gate (harness PRD R3): with it on, the opt-in
       // transcript files carry text only where it was redacted and checked.
+      // Researcher organisation scope (harness hardening, row 12(b)): the
+      // dataset holds only rows of the caller's organisation, applied in SQL
+      // by every query the build runs. orgIdFor throws when the organisation
+      // cannot be resolved and that reaches the catch below (500); it returns
+      // null only without a session, which requireRole has already refused.
+      // Either way a missing organisation is never an all-organisations
+      // export: null is the operator CLI's unscoped read, so refuse it here.
+      const orgId = await orgIdFor(req);
+      if (orgId === null) throw new Error('dataset export: the caller has no organisation');
+
       const gate = await researcherRedactionGateEnabled();
       const result = gate
-        ? await buildDataset(asOf, { includeTranscripts, verifiedOnly: true })
-        : await buildDataset(asOf, { includeTranscripts });
+        ? await buildDataset(asOf, { includeTranscripts, verifiedOnly: true, orgId })
+        : await buildDataset(asOf, { includeTranscripts, orgId });
 
-      // Access audit (091, fire-and-forget): who pulled the research dataset.
+      // Access audit (091, fire-and-forget): who pulled the research dataset,
+      // and for which organisation.
       void logDataAccess({
         accessedBy: req.session.userId ?? null,
         role: req.session.userRole ?? null,
         action: 'dataset_export',
-        detail: gate ? { asOf, includeTranscripts, gate: 'verified_only' } : { asOf, includeTranscripts },
+        detail: gate ? { asOf, includeTranscripts, gate: 'verified_only', orgId } : { asOf, includeTranscripts, orgId },
       });
 
       const dateStamp = asOf.slice(0, 10);

@@ -1,6 +1,7 @@
 // Admin content-retention / data-wipe endpoints (researcher only).
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
+import { staffReadScope } from '../../middleware/caseload.js';
 import { parsePagination } from '../../utils/pagination.js';
 import {
   updateRetentionSettings,
@@ -195,7 +196,9 @@ export default function contentRetentionRoutes(): Router {
   router.get('/admin/api/data-retention/log', requireRole('researcher'), async (req, res) => {
     const { limit, offset } = parsePagination(req.query, { defaultLimit: 50, maxLimit: 500 });
     try {
-      const { entries, total } = await getDataDeletionLog(limit, offset);
+      // Entries name a participant and a session: only those the caller may
+      // read (db/staffScope.ts).
+      const { entries, total } = await getDataDeletionLog(limit, offset, await staffReadScope(req));
       res.json({ entries, total, limit, offset });
     } catch (err) {
       log.error({ err }, 'Failed to fetch data deletion log');

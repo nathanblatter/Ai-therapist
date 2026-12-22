@@ -79,8 +79,11 @@ describe('LiveMonitoring keeps the card notices apart from the paging notice', (
     expect(handler).toContain('setCardNotices(');
     expect(handler).not.toContain('setPageNotice');
     expect(pageHandler.slice(0, pageHandler.indexOf('\n  };'))).not.toContain('setCardNotices');
-    // The only other writer of the card list is the per-item dismiss button.
-    expect(source.match(/setCardNotices\(/g)).toHaveLength(2);
+    // The only other writers of the card list are the per-item dismiss button
+    // and the withdrawal of an unconfirmed alert that was a card notice
+    // (staff:alert-retracted: the session was a sandbox account's).
+    expect(source.match(/setCardNotices\(/g)).toHaveLength(3);
     expect(source).toContain('setCardNotices((list) => dismissCardNotice(list, notice.sessionId))');
+    expect(source).toContain('if (data.event === CARD_STAFF_EVENT && data.sessionId) {');
   });
 });

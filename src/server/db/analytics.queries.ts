@@ -2,6 +2,7 @@
 // single large CTE query so every metric shares one consistent date/attribute
 // filter; this module is the only place that query lives.
 import { pool } from '../config/db.js';
+import { staffScopeSql, type StaffReadScope } from './staffScope.js';
 import { withLongQueries } from '../config/dbLongQueries.js';
 
 // Parsed, validated filters for the analytics query (route does the parsing).
@@ -39,7 +40,17 @@ export interface DashboardAnalyticsRow {
 }
 
 /** Compute every dashboard metric for the given filter set in one round-trip. */
-async function getDashboardAnalyticsUnbounded(f: AnalyticsFilters): Promise<DashboardAnalyticsRow> {
+async function getDashboardAnalyticsUnbounded(
+  f: AnalyticsFilters,
+  scope?: StaffReadScope,
+): Promise<DashboardAnalyticsRow> {
+  // Every metric below but one is built from date_filtered_sessions, so
+  // scoping that CTE scopes them (the one that reads therapy_sessions itself,
+  // sideband_reliability, carries the same predicate): the whole dashboard, the per-participant rows of
+  // user_session_counts included: with a scope (the admin route always passes
+  // one) it holds only sessions the caller may read, their organisation's or
+  // their caseload's (db/staffScope.ts). Without one the text is unchanged.
+  const scoped = scope ? staffScopeSql(scope, 'ts.user_id', '$9') : null;
   const result = await pool.query<DashboardAnalyticsRow>(
     `
       WITH date_filtered_sessions AS (
@@ -55,7 +66,12 @@ async function getDashboardAnalyticsUnbounded(f: AnalyticsFilters): Promise<Dash
           AND ($5::TEXT[] IS NULL OR ts.session_type = ANY($5))
           AND ($6::TEXT[] IS NULL OR ts.status = ANY($6))
           AND ($7::TEXT[] IS NULL OR ts.ended_by = ANY($7))
-          AND ($8::BOOLEAN IS NULL OR ts.crisis_flagged = $8)
+          AND ($8::BOOLEAN IS NULL OR ts.crisis_flagged = $8)${
+            scoped
+              ? `
+          AND ${scoped.sql}`
+              : ''
+          }
       ),
       date_filtered_messages AS (
         SELECT m.* FROM messages m
@@ -271,10 +287,10 @@ async function getDashboardAnalyticsUnbounded(f: AnalyticsFilters): Promise<Dash
             COUNT(*) FILTER (WHERE sideband_connected_at IS NOT NULL) * 100.0 / NULLIF(COUNT(*), 0),
             1
           ) AS attach_success_rate
-        FROM therapy_sessions
+        FROM therapy_sessions${scoped ? ' ts' : ''}
         WHERE is_demo IS NOT TRUE
           AND session_type = 'realtime'
-          AND created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'
+          AND created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'${scoped ? `\n          AND ${scoped.sql}` : ''}
       ),
       turn_taking_ratio AS (
         SELECT
@@ -312,6 +328,7 @@ async function getDashboardAnalyticsUnbounded(f: AnalyticsFilters): Promise<Dash
       f.statuses, // $6
       f.endedBy, // $7
       f.crisisFlagged, // $8
+      ...(scoped ? [scoped.value] : []), // $9
     ],
   );
 

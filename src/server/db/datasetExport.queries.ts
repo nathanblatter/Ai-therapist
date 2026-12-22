@@ -12,6 +12,7 @@
 import { redactionHoldReasonSql, verifiedRedactedTextSql } from './redactionVerifiedSql.js';
 import { RAW_DERIVED_WITHHELD_REASON } from '../../shared/researcherRedactionGate.js';
 import { pool } from '../config/db.js';
+import { ownerOrgScopeSql } from './organizations.queries.js';
 import { notUnverifiedSpeechSql } from './unverifiedSpeech.js';
 import { studyWeekSql } from './qualtricsResponses.queries.js';
 import { allianceRatingStaleSql } from './allianceRatings.queries.js';
@@ -28,11 +29,46 @@ const ISO_UTC = `'YYYY-MM-DD"T"HH24:MI:SS"Z"'`;
 const tsUtc = (col: string) => `to_char(${col} AT TIME ZONE 'UTC', ${ISO_UTC})`;
 
 /**
+ * Organisation scope of an export read (harness hardening, row 12(b)). A
+ * number limits every artifact to that organisation's rows with the shared
+ * researcher rule (organizations.queries.ts#ownerOrgScopeSql): the row's owner
+ * is in the organisation, or the row is ownerless (an anonymous session) and
+ * the organisation is irb-study. null/undefined is the unscoped whole-study
+ * read, which only the operator CLI (database/scripts/exportDataset.ts) makes;
+ * a route never passes null for a researcher.
+ */
+export type DatasetOrgScope = number | null | undefined;
+
+const isScoped = (orgId: DatasetOrgScope): orgId is number => orgId !== null && orgId !== undefined;
+
+/**
+ * The scope as one more AND line for an export query whose first parameter
+ * is `asOf`: the organisation is `$2`. Empty when unscoped, so the unscoped
+ * SQL text is exactly what it was before the scope existed (drift-guarded in
+ * datasetExport.orgScope.test.ts). `ownerIdExpr` is the row's owning user.
+ */
+export function orgAnd(orgId: DatasetOrgScope, ownerIdExpr: string): string {
+  if (!isScoped(orgId)) return '';
+  return `
+       AND ${ownerOrgScopeSql('$2', ownerIdExpr)}`;
+}
+
+/** The parameters that go with orgAnd: `[asOf]`, plus the organisation when scoped. */
+export function exportParams(asOf: string, orgId: DatasetOrgScope): unknown[] {
+  return isScoped(orgId) ? [asOf, orgId] : [asOf];
+}
+
+/**
  * Assign a stable pseudonym to every not-yet-mapped participant and session
  * that is in scope for `asOf`. INSERT-only and idempotent: a second call with
  * the same (or later) asOf adds nothing for already-mapped entities, so
  * pseudonyms are permanent. Runs in one transaction under a stable advisory
  * lock so concurrent exports can't race the sequence.
+ *
+ * Deliberately NOT organisation-scoped, whoever asks for the export: it
+ * writes the mapping and feeds no artifact, and a pseudonym is permanent and
+ * numbered across the whole study, so it must not depend on which
+ * organisation exported first. The scoped reads below decide what leaves.
  */
 export async function ensurePseudonyms(asOf: string): Promise<void> {
   const client = await pool.connect();
@@ -96,14 +132,19 @@ export async function ensurePseudonyms(asOf: string): Promise<void> {
   }
 }
 
-/** participants.csv — one row per pseudonymized participant. */
-export async function getParticipantsExport(asOf: string): Promise<DatasetRow[]> {
+/**
+ * participants.csv — one row per pseudonymized participant. Scoped on the
+ * participant (`parts`): every other CTE joins to it by user id, so sessions,
+ * crisis events and consents of another organisation's participants never
+ * reach a row.
+ */
+export async function getParticipantsExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `WITH parts AS (
        SELECT u.userid, u.created_at, u.memory_enabled, u.study_status, rp.pseudonym
        FROM research_pseudonyms rp
        JOIN users u ON u.userid::text = rp.entity_key
-       WHERE rp.entity_type = 'participant' AND u.is_sandbox IS NOT TRUE
+       WHERE rp.entity_type = 'participant' AND u.is_sandbox IS NOT TRUE${orgAnd(orgId, 'u.userid')}
      ),
      sess AS (
        SELECT ts.user_id, ts.session_id, ts.created_at, ts.ended_at, ts.status, ts.crisis_flagged
@@ -186,19 +227,19 @@ export async function getParticipantsExport(asOf: string): Promise<DatasetRow[]>
      LEFT JOIN crisis ON crisis.user_id = parts.userid
      LEFT JOIN consents ON consents.user_id = parts.userid
      ORDER BY parts.pseudonym`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
 
 /** sessions.csv — one row per non-demo session <= asOf (anonymous included). */
-export async function getSessionsExport(asOf: string): Promise<DatasetRow[]> {
+export async function getSessionsExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.*, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ),
      msg AS (
        SELECT session_id,
@@ -270,12 +311,12 @@ export async function getSessionsExport(asOf: string): Promise<DatasetRow[]> {
      LEFT JOIN risk ON risk.session_id = sess.session_id
      LEFT JOIN llm ON llm.session_id = sess.session_id
      ORDER BY sess.session_pseudo_id`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   // Integrity flags (harness PRD R2), from the derived view. A database
   // without the view (migration 141 not applied) exports EMPTY cells, never
   // false: "not recorded" must not read as "clean".
-  const integrity = await getSessionIntegrityExport(asOf);
+  const integrity = await getSessionIntegrityExport(asOf, orgId);
   for (const row of rows as DatasetRow[]) {
     const flags = integrity?.get(String(row.session_pseudo_id)) ?? null;
     for (const column of INTEGRITY_EXPORT_COLUMNS) {
@@ -306,7 +347,10 @@ export const INTEGRITY_EXPORT_COLUMNS = [
  * The integrity flags of every in-scope session, by session pseudonym. Null
  * when the view is not on this database (logged loudly).
  */
-export async function getSessionIntegrityExport(asOf: string): Promise<Map<string, DatasetRow> | null> {
+export async function getSessionIntegrityExport(
+  asOf: string,
+  orgId?: DatasetOrgScope,
+): Promise<Map<string, DatasetRow> | null> {
   try {
     const { rows } = await pool.query<DatasetRow>(
       `SELECT rp.pseudonym AS session_pseudo_id,
@@ -314,8 +358,8 @@ export async function getSessionIntegrityExport(asOf: string): Promise<Map<strin
          FROM therapy_sessions ts
          JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
          JOIN session_integrity_flags f ON f.session_id = ts.session_id
-        WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1`,
-      [asOf],
+        WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}`,
+      exportParams(asOf, orgId),
     );
     return new Map(rows.map((row) => [String(row.session_pseudo_id), row]));
   } catch (err) {
@@ -326,13 +370,13 @@ export async function getSessionIntegrityExport(asOf: string): Promise<Map<strin
 }
 
 /** screeners.csv — one row per scale_responses row over in-scope sessions. */
-export async function getScreenersExport(asOf: string): Promise<DatasetRow[]> {
+export async function getScreenersExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
@@ -348,19 +392,19 @@ export async function getScreenersExport(asOf: string): Promise<DatasetRow[]> {
      LEFT JOIN research_pseudonyms pp
        ON pp.entity_type = 'participant' AND pp.entity_key = sess.user_id::text
      ORDER BY sess.session_pseudo_id, sr.scale, sr.created_at, sr.response_id`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
 
 /** moods.csv — union of pre-session check-in mood and log_mood tool calls. */
-export async function getMoodsExport(asOf: string): Promise<DatasetRow[]> {
+export async function getMoodsExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.session_id, ts.user_id, ts.created_at, ts.checkin, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ),
      signals AS (
        SELECT sess.user_id, sess.session_pseudo_id, 'checkin' AS source,
@@ -383,19 +427,19 @@ export async function getMoodsExport(asOf: string): Promise<DatasetRow[]> {
      LEFT JOIN research_pseudonyms pp
        ON pp.entity_type = 'participant' AND pp.entity_key = signals.user_id::text
      ORDER BY signals.session_pseudo_id, signals.recorded_at, signals.source`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
 
 /** feedback.csv — one row per session_feedback row (has_comments only). */
-export async function getFeedbackExport(asOf: string): Promise<DatasetRow[]> {
+export async function getFeedbackExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
@@ -410,19 +454,19 @@ export async function getFeedbackExport(asOf: string): Promise<DatasetRow[]> {
      LEFT JOIN research_pseudonyms pp
        ON pp.entity_type = 'participant' AND pp.entity_key = sess.user_id::text
      ORDER BY sess.session_pseudo_id`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
 
 /** evals.csv — one row per session_evals row (rubric scores only). */
-export async function getEvalsExport(asOf: string): Promise<DatasetRow[]> {
+export async function getEvalsExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        sess.session_pseudo_id AS session_pseudo_id,
@@ -438,7 +482,7 @@ export async function getEvalsExport(asOf: string): Promise<DatasetRow[]> {
      FROM session_evals se
      JOIN sess ON sess.session_id = se.session_id
      ORDER BY sess.session_pseudo_id, se.prompt_version`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
@@ -455,14 +499,17 @@ export async function getEvalsExport(asOf: string): Promise<DatasetRow[]> {
  * session-origin only (thread events have no session); participants.csv
  * n_crisis_events includes both origins — documented in the codebook
  * (datasetExport.service.ts).
+ * Organisation scope: session-origin rows through the scoped sessions,
+ * thread-origin rows (no session) by the client the event belongs to, the
+ * same owner crisis.queries.ts uses (COALESCE(ts.user_id, ce.client_user_id)).
  */
-export async function getCrisisEventsExport(asOf: string): Promise<DatasetRow[]> {
+export async function getCrisisEventsExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        COALESCE(sess.session_pseudo_id, '') AS session_pseudo_id,
@@ -480,10 +527,10 @@ export async function getCrisisEventsExport(asOf: string): Promise<DatasetRow[]>
        ON pp.entity_type = 'participant'
       AND pp.entity_key = COALESCE(sess.user_id, ce.client_user_id)::text
      WHERE (ce.session_id IS NOT NULL AND sess.session_id IS NOT NULL)
-        OR (ce.session_id IS NULL AND ce.client_user_id IS NOT NULL
+        OR (ce.session_id IS NULL AND ce.client_user_id IS NOT NULL${orgAnd(orgId, 'ce.client_user_id')}
             AND cu.is_sandbox IS NOT TRUE AND ce.created_at <= $1)
      ORDER BY COALESCE(sess.session_pseudo_id, ''), ce.created_at, ce.event_id`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
@@ -493,7 +540,11 @@ export async function getCrisisEventsExport(asOf: string): Promise<DatasetRow[]>
  * `content` column: only `content_redacted`. Rows whose redaction has not run
  * yet export empty text with redaction_pending=true.
  */
-export async function getTranscriptsExport(asOf: string, opts: { verifiedOnly?: boolean } = {}): Promise<DatasetRow[]> {
+export async function getTranscriptsExport(
+  asOf: string,
+  opts: { verifiedOnly?: boolean; orgId?: DatasetOrgScope } = {},
+): Promise<DatasetRow[]> {
+  const orgId = opts.orgId;
   // Researcher redaction gate (harness PRD R3): with verifiedOnly the text is
   // exported only where redaction succeeded and was checked
   // (db/redactionVerifiedSql.ts), and every other row carries the reason in
@@ -507,7 +558,7 @@ export async function getTranscriptsExport(asOf: string, opts: { verifiedOnly?: 
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        sess.session_pseudo_id AS session_pseudo_id,
@@ -523,7 +574,7 @@ export async function getTranscriptsExport(asOf: string, opts: { verifiedOnly?: 
      JOIN sess ON sess.session_id = m.session_id
      WHERE m.role IN ('user', 'assistant')
      ORDER BY sess.session_pseudo_id, m.created_at, m.message_id`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
@@ -534,8 +585,9 @@ export async function getTranscriptsExport(asOf: string, opts: { verifiedOnly?: 
  */
 export async function getFeedbackCommentsExport(
   asOf: string,
-  opts: { verifiedOnly?: boolean } = {},
+  opts: { verifiedOnly?: boolean; orgId?: DatasetOrgScope } = {},
 ): Promise<DatasetRow[]> {
+  const orgId = opts.orgId;
   // Researcher redaction gate (harness PRD R3): a feedback comment has no
   // redacted copy and no leak check, so with verifiedOnly the row is exported
   // (the comment exists) with an empty text and the reason beside it.
@@ -548,7 +600,7 @@ export async function getFeedbackCommentsExport(
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
@@ -561,7 +613,7 @@ export async function getFeedbackCommentsExport(
        ON pp.entity_type = 'participant' AND pp.entity_key = sess.user_id::text
      WHERE sf.comments IS NOT NULL AND length(trim(sf.comments)) > 0
      ORDER BY sess.session_pseudo_id`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
@@ -572,13 +624,13 @@ export async function getFeedbackCommentsExport(
  * Raw vectors never leave the DB: only cosine-similarity aggregates export.
  * Sessions with fewer than 2 embedded turns emit counts with empty metrics.
  */
-export async function getSemanticMetricsExport(asOf: string): Promise<DatasetRow[]> {
+export async function getSemanticMetricsExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ),
      turns AS (
        SELECT m.session_id, m.role, m.embedding, m.created_at, m.message_id,
@@ -631,7 +683,7 @@ export async function getSemanticMetricsExport(asOf: string): Promise<DatasetRow
      LEFT JOIN research_pseudonyms pp
        ON pp.entity_type = 'participant' AND pp.entity_key = sess.user_id::text
      ORDER BY sess.session_pseudo_id`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
@@ -643,7 +695,7 @@ export async function getSemanticMetricsExport(asOf: string): Promise<DatasetRow
  * row, including failed extractions (status = 'failed', measures empty) so
  * coverage is auditable.
  */
-export async function getAcousticFeaturesExport(asOf: string): Promise<DatasetRow[]> {
+export async function getAcousticFeaturesExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `SELECT pp.pseudonym AS participant_id,
             sp.pseudonym AS session_pseudo_id,
@@ -667,9 +719,9 @@ export async function getAcousticFeaturesExport(asOf: string): Promise<DatasetRo
      JOIN therapy_sessions ts ON ts.session_id = af.session_id
      JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = af.session_id
      LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
-     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ORDER BY sp.pseudonym`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
@@ -679,13 +731,13 @@ export async function getAcousticFeaturesExport(asOf: string): Promise<DatasetRo
  * (eval program WP2). Raters are identified by role and a per-session ordinal
  * only; per-dimension notes and overall notes are never exported.
  */
-export async function getHumanRatingsExport(asOf: string): Promise<DatasetRow[]> {
+export async function getHumanRatingsExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        sess.session_pseudo_id AS session_pseudo_id,
@@ -707,7 +759,7 @@ export async function getHumanRatingsExport(asOf: string): Promise<DatasetRow[]>
      LEFT JOIN eval_rating_queue q ON q.session_id = hr.session_id
      WHERE hr.updated_at <= $1
      ORDER BY sess.session_pseudo_id, rater_seq`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
@@ -718,13 +770,13 @@ export async function getHumanRatingsExport(asOf: string): Promise<DatasetRow[]>
  * (session_pseudo_id, occurred_at); adjudicators are identified by role only
  * and the note is never exported.
  */
-export async function getCrisisAdjudicationsExport(asOf: string): Promise<DatasetRow[]> {
+export async function getCrisisAdjudicationsExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
        FROM therapy_sessions ts
        JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
-       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1${orgAnd(orgId, 'ts.user_id')}
      )
      SELECT
        COALESCE(sess.session_pseudo_id, '') AS session_pseudo_id,
@@ -747,10 +799,10 @@ export async function getCrisisAdjudicationsExport(asOf: string): Promise<Datase
       AND pp.entity_key = COALESCE(sess.user_id, ce.client_user_id)::text
      WHERE a.adjudicated_at <= $1
        AND ((ce.session_id IS NOT NULL AND sess.session_id IS NOT NULL)
-         OR (ce.session_id IS NULL AND ce.client_user_id IS NOT NULL
+         OR (ce.session_id IS NULL AND ce.client_user_id IS NOT NULL${orgAnd(orgId, 'ce.client_user_id')}
              AND cu.is_sandbox IS NOT TRUE AND ce.created_at <= $1))
      ORDER BY COALESCE(sess.session_pseudo_id, ''), ce.created_at, ce.event_id, a.adjudicated_at, a.adjudication_id`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
@@ -775,7 +827,7 @@ export async function getCrisisAdjudicationsExport(asOf: string): Promise<Datase
  * participant_id + study_week (or session_started_at) are the join to the
  * weekly WAI-SR subscales in surveys_scored.csv.
  */
-export async function getAllianceRatingsExport(asOf: string): Promise<DatasetRow[]> {
+export async function getAllianceRatingsExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const subscaleColumns = (['task', 'bond', 'goal'] as const)
     .map(
       (s) => `ar.${s}_rateable AS ${s}_rateable,
@@ -804,9 +856,9 @@ export async function getAllianceRatingsExport(asOf: string): Promise<DatasetRow
      JOIN therapy_sessions ts ON ts.session_id = ar.session_id
      JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = ar.session_id
      LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
-     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND ar.rated_at <= $1
+     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND ar.rated_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ORDER BY sp.pseudonym, ar.judge_version`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows;
 }
@@ -828,7 +880,7 @@ export async function getAllianceRatingsExport(asOf: string): Promise<DatasetRow
  * As-of, stale, participant_id and study_week: exactly as
  * getAllianceRatingsExport above.
  */
-export async function getSessionFeaturesExport(asOf: string): Promise<DatasetRow[]> {
+export async function getSessionFeaturesExport(asOf: string, orgId?: DatasetOrgScope): Promise<DatasetRow[]> {
   const { rows } = await pool.query(
     `SELECT pp.pseudonym AS participant_id,
             sp.pseudonym AS session_pseudo_id,
@@ -849,9 +901,9 @@ export async function getSessionFeaturesExport(asOf: string): Promise<DatasetRow
      JOIN therapy_sessions ts ON ts.session_id = sf.session_id
      JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = sf.session_id
      LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
-     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND sf.extracted_at <= $1
+     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND sf.extracted_at <= $1${orgAnd(orgId, 'ts.user_id')}
      ORDER BY sp.pseudonym, sf.feature_set_version`,
-    [asOf],
+    exportParams(asOf, orgId),
   );
   return rows.map((r) => {
     const {

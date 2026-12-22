@@ -58,7 +58,27 @@ export interface DatasetFileSpec {
   file: string;
   description: string;
   columns: DatasetColumn[];
-  fetch: (asOf: string) => Promise<DatasetRow[]>;
+  /**
+   * The file's rows. `orgId` is the organisation scope (BuildOptions.orgId):
+   * a number limits the rows to that organisation IN SQL; omitted is the
+   * unscoped whole-study read and reaches the query exactly as before.
+   */
+  fetch: (asOf: string, orgId?: number | null) => Promise<DatasetRow[]>;
+}
+
+/** True when a build is limited to one organisation (BuildOptions.orgId). */
+const isOrgScoped = (orgId: number | null | undefined): orgId is number => orgId !== null && orgId !== undefined;
+
+/**
+ * Call a reader with the organisation only when there is one, so the unscoped
+ * call is the one-argument call it always was.
+ */
+function scopedRead<T>(
+  read: (asOf: string, orgId?: number | null) => Promise<T>,
+  asOf: string,
+  orgId: number | null | undefined,
+): Promise<T> {
+  return isOrgScoped(orgId) ? read(asOf, orgId) : read(asOf);
 }
 
 export interface BuiltFile {
@@ -72,6 +92,17 @@ export interface BuildOptions {
    *  carry text only where it was redacted and checked, with a marker column
    *  on every other row (GATED_TRANSCRIPT_FILES). Default false. */
   verifiedOnly?: boolean;
+  /**
+   * Organisation scope (harness hardening, row 12(b)). A number limits every
+   * file to rows that organisation's researchers may read, as a SQL predicate
+   * in every query (the shared rule, organizations.queries.ts#ownerOrgScopeSql:
+   * the owning participant is in the organisation, or the row is ownerless
+   * and the organisation is irb-study). The admin route always passes the
+   * caller's organisation. null/undefined is the unscoped whole-study export,
+   * for the operator CLI only: same queries, same bytes as before the scope
+   * existed. Pseudonym assignment (ensurePseudonyms) is never scoped.
+   */
+  orgId?: number | null;
   /** Overridable so tests (and the determinism guarantee) can pin the header timestamp. */
   generatedAt?: string;
 }
@@ -641,8 +672,8 @@ export const DATASET_FILES: DatasetFileSpec[] = [
     file: 'surveys_scored.csv',
     description:
       'One row per finished, participant-linked survey response with derived instrument scores and weekly metrics (computed server-side from verified QID maps; see qualtricsScoring.service.ts). Raw answer payloads stay out of the bundle.',
-    fetch: async (asOf) =>
-      (await getSurveyAnswersForExport(asOf)).map((row) => {
+    fetch: async (asOf, orgId) =>
+      (await scopedRead(getSurveyAnswersForExport, asOf, orgId)).map((row) => {
         const scores = scoreInstruments(row.survey_role, row.answers);
         const weekly = row.survey_role === 'weekly' ? weeklyMetrics(row.answers) : null;
         const paradata = surveyParadata(row.survey_role, row.answers);
@@ -1179,7 +1210,7 @@ export const TRANSCRIPT_FILES: DatasetFileSpec[] = [
     file: 'transcripts.csv',
     description:
       'REDACTED turn text only (content_redacted). Original content is NEVER exported. Rows pending redaction export empty text with redaction_pending=true.',
-    fetch: getTranscriptsExport,
+    fetch: (asOf, orgId) => (isOrgScoped(orgId) ? getTranscriptsExport(asOf, { orgId }) : getTranscriptsExport(asOf)),
     columns: [
       { name: 'session_pseudo_id', type: 'string', source: 'research_pseudonyms' },
       { name: 'turn_index', type: 'int', source: 'ROW_NUMBER() per session by created_at' },
@@ -1206,7 +1237,8 @@ export const TRANSCRIPT_FILES: DatasetFileSpec[] = [
     file: 'feedback_comments.csv',
     description:
       'WARNING: participant-authored free text, exported verbatim (no content_redacted equivalent exists for feedback comments). Handle as identifiable data.',
-    fetch: getFeedbackCommentsExport,
+    fetch: (asOf, orgId) =>
+      isOrgScoped(orgId) ? getFeedbackCommentsExport(asOf, { orgId }) : getFeedbackCommentsExport(asOf),
     columns: [
       { name: 'participant_id', type: 'string', source: 'research_pseudonyms', notes: 'Empty for anonymous sessions.' },
       { name: 'session_pseudo_id', type: 'string', source: 'research_pseudonyms' },
@@ -1226,7 +1258,8 @@ export const GATED_TRANSCRIPT_FILES: DatasetFileSpec[] = [
     file: 'transcripts.csv',
     description:
       'REDACTED AND VERIFIED turn text only. Original content is NEVER exported. A row carries text only when redaction succeeded AND the leak check ran on that text and did not flag it, or a researcher reviewed it in Redaction Review. Every other row is exported with empty text and the reason in redaction_hold, so turn_index stays stable and a missing text is never mistaken for an empty turn.',
-    fetch: (asOf) => getTranscriptsExport(asOf, { verifiedOnly: true }),
+    fetch: (asOf, orgId) =>
+      getTranscriptsExport(asOf, isOrgScoped(orgId) ? { verifiedOnly: true, orgId } : { verifiedOnly: true }),
     columns: [
       { name: 'session_pseudo_id', type: 'string', source: 'research_pseudonyms' },
       { name: 'turn_index', type: 'int', source: 'ROW_NUMBER() per session by created_at' },
@@ -1261,7 +1294,8 @@ export const GATED_TRANSCRIPT_FILES: DatasetFileSpec[] = [
     file: 'feedback_comments.csv',
     description:
       'Participant feedback comments, WITHHELD: a comment is participant-authored free text with no redacted copy and no leak check, so under the researcher redaction gate its text is not exported. One row per comment that exists, so the file says which sessions have one.',
-    fetch: (asOf) => getFeedbackCommentsExport(asOf, { verifiedOnly: true }),
+    fetch: (asOf, orgId) =>
+      getFeedbackCommentsExport(asOf, isOrgScoped(orgId) ? { verifiedOnly: true, orgId } : { verifiedOnly: true }),
     columns: [
       { name: 'participant_id', type: 'string', source: 'research_pseudonyms', notes: 'Empty for anonymous sessions.' },
       { name: 'session_pseudo_id', type: 'string', source: 'research_pseudonyms' },
@@ -1302,7 +1336,7 @@ function renderCodebook(
   title: string,
   specs: DatasetFileSpec[],
   rowCounts: Record<string, number>,
-  meta: { asOf: string; generatedAt: string; gitSha: string },
+  meta: { asOf: string; generatedAt: string; gitSha: string; orgId?: number | null },
   extraNotes: string[],
 ): string {
   const lines: string[] = [];
@@ -1311,6 +1345,13 @@ function renderCodebook(
   lines.push(`- generated_at: ${meta.generatedAt}`);
   lines.push(`- as_of (inclusion cutoff, created_at <= as_of): ${meta.asOf}`);
   lines.push(`- git_sha: ${meta.gitSha}`);
+  // Only on an organisation-scoped export: the unscoped (operator CLI)
+  // codebook is byte-for-byte what it was.
+  if (isOrgScoped(meta.orgId)) {
+    lines.push(
+      `- organisation scope: organization_id ${meta.orgId} only. Every file holds only rows of participants in that organisation (filtered in the database); sessions with no account (anonymous) are included only for the irb-study organisation. Pseudonyms are numbered across the whole study, so gaps in P### / S#### are other organisations' rows, not missing data.`,
+    );
+  }
   lines.push('');
   lines.push('## Provenance & de-identification');
   lines.push('');
@@ -1362,12 +1403,14 @@ async function buildDatasetUnbounded(asOf: string, opts: BuildOptions): Promise<
   const generatedAt = opts.generatedAt ?? new Date().toISOString();
   const sha = gitSha();
 
+  // Global on purpose, also for a scoped export: it assigns permanent
+  // pseudonyms and reads nothing into an artifact (see ensurePseudonyms).
   await ensurePseudonyms(asOf);
 
   const rowCounts: Record<string, number> = {};
   const main: BuiltFile[] = [];
   for (const spec of DATASET_FILES) {
-    const rows = await spec.fetch(asOf);
+    const rows = await scopedRead(spec.fetch, asOf, opts.orgId);
     rowCounts[spec.file] = rows.length;
     main.push({ name: spec.file, content: toCsv(spec.columns, rows) });
   }
@@ -1377,7 +1420,7 @@ async function buildDatasetUnbounded(asOf: string, opts: BuildOptions): Promise<
       'AI-Therapist de-identified research dataset',
       DATASET_FILES,
       rowCounts,
-      { asOf, generatedAt, gitSha: sha },
+      { asOf, generatedAt, gitSha: sha, orgId: opts.orgId },
       [
         '## Exclusions',
         '',
@@ -1394,7 +1437,7 @@ async function buildDatasetUnbounded(asOf: string, opts: BuildOptions): Promise<
     transcripts = [];
     const transcriptFiles = opts.verifiedOnly ? GATED_TRANSCRIPT_FILES : TRANSCRIPT_FILES;
     for (const spec of transcriptFiles) {
-      const rows = await spec.fetch(asOf);
+      const rows = await scopedRead(spec.fetch, asOf, opts.orgId);
       rowCounts[spec.file] = rows.length;
       transcripts.push({ name: spec.file, content: toCsv(spec.columns, rows) });
     }
@@ -1404,7 +1447,7 @@ async function buildDatasetUnbounded(asOf: string, opts: BuildOptions): Promise<
         'AI-Therapist OPT-IN transcript artifact',
         transcriptFiles,
         rowCounts,
-        { asOf, generatedAt, gitSha: sha },
+        { asOf, generatedAt, gitSha: sha, orgId: opts.orgId },
         opts.verifiedOnly
           ? [
               '## Redaction gate',

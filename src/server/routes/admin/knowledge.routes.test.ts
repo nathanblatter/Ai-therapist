@@ -39,7 +39,7 @@ function appAs(role: string | null) {
   app.use(express.json());
   app.use((req, _res, next) => {
     req.session = role
-      ? ({ userId: 1, userRole: role, username: 'tester' } as unknown as typeof req.session)
+      ? ({ userId: 1, userRole: role, username: 'tester', orgId: 3 } as unknown as typeof req.session)
       : ({} as unknown as typeof req.session);
     next();
   });
@@ -207,10 +207,18 @@ describe('GET /admin/api/knowledge/rerank-decisions', () => {
     await request(appAs('researcher'))
       .get('/admin/api/knowledge/rerank-decisions?sessionId=sess-1&tool=retrieve_psychoeducation')
       .expect(200);
-    expect(dbMocks.listRerankDecisions).toHaveBeenCalledWith({
-      toolName: 'retrieve_psychoeducation',
-      sessionId: 'sess-1',
-      limit: 100,
-    });
+    // Scoped to the caller's organisation in the query (harness audit row 12 b).
+    expect(dbMocks.listRerankDecisions).toHaveBeenCalledWith(
+      { toolName: 'retrieve_psychoeducation', sessionId: 'sess-1', limit: 100 },
+      { orgId: 3 },
+    );
+  });
+
+  it('a therapist is scoped to their caseload', async () => {
+    await request(appAs('therapist')).get('/admin/api/knowledge/rerank-decisions').expect(200);
+    expect(dbMocks.listRerankDecisions).toHaveBeenCalledWith(
+      { toolName: null, sessionId: null, limit: 100 },
+      { memberId: 1 },
+    );
   });
 });

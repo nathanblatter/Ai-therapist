@@ -28,7 +28,7 @@ function appAs(role: string | null, username: string | null = 'reviewer') {
   app.use(express.json());
   app.use((req, _res, next) => {
     req.session = role
-      ? ({ userId: 5, userRole: role, ...(username ? { username } : {}) } as unknown as typeof req.session)
+      ? ({ userId: 5, userRole: role, orgId: 3, ...(username ? { username } : {}) } as unknown as typeof req.session)
       : ({} as unknown as typeof req.session);
     next();
   });
@@ -101,7 +101,8 @@ describe('GET /admin/api/worksheets/review (queue)', () => {
   it('returns the queue with paging and does not audit (no participant content)', async () => {
     const res = await request(appAs('researcher')).get('/admin/api/worksheets/review?limit=10&offset=20').expect(200);
     expect(res.body).toEqual({ instances: [{ instance_id: 7 }], total: 1 });
-    expect(dbMocks.listWorksheetInstancesForReview).toHaveBeenCalledWith({ limit: 10, offset: 20 });
+    // Scoped to the reviewer's organisation, in the query (harness audit row 12 b).
+    expect(dbMocks.listWorksheetInstancesForReview).toHaveBeenCalledWith({ limit: 10, offset: 20 }, { orgId: 3 });
     expect(dbMocks.logDataAccess).not.toHaveBeenCalled();
   });
 });
@@ -128,6 +129,9 @@ describe('GET /admin/api/worksheets/review/:id (detail)', () => {
   it('404s an unknown instance without an audit row; 400s a bad id', async () => {
     dbMocks.getWorksheetInstanceForReview.mockResolvedValueOnce(null);
     await request(appAs('researcher')).get('/admin/api/worksheets/review/999').expect(404);
+    // The read is scoped: an instance of another organisation's session is
+    // the same "not found" (the query returns no row for it).
+    expect(dbMocks.getWorksheetInstanceForReview).toHaveBeenCalledWith(999, { orgId: 3 });
     await request(appAs('researcher')).get('/admin/api/worksheets/review/abc').expect(400);
     expect(dbMocks.logDataAccess).not.toHaveBeenCalled();
   });
@@ -254,5 +258,22 @@ describe('POST /admin/api/worksheets/review/:id/reject', () => {
   it('409s when the instance is not pending any more', async () => {
     dbMocks.markWorksheetRejected.mockResolvedValueOnce(false);
     await request(appAs('researcher')).post('/admin/api/worksheets/review/7/reject').send({ note: 'x' }).expect(409);
+  });
+
+  it("does not reject an instance the reviewer may not read (another organisation's)", async () => {
+    dbMocks.getWorksheetInstanceForReview.mockResolvedValueOnce(null);
+    await request(appAs('researcher')).post('/admin/api/worksheets/review/7/reject').send({ note: 'x' }).expect(409);
+    expect(dbMocks.getWorksheetInstanceForReview).toHaveBeenCalledWith(7, { orgId: 3 });
+    expect(dbMocks.markWorksheetRejected).not.toHaveBeenCalled();
+  });
+
+  it('promote reads through the same scope', async () => {
+    dbMocks.getWorksheetInstanceForReview.mockResolvedValueOnce(null);
+    await request(appAs('researcher'))
+      .post('/admin/api/worksheets/review/7/promote')
+      .send({ content: 'A clean template.' })
+      .expect(404);
+    expect(dbMocks.getWorksheetInstanceForReview).toHaveBeenCalledWith(7, { orgId: 3 });
+    expect(dbMocks.promoteWorksheetToKnowledgeChunk).not.toHaveBeenCalled();
   });
 });

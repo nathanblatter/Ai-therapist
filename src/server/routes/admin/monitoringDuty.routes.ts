@@ -16,8 +16,12 @@
 // MONITORING_DUTY_HOURS and must be declared again.
 //
 // Ending duty also takes the researcher's sockets out of the live rooms of
-// sessions that are not crisis-flagged, so the raw stream stops with the
-// declaration.
+// sessions that are not crisis-flagged, and out of the duty rooms of the staff
+// live feed (utils/staffFeedGate.ts), so the raw stream stops with the
+// declaration. The duty rooms are left, in every server process, BEFORE the
+// end is recorded, and a declaration is applied in every server process
+// before the request is answered. A declaration that lapses needs no request:
+// each socket leaves on its own timer.
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
 import {
@@ -27,6 +31,7 @@ import {
   startMonitoringDuty,
 } from '../../services/researcherRedactionGate.service.js';
 import { getSessionGateStates } from '../../db/index.js';
+import { endDutyMemberships, announceDutyChange } from '../../utils/staffFeedGate.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('monitoringDutyRoutes');
@@ -86,7 +91,17 @@ export default function monitoringDutyRoutes(): Router {
       return res.status(400).json({ error: 'declared: true is required' });
     }
     try {
-      res.json(await startMonitoringDuty(req.session.userId!, req.session.userRole ?? null));
+      const state = await startMonitoringDuty(req.session.userId!, req.session.userRole ?? null);
+      // The account's sockets join the duty rooms now, in this process and
+      // (announced, and waited for up to two seconds) in every other one; a
+      // process that does not answer applies it at its next re-check. Never
+      // fails the request, and nothing is sent with the gate off.
+      try {
+        if (await researcherRedactionGateEnabled()) await announceDutyChange(req.session.userId!);
+      } catch (err) {
+        log.error({ err }, 'could not apply the duty declaration to live sockets');
+      }
+      res.json(state);
     } catch (err) {
       log.error({ err }, 'Failed to record safety-monitoring duty');
       res.status(500).json({ error: 'Safety-monitoring duty was NOT recorded' });
@@ -96,8 +111,20 @@ export default function monitoringDutyRoutes(): Router {
   // DELETE /admin/api/monitoring-duty - end duty.
   router.delete('/admin/api/monitoring-duty', requireRole('researcher'), async (req, res) => {
     try {
-      const state = await endMonitoringDuty(req.session.userId!, req.session.userRole ?? null);
-      await leaveLiveRoomsAfterDuty(req.session.userId!);
+      const userId = req.session.userId!;
+      // Out of the duty rooms first, in every server process, so nothing is
+      // streamed to this account after the end is on record; then the record;
+      // then the announcement that it is recorded, on which each process
+      // re-reads the duty (and a socket that was asked to stay out may follow
+      // the record again). If the record is not written the researcher is
+      // still on duty and their sockets rejoin at a later re-check.
+      // With the gate off the duty rooms are not in use and this route is
+      // what it was.
+      const gateOn = await researcherRedactionGateEnabled();
+      if (gateOn) await endDutyMemberships(userId);
+      const state = await endMonitoringDuty(userId, req.session.userRole ?? null);
+      if (gateOn) await announceDutyChange(userId);
+      await leaveLiveRoomsAfterDuty(userId);
       res.json(state);
     } catch (err) {
       log.error({ err }, 'Failed to end safety-monitoring duty');
