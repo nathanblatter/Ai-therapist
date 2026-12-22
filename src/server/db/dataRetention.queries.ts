@@ -3,6 +3,7 @@
 // selects live. Orchestration (ordering, MinIO calls, run_id) is in
 // services/dataRetention.service.ts.
 import { pool } from '../config/db.js';
+import { staffScopeSql, type StaffReadScope } from './staffScope.js';
 
 export interface RecordingRow {
   session_id: string;
@@ -124,15 +125,31 @@ export interface DeletionLogRow {
 export async function getDataDeletionLog(
   limit = 50,
   offset = 0,
+  scope?: StaffReadScope,
 ): Promise<{ entries: DeletionLogRow[]; total: number }> {
+  // With a scope (the admin route always passes one): only entries about
+  // participants the caller may read. An entry with no user id (an anonymous
+  // session's artifact) is ownerless: irb-study researchers only. The rows
+  // and the total use the same predicate.
+  const rowScope = scope ? staffScopeSql(scope, 'data_deletion_log.user_id', '$3') : null;
   const entries = await pool.query<DeletionLogRow>(
     `SELECT deletion_id, run_id, executed_at, artifact_type, artifact_ref, session_id,
             user_id, reason, triggered_by, triggered_by_user, success, error_message
-       FROM data_deletion_log
+       FROM data_deletion_log${
+         rowScope
+           ? `
+      WHERE ${rowScope.sql}`
+           : ''
+       }
       ORDER BY executed_at DESC, deletion_id DESC
       LIMIT $1 OFFSET $2`,
-    [limit, offset],
+    rowScope ? [limit, offset, rowScope.value] : [limit, offset],
   );
-  const totalRes = await pool.query<{ count: string }>(`SELECT COUNT(*) AS count FROM data_deletion_log`);
+  const countScope = scope ? staffScopeSql(scope, 'data_deletion_log.user_id', '$1') : null;
+  const totalRes = countScope
+    ? await pool.query<{ count: string }>(`SELECT COUNT(*) AS count FROM data_deletion_log WHERE ${countScope.sql}`, [
+        countScope.value,
+      ])
+    : await pool.query<{ count: string }>(`SELECT COUNT(*) AS count FROM data_deletion_log`);
   return { entries: entries.rows, total: parseInt(totalRes.rows[0].count, 10) };
 }

@@ -100,14 +100,15 @@ describe('switch off: the exports are what they were', () => {
     expect(res.body).toEqual([LEGACY_ROW]);
   });
 
-  it('dataset export: buildDataset gets the options it always got', async () => {
+  it('dataset export: buildDataset gets the options it always got, plus the caller organisation', async () => {
     await request(appAs('researcher')).get(
       '/admin/api/export/dataset?asOf=2026-08-31T23:59:59Z&includeTranscripts=true',
     );
-    expect(dataset.buildDataset.mock.calls).toEqual([['2026-08-31T23:59:59Z', { includeTranscripts: true }]]);
+    expect(dataset.buildDataset.mock.calls).toEqual([['2026-08-31T23:59:59Z', { includeTranscripts: true, orgId: 1 }]]);
     expect(mocks.logDataAccess.mock.calls[0][0].detail).toEqual({
       asOf: '2026-08-31T23:59:59Z',
       includeTranscripts: true,
+      orgId: 1,
     });
   });
 
@@ -167,12 +168,13 @@ describe('switch on', () => {
       '/admin/api/export/dataset?asOf=2026-08-31T23:59:59Z&includeTranscripts=true',
     );
     expect(dataset.buildDataset.mock.calls).toEqual([
-      ['2026-08-31T23:59:59Z', { includeTranscripts: true, verifiedOnly: true }],
+      ['2026-08-31T23:59:59Z', { includeTranscripts: true, verifiedOnly: true, orgId: 1 }],
     ]);
     expect(mocks.logDataAccess.mock.calls[0][0].detail).toEqual({
       asOf: '2026-08-31T23:59:59Z',
       includeTranscripts: true,
       gate: 'verified_only',
+      orgId: 1,
     });
   });
 });

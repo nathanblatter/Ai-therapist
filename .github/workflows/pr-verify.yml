@@ -28,6 +28,8 @@ name: PR verify
 #     src/server/db/unknownTurns.queries.live.test.ts         UNKNOWN_TURNS_SQL_DATABASE_URL
 #     src/server/db/redactionGate.live.test.ts                REDACTION_GATE_SQL_DATABASE_URL
 #     src/server/db/sessionTrace.queries.live.test.ts         SESSION_TRACE_SQL_DATABASE_URL
+#     src/server/db/datasetExport.orgScope.live.test.ts       EXPORT_SCOPE_SQL_DATABASE_URL
+#     src/server/db/staffScope.live.test.ts                   STAFF_SCOPE_SQL_DATABASE_URL
 #   To add another file that follows the same pattern (skipped unless its
 #   *_DATABASE_URL variable names a throwaway database, no model call): add
 #   its variable to the step's env and the file to SQL_TEST_FILES. The step
@@ -184,6 +186,8 @@ jobs:
           UNKNOWN_TURNS_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           REDACTION_GATE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           SESSION_TRACE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          EXPORT_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          STAFF_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           # db.pool.live.test.ts refuses any database not named rt_dbpool_*;
           # the step makes this one as a copy of the migrated rt_sql_tests.
           DB_POOL_LIVE_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_dbpool_ci
@@ -204,6 +208,8 @@ jobs:
             src/server/db/unknownTurns.queries.live.test.ts
             src/server/db/redactionGate.live.test.ts
             src/server/db/sessionTrace.queries.live.test.ts
+            src/server/db/datasetExport.orgScope.live.test.ts
+            src/server/db/staffScope.live.test.ts
         run: |
           set -o pipefail
           # Copied before any test writes a row or holds a connection.

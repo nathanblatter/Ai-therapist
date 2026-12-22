@@ -45,12 +45,18 @@ Routing of one event (`broadcastAdminEvent` / `broadcastAdminEventForSession`):
 | in organization X (not sandbox) | X's researcher room + caseload | the same, + `researchers:unscoped` |
 | none: anonymous session, or a study-level notice | `admin-broadcast` | `admin-broadcast` + `researchers:unscoped` |
 | a sandbox participant (C13, unchanged) | caseload only | caseload only |
-| **unknown** (see below) | **no researcher**; caseload if the participant is known | **every researcher** (all three rooms), then the lookup is retried (250 ms, 1 s) so the caseload is reached too |
+| **unknown** (see below) | **no researcher**; caseload if the participant is known | **every researcher** (all three rooms) gets a **minimal payload** (session, severity, score, time; no name, text or factors); the lookup is retried (250 ms, 1 s, then 5 s and 15 s in the background) and when it resolves the full event goes to the owning organization's room and the caseload |
 
 When is the organization unknown? Only when there is nothing to go on:
 
 - A participant already seen by this process keeps their **last known**
   organization while lookups fail, however old the entry (stale-while-error).
+  That holds for an entry that names an organization. An entry that would
+  *suppress* researcher delivery (a sandbox participant, or a user with no
+  organization) is not trusted that way: once it is older than 30 s a
+  safety-critical event confirms it within 250 ms or treats the participant
+  as unknown, and no event believes it past 10 minutes
+  (`USER_SCOPE_MAX_AGE_MS`).
   An entry older than 30 s is still used at once and refreshed in the
   background; an emit never waits on a refresh. A session already resolved
   needs no lookup at all. So a database problem does not blind the
@@ -78,9 +84,15 @@ Safety-critical (`isSafetyCriticalEvent`): every `session:crisis-*` and
 `session:text-handoff`, `sideband:unmonitored`, `sideband:attach-failed`,
 `sideband:transcript-unverified`, `sideband:error`, `sideband:disconnected`,
 `session:eligibility-violation`. The rule is deliberate: an isolation failure
-must never silence a crisis alert. The price is that, only when the
-organization cannot be determined, another organization's researchers see the
-alert payload (they still cannot open the session). The old sandbox-lookup
+must never silence a crisis alert. When the organization cannot be
+determined, another organization's researchers learn that a crisis event
+happened in some session, and nothing that identifies the participant or
+quotes them: the payload is cut to an allowlist of ids, enums, numbers and
+times (`minimalPayload` in `src/server/utils/staffEventClasses.ts`) with
+`redaction_withheld.reason = organization_unknown`, and the occurrence is
+recorded as an `org_unknown_broadcast` integrity event on the session. The
+`researchers:unscoped` room (a researcher whose own organization lookup
+failed) gets that minimal payload for every safety-critical event. The old sandbox-lookup
 failure path (an event of unknown sandbox status kept going to all
 researchers) is gone: that lookup is now the organization lookup, and its
 failure follows the table above.
@@ -123,6 +135,63 @@ is behind `requireClientAccess`. Only the reminder sweep, a system job, reads
 every organization (`'all-organizations'`). Not changed: `GET
 /admin/api/qualtrics/status` and `POST /admin/api/qualtrics/sync` (study-level
 operations) are still open to any researcher.
+
+## 2026-12-22: bulk reads that had no organization scope (harness audit row 12)
+
+The by-id gates and the session, crisis and export lists were scoped; these
+reads were not, and returned every organization's rows to any researcher (and
+several to any therapist, outside their caseload). Each now applies the rule
+**in its SQL** (never by filtering rows afterwards), through
+`ownerOrgScopeSql` or, where therapists also call the route, through
+`staffScopeSql` in `src/server/db/staffScope.ts` (a care-team member: the
+participant is on their caseload; a researcher: the participant is in their
+organization, or the row is ownerless and the organization is irb-study). The
+route resolves the scope with `staffReadScope(req)`
+(`src/server/middleware/caseload.ts`): an organization that cannot be resolved
+is a 500, never an unscoped read.
+
+| Read | Route | Before | Now |
+|---|---|---|---|
+| Research dataset (every file, the opt-in transcripts and feedback comments included) | `GET /admin/api/export/dataset` (researcher) | every organization's rows | the caller's organization, in every query (`db/datasetExport.queries.ts`, `qualtricsResponses.queries.ts`, `sessionConfigRecords.queries.ts`); the operator script `exportDataset.ts` stays whole-study |
+| Worksheet review queue and detail (a participant's own answers), promote, reject | `/admin/api/worksheets/review*` (researcher) | every pending instance, by sequential id | instances of sessions in the caller's organization; another organization's instance is "not found" for read, promote and reject |
+| Rerank decision log (session id plus retrieval query text taken from the conversation) | `GET /admin/api/knowledge/rerank-decisions` (therapist, researcher) | every session | organization (researcher) or caseload (therapist); the `sessionId` filter does not reach around it |
+| Analytics dashboard, including per-participant session counts with usernames | `GET /admin/api/analytics` (therapist, researcher) | every non-demo session | the one CTE every metric is built from holds only sessions the caller may read |
+| Rate-limited participants (usernames, session counts) | `GET /admin/api/rate-limits/users` (therapist, researcher) | every participant | organization or caseload |
+| Data-deletion log (user id, session id, object keys) | `GET /admin/api/data-retention/log` (researcher) | every entry | entries about the caller's organization's participants; ownerless entries for irb-study |
+| Study status of one participant, read and change | `/admin/api/users/:userId/study-status` (researcher) | any user id (an org-B researcher could withdraw an org-A participant) | `requireClientAccess`: another organization's participant is 404 |
+| One session's latency turns | `GET /admin/api/telemetry/latency?sessionId=` (researcher) | any session id | `mayAccessSession`: 404 otherwise |
+| Admin assistant tools `session_stats`, `crisis_events`, `escalations` | `POST /admin/api/assistant` | scoped by the caller's organization, but a researcher with no organization read every organization | fail closed like the survey tools: no organization, no rows |
+
+Already scoped before this change, checked again: `/admin/api/export`
+(metadata, anonymized, aggregated, full), semantic search, the client chart
+zip (the client must be in the caller's organization), the assistant's survey,
+work-queue and user tools.
+
+**Left unscoped, on purpose, and why:**
+
+- Protocol deviations and the study-ops summary (`/admin/api/study-ops/*`).
+  A deviation row has no owner column (many are study-level, with no session),
+  so there is nothing to apply the rule to; scoping it needs an organization
+  column and a decision on whether a practice organization runs study ops at
+  all. Until then a practice-org researcher can read and edit deviations that
+  name irb-study sessions.
+- Counts with no participant or session identifier: tool usage, cost, pairwise
+  and eval aggregates (`/admin/api/analytics/tools|cost|pairwise|evals`), the
+  funnel, cost dashboard and client-error counts (`/admin/api/analytics/ops`,
+  `/funnel`, `/cost-dashboard`), telemetry engagement and latency statistics,
+  staff usage, content-retention counts, consent acceptance counts, and the
+  sandbox invite batches (staff ids, not participants). They mix
+  organizations; none names a person or a session.
+- Platform-wide writes any researcher can make whatever their organization:
+  content wipe and retention runs, publishing a consent version, the knowledge
+  base, the study protocol, system configuration. That is the role model (no
+  role finer than "researcher" exists), not a read scope.
+
+Tests: `src/server/db/datasetExport.orgScope.test.ts` (every export query
+carries the predicate; the unscoped text is snapshot-pinned),
+`datasetExport.orgScope.live.test.ts` and `staffScope.live.test.ts` (real
+Postgres, in the `sql-tests` CI job: an org-B researcher gets zero org-A rows
+from every reader), and the route tests of each surface.
 
 ## 2026-10-22: researcher organization rule on by-id gates (ai-therapist-269)
 

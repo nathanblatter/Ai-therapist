@@ -129,6 +129,13 @@ vi.mock('../db/index.js', () => ({
   insertUserMemory: insertUserMemoryMock,
   getRecentUserSummaries: getRecentUserSummariesMock,
   getUserMemoriesWithDates: getUserMemoriesWithDatesMock,
+  // The staff broadcast's lookups: the session's organization resolves, so a
+  // live event is the full one (an unknown organization gets a minimal one).
+  getSessionAccessInfo: vi.fn(async () => ({ status: 'active', user_id: 42, session_type: 'chat' })),
+  getUserOrgScope: vi.fn(async () => ({ organization_id: 1, is_sandbox: false })),
+  getIrbStudyOrgId: vi.fn(async () => 1),
+  getTherapistIdsForClient: vi.fn(async () => []),
+  getCaseworkerIdsForClient: vi.fn(async () => []),
 }));
 vi.mock('./sidebandManager.service.js', () => ({
   sidebandManager: {

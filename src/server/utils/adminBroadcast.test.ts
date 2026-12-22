@@ -57,7 +57,13 @@ beforeEach(() => {
   vi.clearAllMocks();
   clearSessionUserCache();
   clearUserScopeCache();
-  setBroadcastTimingForTest({ criticalRetryDelaysMs: [0, 0], missingRowRetryMs: 0, backoffMs: 0, criticalWaitMs: 100 });
+  setBroadcastTimingForTest({
+    criticalRetryDelaysMs: [0, 0],
+    orgUnknownFollowUpDelaysMs: [0, 0],
+    missingRowRetryMs: 0,
+    backoffMs: 0,
+    criticalWaitMs: 100,
+  });
   mocks.getIrbStudyOrgId.mockResolvedValue(IRB_ORG);
   mocks.getUserOrgScope.mockImplementation(async (userId: number) => USERS[userId] ?? null);
   mocks.getTherapistIdsForClient.mockResolvedValue([]);
@@ -435,8 +441,18 @@ describe('broadcastAdminEvent: organization unknown', () => {
 
     await broadcastAdminEvent(io, 'session:crisis-detected', payload, userId);
 
-    expect(rooms()).toEqual(Number.isFinite(userId) ? [...EVERY_RESEARCHER, 'therapist:7'] : EVERY_RESEARCHER);
-    expect(emit).toHaveBeenCalledWith('session:crisis-detected', payload);
+    expect(rooms().slice(0, 3)).toEqual(EVERY_RESEARCHER);
+    if (Number.isFinite(userId)) expect(rooms()).toContain('therapist:7');
+    // Researchers of every organization: that it happened, and nothing that
+    // says who or what. The care team gets the event as it was.
+    for (const [index, room] of rooms().entries()) {
+      const sent = emit.mock.calls[index][1];
+      if (room === 'therapist:7') expect(sent).toEqual(payload);
+      else {
+        expect(sent).toMatchObject({ sessionId: 's1', severity: 'high' });
+        expect(sent.redaction_withheld.reason).toBe('organization_unknown');
+      }
+    }
     expect(logMock.error).toHaveBeenCalledWith(expect.stringMatching(/no resolvable organization.*every researcher/));
   });
 
@@ -578,11 +594,20 @@ describe('broadcastAdminEventForSession', () => {
 
     await broadcastAdminEventForSession(io, 'session:crisis-detected', payload, 'sess-crisis');
 
-    // Every researcher first; when the database answers, the participant's
-    // therapist. The researchers are not sent it a second time.
-    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'therapist:9']);
-    expect(emit).toHaveBeenCalledTimes(4);
-    for (const call of emit.mock.calls) expect(call).toEqual(['session:crisis-detected', payload]);
+    // Every researcher first, as the minimal payload (the session could be
+    // any organization's). When the database answers: the full event to the
+    // owning organization's researchers, and the participant's therapist.
+    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'researchers:org:5', 'researchers:unscoped', 'therapist:9']);
+    const minimal = {
+      sessionId: 'sess-crisis',
+      severity: 'high',
+      message: expect.stringContaining('organisation could not be determined'),
+      redaction_withheld: { fields: [], reason: 'organization_unknown' },
+    };
+    expect(emit.mock.calls.slice(0, 3)).toEqual(EVERY_RESEARCHER.map(() => ['session:crisis-detected', minimal]));
+    expect(emit.mock.calls[3]).toEqual(['session:crisis-detected', payload]); // researchers:org:5
+    expect(emit.mock.calls[4]).toEqual(['session:crisis-detected', minimal]); // researchers:unscoped
+    expect(emit.mock.calls[5]).toEqual(['session:crisis-detected', payload]); // therapist:9
   });
 
   it('CRISIS ALERT, database down throughout: every researcher still receives it, and nothing throws', async () => {
@@ -623,7 +648,8 @@ describe('broadcastAdminEventForSession', () => {
 
     await broadcastAdminEventForSession(io, 'session:crisis-flagged', {}, 'sess-race-2');
 
-    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'therapist:7']);
+    // Minimal to everyone, then the full event to the owner's organization.
+    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'admin-broadcast', 'researchers:unscoped', 'therapist:7']);
   });
 
   it('CRISIS ALERT never waits on a hanging session lookup: every researcher within the short wait, the care team when it answers', async () => {
@@ -649,7 +675,8 @@ describe('broadcastAdminEventForSession', () => {
 
     answer({ status: 'active', user_id: 77, session_type: 'voice' });
     await send;
-    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'therapist:9']); // researchers not sent it twice
+    // Then the full event, to the owning organization only, and the care team.
+    expect(rooms()).toEqual([...EVERY_RESEARCHER, 'researchers:org:5', 'researchers:unscoped', 'therapist:9']);
   });
 
   it('ORDINARY event, session row not there yet: looks once more shortly, then delivers', async () => {

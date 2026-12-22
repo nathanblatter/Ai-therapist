@@ -14,6 +14,8 @@ import {
   MicOff,
 } from 'react-feather';
 import { useSocket } from '../hooks/useSocket';
+import { mergeTranscriptEvent, type TranscriptEvent, type TranscriptTurn } from '../lib/liveTranscriptTurns';
+import { STAFF_FEED_WITHHELD_LABELS, staffFeedWithheld } from '../../../shared/staffFeed';
 import { toast } from '../../shared/components/Toast';
 import { getJson, postJson, HttpError } from '../../shared/http';
 import { severityBadgeClass } from '../../shared/severity';
@@ -34,6 +36,13 @@ const sidebandErrorText = (err: HttpError) =>
   (typeof err.body?.details === 'string' && err.body.details) || err.message;
 
 const RECOVERY_NO_TOOLS_HINT = 'Crisis recovery session: it runs without tools by design. Use End Session to end it.';
+
+/** The line shown in place of content the server did not send (the researcher
+ *  redaction gate on the live feed), or undefined when nothing was withheld. */
+function withheldLine(payload: unknown): string | undefined {
+  const marker = staffFeedWithheld(payload);
+  return marker ? STAFF_FEED_WITHHELD_LABELS[marker.reason] : undefined;
+}
 
 interface LiveSession {
   session_id: string;
@@ -81,15 +90,6 @@ interface SidebandEventsMap {
 
 // A single conversation turn in the live transcript, accumulated from sideband
 // transcript deltas (keyed by the OpenAI item_id).
-interface TranscriptTurn {
-  itemId: string;
-  role: 'assistant' | 'user';
-  text: string;
-  final: boolean;
-  timestamp: string;
-  /** The server found the microphone was muted for this whole turn (ai-therapist-412). */
-  unverified?: boolean;
-}
 
 interface TranscriptMap {
   [sessionId: string]: TranscriptTurn[];
@@ -408,37 +408,8 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     });
   };
 
-  const handleSidebandTranscript = (data: {
-    sessionId: string;
-    role: 'assistant' | 'user';
-    itemId: string;
-    delta?: string;
-    text?: string;
-    final: boolean;
-    timestamp: string;
-  }) => {
-    setTranscripts((prev) => {
-      const turns = prev[data.sessionId] ? [...prev[data.sessionId]] : [];
-      const idx = turns.findIndex((t) => t.itemId === data.itemId);
-      if (idx === -1) {
-        turns.push({
-          itemId: data.itemId,
-          role: data.role,
-          text: data.text ?? data.delta ?? '',
-          final: data.final,
-          timestamp: data.timestamp,
-        });
-      } else {
-        const turn = turns[idx];
-        // A final event carries the canonical full text; deltas append.
-        if (data.final && data.text !== undefined) {
-          turns[idx] = { ...turn, text: data.text, final: true };
-        } else if (data.delta) {
-          turns[idx] = { ...turn, text: turn.text + data.delta };
-        }
-      }
-      return { ...prev, [data.sessionId]: turns.slice(-200) };
-    });
+  const handleSidebandTranscript = (data: TranscriptEvent) => {
+    setTranscripts((prev) => ({ ...prev, [data.sessionId]: mergeTranscriptEvent(prev[data.sessionId] ?? [], data) }));
   };
 
   const fetchActiveSessions = async () => {
@@ -729,7 +700,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
         {
           type: 'error',
           timestamp: new Date(),
-          data: data.error,
+          data: data.error ?? withheldLine(data),
         },
       ].slice(-50),
     }));
@@ -744,7 +715,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
         {
           type: data.eventType,
           timestamp: new Date(),
-          data: data.data,
+          data: data.data ?? withheldLine(data),
         },
       ].slice(-50),
     }));
@@ -1572,7 +1543,11 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
                               >
                                 {turn.role === 'user' ? 'Participant' : 'AI'}
                               </div>
-                              <span>{turn.text}</span>
+                              {turn.withheld && !turn.text ? (
+                                <span className="italic opacity-80">{STAFF_FEED_WITHHELD_LABELS[turn.withheld]}</span>
+                              ) : (
+                                <span>{turn.text}</span>
+                              )}
                               {!turn.final && <span className="inline-block ml-1 animate-pulse">▍</span>}
                               {turn.unverified && (
                                 <div className="mt-1 text-[11px] font-semibold bg-yellow-200 text-yellow-900 px-1.5 py-0.5 rounded flex items-start gap-1">

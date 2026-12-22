@@ -526,6 +526,8 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   | `vendor_cut_assistant_turn` | The vendor's content filter stopped the assistant (`content_filter_error`) or closed the call (`content_close`); one per cut | as named |
   | `vendor_cut_participant_turn` | At that cut, participant words were still arriving (`in_flight`: scored as far as heard), or the assistant had finished and nothing of the participant was transcribed (`untranscribed`: the filter acted on speech the server never saw) | as named |
   | `sideband_gap` | The sideband rejoined a call after longer than the vendor replays (`reconnect`, with `away_ms`), or after a server restart or on another container, so the gap length is unknown (`reattach`) | as named |
+  | `org_unknown_broadcast` | A safety-critical staff event was sent to every organization as a minimal payload because the session's organization could not be determined in time; `detail.full_delivered` says whether the full event then reached the owning organization (`docs/caseload-rbac.md`). Migration 156 | `session_row_missing`, `session_lookup_failed`, `session_lookup_slow`, `organization_lookup_failed`, `organization_lookup_slow`, `sandbox_status_unconfirmed`, `no_organization` |
+  | `gate_state_unknown_view` | With the researcher redaction gate on, the session's crisis state could not be read and a researcher not on duty was served it as a responder; one per session per outage, with `detail.views` and `detail.outage_ms` (`docs/data-access-boundary.md` §8.1). Migration 156 | `state_read_failed` |
 
   Recording is fire-and-forget and never throws into the pipeline. It is off under
   `NODE_ENV=test` unless a test opts in (`_recordIntegrityEventsInTests`).

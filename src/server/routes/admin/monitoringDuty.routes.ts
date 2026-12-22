@@ -16,9 +16,12 @@
 // MONITORING_DUTY_HOURS and must be declared again.
 //
 // Ending duty also takes the researcher's sockets out of the live rooms of
-// sessions that are not crisis-flagged, so the raw stream stops with the
-// declaration.
-import { Router } from 'express';
+// sessions that are not crisis-flagged, and out of the duty rooms of the staff
+// live feed (utils/staffFeedGate.ts), so the raw stream stops with the
+// declaration. The duty rooms are left BEFORE the end is recorded and again
+// after it. A declaration that lapses needs no request: each socket leaves on
+// its own timer.
+import { Router, type Request } from 'express';
 import { requireRole } from '../../middleware/auth.js';
 import {
   endMonitoringDuty,
@@ -27,6 +30,9 @@ import {
   startMonitoringDuty,
 } from '../../services/researcherRedactionGate.service.js';
 import { getSessionGateStates } from '../../db/index.js';
+import { orgIdFor } from '../../middleware/org.js';
+import { researcherRoomForOrg } from '../../utils/adminBroadcast.js';
+import { endDutyMemberships, refreshDutyMemberships } from '../../utils/staffFeedGate.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('monitoringDutyRoutes');
@@ -65,6 +71,19 @@ export async function leaveLiveRoomsAfterDuty(userId: number): Promise<void> {
   }
 }
 
+/** The caller's organization room, for naming its duty rooms in other server
+ *  processes. Empty when it cannot be resolved: this process's own sockets
+ *  are still removed, and every socket re-checks its duty within seconds. */
+async function callerOrgRooms(req: Request): Promise<string[]> {
+  try {
+    const orgId = await orgIdFor(req);
+    return typeof orgId === 'number' ? [await researcherRoomForOrg(orgId)] : [];
+  } catch (err) {
+    log.error({ err }, 'could not resolve the organization room while ending safety-monitoring duty');
+    return [];
+  }
+}
+
 export default function monitoringDutyRoutes(): Router {
   const router = Router();
 
@@ -86,7 +105,13 @@ export default function monitoringDutyRoutes(): Router {
       return res.status(400).json({ error: 'declared: true is required' });
     }
     try {
-      res.json(await startMonitoringDuty(req.session.userId!, req.session.userRole ?? null));
+      const state = await startMonitoringDuty(req.session.userId!, req.session.userRole ?? null);
+      // The account's sockets in this process join the duty rooms now; those
+      // in another process at their next re-check. Never fails the request.
+      await refreshDutyMemberships(req.session.userId!).catch((err: unknown) =>
+        log.error({ err }, 'could not apply the duty declaration to live sockets'),
+      );
+      res.json(state);
     } catch (err) {
       log.error({ err }, 'Failed to record safety-monitoring duty');
       res.status(500).json({ error: 'Safety-monitoring duty was NOT recorded' });
@@ -96,8 +121,20 @@ export default function monitoringDutyRoutes(): Router {
   // DELETE /admin/api/monitoring-duty - end duty.
   router.delete('/admin/api/monitoring-duty', requireRole('researcher'), async (req, res) => {
     try {
-      const state = await endMonitoringDuty(req.session.userId!, req.session.userRole ?? null);
-      await leaveLiveRoomsAfterDuty(req.session.userId!);
+      const userId = req.session.userId!;
+      // Out of the duty rooms first, so nothing is streamed to this account
+      // after the end is on record; then the record; then once more, for a
+      // socket whose re-check read "on duty" while the end was being written.
+      // If the record is not written the researcher is still on duty and
+      // their sockets rejoin at the next re-check.
+      // With the gate off the duty rooms are not in use and this route is
+      // what it was.
+      const gateOn = await researcherRedactionGateEnabled();
+      const orgRooms = gateOn ? await callerOrgRooms(req) : [];
+      if (gateOn) await endDutyMemberships(global.io, userId, orgRooms);
+      const state = await endMonitoringDuty(userId, req.session.userRole ?? null);
+      if (gateOn) await endDutyMemberships(global.io, userId, orgRooms);
+      await leaveLiveRoomsAfterDuty(userId);
       res.json(state);
     } catch (err) {
       log.error({ err }, 'Failed to end safety-monitoring duty');

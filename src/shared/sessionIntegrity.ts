@@ -104,8 +104,18 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 for longer than the vendor replays, so
  *                                 speech in the gap was never transcribed or
  *                                 scored (reason: reconnect, reattach)
+ *   org_unknown_broadcast         a safety-critical staff event was sent to
+ *                                 every organisation as a minimal payload
+ *                                 because the session's organisation could
+ *                                 not be determined in time (migration 156;
+ *                                 detail.full_delivered says whether the
+ *                                 owning organisation then got the full event)
+ *   gate_state_unknown_view       with the researcher redaction gate on, the
+ *                                 session's crisis state could not be read and
+ *                                 a researcher not on duty was served it as a
+ *                                 responder (migration 156; one per outage)
  */
-export const INTEGRITY_EVENT_KINDS = [
+export const INTEGRITY_EVENT_KINDS_141 = [
   'turn_unscored',
   'score_not_recorded',
   'pipeline_error_after_scoring',
@@ -115,6 +125,10 @@ export const INTEGRITY_EVENT_KINDS = [
   'vendor_cut_participant_turn',
   'sideband_gap',
 ] as const;
+/** Kinds added to the CHECK by migration 156 (the staff live feed). Until it
+ *  is applied a write of one of these is dropped and logged. */
+export const INTEGRITY_EVENT_KINDS_156 = ['org_unknown_broadcast', 'gate_state_unknown_view'] as const;
+export const INTEGRITY_EVENT_KINDS = [...INTEGRITY_EVENT_KINDS_141, ...INTEGRITY_EVENT_KINDS_156] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
 const EVENT_LABEL: Record<IntegrityEventKind, string> = {
@@ -126,6 +140,8 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   vendor_cut_assistant_turn: 'Assistant reply cut by the voice service',
   vendor_cut_participant_turn: 'Participant turn cut by the voice service',
   sideband_gap: 'Server detached from the call',
+  org_unknown_broadcast: 'Safety alert sent to every organisation without details',
+  gate_state_unknown_view: 'Served to a researcher not on duty while its crisis state was unreadable',
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -144,6 +160,14 @@ const REASON_LABEL: Record<string, string> = {
   untranscribed: 'the filter acted on speech that was never transcribed',
   reconnect: 'speech during the gap was not transcribed or scored',
   reattach: 'reattached after a restart; the length of the gap is not known',
+  session_row_missing: 'the session row was not there yet',
+  session_lookup_failed: 'the session lookup failed',
+  session_lookup_slow: 'the session lookup did not answer in time',
+  organization_lookup_failed: "the participant's organisation lookup failed",
+  organization_lookup_slow: "the participant's organisation lookup did not answer in time",
+  sandbox_status_unconfirmed: 'an old "sandbox account" reading could not be confirmed',
+  no_organization: 'the participant has no organisation on record',
+  state_read_failed: 'the session-state read was failing',
 };
 
 /** "Unknown" lines are built from a fixed vocabulary only: never free text. */

@@ -29,6 +29,8 @@ import { leakCheckNeedsReviewSql } from './leakCheckSql.js';
 import {
   ASSESSMENT_STATUSES,
   INTEGRITY_EVENT_KINDS,
+  INTEGRITY_EVENT_KINDS_141,
+  INTEGRITY_EVENT_KINDS_156,
   INTEGRITY_FILTERS,
   INTEGRITY_FLAGS,
   isOptionalIntegrityFlag,
@@ -311,10 +313,24 @@ describe('migration 141 agrees with the code', () => {
     expect(check![1].split(',').map((v) => v.trim())).toEqual(quotedList(ASSESSMENT_STATUSES));
   });
 
-  it('the event kind CHECK lists exactly the shared kinds', () => {
+  it("the event kind CHECK lists exactly migration 141's kinds", () => {
     const check = /CHECK \(kind IN \(([^)]+)\)\)/.exec(sql);
     expect(check).not.toBeNull();
-    expect(check![1].split(',').map((v) => v.trim())).toEqual(quotedList(INTEGRITY_EVENT_KINDS));
+    expect(check![1].split(',').map((v) => v.trim())).toEqual(quotedList(INTEGRITY_EVENT_KINDS_141));
+  });
+
+  it('migration 156 adds exactly the kinds the code added after 141, keeping the ones already allowed', () => {
+    const sql156 = readFileSync(
+      fileURLToPath(new URL('../../database/migrations/156_staff_feed_integrity_kinds.sql', import.meta.url)),
+      'utf8',
+    );
+    const wanted = /wanted TEXT\[\] := ARRAY\[([^\]]+)\]/.exec(sql156);
+    expect(wanted).not.toBeNull();
+    expect(wanted![1].split(',').map((v) => v.trim())).toEqual(quotedList(INTEGRITY_EVENT_KINDS_156));
+    expect(INTEGRITY_EVENT_KINDS).toEqual([...INTEGRITY_EVENT_KINDS_141, ...INTEGRITY_EVENT_KINDS_156]);
+    // Built from the constraint as it stands, not from a fixed list.
+    expect(sql156).toContain('pg_get_constraintdef');
+    expect(sql156).not.toMatch(/CHECK \(kind IN \('turn_unscored'/);
   });
 
   it('the view has one column per shared flag, in order, then any_flag and the counts', () => {

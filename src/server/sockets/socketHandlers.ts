@@ -17,6 +17,7 @@ import {
 import { canAdminAccessSessionLive } from '../middleware/caseload.js';
 import { orgIdFor } from '../middleware/org.js';
 import { joinStaffRooms, type StaffRoomState } from '../utils/staffSocketRooms.js';
+import { primeStaffFeedGate, stopDutyMembership, trackDutyMembership } from '../utils/staffFeedGate.js';
 import { researcherViewOfSession } from '../services/researcherRedactionGate.service.js';
 import { noteParticipantJoined } from '../services/crisisResources.js';
 import { replayVideoGrantBlock } from '../services/videoPrototype.service.js';
@@ -75,6 +76,10 @@ async function adminLiveAccess(socket: AuthSocket, sessionId: string): Promise<{
  * so a socket sees exactly the session its cookie would get over HTTP.
  */
 export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHandler): void {
+  // The staff live feed reads the researcher redaction gate from memory
+  // (utils/staffFeedGate.ts): start its first read now, before any event.
+  void primeStaffFeedGate();
+
   // Authentication: load the express session from the handshake cookie.
   io.use((socket: AuthSocket, next) => {
     const req = socket.request as SessionRequest;
@@ -129,6 +134,13 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
       // organization and caseload.
       void joinStaffRooms(socket, {
         resolveOrgId: () => orgIdFor(socket.request as unknown as Request),
+        // Researcher redaction gate: from here the socket's place in its
+        // organization's duty rooms follows its declared safety-monitoring
+        // duty (joined when on duty, left when it ends or lapses). With the
+        // gate off the rooms are not used.
+        onResearcherRoom: (room) => {
+          trackDutyMembership(socket, room);
+        },
       }).then((state) => {
         staffRooms = state;
       });
@@ -393,6 +405,7 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
     // Disconnect handler
     socket.on('disconnect', (reason) => {
       socketLog.info(`User disconnected: ${reason}`);
+      if (isAdmin) stopDutyMembership(socket.id);
       if (isAdmin && staffRooms?.presenceRoom) {
         socket.to(staffRooms.presenceRoom).emit('admin:left', { username: socket.username });
       }
