@@ -58,6 +58,11 @@ import { noteOutputScreenOutcome, _resetOutputGuardHealthForTests } from './outp
 import { takeOutputScreenSlot, _resetOutputScreenBudgetForTests } from './outputScreenBudget.js';
 import { _setOutputGuardForTests, _setOutputGuardShadowForTests } from '../utils/outputGuardSwitch.js';
 import { noteSidebandGapSessions } from './vendorHealth.service.js';
+import {
+  OUTPUT_GUARD_FAILURE_WINDOW_MS,
+  _resetOutputGuardCountsForTests,
+  noteOutputGuardFailure,
+} from '../utils/outputGuardCounts.js';
 import type { OpenAIErrorInfo } from '../utils/openaiErrors.js';
 
 const emitMock = vi.fn();
@@ -98,6 +103,7 @@ beforeEach(() => {
   _resetSweepLivenessForTests();
   _resetOutputGuardHealthForTests();
   _resetOutputScreenBudgetForTests();
+  _resetOutputGuardCountsForTests();
   _setOutputGuardForTests(null);
   _setOutputGuardShadowForTests(null);
   _resetHarnessHealthForTests();
@@ -562,6 +568,50 @@ describe('output content guard screener on the strip (third audit 4(c))', () => 
       expect(events('system:health-restored').filter((c) => c[1].component === 'output_guard')).toHaveLength(1);
     },
   );
+
+  it('something said unscreened (utils/outputGuardCounts): degraded for an hour with the count, though the screener recovered', async () => {
+    _setOutputGuardForTests(true);
+    noteOutputScreenOutcome(null);
+    vi.advanceTimersByTime(60_000);
+    noteOutputGuardFailure('unscreened_crisis_reply');
+    noteOutputGuardFailure('unscreened_crisis_reply');
+    noteOutputScreenOutcome(null);
+    expect(await reading('output_guard')).toEqual({
+      component: 'output_guard',
+      status: 'degraded',
+      since: '2026-12-22T10:01:00.000Z',
+      detail: 'unscreened_crisis_reply: 2 since 2026-12-22T10:01:00.000Z',
+      source: 'process',
+    });
+    await getHarnessHealth();
+    const alerts = events('system:health-degraded').filter((c) => c[1].component === 'output_guard');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0][1].message).toBe(
+      'Output content guard degraded: in the last hour the assistant said something the output content guard could not ' +
+        'screen, and it was not withheld (unscreened_crisis_reply: 2 since 2026-12-22T10:01:00.000Z)',
+    );
+    vi.advanceTimersByTime(OUTPUT_GUARD_FAILURE_WINDOW_MS + 1);
+    expect(await reading('output_guard')).toMatchObject({ status: 'ok', detail: null });
+    expect(events('system:health-restored').filter((c) => c[1].component === 'output_guard')).toHaveLength(1);
+  });
+
+  it('a failing screener AND something said unscreened: both named, since the earlier of the two', async () => {
+    _setOutputGuardForTests(true);
+    noteOutputScreenOutcome('timeout');
+    vi.advanceTimersByTime(5_000);
+    noteOutputScreenOutcome('timeout');
+    noteOutputGuardFailure('voice_screen_failed');
+    expect(await reading('output_guard')).toMatchObject({
+      status: 'degraded',
+      since: '2026-12-22T10:00:00.000Z',
+      detail: 'moderation_failing:timeout, voice_screen_failed: 1 since 2026-12-22T10:00:05.000Z',
+    });
+  });
+
+  it('the guard switched off since: not in use, whatever went out while it was on', async () => {
+    noteOutputGuardFailure('voice_screen_failed');
+    expect(await reading('output_guard')).toMatchObject({ status: 'ok', detail: 'not_in_use' });
+  });
 
   it('the budget backing off after a 429 is degraded for the back-off window, then not', async () => {
     _setOutputGuardForTests(true);

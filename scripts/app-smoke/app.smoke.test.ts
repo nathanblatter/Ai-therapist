@@ -1,0 +1,427 @@
+// Browser smoke of the participant page (ai-therapist-459): the real client
+// build in headless Chromium with a fake microphone, driven through each
+// transport App.tsx owns. No unit test renders App, so this is the check to run
+// before and after moving any of its transport code.
+//
+// What it pins is what the page does to the outside world: which requests it
+// makes and in what order, what it sends on the call, what audio it uploads,
+// and what the participant sees. It says nothing about the server, the model or
+// the vendor, which are stubs (harness.ts), and it does not replace the voice
+// red-team suites or a real-browser session on stage.
+//
+//   npx playwright install chromium-headless-shell   # once
+//   npx vitest run --config scripts/app-smoke/vitest.config.ts
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CHAT_OPENING, HANDOFF_OPENING, StubServer, Vendor, type Scenario } from './harness';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-smoke-'));
+/** Anything above digital silence and codec noise. */
+const AUDIBLE = 0.02;
+
+let stub: StubServer;
+let origin: string;
+let browser: Browser;
+let context: BrowserContext;
+let vendor: Vendor;
+let page: Page;
+let pageErrors: string[];
+
+const until = <T>(check: () => T | Promise<T>) => vi.waitFor(check, { timeout: 15_000, interval: 50 });
+const text = (value: string) => page.getByText(value).first().waitFor({ timeout: 15_000 });
+const dialog = (name: string | RegExp) => page.getByRole('dialog', { name });
+
+beforeAll(async () => {
+  // The production build, in a private directory (never the checkout's dist/).
+  execFileSync(process.execPath, [path.join(root, 'node_modules/vite/bin/vite.js'), 'build', '--outDir', outDir], {
+    cwd: root,
+    env: { ...process.env, APP: 'main', NODE_ENV: 'production' },
+    stdio: 'pipe',
+  });
+  stub = new StubServer(outDir);
+  origin = await stub.listen();
+  browser = await chromium.launch({
+    args: [
+      '--use-fake-device-for-media-stream', // a beeping microphone
+      '--use-fake-ui-for-media-stream', // permission granted
+      '--autoplay-policy=no-user-gesture-required',
+      // The call runs over 127.0.0.1 (harness.ts loopbackOnly).
+      '--allow-loopback-in-peer-connection',
+      '--disable-features=WebRtcHideLocalIpsWithMdns',
+    ],
+  });
+});
+
+afterAll(async () => {
+  await browser?.close();
+  await stub?.close();
+  fs.rmSync(outDir, { recursive: true, force: true });
+});
+
+beforeEach(async () => {
+  context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  // Chromium offers its loopback address only to a page allowed to use the microphone.
+  await context.grantPermissions(['microphone'], { origin });
+  vendor = await Vendor.open(context, origin);
+  stub.answerOffer = vendor.answer;
+  page = await context.newPage();
+  pageErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  // The demo notice covers the page until acknowledged.
+  await page.addInitScript(`sessionStorage.setItem('demoAck', '1')`);
+  // Every microphone track and peer connection the page opens, for expectReleased.
+  await page.addInitScript(`
+    window.opened = { tracks: [], calls: [] };
+    const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (constraints) => {
+      const stream = await getUserMedia(constraints);
+      window.opened.tracks.push(...stream.getTracks());
+      return stream;
+    };
+    window.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(...args) {
+        super(...args);
+        window.opened.calls.push(this);
+      }
+    };
+  `);
+});
+
+afterEach(async () => {
+  await context.close();
+});
+
+/** Load the page and press Start, through the check-in, for a scenario. */
+async function start(scenario: Partial<Scenario> = {}): Promise<void> {
+  stub.reset(scenario);
+  await page.goto(origin);
+  await page.getByRole('button', { name: 'Start new therapy session' }).click();
+  if (scenario.consentAccepted === false) {
+    await page.getByRole('checkbox').check();
+    await page.getByRole('button', { name: 'I agree, start session' }).click();
+  }
+  await page.getByLabel("What's on your mind today?").fill('exams');
+  await page.getByRole('button', { name: 'Start session', exact: true }).click();
+}
+
+const disconnectButton = () => page.getByRole('button', { name: /Disconnect Session/ });
+
+async function sendTyped(message: string): Promise<void> {
+  await page.getByPlaceholder('Type a message...').fill(message);
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+}
+
+/** Turn the microphone on (every ordinary session starts with it off). */
+const micOn = () => page.getByRole('button', { name: 'Microphone off, click to unmute' }).click();
+
+/** The crisis card is up with its numbers and has focus; Escape closes it. */
+async function closeCrisisCard(): Promise<void> {
+  const card = dialog('Support is available');
+  await card.getByText('988 Suicide & Crisis Lifeline').waitFor();
+  await until(async () => expect(await card.evaluate((el) => el.contains(document.activeElement))).toBe(true));
+  await page.keyboard.press('Escape');
+  await card.waitFor({ state: 'detached' });
+}
+
+/** The session id the page used for its log records. */
+const sessionStartId = () =>
+  until(() => {
+    const join = stub.socketEvents.find((e) => e.event === 'session:join');
+    expect(join).toBeDefined();
+    return String(join!.data.sessionId);
+  });
+
+/** Holds for every scenario that ran a whole session. */
+function expectClean(): void {
+  expect(stub.unknown, 'requests to endpoints the stub does not know').toEqual([]);
+  expect(pageErrors, 'uncaught errors on the page').toEqual([]);
+}
+
+/** The session let go of the microphone and hung up: `calls` calls were made, none is open. */
+async function expectReleased(calls: number): Promise<void> {
+  await until(async () =>
+    expect(
+      await page.evaluate(`({
+        tracks: [...new Set(window.opened.tracks.map((t) => t.readyState))],
+        calls: window.opened.calls.map((c) => c.signalingState),
+      })`),
+    ).toEqual({ tracks: ['ended'], calls: Array(calls).fill('closed') }),
+  );
+}
+
+/** A voice session's end: the one POST /end waits for the whole recording and transcript. */
+async function expectVoiceEnd(sessionId: string, cause: string): Promise<void> {
+  // Reported once both tracks have finished uploading.
+  await until(() =>
+    expect(stub.to('POST', '/api/client-events').map((r) => r.body)).toContainEqual(
+      expect.objectContaining({ kind: 'audio_upload_summary', sessionId }),
+    ),
+  );
+  const ends = stub.to('POST', `/api/sessions/${sessionId}/end`);
+  // Exactly one; the page may tell the server more than the cause.
+  expect(ends.map((r) => r.body)).toMatchObject([{ cause }]);
+  for (const sent of [...stub.to('POST', `/api/sessions/${sessionId}/audio`), ...stub.to('POST', '/logs/batch')]) {
+    expect(sent.answered, `${sent.path} answered before POST /end`).toBeLessThan(ends[0].arrived);
+  }
+  const types = stub
+    .logRecords()
+    .filter((r) => r.sessionId === sessionId)
+    .map((r) => r.type);
+  expect(types[0]).toBe('session_start');
+  expect(types.at(-1)).toBe('session_end');
+  expect(stub.uploadedPeak(sessionId, 'mixed')).toBeGreaterThan(AUDIBLE);
+  expect(stub.uploadedPeak(sessionId, 'participant')).toBeGreaterThan(AUDIBLE);
+}
+
+describe('chat', () => {
+  it('runs a session from consent to the post-session screen', async () => {
+    await start({ consentAccepted: false, features: { voice_enabled: false } });
+    await text(CHAT_OPENING);
+    expect(stub.to('POST', '/api/consent/accept')).toHaveLength(1);
+    expect(stub.to('POST', '/api/chat/start')[0].body).toEqual({ language: 'en', checkin: { topic: 'exams' } });
+    const id = await sessionStartId();
+
+    await sendTyped('hello there');
+    await text('Smoke reply to: hello there');
+    expect(stub.to('POST', '/api/chat/message')[0].body).toEqual({ sessionId: id, message: 'hello there' });
+
+    stub.emit(id, 'session:crisis-emergency', { severity: 'high', emitId: 'smoke-1' });
+    await closeCrisisCard();
+
+    await disconnectButton().click();
+    await text('Session complete');
+    expect(stub.to('POST', '/api/chat/end').map((r) => r.body)).toMatchObject([
+      { sessionId: id, cause: 'participant_ended' },
+    ]);
+    await until(() => expect(stub.socketEvents.some((e) => e.event === 'session:leave')).toBe(true));
+    expectClean();
+  });
+});
+
+describe('GPT-Live', () => {
+  it('runs a call: captions, microphone, typed text, crisis card, recording, graceful close', async () => {
+    await start();
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await until(() => expect(stub.to('POST', `/api/sessions/${id}/opening`)).toHaveLength(1));
+    expect(stub.to('POST', '/api/live/session')[0].body).toMatchObject({
+      voice: 'cedar',
+      language: 'en',
+      checkin: { topic: 'exams' },
+    });
+
+    // Fragments join exactly as sent; the two speakers stay separate rows.
+    const delta = (role: 'input' | 'output', value: string, at: number) =>
+      vendor.send(id, { type: `session.${role}_transcript.delta`, delta: value, start_ms: at, end_ms: at + 200 });
+    await delta('output', 'Good ', 0);
+    await delta('input', 'I feel', 100);
+    await delta('output', 'morning.', 200);
+    await delta('input', ' tired.', 300);
+    await text('Good morning.');
+    await text('I feel tired.');
+
+    // Off by default: the vendor hears nothing until the button is pressed.
+    expect((await vendor.state(id)).micPeak).toBeLessThan(AUDIBLE);
+    await micOn();
+    await until(async () => expect((await vendor.state(id)).micPeak).toBeGreaterThan(AUDIBLE));
+    await until(() => expect(stub.uploadedPeak(id, 'participant')).toBeGreaterThan(AUDIBLE));
+
+    await sendTyped('typed in a call');
+    await until(() =>
+      expect(stub.to('POST', `/api/sessions/${id}/text`).map((r) => r.body)).toEqual([{ text: 'typed in a call' }]),
+    );
+
+    stub.emit(id, 'session:crisis-emergency', { severity: 'high', emitId: 'smoke-1' });
+    await closeCrisisCard();
+
+    await disconnectButton().click();
+    await text('Session complete');
+    // A locked channel: session.close is the only thing the browser ever sends.
+    expect((await vendor.state(id)).received.map((e) => e.type)).toEqual(['session.close']);
+    await expectVoiceEnd(id, 'participant_ended');
+    expect(stub.logRecords()).toContainEqual(
+      expect.objectContaining({ sessionId: id, role: 'user', type: 'chat', message: 'typed in a call' }),
+    );
+    await expectReleased(1);
+    expectClean();
+  });
+
+  it('moves to written chat when the vendor cuts the call, and never shows the end screen', async () => {
+    await start();
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await page.evaluate(`
+      window.sawEndScreen = false;
+      new MutationObserver(() => {
+        if (document.body.innerText.includes('Session complete')) window.sawEndScreen = true;
+      }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    `);
+    await vendor.send(id, {
+      type: 'session.input_transcript.delta',
+      delta: 'Said before the cut.',
+      start_ms: 0,
+      end_ms: 200,
+    });
+    await text('Said before the cut.');
+
+    await vendor.send(id, { type: 'session.closed', reason: 'content', usage: { seconds: 9 } });
+    await text(HANDOFF_OPENING);
+    await text('Said before the cut.'); // the same conversation, continued
+    await page.getByLabel('Crisis lines').waitFor();
+    await dialog("I'm still here").waitFor({ state: 'detached' });
+    expect(stub.to('POST', '/api/chat/start')[0].body).toEqual({
+      language: 'en',
+      continued_from: id,
+      handoff_reason: 'content',
+    });
+    await until(() =>
+      expect(stub.to('POST', `/api/sessions/${id}/end`).map((r) => r.body)).toEqual([{ cause: 'vendor_cut_content' }]),
+    );
+
+    await page.getByRole('button', { name: 'Yes', exact: true }).click();
+    await text('Smoke reply to: Yes');
+    expect(await page.evaluate('window.sawEndScreen')).toBe(false);
+    await expectReleased(1);
+    expectClean();
+  });
+
+  it('starts a recovery call, microphone live, when typed chat is switched off', async () => {
+    await start({ features: { chat_enabled: false } });
+    await disconnectButton().waitFor();
+    const first = await sessionStartId();
+
+    await vendor.send(first, { type: 'session.closed', reason: 'content' });
+    await dialog("I'm still here").waitFor();
+    await until(() => expect(stub.to('POST', '/api/live/session')).toHaveLength(2));
+    const body = stub.to('POST', '/api/live/session')[1].body;
+    expect(body.recovery).toBe(true);
+    const second = await until(() => {
+      const join = stub.socketEvents.filter((e) => e.event === 'session:join').at(-1)!;
+      expect(join.data.sessionId).not.toBe(first);
+      return String(join.data.sessionId);
+    });
+    await until(() => expect(stub.to('POST', `/api/sessions/${second}/opening`)).toHaveLength(1));
+    // The recovery screen stays until the assistant's first words.
+    expect(await dialog("I'm still here").isVisible()).toBe(true);
+    await vendor.send(second, {
+      type: 'session.output_transcript.delta',
+      delta: 'I am back.',
+      start_ms: 0,
+      end_ms: 200,
+    });
+    await dialog("I'm still here").waitFor({ state: 'detached' });
+    await closeCrisisCard();
+    await until(async () => expect((await vendor.state(second)).micPeak).toBeGreaterThan(AUDIBLE));
+
+    await disconnectButton().click();
+    await text('Session complete');
+    await expectVoiceEnd(second, 'participant_ended');
+    await expectReleased(2);
+    expectClean();
+  });
+
+  it('creates no session when the microphone is refused, and can start again', async () => {
+    await page.addInitScript(`
+      const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      let refused = false;
+      navigator.mediaDevices.getUserMedia = (constraints) => {
+        if (refused) return real(constraints);
+        refused = true;
+        return Promise.reject(new DOMException('refused', 'NotAllowedError'));
+      };
+    `);
+    await start();
+    await text('We could not access your microphone.');
+    expect(stub.to('POST', '/api/live/session')).toEqual([]);
+
+    await page.getByRole('button', { name: 'Start new therapy session' }).click();
+    await page.getByRole('button', { name: 'Skip' }).click();
+    await disconnectButton().waitFor();
+    expect(stub.to('POST', '/api/live/session')).toHaveLength(1);
+    expectClean();
+  });
+
+  it('releases the server session when the call cannot be set up', async () => {
+    await start({
+      replies: {
+        'POST /api/live/session': () => ({ json: { session_id: 'smoke_live_broken', sdp: 'not an sdp answer' } }),
+      },
+    });
+    await text('Could not start your session');
+    await until(() =>
+      expect(stub.to('POST', '/api/sessions/smoke_live_broken/end').map((r) => r.body)).toEqual([
+        { cause: 'start_failed' },
+      ]),
+    );
+    expect(await page.getByRole('button', { name: 'Start new therapy session' }).isEnabled()).toBe(true);
+    await expectReleased(1);
+    expectClean();
+  });
+});
+
+describe('Grok', () => {
+  it('runs a call: captions, microphone, typed text, a dropped link, recording, end', async () => {
+    await start({ voiceBackend: 'grok' });
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    expect(stub.to('POST', '/api/live/session')).toEqual([]);
+    expect(stub.to('POST', '/api/grok/session')[0].body).toEqual({
+      voice: 'cedar',
+      language: 'en',
+      checkin: { topic: 'exams' },
+    });
+
+    const say = (role: string, itemId: string, value: string, final: boolean) =>
+      stub.grokSocket!.send(JSON.stringify({ type: 'transcript', role, itemId, text: value, final }));
+    say('assistant', 'a1', 'Good ', false);
+    say('assistant', 'a1', 'evening.', false); // assistant text streams: append
+    say('user', 'u1', 'I am', false);
+    say('user', 'u1', 'I am worried.', true); // participant text is cumulative: replace
+    await page.getByText('Good evening.', { exact: true }).waitFor();
+    await page.getByText('I am worried.', { exact: true }).waitFor();
+
+    expect(stub.grokMicPeak).toBe(0); // no frames at all while the microphone is off
+    await micOn();
+    await until(() => expect(stub.grokMicPeak).toBeGreaterThan(AUDIBLE));
+
+    await sendTyped('typed to grok');
+    await until(() =>
+      expect(stub.to('POST', `/api/grok/session/${id}/text`).map((r) => r.body)).toEqual([{ text: 'typed to grok' }]),
+    );
+
+    // A dropped socket is re-opened; the session carries on.
+    stub.grokSocket!.terminate();
+    await text('Reconnecting to your session');
+    await until(() => expect(stub.grokConnections).toBe(2));
+    await page.getByText('Reconnecting to your session').waitFor({ state: 'detached' });
+    say('assistant', 'a2', 'Still with you.', true);
+    await text('Still with you.');
+    await until(() => expect(stub.uploadedPeak(id, 'participant')).toBeGreaterThan(AUDIBLE));
+
+    await disconnectButton().click();
+    await text('Session complete');
+    expect(stub.grokMessages.map((m) => m.type)).toEqual(['end']);
+    await expectVoiceEnd(id, 'participant_ended');
+    await expectReleased(0);
+    expectClean();
+  });
+
+  it('ends the session when the server closes the call', async () => {
+    await start({ voiceBackend: 'grok' });
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await micOn();
+    await until(() => expect(stub.uploadedPeak(id, 'participant')).toBeGreaterThan(AUDIBLE));
+    stub.grokSocket!.send(JSON.stringify({ type: 'closed', reason: 'ended' }));
+    await text('Session complete');
+    await expectVoiceEnd(id, 'server_ended');
+    await expectReleased(0);
+    expectClean();
+  });
+});

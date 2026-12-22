@@ -38,6 +38,22 @@ describe('App.tsx reads the switches only through participantSurfaces()', () => 
     expect(count("setContractMode('reread')")).toBe(1);
   });
 
+  // Review of PR 198, F1: a crisis seen in one session is never told about another.
+  it('what an end request, the end screen and the page-close beacon say about a crisis is asked for THAT session', () => {
+    expect(code).not.toMatch(/(endRequestBody|placeholderEnding|resolveEnding)\([^;]*crisisActiveRef/);
+    expect(count('crisisSeenRef.current.seenIn(')).toBe(6);
+    for (const id of ['endingSessionId', 'endedSessionId', 'sessionId', 'postSessionData.sessionId']) {
+      expect(code).toContain(`crisisSeenRef.current.seenIn(${id})`);
+    }
+    // Set by both high-signal handlers, for the session the handler belongs to.
+    expect(count('if (crisisEmergencyMarksCrisis(data)) crisisSeenRef.current.mark(chatSessionId);')).toBe(1);
+    expect(count('crisisSeenRef.current.mark(')).toBe(2);
+    // Passed on only by the three continuations: hand-off chat, recovery call, return to voice.
+    expect(count('crisisSeenRef.current.carry(')).toBe(3);
+    // A fresh typed chat starts clear.
+    expect(code).toMatch(/async function startChatSession\([^)]*\) \{\s*crisisActiveRef\.current = false;/);
+  });
+
   it('P2: the tracker runs only under its surface, and the indicator shows only what it returns', () => {
     expect(code).toMatch(/usePerception\(\{\s*enabled: surfaces\.perceptionIndicator,/);
     expect(count('usePerception(')).toBe(1);
@@ -51,7 +67,7 @@ describe('App.tsx reads the switches only through participantSurfaces()', () => 
     // The server is asked how the session ended only with the switch on.
     expect(count('fetchSessionEnding(')).toBe(1);
     expect(code).toMatch(
-      /const honest = surfacesRef\.current\.endingHeader;\s*if \(honest\) \{\s*ending = resolveEnding\(await fetchSessionEnding\(/,
+      /const honest = surfacesRef\.current\.endingHeader;\s*if \(honest\) \{\s*ending = resolveEnding\(\s*await fetchSessionEnding\(/,
     );
     // Every setStartFailed(true) sits behind the surface.
     const sets = code.match(/.*setStartFailed\(true\).*/g) ?? [];

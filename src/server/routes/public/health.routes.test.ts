@@ -279,7 +279,13 @@ describe('/health/deep boot readiness (safety switches read or restored)', () =>
           detail: 'sweep_stalled: page_retry',
           source: 'process',
         },
-        { component: 'output_guard', status: 'degraded', since: null, detail: 'rate_limit_backoff', source: 'process' },
+        {
+          component: 'output_guard',
+          status: 'degraded',
+          since: '2026-12-22T10:01:00.000Z',
+          detail: 'rate_limit_backoff, unscreened_crisis_reply: 2 since 2026-12-22T10:01:00.000Z',
+          source: 'process',
+        },
       ],
     });
     const res = await request(app()).get('/health/deep');
@@ -288,7 +294,7 @@ describe('/health/deep boot readiness (safety switches read or restored)', () =>
     for (const c of res.body.health.components) {
       expect(Object.keys(c).sort()).toEqual(['component', 'since', 'status']);
     }
-    expect(JSON.stringify(res.body.health)).not.toMatch(/page_retry|rate_limit_backoff|stale/);
+    expect(JSON.stringify(res.body.health)).not.toMatch(/page_retry|rate_limit_backoff|unscreened|stale/);
   });
 
   it('the shallow /health does not depend on readiness', async () => {

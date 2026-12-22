@@ -2923,6 +2923,19 @@ async function startRealtimeMinorConfirmation(
         );
       }
     }
+    // The screen matched and no verdict could be obtained. The session
+    // continues (unchanged, the owner's rule); from harness wave 4 that is an
+    // integrity event and a staff notice, not only the lines above.
+    void import('./ageConfirmFailure.js')
+      .then((m) =>
+        m.noteAgeConfirmFailed({
+          sessionId: turn.sessionId,
+          channel: 'voice',
+          reason: 'confirm_error',
+          attempts: MINOR_CONFIRM_ATTEMPTS,
+        }),
+      )
+      .catch((err: unknown) => console.error('[MinorSafeguard] could not record the failed confirmation:', err));
     return null;
   } catch (err) {
     // Fail-open: an eligibility confirmation error must never end a session.

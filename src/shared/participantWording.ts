@@ -202,6 +202,9 @@ export const ENDING_CRISIS_LINES = {
   emergency: 'In an emergency, call {emergency}',
 } as const;
 
+/** Said for a failure of our own system (`server_error`, `server_restarted`). */
+const ENDING_SYSTEM_STOPPED_LINE = 'Something in our system stopped working, so the session closed.';
+
 /** One sentence on why the session ended, by its specific reason. */
 export const ENDING_REASON_LINES: Record<EndReason, string> = {
   participant_ended: 'You ended this session.',
@@ -220,7 +223,10 @@ export const ENDING_REASON_LINES: Record<EndReason, string> = {
   monitoring_lost: 'Part of our system stopped working, so we closed the session to be safe.',
   voice_service_failed: 'The voice service we use stopped working during the call.',
   start_failed: 'The session could not start.',
-  server_error: 'Something in our system stopped working, so the session closed.',
+  server_error: ENDING_SYSTEM_STOPPED_LINE,
+  // A server restart or deploy. No wording of its own: the participant reads
+  // the sentence for any other failure of our system.
+  server_restarted: ENDING_SYSTEM_STOPPED_LINE,
   abandoned: 'This session was closed after a stretch with no activity.',
   unspecified: 'This session has ended.',
   not_recorded: 'This session has ended.',

@@ -125,14 +125,25 @@ describe('POST /api/sessions/:sessionId/end', () => {
 describe('POST /api/sessions/:sessionId/end records why the browser ended it (harness PRD P3)', () => {
   it('passes on the cause the browser named', async () => {
     await request(makeApp()).post(`/api/sessions/${SESSION_ID}/end`).send({ cause: 'connection_lost' }).expect(200);
-    expect(recordClientEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'connection_lost');
+    expect(recordClientEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'connection_lost', undefined);
     // Still the same end as before: `ended_by` is unchanged.
+    expect(updateSessionStatusMock).toHaveBeenCalledWith(SESSION_ID, 'ended', 'user');
+  });
+
+  // Harness wave 4: the browser also says when it had seen the crisis in this
+  // session, for an ending whose risk the server cannot read.
+  it('passes on that the browser saw the crisis, as sent; the end itself is unchanged', async () => {
+    await request(makeApp())
+      .post(`/api/sessions/${SESSION_ID}/end`)
+      .send({ cause: 'participant_ended', crisisActive: true })
+      .expect(200);
+    expect(recordClientEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'participant_ended', true);
     expect(updateSessionStatusMock).toHaveBeenCalledWith(SESSION_ID, 'ended', 'user');
   });
 
   it('an end with no body (an older page, a beacon) is recorded as naming no cause', async () => {
     await request(makeApp()).post(`/api/sessions/${SESSION_ID}/end`).expect(200);
-    expect(recordClientEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, undefined);
+    expect(recordClientEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, undefined, undefined);
   });
 
   it('a session the server already ended keeps its record and gains the browser cause beside it', async () => {
@@ -142,7 +153,7 @@ describe('POST /api/sessions/:sessionId/end records why the browser ended it (ha
       .send({ cause: 'server_ended' })
       .expect(200);
     expect(res.body.alreadyEnded).toBe(true);
-    expect(recordClientEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'server_ended');
+    expect(recordClientEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'server_ended', undefined);
     expect(updateSessionStatusMock).not.toHaveBeenCalled();
   });
 

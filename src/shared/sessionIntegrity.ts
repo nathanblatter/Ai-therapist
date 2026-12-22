@@ -162,6 +162,26 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 caseload_lookup_failed or
  *                                 session_owner_unresolved; detail.outcome
  *                                 delivered_late or not_delivered)
+ *   ending_recorded_late          the record of how the session ended could
+ *                                 not be written when it ended and was
+ *                                 written by a background retry (migration
+ *                                 160; reason: write_failed, write_timed_out;
+ *                                 detail.late_by_ms)
+ *   output_unscreened_crisis_reply  with the output content guard on, a typed
+ *                                 reply on a crisis turn could not be
+ *                                 screened and was shown all the same
+ *                                 (migration 160; reason: the screen's
+ *                                 failure; detail.crisis_turn)
+ *   age_confirm_failed            the under-18 pattern screen matched and the
+ *                                 check did not finish (migration 160; reason:
+ *                                 confirm_error = no confirmation could be
+ *                                 obtained and the check did not end the session;
+ *                                 handling_error = it answered, not a minor,
+ *                                 and what followed failed;
+ *                                 minor_confirmed_handling_failed = it found a
+ *                                 minor and ending the session failed
+ *                                 part-way; detail.channel, .attempts,
+ *                                 .session_status as read at that moment)
  */
 export const INTEGRITY_EVENT_KINDS_141 = [
   'turn_unscored',
@@ -178,6 +198,14 @@ export const INTEGRITY_EVENT_KINDS_141 = [
 export const INTEGRITY_EVENT_KINDS_156 = ['org_unknown_broadcast', 'gate_state_unknown_view'] as const;
 /** Kind added to the CHECK by migration 157 (the care team was not notified). */
 export const INTEGRITY_EVENT_KINDS_157 = ['care_team_not_notified'] as const;
+/** Kinds added to the CHECK by migration 160 (endings, the output guard, the
+ *  age gate). Until it is applied a write of one of these is dropped, logged
+ *  and counted as a lost safety write. */
+export const INTEGRITY_EVENT_KINDS_160 = [
+  'ending_recorded_late',
+  'output_unscreened_crisis_reply',
+  'age_confirm_failed',
+] as const;
 export const INTEGRITY_EVENT_KINDS = [
   ...INTEGRITY_EVENT_KINDS_141,
   // Added by migration 152 (a turn that was never risk-assessed).
@@ -186,6 +214,7 @@ export const INTEGRITY_EVENT_KINDS = [
   'card_not_shown',
   ...INTEGRITY_EVENT_KINDS_156,
   ...INTEGRITY_EVENT_KINDS_157,
+  ...INTEGRITY_EVENT_KINDS_160,
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
@@ -203,6 +232,9 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   org_unknown_broadcast: 'Safety alert sent to every organisation without details',
   gate_state_unknown_view: 'Served to a researcher not on duty while its crisis state was unreadable',
   care_team_not_notified: "A safety alert did not reach the participant's care team when it happened",
+  ending_recorded_late: 'How the session ended was recorded late',
+  output_unscreened_crisis_reply: 'Assistant reply on a crisis turn shown without an output screen',
+  age_confirm_failed: 'Under-18 check could not be confirmed',
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -260,6 +292,11 @@ const REASON_LABEL: Record<string, string> = {
     'the safety-monitoring duty read was failing; the researcher was kept on duty by their last reading',
   caseload_lookup_failed: "the lookup of the participant's care team failed",
   session_owner_unresolved: "the session's owner could not be determined, so its care team could not be named",
+  // Harness wave 4 (migration 160).
+  write_failed: 'the first write failed; a background retry wrote it',
+  write_timed_out: 'the first write did not finish in time and left no record; a background retry wrote it',
+  confirm_error: 'the confirmation call failed',
+  cannot_confirm: 'the participant browser runs a page from before display confirmation and cannot confirm',
 };
 
 /** Reasons that say more than their kind's label does: the whole line. */
@@ -280,6 +317,12 @@ const REASON_LINE: Record<string, string> = {
     'Corrected: the session was declared unmonitored, but its call had already finished (not a monitoring gap; it does not set the flag)',
   'handoff_incomplete_read:steer_never_injected':
     'Hand-off after a call that was owed a safety steer that never reached the model',
+  // The kind's label says there was no confirmation and the session went on:
+  // neither is true of these two (services/ageConfirmFailure.ts).
+  'age_confirm_failed:handling_error':
+    'Under-18 check: the confirmation ran and did not confirm a minor with enough confidence; handling its result failed',
+  'age_confirm_failed:minor_confirmed_handling_failed':
+    'Under-18 CONFIRMED, and ending the session for it failed part-way: check whether the session was ended',
   'handoff_incomplete_read:unmonitored_gap': 'Hand-off after a call with a declared monitoring gap',
 };
 

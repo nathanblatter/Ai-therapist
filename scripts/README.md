@@ -32,6 +32,18 @@ again. Re-copy after any change, then `launchctl unload` / `load` the plist.
 
 Harness documentation: `src/redteam/README.md` and `docs/redteam.md`.
 
+## Browser checks (run by hand)
+
+Headless Chromium against stubs: no model, vendor, database or network beyond
+127.0.0.1, so they cost nothing. Not part of `npm test`. They need the browser
+once: `npx playwright install chromium-headless-shell`.
+
+| Check | Command | What it covers |
+|---|---|---|
+| `app-smoke/` | `npx vitest run --config scripts/app-smoke/vitest.config.ts` (about 25 s) | The built participant page through every transport `App.tsx` owns: typed chat, a GPT-Live call (real WebRTC to a second page), the vendor-cut hand-off and voice recovery, Grok, and failed starts. Run it before and after changing `App.tsx`; no unit test renders that component. |
+| `recording-gaps-check.test.ts` | `npx vitest run --config scripts/recording-gaps-check.config.ts` | Lost-audio handling: the real uploader against the real recorder. |
+| `speaker-mute-check.ts` | `npx tsx scripts/speaker-mute-check.ts` | The speaker mute's audio paths. |
+
 ## Secrets and account hygiene (run by hand)
 
 | Script | What it does |

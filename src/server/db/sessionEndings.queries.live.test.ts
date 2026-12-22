@@ -132,6 +132,143 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
       expect(await queries.getSessionEndingRow(s)).toMatchObject({ reason: 'connection_lost', source: 'client' });
     });
 
+    it('a late record: the recorded_late keys stay on a row the retry created, and never reach a row that was there', async () => {
+      const late = {
+        recorded_late: true,
+        recorded_late_by_ms: 2_000,
+        recorded_late_first_attempt: 'write_timed_out',
+        recorded_late_attempts: 2,
+      };
+      const input = (sessionId: string, source: 'server' | 'client', detail: Record<string, unknown>) =>
+        ({
+          sessionId,
+          category: 'finished',
+          reason: source === 'server' ? 'duration_limit' : 'participant_ended',
+          source,
+          safetyPath: false,
+          detail,
+        }) as const;
+
+      const created = await makeSession('late_created');
+      const first = await queries.upsertSessionEnding(input(created, 'server', { server_reason: 'x', ...late }));
+      expect(first).toMatchObject({ inserted: true, detail: { server_reason: 'x', ...late } });
+      // The timed-out first attempt landing after it changes nothing about that.
+      const again = await queries.upsertSessionEnding(input(created, 'server', { server_reason: 'x' }));
+      expect(again).toMatchObject({ inserted: false, detail: { ...late } });
+
+      const onTime = await makeSession('late_on_time');
+      await queries.upsertSessionEnding(input(onTime, 'client', { client_cause: 'participant_ended' }));
+      const retried = await queries.upsertSessionEnding(input(onTime, 'server', { server_reason: 'x', ...late }));
+      // The existing rule (a server cause replaces a browser's) still holds.
+      expect(retried).toMatchObject({ inserted: false, source: 'server', reason: 'duration_limit' });
+      expect(retried?.detail).toEqual({ client_cause: 'participant_ended', server_reason: 'x' });
+    });
+
+    describe('a retry with readable evidence meets its own first attempt, composed blind and landed late', () => {
+      const put = (
+        sessionId: string,
+        over: Partial<Parameters<typeof queries.upsertSessionEnding>[0]> = {},
+      ): ReturnType<typeof queries.upsertSessionEnding> =>
+        queries.upsertSessionEnding({
+          sessionId,
+          category: 'unknown',
+          reason: 'abandoned',
+          source: 'server',
+          safetyPath: null,
+          detail: { server_reason: 'abandoned', ladder: 'unknown' },
+          ...over,
+        });
+      const readable = {
+        category: 'paused_our_side',
+        reason: 'vendor_cut_content',
+        safetyPath: false,
+        detail: { server_reason: 'abandoned', reported_reason: 'abandoned', recorded_late: true },
+        replacesUnreadableFrom: 'server',
+      } as const;
+
+      it('reason, category, safety path and detail move together; what a browser added since is kept; not marked late', async () => {
+        const s = await makeSession('blind');
+        await put(s);
+        await put(s, { source: 'client', reason: 'connection_lost', detail: { client_cause: 'connection_lost' } });
+        const row = await put(s, readable);
+        expect(row).toMatchObject({
+          inserted: false,
+          category: 'paused_our_side',
+          reason: 'vendor_cut_content',
+          source: 'server',
+          safety_path: false,
+        });
+        expect(row?.detail).toEqual({
+          server_reason: 'abandoned',
+          reported_reason: 'abandoned',
+          client_cause: 'connection_lost',
+        });
+        // Once readable, it is an ordinary first record: nothing takes it again.
+        const again = await put(s, { ...readable, category: 'finished', reason: 'duration_limit' });
+        expect(again).toMatchObject({ reason: 'vendor_cut_content', category: 'paused_our_side' });
+      });
+
+      it('a browser report moves the same way', async () => {
+        const s = await makeSession('blind_client');
+        const mine = {
+          source: 'client',
+          reason: 'participant_ended',
+          detail: { client_cause: 'participant_ended' },
+        } as const;
+        await put(s, { ...mine, category: 'finished' });
+        const row = await put(s, {
+          ...mine,
+          category: 'handed_to_person',
+          safetyPath: true,
+          replacesUnreadableFrom: 'client',
+        });
+        expect(row).toMatchObject({ category: 'handed_to_person', safety_path: true, source: 'client' });
+      });
+
+      it('a blind row on the safety path (a crisis was known) never leaves it; a readable high drops only the "unreadable" note', async () => {
+        const known = {
+          category: 'handed_to_person',
+          safetyPath: true,
+          detail: {
+            server_reason: 'abandoned',
+            safety_path_from: 'server_memory',
+            risk_state_unreadable_at_end: true,
+          },
+        } as const;
+        const low = await makeSession('blind_known');
+        await put(low, known);
+        const kept = await put(low, readable);
+        expect(kept).toMatchObject({ category: 'handed_to_person', reason: 'vendor_cut_content', safety_path: true });
+        expect(kept?.detail).toMatchObject({ safety_path_from: 'server_memory', reported_reason: 'abandoned' });
+        const high = await makeSession('blind_known_high');
+        await put(high, known);
+        const confirmed = await put(high, { ...readable, category: 'handed_to_person', safetyPath: true });
+        expect(confirmed).toMatchObject({ category: 'handed_to_person', safety_path: true });
+        expect(confirmed?.detail).toEqual({ server_reason: 'abandoned', reported_reason: 'abandoned' });
+      });
+
+      it('nothing else changes about which row wins: a readable row, another path\u2019s report, and a retry that did not read again', async () => {
+        const good = await makeSession('blind_good');
+        await put(good, { safetyPath: false });
+        expect(await put(good, readable)).toMatchObject({ reason: 'abandoned', category: 'unknown' });
+
+        const other = await makeSession('blind_other');
+        await put(other, {
+          category: 'finished',
+          reason: 'duration_limit',
+          detail: { server_reason: 'duration_limit' },
+        });
+        expect(await put(other, readable)).toMatchObject({ reason: 'duration_limit', category: 'finished' });
+
+        const plain = await makeSession('blind_plain');
+        await put(plain);
+        expect(await put(plain, { ...readable, replacesUnreadableFrom: undefined })).toMatchObject({
+          reason: 'abandoned',
+          category: 'unknown',
+        });
+      });
+    });
+
     it('the screen: first report stands, an unknown value is refused, no row means not recorded', async () => {
       const s = await makeSession('screen');
       expect(await service.recordEndScreen(s, 'legacy')).toBe(false); // no ending row yet
@@ -183,7 +320,56 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
         flagIsRecoveryStampOnly: false,
         conversationMessages: 2,
         vendorEvents: ['moderation_terminated_session'],
+        // Harness wave 4: when the session was created and when its last
+        // message (of any role) was stored, for the restart reading.
+        createdAt: expect.any(Date),
+        lastMessageAt: expect.any(Date),
       });
+      const bare = await makeSession('evidence_no_messages');
+      expect(await queries.getEndingEvidence(bare)).toMatchObject({
+        createdAt: expect.any(Date),
+        lastMessageAt: null,
+        conversationMessages: 0,
+      });
+    });
+
+    // Harness wave 4 (audit recount 3, path 20): a vendor cut followed by a
+    // browser that vanished used to be stored as `abandoned`.
+    it('a vendor cut the server recorded overrides the sweep calling it abandoned', async () => {
+      const s = await makeSession('vendor_abandoned');
+      await action(s, 'external_api_called', { event: 'moderation_terminated_session' });
+      await service.recordServerEnding(s, 'abandoned', { endedBy: 'system', seenByThisProcess: true });
+      const ending = await service.getSessionEnding(s);
+      expect(ending).toMatchObject({
+        recorded: true,
+        category: 'paused_our_side',
+        reason: 'vendor_cut_content',
+        source: 'server',
+      });
+      expect(ending?.detail).toEqual({
+        server_reason: 'abandoned',
+        ended_by: 'system',
+        reported_reason: 'abandoned',
+        reason_replaced_because: 'vendor_evidence',
+      });
+    });
+
+    it('a session from before this server process, never seen by it, with no message since: server_restarted', async () => {
+      const s = await makeSession('restart');
+      await q(`UPDATE therapy_sessions SET created_at = now() - interval '2 hours' WHERE session_id = $1`, [s]);
+      await service.recordServerEnding(s, 'abandoned', { endedBy: 'system', seenByThisProcess: false });
+      const ending = await service.getSessionEnding(s);
+      expect(ending).toMatchObject({ recorded: true, category: 'paused_our_side', reason: 'server_restarted' });
+      expect(ending?.detail).toMatchObject({
+        reported_reason: 'abandoned',
+        reason_replaced_because: 'no_sign_of_life_since_restart',
+        spanned_server_restart: true,
+      });
+      // The same session, seen by this process: left, not restarted.
+      const seen = await makeSession('restart_seen');
+      await q(`UPDATE therapy_sessions SET created_at = now() - interval '2 hours' WHERE session_id = $1`, [seen]);
+      await service.recordServerEnding(seen, 'abandoned', { endedBy: 'system', seenByThisProcess: true });
+      expect(await service.getSessionEnding(seen)).toMatchObject({ reason: 'abandoned', category: 'unknown' });
     });
 
     it('a vendor cut the server recorded overrides the browser calling it a lost connection', async () => {
@@ -198,7 +384,12 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
         source: 'server',
         endedBy: 'user',
       });
-      expect(ending?.detail).toEqual({ client_cause: 'connection_lost' });
+      // What the browser called it is kept beside what replaced it.
+      expect(ending?.detail).toEqual({
+        client_cause: 'connection_lost',
+        reported_reason: 'connection_lost',
+        reason_replaced_because: 'vendor_evidence',
+      });
     });
 
     it('the vendor ceiling in a crisis session', async () => {
@@ -363,6 +554,14 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
       await service.recordEndScreen(honest, 'honest_paused');
       const silent = await makeSession('sum_silent');
       await service.recordClientEnding(silent, 'connection_lost');
+      // Swept, and renamed by the server from what it holds; and the same
+      // cause with a participant who was at the screen and reported nothing.
+      const swept = await makeSession('sum_swept');
+      const present = await makeSession('sum_present');
+      for (const id of [swept, present])
+        await action(id, 'external_api_called', { event: 'moderation_terminated_session' });
+      await service.recordServerEnding(swept, 'abandoned', { endedBy: 'system' });
+      await service.recordClientEnding(present, 'connection_lost');
       const demo = await makeSession('sum_demo');
       await q(`UPDATE therapy_sessions SET is_demo = TRUE WHERE session_id = $1`, [demo]);
       await service.recordClientEnding(demo, 'connection_lost');
@@ -375,6 +574,10 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
       expect(mine('legacy')).toMatchObject({ endedOnGenericMessage: 'yes' });
       expect(mine('honest_paused')).toMatchObject({ endedOnGenericMessage: 'no' });
       expect(mine(null)).toMatchObject({ endedOnGenericMessage: 'unknown' });
+      const cut = (wasSwept: boolean) =>
+        summary.groups.find((g) => g.reason === 'vendor_cut_content' && g.screen === null && g.swept === wasSwept);
+      expect(cut(true)).toMatchObject({ endedOnGenericMessage: 'no' });
+      expect(cut(false)).toMatchObject({ endedOnGenericMessage: 'unknown' });
       // Totals add up, and the demo session is left out of the legacy group.
       const { yes, no, unknown } = summary.endedOnGenericMessage;
       expect(yes + no + unknown).toBe(summary.total);

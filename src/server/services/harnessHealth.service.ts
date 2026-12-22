@@ -40,7 +40,10 @@
 //   output_guard   services/outputGuardHealth.ts, process-local: the output
 //                  content guard's screener (moderation failing, or its
 //                  budget backing off) while either guard switch is on;
-//                  `not_in_use` (ok) when both are off.
+//                  `not_in_use` (ok) when both are off. While in use, also
+//                  degraded for an hour after something the assistant said
+//                  went out unscreened (utils/outputGuardCounts.ts: a reply
+//                  on a crisis turn, a voice turn), with the counts.
 //
 // The voice vendor reading carries the sideband gap watch's finding. When the
 // watch itself is not running (safety_jobs names it), "no gap" is not known:
@@ -68,6 +71,7 @@ import { getRedactionBacklog } from '../db/redactionBacklog.queries.js';
 import { safetySwitchHealth, safetySwitchReadiness } from '../utils/safetySwitches.js';
 import { sweepProblems, sweepReading, type SweepReading } from '../utils/sweepLiveness.js';
 import { outputGuardHealthSnapshot } from './outputGuardHealth.js';
+import { outputGuardFailureSnapshot } from '../utils/outputGuardCounts.js';
 import { safetyWriteLossSnapshot } from '../utils/safetyWriteLoss.js';
 import { clearComponentDegraded, raiseComponentDegraded } from './healthAlert.service.js';
 
@@ -359,15 +363,30 @@ function safetyJobsHealth(): ComponentHealth {
 
 const OUTPUT_GUARD_MESSAGE =
   'the output content guard cannot screen what the assistant says (the moderation check is failing or its budget is backing off)';
+const OUTPUT_GUARD_UNSCREENED_MESSAGE =
+  'in the last hour the assistant said something the output content guard could not screen, and it was not withheld';
 
-/** The output content guard's screener (services/outputGuardHealth.ts). */
+/** The output content guard: its screener (services/outputGuardHealth.ts) and
+ *  what went out unscreened (utils/outputGuardCounts.ts). */
 function outputGuardHealth(): ComponentHealth {
-  const s = outputGuardHealthSnapshot();
+  const screener = outputGuardHealthSnapshot();
+  const unscreened = outputGuardFailureSnapshot();
+  let s = screener;
+  let what = OUTPUT_GUARD_MESSAGE;
+  if (screener.detail !== 'not_in_use' && unscreened.status === 'degraded') {
+    const both = screener.status === 'degraded';
+    if (!both) what = OUTPUT_GUARD_UNSCREENED_MESSAGE;
+    s = {
+      status: 'degraded',
+      since: both && screener.since && screener.since < unscreened.since ? screener.since : unscreened.since,
+      detail: [both ? screener.detail : null, unscreened.detail].filter(Boolean).join(', '),
+    };
+  }
   if (s.status === 'degraded') {
     raiseComponentDegraded('output_guard', {
       since: s.since ?? startedAt,
       detail: s.detail,
-      message: `${OUTPUT_GUARD_MESSAGE} (${s.detail ?? 'unknown'})`,
+      message: `${what} (${s.detail ?? 'unknown'})`,
     });
   } else if (s.status === 'ok') {
     clearComponentDegraded('output_guard');

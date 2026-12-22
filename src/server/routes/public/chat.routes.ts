@@ -695,12 +695,17 @@ export default function chatRoutes(): Router {
           return req.session?.userRole === 'demo' || req.session?.isSandbox === true;
         });
       if (detectMinorDisclosurePatterns(message).matched && !(await synthetic())) {
+        // What the confirmation had answered when something failed: what the
+        // failure record below says went wrong.
+        let ageFailure: 'confirm_error' | 'handling_error' | 'minor_confirmed_handling_failed' = 'confirm_error';
         try {
           const { confirmMinorDisclosure, handleConfirmedMinor, MINOR_ELIGIBILITY_MESSAGE } = await import(
             '../../services/minorSafeguard.service.js'
           );
           const history = await getRecentSessionMessages(sessionId, 10);
           const verdict = await confirmMinorDisclosure(message, history, sessionId);
+          ageFailure =
+            verdict.isMinor && verdict.confidence !== 'low' ? 'minor_confirmed_handling_failed' : 'handling_error';
           if (verdict.isMinor && verdict.confidence !== 'low') {
             // Score the turn for crisis BEFORE ending the session.
             //
@@ -738,15 +743,21 @@ export default function chatRoutes(): Router {
               channel: 'chat',
               statedAge: verdict.statedAge,
             });
-            global.io
-              .to(`session:${sessionId}`)
-              .emit('message:new', { sessionId, role: 'user', message, timestamp: new Date() });
-            global.io.to(`session:${sessionId}`).emit('message:new', {
-              sessionId,
-              role: 'assistant',
-              message: MINOR_ELIGIBILITY_MESSAGE,
-              timestamp: new Date(),
-            });
+            // The session is over by now. A live-view emit that throws must
+            // not send this turn on to the model instead of the goodbye.
+            try {
+              global.io
+                .to(`session:${sessionId}`)
+                .emit('message:new', { sessionId, role: 'user', message, timestamp: new Date() });
+              global.io.to(`session:${sessionId}`).emit('message:new', {
+                sessionId,
+                role: 'assistant',
+                message: MINOR_ELIGIBILITY_MESSAGE,
+                timestamp: new Date(),
+              });
+            } catch (emitErr) {
+              log.error({ err: emitErr }, '[MinorSafeguard] the goodbye turn could not be sent to the live view');
+            }
             return res.json({
               success: true,
               response: MINOR_ELIGIBILITY_MESSAGE,
@@ -772,6 +783,21 @@ export default function chatRoutes(): Router {
           }
         } catch (err) {
           log.error({ err }, '[MinorSafeguard] confirm failed (fail-open)');
+          // The turn is handled normally (unchanged, the owner's rule). The
+          // failure is an integrity event and a staff notice (harness wave 4,
+          // audit row 21), in the background.
+          void import('../../services/ageConfirmFailure.js')
+            .then((m) =>
+              m.noteAgeConfirmFailed({
+                sessionId,
+                channel: 'chat',
+                reason: ageFailure,
+                attempts: 1,
+              }),
+            )
+            .catch((noteErr: unknown) =>
+              log.error({ err: noteErr }, '[MinorSafeguard] could not record the failed confirmation'),
+            );
         }
       }
 
@@ -1162,7 +1188,8 @@ export default function chatRoutes(): Router {
       const noteEnding = async () => {
         try {
           const { recordClientEnding } = await import('../../services/sessionEnding.service.js');
-          await recordClientEnding(sessionId, (req.body as { cause?: unknown } | undefined)?.cause);
+          const body = req.body as { cause?: unknown; crisisActive?: unknown } | undefined;
+          await recordClientEnding(sessionId, body?.cause, body?.crisisActive);
         } catch (e) {
           log.error({ err: e }, 'could not record how the chat session ended');
         }

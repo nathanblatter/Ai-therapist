@@ -39,6 +39,8 @@ export const SAFETY_WRITERS = [
   // risk row could not be written, given up after its retries. There is no
   // row for any other instance to finish it from.
   'owed_response',
+  // Harness wave 4: the record of how a session ended (sessionEnding.service).
+  'session_ending',
 ] as const;
 export type SafetyWriter = (typeof SAFETY_WRITERS)[number];
 

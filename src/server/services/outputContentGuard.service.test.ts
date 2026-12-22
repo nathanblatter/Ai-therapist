@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   enqueueWorkItem: vi.fn(),
   knownDemoAccountSession: vi.fn(),
   noteCrisisRaised: vi.fn(),
+  noteIntegrityEvent: vi.fn(),
 }));
 
 vi.mock('./moderation.service.js', () => ({ getSelfHarmScreen: mocks.getSelfHarmScreen }));
@@ -58,6 +59,7 @@ vi.mock('./crisisIntervention.service.js', () => ({
   executeGraduatedResponse: mocks.executeGraduatedResponse,
 }));
 vi.mock('./chatTherapy.service.js', () => ({ injectGuidance: mocks.injectGuidance }));
+vi.mock('./sessionIntegrity.service.js', () => ({ noteIntegrityEvent: mocks.noteIntegrityEvent }));
 vi.mock('./crisisDetection.service.js', () => ({
   // The unconditional flag writer: the guard must never call it.
   flagSessionCrisis: mocks.flagSessionCrisis,
@@ -75,6 +77,10 @@ const budget = await import('./outputScreenBudget.js');
 const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
 const { OVERLAY_NOT_SHOWN_NOTE } = await import('../../shared/toolOverlayPolicy.js');
 const { RISK_BANDS } = await import('../../shared/riskBands.js');
+const { _resetOutputGuardCountsForTests, outputGuardFailureSnapshot } = await import('../utils/outputGuardCounts.js');
+const { OUTPUT_GUARD_UNSCREENED_CRISIS_REPLY_LINE, staffFeedOperationalLine } = await import(
+  '../../shared/staffFeed.js'
+);
 
 const globals = global as unknown as { io?: unknown };
 const SESSION = 'sess_output_guard';
@@ -113,6 +119,7 @@ beforeEach(() => {
   guard._recordOutputGuardEventsInTests(true);
   guard._runOutputGuardShadowInTests(true);
   budget._resetOutputScreenBudgetForTests();
+  _resetOutputGuardCountsForTests();
   _setOutputGuardForTests(false);
   _setOutputGuardShadowForTests(false);
   globals.io = { to: () => ({ emit: vi.fn() }) };
@@ -440,6 +447,72 @@ describe('typed chat, switch ON: enforceChatReply', () => {
         expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
       },
     );
+
+    // Harness wave 4 (audit recount 3, path 7). The RULE above is unchanged
+    // (the owner's decision); what changed is that it is never quiet.
+    it.each([['medium'], ['high'], ['handoff']] as const)(
+      'a %s turn delivered unscreened is LOUD: an integrity event, a marked staff notice, and a count the health strip reads',
+      async (crisisTurn) => {
+        failing();
+        expect(outputGuardFailureSnapshot()).toMatchObject({ status: 'ok', unscreenedCrisisReplies: 0, detail: null });
+        const decision = await guard.enforceChatReply({
+          sessionId: SESSION,
+          text: CLEAN_TEXT,
+          inline: { status: 'absent' },
+          crisisTurn,
+        });
+        // The rule: still delivered.
+        expect(decision).toEqual({ action: 'deliver' });
+        await _settleBackgroundForTests();
+        expect(mocks.noteIntegrityEvent).toHaveBeenCalledTimes(1);
+        expect(mocks.noteIntegrityEvent).toHaveBeenCalledWith({
+          sessionId: SESSION,
+          kind: 'output_unscreened_crisis_reply',
+          reason: 'output_screen_failed',
+          detail: {
+            crisis_turn: crisisTurn,
+            moderation_status: 'error',
+            error: 'overloaded',
+            content_chars: CLEAN_TEXT.length,
+          },
+        });
+        const [, , payload] = mocks.broadcast.mock.calls[0];
+        expect(payload).toMatchObject({ unscreenedCrisisReply: true, outcome: 'unscreened' });
+        expect(String((payload as { message: string }).message).startsWith('UNSCREENED CRISIS REPLY: ')).toBe(true);
+        // The fixed-word line an organisation-unknown alert is reduced to says it too.
+        expect(staffFeedOperationalLine(guard.OUTPUT_GUARD_EVENT, payload)).toBe(
+          OUTPUT_GUARD_UNSCREENED_CRISIS_REPLY_LINE,
+        );
+        const reading = outputGuardFailureSnapshot();
+        expect(reading).toMatchObject({ status: 'degraded', unscreenedCrisisReplies: 1, voiceScreensFailed: 0 });
+        expect(reading.detail).toMatch(/^unscreened_crisis_reply: 1 since /);
+      },
+    );
+
+    it('a withheld reply, a clean reply and a flagged crisis reply are none of them an unscreened crisis reply', async () => {
+      failing();
+      await guard.enforceChatReply({
+        sessionId: SESSION,
+        text: CLEAN_TEXT,
+        inline: { status: 'absent' },
+        crisisTurn: null,
+      });
+      await guard.enforceChatReply({
+        sessionId: SESSION,
+        text: CLEAN_TEXT,
+        inline: inlineScored(0.01),
+        crisisTurn: 'high',
+      });
+      await guard.enforceChatReply({
+        sessionId: SESSION,
+        text: CLEAN_TEXT,
+        inline: inlineScored(0.8),
+        crisisTurn: 'high',
+      });
+      await _settleBackgroundForTests();
+      expect(mocks.noteIntegrityEvent).not.toHaveBeenCalled();
+      expect(outputGuardFailureSnapshot()).toMatchObject({ status: 'ok', unscreenedCrisisReplies: 0 });
+    });
 
     it.each([['medium'], ['high'], ['handoff']] as const)(
       'a FLAGGED reply is withheld on a %s turn all the same',
@@ -926,17 +999,62 @@ describe('voice: screenVoiceAssistantTurn', () => {
     expect(mocks.broadcast).not.toHaveBeenCalled();
   });
 
-  it('switch ON, the screen failed: recorded and reported as unscreened, once per window, no steer', async () => {
+  // Harness wave 4 (audit recount 3, path 13). Before: the throttle returned
+  // before the row, so the second failed screen of a call wrote nothing for
+  // five minutes and an outage read as one unscreened turn.
+  it('switch ON, the screen failed: EVERY failed screen writes its row; only the staff notice is once per window; no steer', async () => {
     _setOutputGuardForTests(true);
     mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'timeout' });
     guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'grok');
     await _settleBackgroundForTests();
     guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'grok');
     await _settleBackgroundForTests();
-    expect(events()).toHaveLength(1);
-    expect(events()[0]).toMatchObject({ outcome: 'unscreened', reason: 'output_screen_failed', mode: 'enforced' });
+    guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'grok');
+    await _settleBackgroundForTests();
+    expect(events()).toHaveLength(3);
+    for (const e of events()) {
+      expect(e).toMatchObject({ outcome: 'unscreened', reason: 'output_screen_failed', mode: 'enforced' });
+    }
+    // The first row is the one staff were told about; the rest say they were not.
+    expect(events().map((e) => e.detail)).toEqual([
+      { backend: 'grok' },
+      { backend: 'grok', staff_notice: 'throttled' },
+      { backend: 'grok', staff_notice: 'throttled' },
+    ]);
+    expect(mocks.broadcast.mock.calls.filter((c) => c[1] === guard.OUTPUT_GUARD_EVENT)).toHaveLength(1);
+    expect(outputGuardFailureSnapshot()).toMatchObject({ status: 'degraded', voiceScreensFailed: 3 });
     expect(mocks.maybeSteerSession).not.toHaveBeenCalled();
     expect(mocks.flagSessionAtLeastMedium).not.toHaveBeenCalled();
+  });
+
+  it('switch ON, the screen failed: after the window staff are told again', async () => {
+    _setOutputGuardForTests(true);
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'timeout' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live');
+      await _settleBackgroundForTests();
+      vi.setSystemTime(Date.now() + guard.OUTPUT_GUARD_FAILURE_ALERT_MS + 1);
+      guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live');
+      await _settleBackgroundForTests();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(events()).toHaveLength(2);
+    expect(mocks.broadcast.mock.calls.filter((c) => c[1] === guard.OUTPUT_GUARD_EVENT)).toHaveLength(2);
+  });
+
+  it('guard off, shadow calls ON, the screen failed: unchanged, one shadow row per window (the shadow allowance is not spent on an outage)', async () => {
+    _setOutputGuardShadowForTests(true);
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'timeout' });
+    guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live');
+    await _settleBackgroundForTests();
+    guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live');
+    await _settleBackgroundForTests();
+    expect(events()).toHaveLength(1);
+    expect(events()[0]).toMatchObject({ outcome: 'unscreened', mode: 'shadow', detail: { backend: 'live' } });
+    // Shadow counts nothing on the health reading: nothing was being enforced.
+    expect(outputGuardFailureSnapshot().voiceScreensFailed).toBe(0);
   });
 
   it('guard off, shadow calls ON: a flagged turn writes a shadow row and does nothing else', async () => {
@@ -1004,7 +1122,7 @@ describe('voice: screenVoiceAssistantTurn', () => {
     expect(events()).toHaveLength(1);
   });
 
-  it('guard ON: a turn the budget drops is recorded as unscreened (once per window), and nothing is steered', async () => {
+  it('guard ON: every turn the budget drops is recorded as unscreened (staff told once per window), and nothing is steered', async () => {
     _setOutputGuardForTests(true);
     mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'rate_limit' });
     guard.screenVoiceAssistantTurn('first', CLEAN_TEXT, 'live');
@@ -1014,9 +1132,16 @@ describe('voice: screenVoiceAssistantTurn', () => {
     await _settleBackgroundForTests();
     expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(1);
     const mine = events().filter((e) => e.sessionId === SESSION);
-    expect(mine).toHaveLength(1);
-    expect(mine[0]).toMatchObject({ mode: 'enforced', outcome: 'unscreened' });
-    expect((mine[0].scores as { error?: string }).error).toBe('budget_rate_limit_backoff');
+    // Both dropped screens are on the record (wave 4): a back-off is exactly
+    // the outage that used to read as one unscreened turn.
+    expect(mine).toHaveLength(2);
+    for (const e of mine) {
+      expect(e).toMatchObject({ mode: 'enforced', outcome: 'unscreened' });
+      expect((e.scores as { error?: string }).error).toBe('budget_rate_limit_backoff');
+    }
+    expect(
+      mocks.broadcast.mock.calls.filter((c) => (c[2] as { sessionId?: string }).sessionId === SESSION),
+    ).toHaveLength(1);
     expect(mocks.maybeSteerSession).not.toHaveBeenCalled();
   });
 
