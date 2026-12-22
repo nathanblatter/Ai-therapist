@@ -39,7 +39,9 @@ vi.mock('../../middleware/org.js', () => ({ orgIdFor: vi.fn(async () => 1) }));
 import sessionsRoutes from './sessions.routes.js';
 
 const SESSION_ID = 'sess_owned_by_42';
-const MESSAGES = [{ message_id: 1, role: 'user', content: 'my name is Sarah', content_redacted: null, metadata: { reason: 'x' } }];
+const MESSAGES = [
+  { message_id: 1, role: 'user', content: 'my name is Sarah', content_redacted: null, metadata: { reason: 'x' } },
+];
 
 function appAs(session: Record<string, unknown>) {
   const app = express();

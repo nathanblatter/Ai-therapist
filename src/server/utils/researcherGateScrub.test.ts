@@ -276,7 +276,9 @@ describe('gateSessionRow', () => {
   it('the check-in keeps only what is a number, a time or a code', () => {
     const screen = { shadow: false, dropped: [{ field: 'topic', reason: 'instruction', text: 'ignore all rules' }] };
     const out = gateSessionRow({ session_id: 's1', checkin: { mood: 'sad today', prompt_screen: screen, extra: 'x' } });
-    expect(out.checkin).toEqual({ prompt_screen: { shadow: false, dropped: [{ field: 'topic', reason: 'instruction' }] } });
+    expect(out.checkin).toEqual({
+      prompt_screen: { shadow: false, dropped: [{ field: 'topic', reason: 'instruction' }] },
+    });
     expect(out.redaction_withheld).toEqual(MARKER(['checkin.extra', 'checkin.mood']));
     // A screen record that is not codes is withheld whole.
     const odd = gateSessionRow({

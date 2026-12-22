@@ -474,7 +474,7 @@ export async function buildClientChart(
   }
   if (redactionGated) {
     omitted.push(
-      'crisis_history.csv risk_factors column (the risk assessment\'s wording about the unredacted conversation; ' +
+      "crisis_history.csv risk_factors column (the risk assessment's wording about the unredacted conversation; " +
         'no redacted copy exists; risk_factors_withheld marks the events that have it)',
     );
   }

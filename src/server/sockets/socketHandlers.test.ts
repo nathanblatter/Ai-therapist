@@ -323,7 +323,13 @@ describe('session:join under the researcher redaction gate', () => {
     m.getSessionGateStates.mockResolvedValue(state('active', false));
     expect((await join('researcher')).joined).toBe(true);
     expect(audited()).toEqual([
-      { accessedBy: 3, role: 'researcher', action: 'live_monitor_join', sessionId: 'sess-a', detail: { gate: 'on_duty' } },
+      {
+        accessedBy: 3,
+        role: 'researcher',
+        action: 'live_monitor_join',
+        sessionId: 'sess-a',
+        detail: { gate: 'on_duty' },
+      },
     ]);
   });
 

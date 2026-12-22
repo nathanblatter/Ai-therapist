@@ -292,7 +292,7 @@ describe('GET /admin/api/crisis/events/:eventId/adjudications', () => {
     expect(dbMocks.getSessionGateStates).not.toHaveBeenCalled();
   });
 
-  it('switch on, gated session: every verdict; other reviewers\' notes withheld with a marker; the caller\'s own kept', async () => {
+  it("switch on, gated session: every verdict; other reviewers' notes withheld with a marker; the caller's own kept", async () => {
     dbMocks.getSystemConfigByKey.mockResolvedValue(GATE_ON);
     const res = await get('researcher');
     expect(res.body.adjudications).toEqual([

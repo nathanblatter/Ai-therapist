@@ -22,8 +22,7 @@ export interface ConfigChangeRow {
   savedBy: string | null;
 }
 
-const validTime = (v: unknown): string | null =>
-  typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null;
+const validTime = (v: unknown): string | null => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null);
 const name = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
 
 /** One row per key: audited changes first, newest first; then keys with no
@@ -50,8 +49,7 @@ export function configChangeRows(config: unknown): ConfigChangeRow[] {
     return 0;
   };
   return rows.sort(
-    (a, b) =>
-      newestFirst(a.changedAt, b.changedAt) || newestFirst(a.savedAt, b.savedAt) || a.key.localeCompare(b.key),
+    (a, b) => newestFirst(a.changedAt, b.changedAt) || newestFirst(a.savedAt, b.savedAt) || a.key.localeCompare(b.key),
   );
 }
 

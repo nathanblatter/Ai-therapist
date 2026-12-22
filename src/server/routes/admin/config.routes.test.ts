@@ -324,7 +324,10 @@ describe('PUT /admin/api/config/:key (audit and announcement)', () => {
   });
 
   it('GET: each key carries who last changed it, from the audit; without the audit the page still loads', async () => {
-    getAllSystemConfigMock.mockResolvedValue([row('features', { chat_enabled: true }, 'dr_c'), row('voices', {}, 'dr_c')]);
+    getAllSystemConfigMock.mockResolvedValue([
+      row('features', { chat_enabled: true }, 'dr_c'),
+      row('voices', {}, 'dr_c'),
+    ]);
     getLastConfigChangesMock.mockResolvedValue({ features: { by: 'dr_b', at: '2026-12-20T10:00:00.000Z' } });
     const res = await request(appAs('researcher')).get('/admin/api/config');
     expect(res.status).toBe(200);

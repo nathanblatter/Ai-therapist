@@ -144,15 +144,35 @@ describe('POST /redact/api/messages/:id/approve', () => {
 
   it('404s a researcher approving a message owned outside their org; anonymous is irb-study only', async () => {
     dbMocks.getMessageOwner.mockResolvedValue({ session_id: 's1', user_id: 9, owner_organization_id: PRACTICE_ORG });
-    expect((await request(appAs('researcher', 7, IRB_ORG)).post('/redact/api/messages/42/approve').send(SHOWN)).status).toBe(404);
-    expect((await request(appAs('researcher', 7, PRACTICE_ORG)).post('/redact/api/messages/42/approve').send(SHOWN)).status).toBe(
-      200,
-    );
+    expect(
+      (
+        await request(appAs('researcher', 7, IRB_ORG))
+          .post('/redact/api/messages/42/approve')
+          .send(SHOWN)
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await request(appAs('researcher', 7, PRACTICE_ORG))
+          .post('/redact/api/messages/42/approve')
+          .send(SHOWN)
+      ).status,
+    ).toBe(200);
     dbMocks.getMessageOwner.mockResolvedValue({ session_id: 's1', user_id: null, owner_organization_id: null });
-    expect((await request(appAs('researcher', 7, PRACTICE_ORG)).post('/redact/api/messages/42/approve').send(SHOWN)).status).toBe(
-      404,
-    );
-    expect((await request(appAs('researcher', 7, IRB_ORG)).post('/redact/api/messages/42/approve').send(SHOWN)).status).toBe(200);
+    expect(
+      (
+        await request(appAs('researcher', 7, PRACTICE_ORG))
+          .post('/redact/api/messages/42/approve')
+          .send(SHOWN)
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await request(appAs('researcher', 7, IRB_ORG))
+          .post('/redact/api/messages/42/approve')
+          .send(SHOWN)
+      ).status,
+    ).toBe(200);
     expect(dbMocks.approveRedaction).toHaveBeenCalledTimes(2);
   });
 
@@ -175,7 +195,9 @@ describe('POST /redact/api/messages/:id/approve', () => {
     expect(empty.status).toBe(409);
     expect(empty.body.code).toBe('not_redacted');
     dbMocks.approveRedaction.mockResolvedValueOnce('not_found');
-    expect((await request(appAs('researcher', 9)).post('/redact/api/messages/42/approve').send(SHOWN)).status).toBe(404);
+    expect((await request(appAs('researcher', 9)).post('/redact/api/messages/42/approve').send(SHOWN)).status).toBe(
+      404,
+    );
   });
 
   it('is researcher-only', async () => {

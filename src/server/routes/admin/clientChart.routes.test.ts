@@ -278,7 +278,7 @@ describe('role matrix', () => {
       dbMocks.getSystemConfigByKey.mockResolvedValue(null);
     });
 
-    it('a researcher\'s crisis_history.csv has no risk factors, a column saying so, and the README says why', async () => {
+    it("a researcher's crisis_history.csv has no risk factors, a column saying so, and the README says why", async () => {
       const res = await download(appAs('researcher', 3));
       expect(res.status).toBe(200);
       const entries = readZip(res.body as Buffer);
@@ -293,7 +293,7 @@ describe('role matrix', () => {
       );
     });
 
-    it('a therapist\'s bundle is unchanged', async () => {
+    it("a therapist's bundle is unchanged", async () => {
       const res = await download(appAs('therapist', 9));
       const entries = readZip(res.body as Buffer);
       expect(entries['crisis_history.csv']).toContain('hopelessness');

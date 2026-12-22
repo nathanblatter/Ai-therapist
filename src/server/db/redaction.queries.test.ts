@@ -107,18 +107,14 @@ describe('approveRedaction', () => {
   });
 
   it('refuses a row with no redacted text, and marks nothing reviewed', async () => {
-    queryMock
-      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
-      .mockResolvedValueOnce({ rows: [{ has_text: false }] });
+    queryMock.mockResolvedValueOnce({ rowCount: 0, rows: [] }).mockResolvedValueOnce({ rows: [{ has_text: false }] });
     await expect(approveRedaction('42', 7, null)).resolves.toBe('not_redacted');
     expect(queryMock).toHaveBeenCalledTimes(2);
     expect(queryMock.mock.calls.map((c) => c[0] as string).join(' ')).not.toMatch(/jsonb_set/);
   });
 
   it('refuses text that is not the text shown, and says a missing message is missing', async () => {
-    queryMock
-      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
-      .mockResolvedValueOnce({ rows: [{ has_text: true }] });
+    queryMock.mockResolvedValueOnce({ rowCount: 0, rows: [] }).mockResolvedValueOnce({ rows: [{ has_text: true }] });
     await expect(approveRedaction('42', 7, 'b'.repeat(64))).resolves.toBe('text_changed');
     queryMock.mockResolvedValueOnce({ rowCount: 0, rows: [] }).mockResolvedValueOnce({ rows: [] });
     await expect(approveRedaction('999', 7, 'b'.repeat(64))).resolves.toBe('not_found');

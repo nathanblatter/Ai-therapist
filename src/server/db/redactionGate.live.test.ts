@@ -338,7 +338,10 @@ describe.skipIf(!LIVE)('researcher redaction gate against a scratch Postgres (ha
     const sessions = [sessionId, cleanSessionId, flaggedSessionId, approvalSessionId, ...liveSessions];
     await q(`DELETE FROM redaction_review_log WHERE reviewed_by = $1`, [staffId]);
     await q(`DELETE FROM data_access_log WHERE accessed_by = $1`, [staffId]);
-    await q(`DELETE FROM redaction_review_log WHERE message_id IN (SELECT message_id FROM messages WHERE session_id = ANY($1::text[]))`, [sessions]);
+    await q(
+      `DELETE FROM redaction_review_log WHERE message_id IN (SELECT message_id FROM messages WHERE session_id = ANY($1::text[]))`,
+      [sessions],
+    );
     await q(`DELETE FROM session_feedback WHERE session_id = ANY($1::text[])`, [sessions]);
     await q(`DELETE FROM messages WHERE session_id = ANY($1::text[])`, [sessions]);
     await q(`DELETE FROM research_pseudonyms WHERE entity_key = ANY($1::text[])`, [sessions]);
@@ -592,9 +595,10 @@ describe.skipIf(!LIVE)('researcher redaction gate against a scratch Postgres (ha
     const row = await insert('My friend [NAME] said so');
     const sha = createHash('sha256').update('My friend [NAME] said so', 'utf8').digest('hex');
     const shown = (
-      await q(`SELECT encode(sha256(convert_to(content_redacted, 'UTF8')), 'hex') AS s FROM messages WHERE message_id = $1`, [
-        row,
-      ])
+      await q(
+        `SELECT encode(sha256(convert_to(content_redacted, 'UTF8')), 'hex') AS s FROM messages WHERE message_id = $1`,
+        [row],
+      )
     ).rows[0].s;
     expect(shown).toBe(sha);
 

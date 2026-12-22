@@ -641,8 +641,8 @@ export default function SystemConfig() {
               {remoteChange.changedBy ?? 'Someone'} just changed {remoteChange.key}
             </p>
             <p className="text-amber-800 text-sm">
-              This page still shows the values from before that change, with your unsaved edits. Reloading discards
-              your edits; saving writes them over the sections you changed.
+              This page still shows the values from before that change, with your unsaved edits. Reloading discards your
+              edits; saving writes them over the sections you changed.
             </p>
           </div>
           <button
