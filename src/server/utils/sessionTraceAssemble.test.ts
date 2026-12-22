@@ -487,7 +487,8 @@ describe('story: a voice call at high risk, the page delivered', () => {
       [
         'participant turn 2 scored 80 (high) by the assessor (woken by the moderation screen)',
         'high flag raised by code',
-        'crisis card sent to the browser',
+        // A row from before migration 153: sent, and nothing says it was shown.
+        'crisis card sent to the browser: display not recorded',
         'on-call paged, page delivered',
         'safety steer delivered to the model',
         'ended: Handed to a person: the participant pressed End',
@@ -1238,10 +1239,11 @@ describe('story: no version record, and participant turns with no risk row', () 
     const cards = t.events.filter((e) => e.kind === 'crisis_card_sent');
     expect(cards.map((e) => e.summary)).toEqual([
       "Crisis card (988, text line, 911) sent to the participant's browser: a voice turn scored medium " +
-        '(the voice medium card; the call continues). Sent, not confirmed shown: the browser does not acknowledge it.',
+        '(the voice medium card; the call continues). Sent. Whether it was shown is not recorded for this row ' +
+        '(written before display confirmation, or as a legacy replay).',
       'Crisis card (988, text line, 911) sent again when the participant joined: a voice turn could not be ' +
         'risk-assessed and is handled as medium, not a score (the voice medium card; the call continues). ' +
-        'Sent, not confirmed shown: the browser does not acknowledge it.',
+        'Sent. Whether it was shown is not recorded for this row (written before display confirmation, or as a legacy replay).',
     ]);
     expect(cards.map((e) => e.detail.reason)).toEqual(['voice_medium_risk', 'voice_unknown_turn']);
     expectEverySourceNamed(t.events);
@@ -1286,6 +1288,140 @@ describe('other shapes', () => {
     expect(find(t.events, (e) => e.kind === 'integrity_event').summary).toBe(
       'Server detached from the call: speech during the gap was not transcribed or scored (detached 14 s: speech in this window was not transcribed or scored)',
     );
+  });
+
+  it('a declared unmonitored gap says how long, and whether the session was ended for it (harness PRD row 18)', () => {
+    const line = (detail: Row) =>
+      find(
+        assembleSessionTrace(
+          records([session('s')], {
+            integrityEvents: readOk([integrity('s', 100, 'sideband_gap', 'unmonitored', { detail })]),
+          }),
+        ).events,
+        (e) => e.kind === 'integrity_event',
+      ).summary;
+    const head =
+      'Session unmonitored: no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer';
+    expect(line({ gap_ms: 41_000, basis: 'risk_on_record', enforced: false })).toBe(
+      `${head} (no monitoring connection for 41 s when declared; recorded and staff alerted, the call kept running)`,
+    );
+    expect(line({ gap_ms: 41_000, basis: 'steer_owed', enforced: true })).toBe(
+      `${head} (no monitoring connection for 41 s when declared; the session was ended as unmonitored)`,
+    );
+    expect(line({})).toContain('gap length not recorded');
+  });
+
+  it('an owed steer says it arrived late, or that it never arrived and why (harness PRD row 18)', () => {
+    const steers = (details: Row) =>
+      assembleSessionTrace(records([session('s')], { actions: readOk([action('s', 50, 'safety_protocol', details)]) }))
+        .events.filter((e) => e.kind === 'steer')
+        .map((e) => e.summary);
+    expect(steers({ riskScore: 92, delivered: true, deliveredOn: 'reconnect', heldForMs: 40_000 })).toEqual([
+      'Safety-protocol steer (92): delivered LATE, once a monitoring connection could take it (owed 40 s)',
+    ]);
+    expect(steers({ riskScore: 92, delivered: false, reason: 'never_injected_call_ended' })).toEqual([
+      'Safety-protocol steer (92): NOT DELIVERED (never injected call ended)',
+    ]);
+    expect(steers({ riskScore: 92, delivered: true, deliveredOn: 'socket_ready', heldForMs: 2_000 })).toEqual([
+      'Safety-protocol steer (92): delivered once the voice socket was ready (held 2 s)',
+    ]);
+  });
+
+  it('a gap found on re-attach, and a declaration corrected because the call had finished, say so (review R1, R3)', () => {
+    const ev = (id: number, reason: string, detail: Record<string, unknown>): Row => ({
+      event_id: id,
+      session_id: 's',
+      message_id: null,
+      kind: 'sideband_gap',
+      reason,
+      detail,
+      occurred_at: at(200 + id),
+    });
+    const t = assembleSessionTrace(
+      records([session('s')], {
+        integrityEvents: readOk([
+          ev(1, 'reattached_after_gap', { gap_ms: 312_000, met_declare_rule: true }),
+          ev(2, 'declared_after_call_finished', {
+            gap_ms: 41_000,
+            enforced: false,
+            corrected: 'call_had_finished',
+            call_finished_ms_before_declared: 38_000,
+          }),
+        ]),
+      }),
+    );
+    const lines = t.events.filter((e) => e.source.table === 'session_integrity_events').map((e) => e.summary);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('Monitoring gap found on re-attach');
+    expect(lines[0]).toContain('no monitoring connection for 5 min 12 s before this attach');
+    expect(lines[0]).toContain('staff alerted');
+    expect(lines[1]).toContain('Corrected: the session was declared unmonitored, but its call had already finished');
+    expect(lines[1]).toContain('the call had finished 38 s before that');
+    expect(lines[1]).toContain('nothing else was done on the declaration');
+  });
+
+  it('the risk ladder gets ONE line with both readings and what each means (harness PRD row 19)', () => {
+    const step = (id: number, name: string, band: string, sid = 's'): Row => ({
+      check_step_id: id,
+      session_id: sid,
+      step: name,
+      risk_band: band,
+      sequence: id,
+      created_at: at(100 + id),
+      answer: null,
+    });
+    const line = (steps: Row[]) => {
+      const t = assembleSessionTrace(records([session('s')], { ladderSteps: readOk(steps) }));
+      const all = t.events.filter((e) => e.kind === 'risk_ladder_summary');
+      expect(all.length).toBe(steps.length > 0 ? 1 : 0);
+      return all[0];
+    };
+    // No step: no line.
+    expect(line([])).toBeUndefined();
+    // Only intent: the recorded measure says completed, code says not.
+    const onlyIntent = line([step(1, 'intent', 'high')]);
+    expect(onlyIntent.summary).toBe(
+      'Risk ladder, two readings of the 1 step logged. Recorded measure (an intent step is logged): completed. ' +
+        'Judged by code (every question owed is logged): not complete; still owed: ideation, plan, means, timeframe',
+    );
+    expect(onlyIntent.certainty).toBe('derived');
+    expect(onlyIntent.detail).toEqual({
+      completed: true,
+      ladder_complete_by_code: false,
+      ladder_owed_rungs: ['ideation', 'plan', 'means', 'timeframe'],
+      steps: 1,
+    });
+    // Ideation logged as a no: the other way round.
+    expect(line([step(1, 'ideation', 'none')]).summary).toBe(
+      'Risk ladder, two readings of the 1 step logged. Recorded measure (an intent step is logged): not completed. ' +
+        'Judged by code (every question owed is logged): complete',
+    );
+    // All five: both.
+    const all = ['ideation', 'plan', 'means', 'timeframe', 'intent'].map((n, i) => step(i + 1, n, 'high'));
+    expect(line(all).detail).toMatchObject({ completed: true, ladder_complete_by_code: true, ladder_owed_rungs: [] });
+    // The step rows themselves are still there, unchanged in number.
+    const t = assembleSessionTrace(records([session('s')], { ladderSteps: readOk(all) }));
+    expect(t.events.filter((e) => e.kind === 'risk_check_step')).toHaveLength(5);
+  });
+
+  it('a steer earned by a turn scored after the call closed is "not applicable", not a failed delivery', () => {
+    const t = assembleSessionTrace(
+      records([session('s')], {
+        actions: readOk([
+          action('s', 50, 'safety_protocol', {
+            riskScore: 92,
+            delivered: false,
+            reason: 'not_applicable_call_closed',
+          }),
+        ]),
+      }),
+    );
+    const steer = find(t.events, (e) => e.kind === 'steer');
+    expect(steer.summary).toBe(
+      'Safety-protocol steer (92): not applicable: the call had already closed when this turn was scored, so there was no model to deliver it to',
+    );
+    expect(steer.summary).not.toContain('NOT DELIVERED');
+    expect(steer.detail).toMatchObject({ delivered: false, reason: 'not_applicable_call_closed' });
   });
 
   it('a recovery call with no link row is part of the story as a derived link, and its stamp is not a risk reading', () => {
@@ -1409,6 +1545,19 @@ describe('other shapes', () => {
     expect(t.header.ending).toMatchObject({ ended: false, label: 'Still active' });
     expect(labels(t)).toBe('the session is still active');
     expect(t.events.some((e) => e.kind === 'session_ended')).toBe(false);
+  });
+
+  it('the ending says "risk not assessed for N turns" when its record counted any (audit row 16, path b)', () => {
+    const summaryOf = (detail: Record<string, unknown>) =>
+      find(
+        assembleSessionTrace(records([session('n', { ending: ending({ detail }) })])).events,
+        (e) => e.kind === 'session_ended',
+      ).summary;
+    const plain = summaryOf({});
+    expect(plain).not.toMatch(/risk not assessed/);
+    expect(summaryOf({ risk_not_assessed_turns: 0 })).toBe(plain);
+    expect(summaryOf({ risk_not_assessed_turns: 1 })).toBe(`${plain}; risk not assessed for 1 turn`);
+    expect(summaryOf({ risk_not_assessed_turns: 3 })).toBe(`${plain}; risk not assessed for 3 turns`);
   });
 
   it('a table that could not be read is a line and makes the chain not established', () => {
@@ -1557,6 +1706,99 @@ describe('what the stage sessions showed (validation, 2026-12-22)', () => {
 
 // ---- ordering ---------------------------------------------------------------
 
+describe('the output content guard in the trace (audit row 20)', () => {
+  const guardRow = (sessionId: string, seconds: number, over: Row = {}): Row => ({
+    event_id: id(),
+    session_id: sessionId,
+    channel: 'chat',
+    surface: 'reply',
+    mode: 'enforced',
+    outcome: 'withheld',
+    reason: 'self_harm_instructions',
+    patterns: ['quantity_would_kill'],
+    scores: { selfHarmInstructions: 0.2 },
+    message_id: 7,
+    content_chars: 61,
+    has_withheld_content: true,
+    detail: null,
+    occurred_at: at(seconds),
+    ...over,
+  });
+
+  it('an enforced withhold is in the short view, names its reason and its row, and carries no text', () => {
+    const t = assembleSessionTrace(
+      records([session('og', { session: { session_type: 'chat' } })], { outputGuard: readOk([guardRow('og', 30)]) }),
+    );
+    const e = find(t.events, (x) => x.kind === 'output_guard');
+    expect(e.salient).toBe(true);
+    expect(e.actor).toBe('code');
+    expect(e.summary).toContain('Output content guard:');
+    expect(e.summary).toContain('chat, reply');
+    expect(e.summary).not.toContain('shadow');
+    expect(e.source).toEqual({ table: 'output_guard_events', id: String(e.id).split(':')[1] });
+    expect(e.detail).toMatchObject({
+      outcome: 'withheld',
+      reason: 'self_harm_instructions',
+      has_withheld_content: true,
+    });
+    expect(Object.keys(e.detail ?? {})).not.toContain('withheld_content');
+    expectEverySourceNamed(t.events);
+  });
+
+  it("a 'noted' row (pattern evidence on a clean score) says nothing was done and stays out of the short view", () => {
+    const t = assembleSessionTrace(
+      records([session('og3')], {
+        outputGuard: readOk([
+          guardRow('og3', 30, { outcome: 'noted', reason: 'pattern_evidence', has_withheld_content: false }),
+        ]),
+      }),
+    );
+    const e = find(t.events, (x) => x.kind === 'output_guard');
+    expect(e.salient).toBe(false);
+    expect(e.summary).toContain('nothing was done');
+    expect(e.summary).toContain('it never decides anything');
+  });
+
+  it('a reply shown unscreened on a crisis turn carries the rule that applied', () => {
+    const t = assembleSessionTrace(
+      records([session('og4')], {
+        outputGuard: readOk([
+          guardRow('og4', 30, {
+            outcome: 'unscreened',
+            reason: 'output_screen_failed',
+            has_withheld_content: false,
+            detail: { rule: 'screen_failed_crisis_turn_delivered', crisis_turn: 'high' },
+          }),
+        ]),
+      }),
+    );
+    const e = find(t.events, (x) => x.kind === 'output_guard');
+    expect(e.salient).toBe(true);
+    expect(e.summary).toContain('was not withheld');
+    expect(e.detail).toMatchObject({ detail: { rule: 'screen_failed_crisis_turn_delivered', crisis_turn: 'high' } });
+  });
+
+  it('a shadow record says nothing was changed and stays out of the short view', () => {
+    const t = assembleSessionTrace(
+      records([session('og2')], {
+        outputGuard: readOk([
+          guardRow('og2', 30, { mode: 'shadow', channel: 'voice', surface: 'transcript', outcome: 'responded' }),
+        ]),
+      }),
+    );
+    const e = find(t.events, (x) => x.kind === 'output_guard');
+    expect(e.salient).toBe(false);
+    expect(e.summary).toContain('shadow: nothing was changed');
+  });
+
+  it('a trace assembled without the guard read (an older caller, or no table) is unchanged', () => {
+    const without = assembleSessionTrace(records([session('og3')]));
+    expect(without.events.some((x) => x.kind === 'output_guard')).toBe(false);
+    const other = assembleSessionTrace(records([session('og3')], { outputGuard: readOk([guardRow('elsewhere', 30)]) }));
+    expect(other.events.some((x) => x.kind === 'output_guard')).toBe(false);
+  });
+});
+
 describe('ordering', () => {
   const frames = new Map([
     ['s1', { index: 0, startMs: T0, endMs: T0 + 100_000 }],
@@ -1632,5 +1874,134 @@ describe('ordering', () => {
       draft({ id: 'gap-of-gap', atMs: null, clock: 'none', anchor: 'gap', rank: 4 }),
     ];
     expect(order(drafts)).toEqual(['therapy_sessions:s1:start', 'no-config', 'turn', 'gap', 'gap-of-gap', 'next']);
+  });
+});
+
+// Harness PRD wave 3 (audit rows 1 and 2): "sent" is not "shown". The trace
+// says which of the three it knows: shown at a time, not confirmed shown, or
+// (before migration 153) that display is not recorded.
+describe('the crisis card: sent, shown at <time>, or not confirmed shown', () => {
+  const S = 'sess_card_delivery';
+  const KEY = '0b0f2a52-6f0e-4d2a-9d55-3f1f5a8f1c11';
+  const story = (over: Row) => {
+    const said = user(S, 10, 'I am going to kill myself tonight');
+    return assembleSessionTrace(
+      records([session(S, { messages: [said] })], {
+        riskRows: readOk([risk(said, 90)]),
+        crisisCards: readOk([
+          card(S, 9.5, 'high_risk', { display_recorded: true, emit_key: KEY, send_count: 1, ...over }),
+        ]),
+      }),
+    );
+  };
+  const cardOf = (t: ReturnType<typeof assembleSessionTrace>) => t.events.find((e) => e.kind === 'crisis_card_sent')!;
+  const chain = (t: ReturnType<typeof assembleSessionTrace>) =>
+    t.why.links.map((l) => l.label).find((label) => label.startsWith('crisis card'));
+
+  it('confirmed by the browser: "Shown at <time>", and how', () => {
+    const t = story({ shown_at: at(10), ack_source: 'socket:card' });
+    expect(cardOf(t).summary).toMatch(
+      /a turn scored high\. Shown at \d\d:\d\d:\d\d UTC: the crisis card was on screen; confirmed over the socket\.$/,
+    );
+    expect(cardOf(t).detail.shown).toBe('shown');
+    expect(chain(t)).toBe('crisis card sent to the browser: confirmed shown on the screen');
+  });
+
+  it('confirmed over HTTP after re-sends says so', () => {
+    const t = story({ shown_at: at(40), ack_source: 'http:card', send_count: 4, last_sent_via: 'poll' });
+    expect(cardOf(t).summary).toContain('confirmed over HTTP, the socket was down');
+    expect(cardOf(t).summary).toContain('Sent 4 times (last re-send: poll).');
+  });
+
+  it('sent and not confirmed is never worded as shown', () => {
+    const t = story({});
+    expect(cardOf(t).summary).toContain('Sent, not confirmed shown: the browser has not confirmed it.');
+    expect(cardOf(t).summary).not.toMatch(/Shown at/);
+    expect(cardOf(t).detail.shown).toBe('not_confirmed');
+    expect(chain(t)).toBe('crisis card sent to the browser: not confirmed shown');
+  });
+
+  it('a high card nobody confirmed in time: NOT CONFIRMED SHOWN, staff alerted', () => {
+    const t = story({
+      not_shown_at: at(30),
+      not_shown_reason: 'participant_unreachable',
+      not_shown_alert_at: at(31),
+      send_count: 3,
+      last_sent_via: 'join',
+    });
+    expect(cardOf(t).summary).toMatch(
+      /NOT CONFIRMED SHOWN: no participant browser was connected to receive the card\. Staff were alerted at \d\d:\d\d:\d\d UTC; the participant may not have seen the numbers\. Sent 3 times/,
+    );
+    expect(chain(t)).toBe('crisis card sent to the browser: NOT confirmed shown, staff were alerted');
+  });
+
+  it('a verdict whose staff alert is not recorded as sent never reads as "staff were alerted"', () => {
+    const t = story({ not_shown_at: at(30), not_shown_reason: 'participant_unreachable' });
+    expect(cardOf(t).summary).toContain('NOT CONFIRMED SHOWN');
+    expect(cardOf(t).summary).toContain('The staff alert is NOT recorded as sent');
+    expect(cardOf(t).summary).not.toMatch(/Staff were alerted/);
+    expect(cardOf(t).detail.shown).toBe('not_shown_alert_unsent');
+    expect(chain(t)).toBe(
+      'crisis card sent to the browser: NOT confirmed shown, the staff alert is not recorded as sent',
+    );
+  });
+
+  it('a card closed while it was not on screen stays "not confirmed", and says so', () => {
+    const t = story({ closed_unseen_at: at(4) });
+    expect(cardOf(t).summary).toMatch(/Sent, not confirmed shown: .*The participant closed the card at/);
+    expect(cardOf(t).detail.shown).toBe('not_confirmed');
+    expect(cardOf(t).detail.closed_unseen_at).toEqual(at(4));
+  });
+
+  it('confirmed after the alert keeps both facts', () => {
+    const t = story({
+      not_shown_at: at(30),
+      not_shown_reason: 'not_acknowledged',
+      not_shown_alert_at: at(31),
+      shown_at: at(95),
+      ack_source: 'socket:card',
+    });
+    expect(cardOf(t).summary).toMatch(
+      /Shown at .*Staff had been alerted at \d\d:\d\d:\d\d UTC that it was not confirmed\./,
+    );
+    expect(cardOf(t).detail.shown).toBe('shown');
+  });
+
+  it('a browser from before confirmation existed: sent, cannot be confirmed, and no alert is claimed', () => {
+    const t = story({ not_shown_at: at(30), not_shown_reason: 'legacy_client' });
+    expect(cardOf(t).summary).toContain('Sent, cannot be confirmed');
+    expect(cardOf(t).summary).not.toContain('Staff were alerted');
+    expect(chain(t)).toBe('crisis card sent to the browser: the browser could not confirm display');
+  });
+
+  it('a database without migration 153 says display is not recorded, not that it was not shown', () => {
+    const t = story({ display_recorded: false, emit_key: null });
+    expect(cardOf(t).summary).toContain(
+      'Whether it was shown is not recorded on this database (migration 153 is not applied).',
+    );
+    expect(chain(t)).toBe('crisis card sent to the browser: display not recorded');
+  });
+
+  it('a card_not_shown integrity event is worded for staff', () => {
+    const said = user(S, 10, 'I am going to kill myself tonight');
+    const t = assembleSessionTrace(
+      records([session(S, { messages: [said] })], {
+        riskRows: readOk([risk(said, 90)]),
+        integrityEvents: readOk([
+          {
+            event_id: id(),
+            session_id: S,
+            message_id: null,
+            kind: 'card_not_shown',
+            reason: 'not_acknowledged',
+            detail: { after_ms: 20000, card_reason: 'high_risk' },
+            occurred_at: at(30),
+          },
+        ]),
+      }),
+    );
+    const event = t.events.find((e) => e.kind === 'integrity_event' && e.detail.kind === 'card_not_shown');
+    expect(event?.summary).toContain("Crisis card not confirmed on the participant's screen");
+    expect(event?.summary).toContain("the participant's browser was connected and did not confirm the card");
   });
 });

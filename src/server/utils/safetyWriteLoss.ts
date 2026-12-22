@@ -1,8 +1,10 @@
 // Background safety writers that dropped a write (harness PRD wave 3).
 //
 // Several records the harness depends on are written fire-and-forget, on
-// purpose: an integrity event, the row that says a crisis card was sent, a
-// safety-tool anomaly, a data-access audit row, a camera grant event. Their
+// purpose: an integrity event, the row that says a crisis card was sent (and
+// the one that says it was shown), a safety-tool anomaly, a data-access audit
+// row, a camera grant event, an unknown turn's row, the evidence of a vendor
+// cut, an owed safety steer, an output guard event. Their
 // callers are on paths a participant is waiting on, so a failed write is
 // logged and dropped. Until now the log line was the only trace: a database
 // that refused these writes for an hour looked, on every staff surface, like
@@ -27,6 +29,12 @@ export const SAFETY_WRITERS = [
   'safety_tool_anomaly',
   'data_access_audit',
   'video_grant_event',
+  // Added with the harness wave 2 records (PRs 188 to 192).
+  'unknown_turn_row',
+  'vendor_cut_evidence',
+  'crisis_card_shown',
+  'owed_steer',
+  'output_guard_event',
 ] as const;
 export type SafetyWriter = (typeof SAFETY_WRITERS)[number];
 

@@ -40,7 +40,10 @@ export type DataAccessAction =
   /** With the researcher redaction gate on, a researcher joined the live
    *  room of a session (raw transcript stream): detail.gate says on what
    *  ground (on_duty, crisis_response, recent_high_risk, state_unknown). */
-  | 'live_monitor_join';
+  | 'live_monitor_join'
+  /** With the researcher redaction gate on, a researcher asked for a session
+   *  recording (raw audio) and it was withheld: detail.gate is the basis. */
+  | 'recording_withheld';
 
 export interface DataAccessLogInput {
   /** userid of the account performing the access (null if unknown). */
@@ -136,6 +139,7 @@ export const DATA_ACCESS_ACTIONS: readonly DataAccessAction[] = [
   'monitoring_duty_start',
   'monitoring_duty_end',
   'live_monitor_join',
+  'recording_withheld',
 ] as const;
 
 export function isDataAccessAction(value: unknown): value is DataAccessAction {

@@ -80,6 +80,7 @@ export * from './caseload.queries.js';
 export * from './invites.queries.js';
 // Caseworker portal foundation modules (docs/caseworker-portal.md, slice F).
 export * from './organizations.queries.js';
+export * from './staffScope.js';
 export * from './careNotes.queries.js';
 export * from './escalations.queries.js';
 export * from './workQueue.queries.js';

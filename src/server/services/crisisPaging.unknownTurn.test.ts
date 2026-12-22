@@ -284,6 +284,7 @@ import {
   composeUnknownTurnPage,
   buildUnknownTurnMessage,
   buildRiskPageMessage,
+  lateResponseLine,
   lateScoreLine,
   pageTellsAsMuch,
   PAGE_LEVEL,
@@ -643,6 +644,56 @@ describe('a high page for a turn scored late (the re-score of an unknown turn)',
     vi.setSystemTime(new Date(T0 + PAGE_RETRY_DELAYS_MS[0] + 1000));
     expect(await runStoredPageRetry(decision.actionId as number)).toBe('delivered');
     expect(texts()[1]).toMatch(/LATE SCORE: the participant said this 4 min ago/);
+  });
+});
+
+// Audit row 16, path (a): the turn WAS scored when it was said; the response
+// to it (this page included) is being finished afterwards.
+describe('a high page sent while finishing a response that did not complete', () => {
+  it('says how late the page is, and that the turn was scored when it was said', () => {
+    expect(lateResponseLine(45).text).toBe(
+      "LATE PAGE: the participant said this 45 s ago. It was scored then, but the system's response to it did " +
+        "not complete, so this page is late. Check the session's current state.",
+    );
+    expect(lateResponseLine(600).text).toMatch(/said this 10 min ago/);
+    expect(lateResponseLine(600).short).toBe('LATE PAGE: said 10 min ago; the response to it did not complete then.');
+  });
+
+  it('pageHighRisk carries the line and records the facts; an ordinary page has neither', async () => {
+    const decision = await pageHighRisk(session('s1'), 85, {
+      trigger: 'response_completed_late',
+      lateResponseSeconds: 240,
+      responseHistoryId: 77,
+    });
+    expect(decision.outcome).toBe('paged');
+    expect(texts()[0]).toMatch(/LATE PAGE: the participant said this 4 min ago/);
+    expect(texts()[0]).not.toMatch(/LATE SCORE/);
+    expect(pagingOf(row(decision.actionId))).toMatchObject({
+      lateResponseSeconds: 240,
+      responseHistoryId: 77,
+      kind: 'risk',
+    });
+    expect(buildRiskPageMessage('live_x', 85, { previousPage: null, unpagedCut: null, now: T0 })).not.toMatch(
+      /LATE PAGE/,
+    );
+  });
+
+  it('is folded into a high page already sent for the incident: the on-call is not paged twice', async () => {
+    const first = await pageHighRisk(session('s1'), 85);
+    expect(first.outcome).toBe('paged');
+    vi.setSystemTime(new Date(T0 + 4 * MIN));
+    const late = await pageHighRisk('s1', 85, { trigger: 'response_completed_late', lateResponseSeconds: 240 });
+    expect(late.outcome).toBe('folded');
+    expect(texts()).toHaveLength(1);
+  });
+
+  it('the retry of an undelivered late page keeps the line', async () => {
+    pager.mockResolvedValueOnce(down);
+    const decision = await pageHighRisk(session('s1'), 85, { lateResponseSeconds: 240 });
+    _resetPagingStateForTests();
+    vi.setSystemTime(new Date(T0 + PAGE_RETRY_DELAYS_MS[0] + 1000));
+    expect(await runStoredPageRetry(decision.actionId as number)).toBe('delivered');
+    expect(texts()[1]).toMatch(/LATE PAGE: the participant said this 4 min ago/);
   });
 });
 

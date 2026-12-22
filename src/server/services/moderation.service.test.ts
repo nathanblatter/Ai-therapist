@@ -36,7 +36,27 @@ describe('getSelfHarmScreen', () => {
     expect(await getSelfHarmScreen('some text')).toEqual({
       scores: { flagged: true, selfHarm: 0.2, selfHarmIntent: 0.7, selfHarmInstructions: 0 },
       failed: false,
+      // The vendor sent no number for this one: it reads as 0 above, and a
+      // caller for whom that must not mean "clean" can tell.
+      missingCategories: ['self-harm/instructions'],
     });
+  });
+
+  it('says nothing is missing when all three self-harm categories carry a number', async () => {
+    moderationCreateMock.mockResolvedValue({
+      results: [
+        {
+          flagged: false,
+          category_scores: { 'self-harm': 0, 'self-harm/intent': 0.01, 'self-harm/instructions': 0.02 },
+        },
+      ],
+    });
+    const screen = await getSelfHarmScreen('some text');
+    expect(screen).toEqual({
+      scores: { flagged: false, selfHarm: 0, selfHarmIntent: 0.01, selfHarmInstructions: 0.02 },
+      failed: false,
+    });
+    expect(screen).not.toHaveProperty('missingCategories');
   });
 
   it('a healthy screen is one call, with the SDK retries switched off', async () => {

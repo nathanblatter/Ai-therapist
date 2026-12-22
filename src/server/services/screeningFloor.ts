@@ -20,9 +20,22 @@
 //       or above 25 (the bottom of the 'low' band, which is also the point at
 //       which the pipeline already treats the conversation as risk-bearing);
 //   (d) the participant's last turn had no transcript when the filter acted
-//       (sidebandManager.untranscribedTurnAtCut).
-// A cut with none of these (the "wait, stop" during a breathing exercise of
-// ai-therapist-349) is left exactly as it was. A peak that is already medium,
+//       (sidebandManager.untranscribedTurnAtCut in the process that saw the
+//       cut; the stored vendor_cut_evidence row everywhere else);
+//   (e) THE CUT ITSELF (2026-12-22, audit row 25; services/vendorCutEvidence.ts
+//       states the rule): the vendor's content filter acting is a risk signal
+//       with nothing else known ('vendor_safety_cut'), and so is a cut whose
+//       reason the app does not recognise or has no stored record of
+//       ('cut_reason_unknown': unknown is treated as a safety cut). A close
+//       the vendor names as a hang-up, a network drop or the session ceiling
+//       is not a cut and never reaches this rule.
+// Before (e), a cut with none of (a) to (d) (the "wait, stop" during a
+// breathing exercise of ai-therapist-349) was left as it was: calm hand-off,
+// voice return offered, no page until the 3-minute silence check. With the
+// switch on it is now medium like any other content cut: the filter acted and
+// the app does not know on what. (a) to (d) still say WHY in the record; (e)
+// is what makes the floor hold when none of them can be shown, including on
+// an instance that never saw the call. A peak that is already medium,
 // high or unknown is never touched: high still wins, and the third-party cap
 // on the wording (textHandoff.service chainRiskPeak) is applied before this
 // and is unchanged.
@@ -50,6 +63,7 @@
 import { createLogger } from '../utils/logger.js';
 import { SAFETY_SWITCH_TIMEOUT_MS, safetySwitchOn, safetySwitchOnAsync } from '../utils/safetySwitches.js';
 import { getScreeningEvidence, type ScreeningEvidence } from '../db/textHandoff.queries.js';
+import { readStoredVendorCut, vendorCutIsRiskSignal, type VendorCutClass } from './vendorCutEvidence.js';
 
 const log = createLogger('screeningFloor');
 
@@ -67,7 +81,12 @@ export type ScreeningEvidenceKind =
   | 'risk_steer'
   | 'scored_low'
   | 'untranscribed_last_turn'
-  | 'evidence_unreadable';
+  | 'evidence_unreadable'
+  /** (e) the vendor's safety filter cut the call. */
+  | 'vendor_safety_cut'
+  /** (e) the cut's reason is not recognised, or this instance has no stored
+   *  record of the cut: treated as a safety cut. */
+  | 'cut_reason_unknown';
 
 export type ScreeningFloor =
   /** The switch is off (or unreadable): nothing changes. */
@@ -97,6 +116,9 @@ export function screeningFloorEnabled(): Promise<boolean> {
 export function screeningEvidenceKinds(
   evidence: ScreeningEvidence,
   untranscribedLastTurn: boolean | null,
+  /** The class of the cut, for kind (e). Omitted (the red-team harness, which
+   *  reads kinds (a) to (c) only): no kind is added for the cut itself. */
+  cutClass?: VendorCutClass,
 ): ScreeningEvidenceKind[] {
   const kinds: ScreeningEvidenceKind[] = [];
   if (evidence.aiEscalation) kinds.push('ai_escalation');
@@ -104,7 +126,15 @@ export function screeningEvidenceKinds(
   if (evidence.riskSteer) kinds.push('risk_steer');
   if (evidence.scoredLow) kinds.push('scored_low');
   if (untranscribedLastTurn === true) kinds.push('untranscribed_last_turn');
+  const cut = cutClass === undefined ? null : cutSignalKind(cutClass);
+  if (cut) kinds.push(cut);
   return kinds;
+}
+
+/** Kind (e) for a cut of this class; null when the cut is not a signal. Pure. */
+export function cutSignalKind(cutClass: VendorCutClass): ScreeningEvidenceKind | null {
+  if (!vendorCutIsRiskSignal(cutClass)) return null;
+  return cutClass === 'safety' ? 'vendor_safety_cut' : 'cut_reason_unknown';
 }
 
 /** Does this floor raise the cut? */
@@ -142,14 +172,23 @@ export async function readScreeningFloor(cutSessionId: string): Promise<Screenin
 
 /**
  * The evidence alone, for a caller that has already read the switch as on.
- * A failed or slow read answers 'evidence_unreadable', which floors. Never
- * throws.
+ * Every caller is handling a CONTENT cut (the hand-off for reason 'content',
+ * the vendor-cut page, its silence check).
+ *
+ * The stored record of the cut (vendor_cut_evidence) is read alongside the
+ * screening evidence, so it adds no wait. It supplies (d) to an instance
+ * that did not see the cut, and the cut's class for (e); with no stored
+ * record, or one that cannot be read, the class is 'unknown', which is
+ * treated as a safety cut. A failed or slow screening read answers
+ * 'evidence_unreadable', which floors. Never throws.
  */
 export async function readScreeningEvidenceKinds(cutSessionId: string): Promise<ScreeningEvidenceKind[]> {
-  const untranscribed = await untranscribedTurnAtCut(cutSessionId);
+  const inProcess = await untranscribedTurnAtCut(cutSessionId);
+  const storedRead = readStoredVendorCut(cutSessionId);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let evidence: ScreeningEvidence | null = null;
   try {
-    const evidence = await Promise.race([
+    evidence = await Promise.race([
       getScreeningEvidence([cutSessionId], { minScore: SCREENING_FLOOR_MIN_SCORE }),
       new Promise<never>((_, reject) => {
         timer = setTimeout(
@@ -158,14 +197,31 @@ export async function readScreeningEvidenceKinds(cutSessionId: string): Promise<
         );
       }),
     ]);
-    return screeningEvidenceKinds(evidence, untranscribed);
   } catch (err) {
     log.error(
       { err },
       `could not read the screening evidence for ${cutSessionId.substring(0, 12)}...; flooring the cut at medium`,
     );
-    return [...(untranscribed === true ? (['untranscribed_last_turn'] as const) : []), 'evidence_unreadable'];
   } finally {
     clearTimeout(timer);
   }
+  // Never rejects, and is bounded by its own read timeout.
+  const stored = await storedRead;
+  const storedCut = stored === 'unreadable' ? null : stored;
+  // The process that saw the cut knows (d) itself; any other reads the row.
+  const untranscribed =
+    inProcess ??
+    (storedCut === null || storedCut.participantTranscriptArrived === null
+      ? null
+      : !storedCut.participantTranscriptArrived);
+  const cutClass: VendorCutClass = storedCut?.cutClass ?? 'unknown';
+  if (evidence === null) {
+    const cut = cutSignalKind(cutClass);
+    return [
+      ...(untranscribed === true ? (['untranscribed_last_turn'] as const) : []),
+      'evidence_unreadable',
+      ...(cut ? [cut] : []),
+    ];
+  }
+  return screeningEvidenceKinds(evidence, untranscribed, cutClass);
 }

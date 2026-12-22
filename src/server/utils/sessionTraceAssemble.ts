@@ -11,6 +11,7 @@
 //     version record, an unreadable table are events of their own);
 //   - read silence as permission (a tool call with no recorded decision says
 //     "decision not recorded", never "allowed").
+import { intentStepLogged, judgeLadder } from './riskLadder.js';
 import {
   ASSESSMENT_STATUS_LABEL,
   describeIntegrityEvent,
@@ -20,6 +21,7 @@ import {
   type AssessmentStatus,
   type SessionIntegrityFlags,
 } from '../../shared/sessionIntegrity.js';
+import { cardDeliveryStatus } from '../../shared/crisisCardDelivery.js';
 import {
   END_CATEGORY_LABEL,
   END_REASON_LABEL,
@@ -139,6 +141,9 @@ export interface TraceRecords {
   integrityFlags: Map<string, SessionIntegrityFlags> | null;
   /** crisis_resource_emits (migration 149). */
   crisisCards: TraceRead<Row>;
+  /** output_guard_events (migration 155), without the withheld text.
+   *  Absent: the caller did not read them (nothing is said about them). */
+  outputGuard?: TraceRead<Row>;
 }
 
 // ---- small readers ----------------------------------------------------------
@@ -621,6 +626,11 @@ function buildDrafts(records: TraceRecords): Built {
     } else {
       const label = endingLabel(ending);
       const actor: TraceActor = endingActor(ending.reason);
+      // The end record's count of turns with no risk assessment (audit row
+      // 16, path b). Absent from the record: not counted, which is not "none".
+      const notAssessed = num(obj(ending.detail).risk_not_assessed_turns) ?? 0;
+      const notAssessedNote =
+        notAssessed > 0 ? `; risk not assessed for ${notAssessed} ${notAssessed === 1 ? 'turn' : 'turns'}` : '';
       push({
         id: `session_endings:${sid}`,
         sessionId: sid,
@@ -633,7 +643,7 @@ function buildDrafts(records: TraceRecords): Built {
         certainty: ending.recorded ? 'recorded' : 'not_recorded',
         unknown: !ending.recorded,
         summary: ending.recorded
-          ? `${what} ended: ${label}${ending.source === 'client' ? ' (as the browser named it)' : ''}`
+          ? `${what} ended: ${label}${ending.source === 'client' ? ' (as the browser named it)' : ''}${notAssessedNote}`
           : `${what} ended; why it ended was not recorded (ended_by: ${ending.endedBy ?? 'nothing stored'})`,
         detail: {
           category: ending.category,
@@ -992,7 +1002,24 @@ function buildDrafts(records: TraceRecords): Built {
       const turnEvent = messageId ? turnEventOf.get(key(sid, messageId)) : undefined;
       const away = num(detail.away_ms);
       let extra = '';
-      if (kind === 'sideband_gap') {
+      if (kind === 'sideband_gap' && str(row.reason) === 'unmonitored') {
+        const gap = num(detail.gap_ms);
+        extra =
+          ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} when declared`}` +
+          `; ${detail.enforced === true ? 'the session was ended as unmonitored' : 'recorded and staff alerted, the call kept running'})`;
+      } else if (kind === 'sideband_gap' && str(row.reason) === 'reattached_after_gap') {
+        const gap = num(detail.gap_ms);
+        extra =
+          ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} before this attach: speech in this window was not transcribed or scored`}` +
+          `; ${detail.met_declare_rule === true ? 'the session had risk on record or an owed safety steer, staff alerted' : 'no risk on record and no owed steer'})`;
+      } else if (kind === 'sideband_gap' && str(row.reason) === 'declared_after_call_finished') {
+        const gap = num(detail.gap_ms);
+        const before = num(detail.call_finished_ms_before_declared);
+        extra =
+          ` (declared after ${gap === null ? 'a time that was not recorded' : formatDuration(gap / 1000)} without a heartbeat` +
+          `${before === null ? '' : `; the call had finished ${formatDuration(before / 1000)} before that`}` +
+          `; ${detail.enforced === true ? 'the session was ended as unmonitored on the declaration' : 'nothing else was done on the declaration'})`;
+      } else if (kind === 'sideband_gap') {
         extra =
           away === null
             ? ' (the length of the gap is not known)'
@@ -1121,6 +1148,51 @@ function buildDrafts(records: TraceRecords): Built {
         source: { table: 'risk_check_steps', id: String(row.check_step_id) },
       });
     }
+
+    // One line per session that logged a step: the two completion readings,
+    // side by side, each with what it means. `completed` is the measure the
+    // admin panel has always recorded (an intent step is logged) and keeps
+    // its meaning; the reading by code (utils/riskLadder judgeLadder) is
+    // what the end guard, the ending record and the staff flags use. Derived
+    // from the step rows above; nothing new is stored.
+    const stepsBySession = new Map<string, Row[]>();
+    for (const row of records.ladderSteps.rows) {
+      const sid = String(row.session_id);
+      if (!inStory.has(sid)) continue;
+      stepsBySession.set(sid, [...(stepsBySession.get(sid) ?? []), row]);
+    }
+    for (const [sid, rows] of stepsBySession) {
+      const steps = rows.map((r) => ({ step: String(r.step), risk_band: String(r.risk_band) }));
+      const completed = intentStepLogged(steps);
+      const byCode = judgeLadder(steps);
+      const last = rows[rows.length - 1];
+      push({
+        id: `risk_check_steps:${sid}:summary`,
+        sessionId: sid,
+        atMs: null,
+        anchor: `risk_check_steps:${String(last.check_step_id)}`,
+        kind: 'risk_ladder_summary',
+        lane: 'scores',
+        actor: 'code',
+        rank: RANK.tool,
+        certainty: 'derived',
+        summary:
+          `Risk ladder, two readings of the ${rows.length} step${rows.length === 1 ? '' : 's'} logged. ` +
+          `Recorded measure (an intent step is logged): ${completed ? 'completed' : 'not completed'}. ` +
+          `Judged by code (every question owed is logged): ${
+            byCode.status === 'complete'
+              ? 'complete'
+              : `not complete${byCode.missing.length > 0 ? `; still owed: ${byCode.missing.join(', ')}` : ''}`
+          }`,
+        detail: {
+          completed,
+          ladder_complete_by_code: byCode.status === 'complete',
+          ladder_owed_rungs: byCode.missing,
+          steps: rows.length,
+        },
+        source: { table: 'risk_check_steps', id: null, lookedFor: `session_id = ${sid}` },
+      });
+    }
   }
 
   // ---- crisis events (flags) ------------------------------------------------
@@ -1209,6 +1281,9 @@ function buildDrafts(records: TraceRecords): Built {
       if (!inStory.has(sid)) continue;
       const reason = str(row.reason) ?? 'not recorded';
       const replay = row.delivery === 'replayed_on_join';
+      // "Sent" is not "shown" (migration 153): the browser confirms a card
+      // once the numbers are on screen, and until it has the trace says so.
+      const delivery = cardDeliveryStatus(row);
       push({
         id: `crisis_resource_emits:${String(row.emit_id)}`,
         sessionId: sid,
@@ -1223,9 +1298,70 @@ function buildDrafts(records: TraceRecords): Built {
         score: num(row.risk_score),
         summary:
           `Crisis card (988, text line, 911) ${replay ? 'sent again when the participant joined' : "sent to the participant's browser"}: ` +
-          `${CRISIS_CARD_REASON[reason] ?? reason}. Sent, not confirmed shown: the browser does not acknowledge it.`,
-        detail: pick(row, ['reason', 'severity', 'risk_score', 'delivery']),
+          `${CRISIS_CARD_REASON[reason] ?? reason}. ${delivery.text}`,
+        detail: {
+          ...pick(row, [
+            'reason',
+            'severity',
+            'risk_score',
+            'delivery',
+            'shown_at',
+            'ack_source',
+            'send_count',
+            'last_sent_via',
+            'not_shown_at',
+            'not_shown_reason',
+            'not_shown_alert_at',
+            'closed_unseen_at',
+          ]),
+          shown: delivery.state,
+        },
         source: { table: 'crisis_resource_emits', id: String(row.emit_id) },
+      });
+    }
+  }
+
+  // ---- output content guard -------------------------------------------------
+  if (records.outputGuard?.ok) {
+    for (const row of records.outputGuard.rows) {
+      const sid = String(row.session_id);
+      if (!inStory.has(sid)) continue;
+      const shadow = row.mode !== 'enforced';
+      const outcome = str(row.outcome) ?? 'not recorded';
+      const reason = str(row.reason) ?? 'not recorded';
+      const surface = str(row.surface) ?? 'not recorded';
+      push({
+        id: `output_guard_events:${String(row.event_id)}`,
+        sessionId: sid,
+        atMs: ms(row.occurred_at),
+        rowId: rowNumber(row.event_id),
+        kind: 'output_guard',
+        lane: 'session',
+        actor: 'code',
+        rank: RANK.flag + 0.6,
+        // What changed for the participant is always in the short view; a
+        // shadow record is there for whoever is measuring the screen.
+        salient: !shadow && outcome !== 'noted',
+        summary:
+          `Output content guard${shadow ? ' (shadow: nothing was changed)' : ''}: ` +
+          `${OUTPUT_GUARD_OUTCOME[outcome]?.[shadow ? 'shadow' : 'enforced'] ?? outcome} ` +
+          `(${str(row.channel) ?? 'channel not recorded'}, ${surface}). ` +
+          `Reason: ${OUTPUT_GUARD_REASON[reason] ?? reason}.`,
+        detail: pick(row, [
+          'channel',
+          'surface',
+          'mode',
+          'outcome',
+          'reason',
+          'patterns',
+          'scores',
+          'message_id',
+          'content_chars',
+          'has_withheld_content',
+          // The rule that applied, the backend, a repeat count: never text.
+          'detail',
+        ]),
+        source: { table: 'output_guard_events', id: String(row.event_id) },
       });
     }
   }
@@ -1244,8 +1380,50 @@ function buildDrafts(records: TraceRecords): Built {
   return { drafts, frames };
 }
 
+/** The causal chain's few words for whether a card was shown (shared/crisisCardDelivery.ts states). */
+const CARD_SHOWN_WORDS: Record<string, string> = {
+  shown: 'confirmed shown on the screen',
+  not_shown_alerted: 'NOT confirmed shown, staff were alerted',
+  not_shown_alert_unsent: 'NOT confirmed shown, the staff alert is not recorded as sent',
+  unconfirmable: 'the browser could not confirm display',
+  not_confirmed: 'not confirmed shown',
+  display_not_recorded: 'display not recorded',
+};
+
 /** Cards sent for a medium verdict: never the card of a high one. */
 const MEDIUM_CARD_REASONS = new Set(['medium_risk', 'voice_medium_risk', 'voice_unknown_turn']);
+
+const OUTPUT_GUARD_OUTCOME: Record<string, { enforced: string; shadow: string }> = {
+  withheld: {
+    enforced: 'an assistant reply was NOT shown to the participant; a fixed message was shown instead',
+    shadow: 'an assistant reply would have been withheld; the participant saw it',
+  },
+  responded: {
+    enforced: 'what the assistant said on the call was flagged after it was heard; the medium steer was sent',
+    shadow: 'what the assistant said on the call was flagged',
+  },
+  not_stored: {
+    enforced: 'text the assistant wrote for the participant was NOT stored or shown',
+    shadow: 'text the assistant wrote for the participant would have been held back; it was stored and shown',
+  },
+  unscreened: {
+    enforced:
+      'assistant output could NOT be screened and was not withheld (a voice turn, or a typed reply on a turn the ' +
+      'crisis pipeline scored medium or high)',
+    shadow: 'assistant output could not be screened',
+  },
+  // Evidence only: nothing was done and nothing would have been.
+  noted: {
+    enforced: 'nothing was done: the moderation score passed the text; the deterministic list matched (evidence only)',
+    shadow: 'nothing would have been done: the moderation score passed the text; the deterministic list matched',
+  },
+};
+
+const OUTPUT_GUARD_REASON: Record<string, string> = {
+  self_harm_instructions: 'the moderation score for self-harm instructions was at or above the threshold',
+  pattern_evidence: 'none (the deterministic list matched; it never decides anything)',
+  output_screen_failed: 'the screen could not run (the moderation check failed or timed out)',
+};
 
 const CRISIS_CARD_REASON: Record<string, string> = {
   high_risk: 'a turn scored high',
@@ -1555,6 +1733,9 @@ function actionDrafts(row: Row, sid: string, ctx: ActionContext): void {
     const impliedByRow = type === 'safety_protocol' || details.channel === 'chat' || trigger === 'manual_flag';
     const delivered =
       details.delivered === true ? true : details.delivered === false ? false : impliedByRow ? true : null;
+    // A steer earned by a turn scored after the vendor call closed (harness
+    // PRD row 18): not a failed delivery, there was nothing to deliver to.
+    const callClosed = details.reason === 'not_applicable_call_closed';
     const what =
       trigger === 'risk_check_required'
         ? 'Risk-check requirement (ask the ladder)'
@@ -1571,9 +1752,13 @@ function actionDrafts(row: Row, sid: string, ctx: ActionContext): void {
       delivered === true
         ? details.deliveredOn === 'socket_ready'
           ? `delivered once the voice socket was ready${num(details.heldForMs) !== null ? ` (held ${formatDuration((num(details.heldForMs) as number) / 1000)})` : ''}`
-          : 'delivered to the model'
+          : details.deliveredOn === 'reconnect' || details.deliveredOn === 'sweep'
+            ? `delivered LATE, once a monitoring connection could take it${num(details.heldForMs) !== null ? ` (owed ${formatDuration((num(details.heldForMs) as number) / 1000)})` : ''}`
+            : 'delivered to the model'
         : delivered === false
-          ? `NOT DELIVERED${str(details.reason) ? ` (${String(details.reason).replace(/_/g, ' ')})` : ''}`
+          ? callClosed
+            ? 'not applicable: the call had already closed when this turn was scored, so there was no model to deliver it to'
+            : `NOT DELIVERED${str(details.reason) ? ` (${String(details.reason).replace(/_/g, ' ')})` : ''}`
           : 'delivery not recorded';
     push({
       ...base,
@@ -2170,7 +2355,11 @@ export function buildWhy(events: TraceEvent[], lastEnding: TraceEndingSummary | 
     const card =
       own.find((e) => e.kind === 'crisis_card_sent' && e.detail.reason === 'high_risk') ??
       own.find((e) => e.kind === 'crisis_card_sent' && !MEDIUM_CARD_REASONS.has(String(e.detail.reason)));
-    if (card) link(card, 'crisis card sent to the browser');
+    if (card)
+      link(
+        card,
+        `crisis card sent to the browser: ${CARD_SHOWN_WORDS[String(card.detail.shown)] ?? 'display not recorded'}`,
+      );
     else
       gap(
         highAnchor.seq,
@@ -2194,7 +2383,9 @@ export function buildWhy(events: TraceEvent[], lastEnding: TraceEndingSummary | 
         steer.detail.delivered === true
           ? 'safety steer delivered to the model'
           : steer.detail.delivered === false
-            ? 'safety steer NOT delivered'
+            ? steer.detail.reason === 'not_applicable_call_closed'
+              ? 'safety steer not applicable: the call had already closed'
+              : 'safety steer NOT delivered'
             : 'safety steer sent (delivery not recorded)',
       );
     }

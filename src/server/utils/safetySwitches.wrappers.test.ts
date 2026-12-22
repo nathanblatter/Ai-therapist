@@ -29,6 +29,9 @@ import {
   participantSwitchEnabled,
 } from '../services/participantExperience.service.js';
 import { researcherRedactionGateEnabled } from '../services/researcherRedactionGate.service.js';
+import { ladderCompletionEnforcedOn, sidebandGapEnforcementOn } from '../services/harnessStateSwitches.js';
+import { outputContentGuardOn, outputGuardShadowCallsOn } from './outputGuardSwitch.js';
+import { crisisCardRedeliveryOn, _enableCardDeliveryInTests } from '../services/crisisCardDelivery.service.js';
 
 const GATE_KEYS = SAFETY_SWITCHES.filter((s) => s.reader === 'memory' && s.field === 'enabled').map((s) => s.key);
 
@@ -47,6 +50,11 @@ const READERS: Array<[string, () => boolean | Promise<boolean>]> = [
   ['perception_indicator', () => participantSwitchEnabled('perception_indicator')],
   ['video_input_prototype', () => participantSwitchEnabled('video_input_prototype')],
   ['researcher_redaction_gate', researcherRedactionGateEnabled],
+  ['sideband_gap_enforcement', sidebandGapEnforcementOn],
+  ['ladder_completion_enforced', ladderCompletionEnforcedOn],
+  ['output_content_guard', outputContentGuardOn],
+  ['output_content_guard_shadow', outputGuardShadowCallsOn],
+  ['crisis_card_redelivery', crisisCardRedeliveryOn],
 ];
 
 /** The database: every gate row holds `enabled`; `down` makes every query hang. */
@@ -72,10 +80,14 @@ beforeEach(() => {
   state.enabled = false;
   state.down = false;
   installDatabase();
+  // Card delivery does nothing inside a Vitest run unless asked (its own
+  // arrangement); asked first, because that also resets the switches.
+  _enableCardDeliveryInTests(true);
   // The real loader: db/config.queries getSystemConfigValues, one query.
   _configureSafetySwitchesForTests({});
 });
 afterEach(() => {
+  _enableCardDeliveryInTests(false);
   _resetSafetySwitchesForTests();
   vi.useRealTimers();
 });

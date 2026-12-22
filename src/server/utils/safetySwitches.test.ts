@@ -100,10 +100,13 @@ beforeEach(() => {
   file = path.join(dir, 'lkg.json');
   vi.useFakeTimers({ now: new Date('2026-12-22T10:00:00.000Z') });
 });
-afterEach(() => {
-  _resetSafetySwitchesForTests();
+afterEach(async () => {
   vi.useRealTimers();
-  fs.rmSync(dir, { recursive: true, force: true });
+  // A last-known-good write in flight would land in the directory while it
+  // is being removed.
+  await _settleSafetySwitchPersistForTests();
+  _resetSafetySwitchesForTests();
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 });
 
 // ---- registry ---------------------------------------------------------------
@@ -125,11 +128,16 @@ describe('the registry', () => {
       [
         'checkin_block_framing',
         'checkin_prompt_screen',
+        'crisis_card_redelivery',
         'end_session_crisis_guard_strict',
         'honest_endings',
+        'ladder_completion_enforced',
         'opening_contract',
+        'output_content_guard',
+        'output_content_guard_shadow',
         'perception_indicator',
         'researcher_redaction_gate',
+        'sideband_gap_enforcement',
         'unknown_turn_floor',
         'vendor_cut_screening_floor',
         'video_input_prototype',

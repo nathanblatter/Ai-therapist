@@ -73,6 +73,7 @@ import opsRoutes from './routes/admin/ops.routes.js';
 import adminHealthRoutes from './routes/admin/health.routes.js';
 import consentRoutes from './routes/public/consent.routes.js';
 import participantExperienceRoutes from './routes/public/participantExperience.routes.js';
+import crisisCardsRoutes from './routes/public/crisisCards.routes.js';
 import videoPrototypeRoutes from './routes/public/videoPrototype.routes.js';
 import progressRoutes from './routes/public/progress.routes.js';
 import adminConsentRoutes from './routes/admin/consent.routes.js';
@@ -98,6 +99,7 @@ import sandboxInvitesRoutes from './routes/admin/sandboxInvites.routes.js';
 import { restrictParticipantsToUs } from './middleware/ipFilter.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
 import { bootSafetySwitches } from './utils/safetySwitches.js';
+import { startCardDeliverySweep } from './services/crisisCardDelivery.service.js';
 import { registerSocketHandlers } from './sockets/socketHandlers.js';
 
 import { createLogger } from './utils/logger.js';
@@ -408,6 +410,9 @@ app.use(consentRoutes());
 // Participant-experience switches, the opening contract and how a session
 // ended (harness PRD P1-P3) -> routes/public/participantExperience.routes.ts.
 app.use(participantExperienceRoutes());
+// Crisis card delivery over HTTP, for a browser whose socket is down (owner
+// only) -> routes/public/crisisCards.routes.ts.
+app.use(crisisCardsRoutes());
 // Video input prototype, stage only (404 everywhere else)
 // -> routes/public/videoPrototype.routes.ts.
 app.use(videoPrototypeRoutes());
@@ -764,6 +769,9 @@ const isEntrypoint = isRunAsEntrypoint();
 
 if (isEntrypoint) {
   initializeServer();
+  // Crisis card delivery (services/crisisCardDelivery.service.ts): the sweep
+  // that settles an unconfirmed card runs on every instance from boot.
+  startCardDeliverySweep();
   // Every safety switch is answered from memory (utils/safetySwitches.ts).
   // The memory is filled HERE, before the server accepts a connection: last
   // known good is restored, then one bounded read of the database, then the

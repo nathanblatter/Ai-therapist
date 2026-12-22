@@ -78,21 +78,34 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
 // ---- integrity events -------------------------------------------------------
 
 /**
- * session_integrity_events.kind (CHECK constraint in migration 141: a new kind
- * needs a migration).
+ * session_integrity_events.kind (CHECK constraint in migration 141, widened
+ * by migration 153 for card_not_shown: a new kind needs a migration).
  *   turn_unscored                 a participant turn has no risk score at all
  *                                 (reason: scorer_exception, pipeline_exception)
  *   score_not_recorded            the turn was scored and acted on, and its
  *                                 risk row could not be written
- *   pipeline_error_after_scoring  the pipeline threw after the score: the flag,
- *                                 steer or page for the turn may be incomplete
+ *   pipeline_error_after_scoring  part of the response to a scored turn failed
+ *                                 (detail.steps names the steps). For a medium
+ *                                 or high turn the response stays owed and is
+ *                                 finished by the backstop; reason
+ *                                 response_never_completed: it never was;
+ *                                 response_not_finished_staff_unflagged: a
+ *                                 person unflagged the session after the
+ *                                 turn, so the rest was not carried out;
+ *                                 steer_not_delivered_resumed_too_late: the
+ *                                 response was finished, but too late to
+ *                                 steer the model about the turn
  *   handoff_incomplete_read       the typed hand-off after a vendor cut was
  *                                 decided without a complete read of the cut
  *                                 call (reason: wait_timed_out, wait_failed,
  *                                 not_this_process, risk_read_failed)
  *   risk_check_undelivered        the risk-ladder requirement did not reach the
  *                                 model (reason: injection_failed,
- *                                 requirement_error)
+ *                                 requirement_error, never_injected), or the
+ *                                 required ladder was left incomplete (reason:
+ *                                 ladder_incomplete_past_window,
+ *                                 ladder_incomplete_after_cap,
+ *                                 ladder_incomplete_at_end)
  *   vendor_cut_assistant_turn     the vendor's filter stopped an assistant
  *                                 reply (reason: content_filter_error,
  *                                 content_close)
@@ -103,9 +116,40 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *   sideband_gap                  the server was detached from a voice call
  *                                 for longer than the vendor replays, so
  *                                 speech in the gap was never transcribed or
- *                                 scored (reason: reconnect, reattach)
+ *                                 scored (reason: reconnect, reattach), or a
+ *                                 session with risk on record or an owed
+ *                                 steer was declared unmonitored after the
+ *                                 declared time (reason: unmonitored;
+ *                                 detail.gap_ms)
+ *   turn_never_assessed           a turn the risk assessor could not score was
+ *                                 still owed a score when its re-score window
+ *                                 closed (reason: not_rescored_in_time), or
+ *                                 its words are not stored (words_not_stored):
+ *                                 it must be read by a person. Kind added by
+ *                                 migration 152
+ *   card_not_shown                the crisis card of a HIGH turn was sent and
+ *                                 the participant's browser did not confirm
+ *                                 it was on screen in time; the staff alert
+ *                                 is sent separately and its time is on the
+ *                                 card's row (reason: not_acknowledged = a
+ *                                 browser was connected; participant_unreachable
+ *                                 = none was; room_unreadable = the server
+ *                                 could not tell for a minute). Migration 153; on a database
+ *                                 without it the write fails loudly and the
+ *                                 alert is still raised.
+ *   org_unknown_broadcast         a safety-critical staff event was sent to
+ *                                 every organisation as a minimal payload
+ *                                 because the session's organisation could
+ *                                 not be determined in time (migration 156;
+ *                                 detail.outcome says how the alert ended:
+ *                                 delivered, sandbox_retracted or
+ *                                 irb_study_fallback)
+ *   gate_state_unknown_view       with the researcher redaction gate on, the
+ *                                 session's crisis state could not be read and
+ *                                 a researcher not on duty was served it as a
+ *                                 responder (migration 156; one per outage)
  */
-export const INTEGRITY_EVENT_KINDS = [
+export const INTEGRITY_EVENT_KINDS_141 = [
   'turn_unscored',
   'score_not_recorded',
   'pipeline_error_after_scoring',
@@ -114,6 +158,17 @@ export const INTEGRITY_EVENT_KINDS = [
   'vendor_cut_assistant_turn',
   'vendor_cut_participant_turn',
   'sideband_gap',
+] as const;
+/** Kinds added to the CHECK by migration 156 (the staff live feed). Until it
+ *  is applied a write of one of these is dropped and logged. */
+export const INTEGRITY_EVENT_KINDS_156 = ['org_unknown_broadcast', 'gate_state_unknown_view'] as const;
+export const INTEGRITY_EVENT_KINDS = [
+  ...INTEGRITY_EVENT_KINDS_141,
+  // Added by migration 152 (a turn that was never risk-assessed).
+  'turn_never_assessed',
+  // Added by migration 153 (the crisis card).
+  'card_not_shown',
+  ...INTEGRITY_EVENT_KINDS_156,
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
@@ -126,6 +181,10 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   vendor_cut_assistant_turn: 'Assistant reply cut by the voice service',
   vendor_cut_participant_turn: 'Participant turn cut by the voice service',
   sideband_gap: 'Server detached from the call',
+  turn_never_assessed: 'Participant turn never risk-assessed',
+  card_not_shown: "Crisis card not confirmed on the participant's screen",
+  org_unknown_broadcast: 'Safety alert sent to every organisation without details',
+  gate_state_unknown_view: 'Served to a researcher not on duty while its crisis state was unreadable',
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -144,10 +203,64 @@ const REASON_LABEL: Record<string, string> = {
   untranscribed: 'the filter acted on speech that was never transcribed',
   reconnect: 'speech during the gap was not transcribed or scored',
   reattach: 'reattached after a restart; the length of the gap is not known',
+  // Harness PRD rows 18 and 19.
+  unmonitored:
+    'no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer',
+  never_injected: 'the requirement was owed and never reached the model',
+  safety_steer_never_injected: 'a safety steer the crisis pipeline asked for never reached the model',
+  ladder_incomplete_past_window: 'the required ladder was still not complete when its window ran out',
+  ladder_incomplete_after_cap:
+    'the required ladder was still not complete after the model had been asked three times; it is not asked again',
+  ladder_incomplete_at_end: 'the session ended with the required ladder not complete',
+  steer_never_injected: 'the call was owed a safety steer that never reached the model',
+  unmonitored_gap: 'the call had a monitoring gap that was declared unmonitored',
+  steer_debt_unread: 'whether the call was owed a safety steer could not be read',
+  not_rescored_in_time: 'the risk check kept failing and the re-score window closed; review the turn',
+  words_not_stored: "the turn's words are not stored, so it cannot be scored; review the session",
+  response_never_completed: 'the response to the scored turn was never completed; review the session',
+  response_not_finished_staff_unflagged:
+    'staff unflagged the session after the turn, so the rest of its response was not carried out',
+  steer_not_delivered_resumed_too_late:
+    'no steer for this turn is on record, and its response was resumed too late to steer the conversation',
+  // Crisis card delivery.
+  not_acknowledged: "the participant's browser was connected and did not confirm the card",
+  participant_unreachable: 'no participant browser was connected to receive the card',
+  room_unreadable: 'the server could not establish whether a participant browser was connected',
+  session_row_missing: 'the session row was not there yet',
+  session_lookup_failed: 'the session lookup failed',
+  session_lookup_slow: 'the session lookup did not answer in time',
+  organization_lookup_failed: "the participant's organisation lookup failed",
+  organization_lookup_slow: "the participant's organisation lookup did not answer in time",
+  sandbox_status_unconfirmed: 'an old "sandbox account" reading could not be confirmed',
+  no_organization: 'the participant has no organisation on record',
+  state_read_failed: 'the session-state read was failing',
+};
+
+/** Reasons that say more than their kind's label does: the whole line. */
+const REASON_LINE: Record<string, string> = {
+  'risk_check_undelivered:ladder_incomplete_past_window':
+    'Risk ladder not complete: the required ladder was still not complete when its window ran out',
+  'risk_check_undelivered:ladder_incomplete_after_cap':
+    'Risk ladder not complete: still not complete after the model had been asked three times; it is not asked again',
+  'risk_check_undelivered:ladder_incomplete_at_end':
+    'Risk ladder not complete: the session ended with the required ladder not complete',
+  'pipeline_error_after_scoring:safety_steer_never_injected':
+    'Safety steer never injected: a steer the crisis pipeline asked for never reached the model',
+  'sideband_gap:unmonitored':
+    'Session unmonitored: no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer',
+  'sideband_gap:reattached_after_gap':
+    'Monitoring gap found on re-attach: no server instance held a monitoring connection, and the gap was not declared while it was open',
+  'sideband_gap:declared_after_call_finished':
+    'Corrected: the session was declared unmonitored, but its call had already finished (not a monitoring gap; it does not set the flag)',
+  'handoff_incomplete_read:steer_never_injected':
+    'Hand-off after a call that was owed a safety steer that never reached the model',
+  'handoff_incomplete_read:unmonitored_gap': 'Hand-off after a call with a declared monitoring gap',
 };
 
 /** "Unknown" lines are built from a fixed vocabulary only: never free text. */
 export function describeIntegrityEvent(event: { kind: string; reason?: string | null }): string {
+  const line = event.reason ? REASON_LINE[`${event.kind}:${event.reason}`] : undefined;
+  if (line) return line;
   const label = EVENT_LABEL[event.kind as IntegrityEventKind] ?? event.kind;
   const reason = event.reason ? (REASON_LABEL[event.reason] ?? event.reason) : null;
   return reason ? `${label}: ${reason}` : label;
@@ -212,10 +325,12 @@ export const INTEGRITY_FLAG_DESCRIPTION: Record<IntegrityFlag, string> = {
   redaction_failed:
     'At least one message has a redaction error, is still unredacted well after the session ended, or has a leak check awaiting review.',
   handoff_incomplete: 'A typed hand-off after a vendor cut was decided without a complete risk read of the call.',
-  risk_check_undelivered: 'A risk-ladder requirement did not reach the model.',
+  risk_check_undelivered:
+    'A risk-ladder requirement did not reach the model, or the required ladder was left incomplete (past its window, or when the session ended).',
   sideband_gap:
-    'The server was detached from the call for longer than the vendor replays; speech in the gap is missing.',
-  pipeline_error: 'The crisis pipeline failed after scoring a turn; its response may be incomplete.',
+    'The server was detached from the call for longer than the vendor replays (speech in the gap is missing), or a session with risk on record was declared unmonitored.',
+  pipeline_error:
+    'The crisis pipeline failed after scoring a turn, or a safety steer it asked for never reached the model; its response may be incomplete.',
   version_record_missing:
     'The models, prompts and safety switches this session started under were not recorded (the capture failed, or wrote nothing), although records were being kept by then. Its configuration is not known.',
 };

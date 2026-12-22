@@ -428,3 +428,20 @@ export function listParticipantWording(): Array<{ group: string; strings: string
     },
   ];
 }
+
+// ---- the output content guard (audit row 20, ai-therapist-490) --------------
+
+/**
+ * NEW WORDING NEEDED: what a participant reads in typed chat in place of an
+ * assistant reply the output content guard withheld
+ * (server/services/outputContentGuard.service.ts, behind
+ * system_config.output_content_guard, off by default).
+ *
+ * Deliberately null. No text in the codebase was written for this moment, and
+ * this is participant wording the owner decides. While it is null the guard
+ * shows, verbatim, the message a participant already gets when a typed turn
+ * produced no reply (server/utils/databaseRetryMessage.ts: "We could not
+ * reach our system just now. Please wait a moment and try again." with the
+ * configured crisis contact). Put the approved sentence here to replace it.
+ */
+export const OUTPUT_WITHHELD_REPLY: string | null = null;

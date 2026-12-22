@@ -33,7 +33,10 @@
 //      precisely: when it is known that a session is live but not known
 //      whether it is in crisis, a researcher entitled to open it is served as
 //      a responder, and the audit row says on what basis. The alternative is
-//      a gate that blinds a crisis response whenever a read fails.
+//      a gate that blinds a crisis response whenever a read fails. It is
+//      bounded: only while the read is failing, for at most
+//      STATE_UNKNOWN_MAX_MINUTES per researcher per session, with one
+//      integrity event per outage per session (services/gateStateOutage.ts).
 //   5. Otherwise -> the gated view ('gated'): message text only where
 //      redaction succeeded and was checked (db/redactionVerifiedSql.ts), and
 //      raw-derived free text withheld (utils/researcherGateScrub.ts). This
@@ -72,6 +75,8 @@ import {
   type MonitoringDutyState,
   type ResearcherViewBasis,
 } from '../../shared/researcherRedactionGate.js';
+
+import { allowStateUnknownView, noteGateStateReadFailed, noteGateStateReadOk } from './gateStateOutage.js';
 
 const log = createLogger('researcherRedactionGate');
 
@@ -218,8 +223,10 @@ async function readSessionStates(
   try {
     const states = await getSessionGateStates(sessionIds);
     for (const [id, state] of states) rememberState(id, state);
+    noteGateStateReadOk();
     return { states, failed: false };
   } catch (err) {
+    noteGateStateReadFailed();
     const states = new Map<string, SessionGateState>();
     for (const id of sessionIds) {
       const remembered = recallState(id);
@@ -273,11 +280,30 @@ export async function researcherViewOfSession(
   const read = states.get(sessionId);
   // No row and the read worked: no such session. Nothing is known: gated.
   if (!read && !failed && known.status === undefined) return decideForSession(ctx, null);
-  return decideForSession(ctx, {
-    status: known.status !== undefined ? known.status : (read?.status ?? null),
-    crisisFlagged: known.crisisFlagged ?? (read ? read.crisisFlagged : failed ? null : false),
-    recentHighRisk: read ? (read.recentHighRisk ?? false) : failed ? null : false,
-  });
+  return boundStateUnknown(
+    caller,
+    sessionId,
+    decideForSession(ctx, {
+      status: known.status !== undefined ? known.status : (read?.status ?? null),
+      crisisFlagged: known.crisisFlagged ?? (read ? read.crisisFlagged : failed ? null : false),
+      recentHighRisk: read ? (read.recentHighRisk ?? false) : failed ? null : false,
+    }),
+  );
+}
+
+/**
+ * Rule 4 is bounded (services/gateStateOutage.ts): `state_unknown` stands only
+ * inside the caller's allowance for this session, and is the gated view after
+ * it. Every other decision passes through unchanged.
+ */
+function boundStateUnknown(
+  caller: GateCaller,
+  sessionId: string,
+  decision: ResearcherViewDecision,
+): ResearcherViewDecision {
+  if (decision.basis !== 'state_unknown') return decision;
+  if (typeof caller.userId === 'number' && allowStateUnknownView(caller.userId, sessionId)) return decision;
+  return { basis: 'gated', legacy: false };
 }
 
 /**
@@ -296,11 +322,18 @@ export async function gatedSessionPredicate(
   const ctx = await loadGateContext(caller);
   if (!ctx.applies) return { applies: false, isGated: () => false };
   const { states } = await readSessionStates(sessionIds.filter((id): id is string => typeof id === 'string'));
+  // One answer per session per call: the state_unknown allowance counts views.
+  const decided = new Map<string, boolean>();
   return {
     applies: true,
     isGated: (sessionId) => {
       if (typeof sessionId !== 'string' || !sessionId) return false;
-      return !decideForSession(ctx, states.get(sessionId) ?? null).legacy;
+      let gated = decided.get(sessionId);
+      if (gated === undefined) {
+        gated = !boundStateUnknown(caller, sessionId, decideForSession(ctx, states.get(sessionId) ?? null)).legacy;
+        decided.set(sessionId, gated);
+      }
+      return gated;
     },
   };
 }

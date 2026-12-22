@@ -202,6 +202,21 @@ export const SWITCH_DECLARATIONS: Readonly<Record<string, Declared>> = {
   'researcher_redaction_gate.enabled': gate(
     'withholds unverified transcript text from researchers: a failed read must not serve it again',
   ),
+  'sideband_gap_enforcement.enabled': gate(
+    'ends an unmonitored voice call with risk on record: it must not switch itself off in the outage it exists for',
+  ),
+  'ladder_completion_enforced.enabled': gate(
+    'holds the model to every step of the risk ladder: last known good, never flipped by an outage',
+  ),
+  'output_content_guard.enabled': gate(
+    'withholds means, dose and method information from a reply: a failed read must not let it through',
+  ),
+  'output_content_guard_shadow.enabled': gate(
+    'adds moderation calls that only record: last known good, never invented in an outage',
+  ),
+  'crisis_card_redelivery.enabled': gate(
+    'opens an unseen crisis card again in the browser: last known good, never flipped by an outage',
+  ),
   'video_input_prototype.enabled': gate(
     'opens camera input (stage only, not part of the study): anything but a recent read of ON is off',
     'off_unless_fresh',

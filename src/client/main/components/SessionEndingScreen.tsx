@@ -66,7 +66,11 @@ function CrisisLines({ crisisContact }: { crisisContact: CrisisContact | null | 
   const { hotline, phone, textLine } = endingCrisisLines(crisisContact);
   const link = 'font-semibold underline py-3 px-2 -mx-2';
   return (
-    <div className="bg-red-50 rounded-xl p-4 text-left" data-testid="ending-crisis-lines">
+    <div
+      className="bg-red-50 rounded-xl p-4 text-left"
+      data-testid="ending-crisis-lines"
+      data-crisis-numbers="end_screen"
+    >
       <p className="text-sm font-semibold text-red-900 mb-2">{ENDING_CRISIS_LINES.heading}</p>
       <ul className="space-y-2 text-sm text-red-900">
         <li className="flex items-center gap-2">

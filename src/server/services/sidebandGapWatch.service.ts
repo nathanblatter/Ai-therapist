@@ -1,0 +1,601 @@
+// The sideband gap is a signal something reads (harness PRD row 18b,
+// ai-therapist-494).
+//
+// While the server's monitoring connection ("sideband") to a live voice call
+// is down, the participant and the voice model keep talking and the harness
+// can do nothing: no turn is transcribed or scored, no steer can be injected,
+// no tool runs. Until now a gap was written down once it was OVER
+// (sidebandManager noteSidebandGap) and nothing read it; a gap that never
+// ended (the process died and nothing re-attached, a reconnect that was never
+// scheduled because the status read failed) was not seen at all.
+//
+// THE RULE
+//
+// Every app instance beats, every SIDEBAND_BEAT_MS, for the sessions whose
+// sideband it holds OPEN (sideband_watch.seen_at, migration 154). A gap is
+// therefore measured from the database and is the same for every instance,
+// across a restart.
+//
+// A live voice session is UNMONITORED when all hold:
+//   1. it is active and has had a heartbeat (a session whose sideband never
+//      attached is failed closed where it always was, sidebandManager
+//      failClosedUnmonitored). Only GPT-Live sidebands beat: a Grok voice
+//      call runs through this server, so it cannot go on without it;
+//   1b. the server has NOT seen its vendor call finish. A call that ended
+//      (the vendor said session.closed, or the server ended it) is marked
+//      closed by the sideband manager (noteSidebandCallOver,
+//      sideband_watch.closed_at) and is never judged, however long its
+//      therapy session row stays active. What is judged is a sideband that
+//      was LOST (a socket close of ANY code with no session.closed, a normal
+//      1000 included: the vendor's docs say a closing socket does not confirm
+//      the session ended) or whose state nobody saw (the process holding it
+//      died): a call the vendor may still consider live.
+//      The instance that saw the call finish never declares it, whatever the
+//      database says (sidebandManager.callFinished). Its write of the finish
+//      is retried with a backoff (CLOSE_RETRY_*) until it lands; if another
+//      instance declared the call in the meantime, the write that lands
+//      resolves and CORRECTS that declaration (the event is re-labelled
+//      `declared_after_call_finished`, the session's sideband_gap flag is no
+//      longer set by it, staff are told);
+//   1c. it is a participant's session: a demo, sandbox or red-team session
+//      is never given a heartbeat and never judged;
+//   2. no instance has held its sideband open for SIDEBAND_UNMONITORED_AFTER_MS
+//      (30 seconds; longer than the manager's own reconnect attempts take);
+//   3. it has medium or high risk on record (the flag, or a scored turn), or
+//      a safety steer that is still owed (owedSteers.service).
+//
+// What happens then, once per gap, decided by the one instance that wins the
+// claim (sideband_watch.unmonitored_at):
+//
+//   ALWAYS (staff-facing, no switch)
+//     - an integrity event `sideband_gap` / `unmonitored` with the length of
+//       the gap, which puts it on the session trace and sets the session's
+//       sideband_gap flag;
+//     - a dashboard notice on the harness-state event
+//       (shared/harnessStateNotice.ts): its own dismissible list on Live
+//       Monitoring, one notice per session and topic, never the paging
+//       notice ('session:page-decision'), which it must not replace;
+//     - the health strip's vendor component reads degraded with how many
+//       sessions and the longest gap (vendorHealth noteSidebandGapSessions),
+//       which raises the component's one staff alert.
+//   No page is sent with the switch off. The vendor-termination page rule
+//   (crisisPaging pageVendorTermination) was checked and does NOT apply: its
+//   causes are the vendor's content filter and the vendor's session ceiling,
+//   and its text tells the on-call the vendor ended the call, which is not
+//   what happened here.
+//
+//   WITH system_config.sideband_gap_enforcement ON (default off)
+//     - the session is ended the way an unmonitored session already is on
+//       main (sidebandManager failClosedUnmonitored: the existing on-call
+//       page for "lost its monitoring connection ... and was ended
+//       automatically", the `sideband:unmonitored` staff event, and the
+//       existing `sideband_lost` ending and participant message). Existing
+//       rule, existing wording; the only new thing is that a sustained gap on
+//       a risk session now reaches it. Demo, sandbox and red-team harness
+//       sessions are recorded and never ended or paged from here.
+//
+// THE RESTART GRACE (enforcement only). With two app instances, the one that
+// survives a restart of the other would end and page live calls that the
+// replacement is about to re-attach (it does so 5 s after it boots,
+// startup/backgroundJobs). So a declared gap is not ENFORCED while any app
+// instance booted within the last RESTART_GRACE_S (90 s; app_instance_boots,
+// written when an instance starts this watch), and never for longer than
+// ENFORCEMENT_DEFER_MAX_MS of gap (120 s: an instance that keeps restarting
+// does not hold enforcement off for ever). The declaration itself, its record
+// and the staff notice are not delayed; the notice says the ending is
+// waiting. A boot record that cannot be read counts as "an instance may have
+// booted" up to the same limit.
+//
+// A GAP NOBODY DECLARED. When a sideband attaches to a call that no instance
+// had beaten for longer than the declared time and that was not declared
+// (every instance was down, or the one left had not judged it yet), the gap
+// is recorded with its length before the heartbeat is overwritten
+// (`sideband_gap` / `reattached_after_gap`, on the trace); staff get the
+// dashboard notice only if the gap met the declare rule (rule 3) while it
+// was open.
+//
+// The same tick delivers owed steers to the sessions this instance holds
+// (a steer whose injection threw is retried without waiting for a reconnect)
+// and closes the ones that can no longer be delivered.
+//
+// A heartbeat that stops is a gap even when the socket is in fact open
+// (the instance cannot write to the database): the instance that still
+// holds the socket never declares its own session, but another instance
+// would. Both instances share the database the beat is written to, so this
+// needs one instance to be cut off from it for 30 seconds while the other is
+// not.
+import os from 'node:os';
+import { createLogger } from '../utils/logger.js';
+import { emitHarnessStateNotice } from './harnessStateNotice.js';
+import type { HarnessStateStatus } from '../../shared/harnessStateNotice.js';
+import { noteIntegrityEvent } from './sessionIntegrity.service.js';
+import { sidebandGapEnforcementOn } from './harnessStateSwitches.js';
+import { noteSidebandGapSessions } from './vendorHealth.service.js';
+import { sweepOwedSteers } from './owedSteers.service.js';
+import {
+  beatSidebandWatch,
+  claimEnforcement,
+  claimUnmonitored,
+  closeSidebandWatch,
+  GAP_MAX_AGE_SECONDS,
+  getEnforcementPending,
+  getGapCandidates,
+  getUnmonitoredNow,
+  instanceBootedWithin,
+  recordInstanceBoot,
+  takeAttachGaps,
+  type GapCandidate,
+} from '../db/harnessState.queries.js';
+
+const log = createLogger('sidebandGapWatch');
+
+/** How often an instance beats for the sidebands it holds open. */
+export const SIDEBAND_BEAT_MS = 10_000;
+
+/**
+ * The declared time: a risk session nobody has held a sideband to for this
+ * long is unmonitored. The manager's own reconnect (three attempts, 2 s, 4 s
+ * and 6 s apart) is over well inside it, and so is a blue-green cutover's
+ * re-attach (5 s after boot).
+ */
+export const SIDEBAND_UNMONITORED_AFTER_MS = 30_000;
+
+/** A process does not judge gaps until its own start-up re-attach has had
+ *  time to run and beat. */
+export const GAP_JUDGE_AFTER_START_MS = 30_000;
+
+/**
+ * The restart grace: with enforcement on, a declared gap is not enforced
+ * while any app instance booted within this many seconds (it re-attaches to
+ * live calls 5 s after boot; the attach itself retries for some seconds).
+ */
+export const RESTART_GRACE_S = 90;
+/** The grace never holds enforcement off past this much gap. */
+export const ENFORCEMENT_DEFER_MAX_MS = SIDEBAND_UNMONITORED_AFTER_MS + RESTART_GRACE_S * 1000;
+
+/** The write that a call finished is retried after 1 s, 2 s, 4 s ... at most every 30 s. */
+export const CLOSE_RETRY_BASE_MS = 1_000;
+export const CLOSE_RETRY_MAX_MS = 30_000;
+
+const INSTANCE = `${os.hostname()}:${process.pid}`;
+
+let timer: ReturnType<typeof setInterval> | null = null;
+let startedAt = 0;
+let running = false;
+let bootRecorded = false;
+
+/** Calls this instance saw finish whose record is not written yet. */
+interface PendingClose {
+  reason: string;
+  finishedAt: number;
+  attempt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+const pendingCloses = new Map<string, PendingClose>();
+/** Calls whose finish this instance has put on record (bounded). */
+const closesWritten = new Set<string>();
+
+type Sideband = typeof import('./sidebandManager.service.js').sidebandManager;
+
+/** The dashboards' harness-state notice (never the paging notice). Never throws. */
+function staffNotice(sessionId: string, status: HarnessStateStatus, message: string): void {
+  emitHarnessStateNotice(sessionId, status, message);
+}
+
+/** Did this instance see the session's vendor call finish? False when unknown. Never throws. */
+function callFinishedHere(sideband: Sideband, sessionId: string): boolean {
+  try {
+    return (sideband as { callFinished?: (id: string) => boolean }).callFinished?.(sessionId) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Does the restart grace hold enforcement off for a gap of this length? True
+ * while an app instance booted within RESTART_GRACE_S (or the boots cannot be
+ * read), and never past ENFORCEMENT_DEFER_MAX_MS of gap. Never throws.
+ */
+async function restartGraceHolds(gapMs: number): Promise<boolean> {
+  if (gapMs >= ENFORCEMENT_DEFER_MAX_MS) return false;
+  try {
+    return (await instanceBootedWithin(RESTART_GRACE_S)) !== false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Declared gaps whose ending was waiting for the restart grace: end the ones
+ * whose grace is over and whose monitoring is still not back. Only with the
+ * switch on. Returns how many this call ended. Never throws.
+ */
+async function enforceWaitingGaps(sideband: Sideband): Promise<number> {
+  let ended = 0;
+  try {
+    if (!sidebandGapEnforcementOn()) return 0;
+    for (const pending of (await getEnforcementPending()) ?? []) {
+      const sessionId = pending.session_id;
+      if (sideband.isConnected(sessionId) || callFinishedHere(sideband, sessionId)) continue;
+      if (await restartGraceHolds(pending.gap_ms)) continue;
+      if (!(await claimEnforcement(sessionId))) continue;
+      const gapSeconds = Math.round(pending.gap_ms / 1000);
+      log.error(
+        `[gap-watch] UNMONITORED: voice session ${sessionId.substring(0, 12)}... still has no monitoring connection ` +
+          `after ${gapSeconds} s and the restart grace is over. Ending it as unmonitored.`,
+      );
+      staffNotice(
+        sessionId,
+        'unmonitored_ended',
+        `Unmonitored session: the monitoring connection to this live voice session has been down for ${gapSeconds} s and did not come back ` +
+          'after a server restart. It is being ended as an unmonitored session and the on-call is paged.',
+      );
+      await sideband.endUnmonitoredSession(
+        sessionId,
+        `no monitoring connection for ${gapSeconds} s (not back after a server restart)`,
+      );
+      ended += 1;
+    }
+  } catch (err) {
+    log.error({ err }, '[gap-watch] could not enforce the waiting gaps');
+  }
+  return ended;
+}
+
+/**
+ * One candidate: declare it (if this instance wins the claim and the gap
+ * still stands), record it, tell staff, and with the switch on end the
+ * session as unmonitored. Returns true when this call declared it. Never
+ * throws.
+ */
+export async function declareUnmonitored(candidate: GapCandidate, sideband: Sideband): Promise<boolean> {
+  const sessionId = candidate.session_id;
+  const short = sessionId.substring(0, 12);
+  try {
+    // This instance holds it open: its beat is late, the session is not unmonitored.
+    if (sideband.isConnected(sessionId)) return false;
+    // This instance SAW the call finish and its record of that has not
+    // landed (the database refused the write): a finished call is not a gap,
+    // whatever the row says. Make sure the write is still being retried.
+    if (callFinishedHere(sideband, sessionId)) {
+      noteSidebandCallOver(sessionId, 'socket_closed');
+      return false;
+    }
+    const basis = candidate.risk_on_record ? 'risk_on_record' : 'steer_owed';
+    // Answered from memory. A demo, sandbox or red-team session is never a
+    // candidate (getGapCandidates leaves them out, the guard of
+    // getOpenPageRetries), so none reaches the pager or a staff alert here.
+    const enforcementOn = sidebandGapEnforcementOn();
+    // The restart grace: only the ENDING waits, and only with the switch on.
+    const waiting = enforcementOn && (await restartGraceHolds(candidate.gap_ms));
+    const enforce = enforcementOn && !waiting;
+    const claimed = await claimUnmonitored({
+      sessionId,
+      afterSeconds: SIDEBAND_UNMONITORED_AFTER_MS / 1000,
+      basis,
+      enforced: enforce,
+      enforcePending: waiting,
+    });
+    if (!claimed) return false;
+
+    const gapSeconds = Math.round(claimed.gapMs / 1000);
+    noteIntegrityEvent({
+      sessionId,
+      kind: 'sideband_gap',
+      reason: 'unmonitored',
+      detail: {
+        gap_ms: Math.round(claimed.gapMs),
+        basis,
+        steer_owed: candidate.steer_owed,
+        enforced: enforce,
+        declared_after_s: SIDEBAND_UNMONITORED_AFTER_MS / 1000,
+        ...(waiting ? { enforcement: 'waiting_restart_grace', restart_grace_s: RESTART_GRACE_S } : {}),
+      },
+    });
+    log.error(
+      `[gap-watch] UNMONITORED: voice session ${short}... has had no monitoring connection for ${gapSeconds} s ` +
+        `(${basis.replace(/_/g, ' ')}${candidate.steer_owed ? ', a safety steer is owed' : ''}). ` +
+        (enforce
+          ? 'Ending it as unmonitored.'
+          : waiting
+            ? `Recorded and staff alerted; an app instance booted within the last ${RESTART_GRACE_S} s, so the ending waits for it to re-attach.`
+            : 'Recorded and staff alerted; enforcement is off.'),
+    );
+    const what =
+      `the monitoring connection to this live voice session has been down for ${gapSeconds} s and the session has ` +
+      `${candidate.risk_on_record ? 'medium or high risk on record' : 'a safety steer that could not be delivered'}` +
+      `${candidate.risk_on_record && candidate.steer_owed ? ' and a safety steer that could not be delivered' : ''}. ` +
+      'Nothing said in the gap is transcribed or scored, and the model cannot be steered.';
+    if (waiting) {
+      staffNotice(
+        sessionId,
+        'unmonitored_waiting',
+        `Not paged yet: ${what} A server instance started within the last ${RESTART_GRACE_S} s and may be re-attaching to this call. ` +
+          'If monitoring is not back when that time is up, the session is ended as unmonitored and the on-call is paged.',
+      );
+      return true;
+    }
+    if (!enforce) {
+      staffNotice(sessionId, 'unmonitored', `Not paged: ${what} The call is still running.`);
+      return true;
+    }
+    staffNotice(
+      sessionId,
+      'unmonitored_ended',
+      `Unmonitored session: ${what} It is being ended as an unmonitored session and the on-call is paged.`,
+    );
+    await sideband.endUnmonitoredSession(
+      sessionId,
+      `no monitoring connection for ${gapSeconds} s on a session with ${basis.replace(/_/g, ' ')}`,
+    );
+    return true;
+  } catch (err) {
+    log.error({ err }, `[gap-watch] could not handle the gap on ${short}...`);
+    return false;
+  }
+}
+
+/** One pass. Exported for tests; never throws. */
+export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promise<{
+  beat: number;
+  recovered: number;
+  declared: number;
+  delivered: number;
+  enforced: number;
+}> {
+  const out = { beat: 0, recovered: 0, declared: 0, delivered: 0, enforced: 0 };
+  try {
+    const { sidebandManager } = await import('./sidebandManager.service.js');
+
+    // 0. This instance's boot, for the restart grace of every instance:
+    //    written by the first pass that can (a running watch only).
+    if (timer !== null && !bootRecorded) bootRecorded = await recordInstanceBoot(INSTANCE);
+
+    // 1. Beat for what this instance holds open. GPT-Live sidebands only
+    //    (getDelegationMode is null for another backend's session): a Grok
+    //    voice call is proxied through this server, so when its socket is
+    //    gone there is no call left to be unmonitored, and it is never judged.
+    const mine = sidebandManager.getActiveConnections().filter((id) => sidebandManager.getDelegationMode(id) !== null);
+    out.beat = mine.length;
+    const recovered = await beatSidebandWatch(mine, INSTANCE);
+    for (const r of recovered ?? []) {
+      out.recovered += 1;
+      log.warn(
+        `[gap-watch] monitoring is back for ${r.session_id.substring(0, 12)}... after ${Math.round(r.gap_ms / 1000)} s`,
+      );
+      staffNotice(
+        r.session_id,
+        'monitoring_back',
+        `Monitoring is back: this voice session has a monitoring connection again after ${Math.round(r.gap_ms / 1000)} s without one. ` +
+          'Nothing said in the gap was transcribed or scored.',
+      );
+    }
+
+    // 2. Owed steers: close what can no longer be delivered, deliver what this
+    //    instance can.
+    const owed = await sweepOwedSteers();
+    for (const sessionId of owed.sessionsOwed) {
+      if (!sidebandManager.isConnected(sessionId)) continue;
+      try {
+        const { deliverPendingSteer } = await import('./crisisIntervention.service.js');
+        if (await deliverPendingSteer(sessionId, 'sweep')) out.delivered += 1;
+      } catch (err) {
+        log.error({ err }, `[gap-watch] could not deliver the owed steer of ${sessionId.substring(0, 12)}...`);
+      }
+    }
+
+    // 3. Gaps.
+    const judge = opts.judge ?? Date.now() - startedAt >= GAP_JUDGE_AFTER_START_MS;
+    if (judge) {
+      const candidates = await getGapCandidates(SIDEBAND_UNMONITORED_AFTER_MS / 1000);
+      for (const candidate of candidates ?? []) {
+        if (await declareUnmonitored(candidate, sidebandManager)) out.declared += 1;
+      }
+      out.enforced = await enforceWaitingGaps(sidebandManager);
+    }
+
+    // 4. The health strip. An unreadable count changes nothing (the last
+    //    reading stands), it is never read as "none".
+    const now = await getUnmonitoredNow();
+    if (now) noteSidebandGapSessions(now);
+  } catch (err) {
+    log.error({ err }, '[gap-watch] pass failed');
+  }
+  return out;
+}
+
+/**
+ * This instance has just opened a sideband for the session: beat now, so a
+ * declared gap is closed at once and not at the next tick, and a gap nobody
+ * declared is recorded with its length before the beat overwrites it. In the
+ * background; never throws.
+ */
+export function noteSidebandAttached(sessionId: string): void {
+  // A call that is attached is live: a finish this instance noted for an
+  // earlier leg is not written over it.
+  cancelPendingClose(sessionId);
+  closesWritten.delete(sessionId);
+  // Only a process that runs the watch beats. The red-team harness's child
+  // server and a unit test do not start it, so they never write a heartbeat
+  // another server on the same database would then judge.
+  if (timer === null) return;
+  void (async () => {
+    const gaps = await takeAttachGaps([sessionId], INSTANCE, SIDEBAND_UNMONITORED_AFTER_MS / 1000);
+    for (const gap of gaps ?? []) recordAttachGap(gap);
+    const recovered = await beatSidebandWatch([sessionId], INSTANCE, { attach: true });
+    for (const r of recovered ?? []) {
+      log.warn(
+        `[gap-watch] monitoring is back for ${r.session_id.substring(0, 12)}... after ${Math.round(r.gap_ms / 1000)} s`,
+      );
+    }
+  })().catch((err: unknown) => log.error({ err }, '[gap-watch] beat on attach failed'));
+}
+
+/** A sideband attached after a gap nobody had declared: on the record, with its length. Never throws. */
+function recordAttachGap(gap: {
+  session_id: string;
+  gap_ms: number;
+  risk_on_record: boolean;
+  steer_owed: boolean;
+}): void {
+  try {
+    const seconds = Math.round(gap.gap_ms / 1000);
+    const metRule = gap.risk_on_record || gap.steer_owed;
+    noteIntegrityEvent({
+      sessionId: gap.session_id,
+      kind: 'sideband_gap',
+      reason: 'reattached_after_gap',
+      detail: {
+        gap_ms: Math.round(gap.gap_ms),
+        declared: false,
+        met_declare_rule: metRule,
+        risk_on_record: gap.risk_on_record,
+        steer_owed: gap.steer_owed,
+      },
+    });
+    log.error(
+      `[gap-watch] a monitoring connection is back for ${gap.session_id.substring(0, 12)}... after ${seconds} s ` +
+        'in which no instance held one and no gap was declared. Recorded.',
+    );
+    if (!metRule) return;
+    staffNotice(
+      gap.session_id,
+      'gap_found',
+      `Monitoring is back: this voice session had no monitoring connection for ${seconds} s and the gap was not declared while it was open ` +
+        `(no server instance was judging it). The session has ${gap.risk_on_record ? 'medium or high risk on record' : 'a safety steer that could not be delivered'}. ` +
+        'Nothing said in the gap was transcribed or scored.',
+    );
+  } catch (err) {
+    log.error({ err }, '[gap-watch] could not record the gap before an attach');
+  }
+}
+
+function cancelPendingClose(sessionId: string): void {
+  const pending = pendingCloses.get(sessionId);
+  if (!pending) return;
+  if (pending.timer) clearTimeout(pending.timer);
+  pendingCloses.delete(sessionId);
+}
+
+/** A false declaration was corrected by a finish that landed late: tell staff. Never throws. */
+function noteCorrectedDeclaration(sessionId: string, c: { gapMs: number | null; enforced: boolean }): void {
+  try {
+    log.error(
+      `[gap-watch] CORRECTION: voice session ${sessionId.substring(0, 12)}... was declared unmonitored, but its call had ` +
+        'already finished (the record of that could not be written at the time). The declaration is corrected on the record' +
+        (c.enforced ? '; the session had been ended as unmonitored on it.' : '.'),
+    );
+    staffNotice(
+      sessionId,
+      'corrected',
+      'Correction: this voice session was reported as unmonitored, but its call had already finished when that was declared ' +
+        '(the server that saw it finish could not record it at the time). There was no monitoring gap' +
+        (c.enforced
+          ? '; the session was ended as unmonitored and the on-call was paged on that report.'
+          : '; nothing else was done on that report.'),
+    );
+  } catch (err) {
+    log.error({ err }, '[gap-watch] could not tell staff about the corrected declaration');
+  }
+}
+
+async function attemptClose(sessionId: string): Promise<void> {
+  const pending = pendingCloses.get(sessionId);
+  if (!pending) return;
+  pending.timer = null;
+  pending.attempt += 1;
+  const finishedMsAgo = Date.now() - pending.finishedAt;
+  let outcome: 'written' | 'not_applicable' | 'missing' | 'failed' = 'failed';
+  try {
+    const result = await closeSidebandWatch(sessionId, pending.reason, {
+      finishedMsAgo,
+      // A write that lands late may find a declaration made in between.
+      correct: pending.attempt > 1 || finishedMsAgo > CLOSE_RETRY_BASE_MS,
+    });
+    outcome = result.outcome;
+    for (const c of result.corrected) noteCorrectedDeclaration(sessionId, c);
+  } catch (err) {
+    log.error({ err }, '[gap-watch] could not mark the call as finished');
+  }
+  // The attach of a new leg cancelled this while the write was in flight.
+  if (pendingCloses.get(sessionId) !== pending) return;
+  if (outcome === 'written' || outcome === 'not_applicable') {
+    pendingCloses.delete(sessionId);
+    closesWritten.add(sessionId);
+    if (closesWritten.size > 2000) {
+      for (const id of closesWritten) {
+        if (closesWritten.size <= 1000) break;
+        closesWritten.delete(id);
+      }
+    }
+    if (pending.attempt > 1) {
+      log.warn(
+        `[gap-watch] the finish of the call of ${sessionId.substring(0, 12)}... is on record after ${pending.attempt} attempts ` +
+          `(${Math.round(finishedMsAgo / 1000)} s late)`,
+      );
+    }
+    return;
+  }
+  // Not written. Retried until it lands; given up only when the row could no
+  // longer be judged anyway (GAP_MAX_AGE_SECONDS) or the watch has stopped.
+  if (timer === null || finishedMsAgo > GAP_MAX_AGE_SECONDS * 1000) {
+    pendingCloses.delete(sessionId);
+    return;
+  }
+  const delay = Math.min(CLOSE_RETRY_MAX_MS, CLOSE_RETRY_BASE_MS * 2 ** (pending.attempt - 1));
+  pending.timer = setTimeout(() => void attemptClose(sessionId), delay);
+  pending.timer.unref?.();
+}
+
+/**
+ * This instance saw the session's vendor call FINISH (the vendor said
+ * session.closed, or the server ended the call): the watch row is closed, so
+ * no instance judges it as a gap while the therapy session row is still
+ * active (a participant who closed the tab), an open declaration on it is
+ * resolved, and no steer is owed to it from now on.
+ *
+ * The write is retried with a backoff until it lands (attemptClose). A
+ * second call for the same finish (handleClose after session.closed, the
+ * disconnect after that) starts nothing new while a write is pending or
+ * done. In the background; never throws.
+ */
+export function noteSidebandCallOver(sessionId: string, reason: string): void {
+  if (timer === null) return;
+  if (pendingCloses.has(sessionId) || closesWritten.has(sessionId)) return;
+  pendingCloses.set(sessionId, { reason, finishedAt: Date.now(), attempt: 0, timer: null });
+  void attemptClose(sessionId);
+}
+
+/** Test hooks. */
+export function _pendingCloseCountForTests(): number {
+  return pendingCloses.size;
+}
+export function _resetSidebandGapWatchForTests(): void {
+  for (const p of pendingCloses.values()) if (p.timer) clearTimeout(p.timer);
+  pendingCloses.clear();
+  closesWritten.clear();
+  bootRecorded = false;
+}
+
+/** Start the watch: one pass every SIDEBAND_BEAT_MS. Idempotent; the timer
+ *  never keeps the process alive. Called once by a booted server. */
+export function startSidebandGapWatch(): void {
+  if (timer) return;
+  startedAt = Date.now();
+  bootRecorded = false;
+  timer = setInterval(() => {
+    if (running) return;
+    running = true;
+    void runSidebandGapWatch().finally(() => {
+      running = false;
+    });
+  }, SIDEBAND_BEAT_MS);
+  timer.unref?.();
+}
+
+export function stopSidebandGapWatch(): void {
+  if (timer) clearInterval(timer);
+  timer = null;
+  for (const p of pendingCloses.values()) if (p.timer) clearTimeout(p.timer);
+  pendingCloses.clear();
+}

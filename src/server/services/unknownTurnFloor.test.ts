@@ -19,6 +19,8 @@ vi.mock('../db/config.queries.js', () => ({ getSystemConfigByKey: m.getSystemCon
 vi.mock('./sidebandManager.service.js', () => ({
   sidebandManager: { waitForUserTurnsScored: m.waitForUserTurnsScored, sawSession: m.sawSession },
 }));
+const rescore = vi.hoisted(() => ({ scheduleUnknownTurnRescore: vi.fn() }));
+vi.mock('./unknownTurnRescore.service.js', () => rescore);
 vi.mock('../db/unknownTurns.queries.js', () => ({
   getLastParticipantTurnScoring: m.getLastParticipantTurnScoring,
   hasFlooredUnknownTurn: m.hasFlooredUnknownTurn,
@@ -28,8 +30,11 @@ vi.mock('../db/unknownTurns.queries.js', () => ({
 import {
   applyUnknownFloor,
   assessorNeedFor,
+  flooredNeedOf,
   hasUnresolvedUnknownTurn,
+  holdsUnwrittenUnknownTurn,
   isAssessorNeed,
+  lostSafetyWriteCount,
   readCutCallScoring,
   recordUnscoredTurnRow,
   unknownFloorApplies,
@@ -48,7 +53,12 @@ import {
   UNKNOWN_TURN_READ_TIMEOUT_MS,
   UNKNOWN_TURN_FLOOR_CONFIG_KEY,
   VOICE_MEDIUM_CARD_CONFIG_KEY,
+  PENDING_UNKNOWN_TURN_TTL_MS,
+  SWEEP_ONLY_NEED,
+  UNSCORED_ROW_RETRY_DELAYS_MS,
   _readSafetySwitchesInTests,
+  _resetPendingUnknownTurnsForTests,
+  _retryUnscoredRowsInTests,
 } from './unknownTurnFloor.js';
 import { SAFETY_SWITCHES } from '../utils/safetySwitches.js';
 import { ASSESSMENT_STATUSES } from '../../shared/sessionIntegrity.js';
@@ -580,5 +590,103 @@ describe('recordUnscoredTurnRow', () => {
     expect(m.insertUnscoredTurnRow).toHaveBeenCalledWith(input);
     m.insertUnscoredTurnRow.mockRejectedValue(new Error('db down'));
     expect(await recordUnscoredTurnRow(input)).toBe(false);
+  });
+});
+
+// Audit row 16, path (c): the row that makes a turn "unknown" could itself
+// not be written. Before this the hand-off and the paging peak then saw
+// nothing and read the session as calm.
+describe('an unknown turn whose row could not be written (audit row 16, path c)', () => {
+  const input = { sessionId: 'lost_A', messageId: 5, need: 'pipeline_exception' as const };
+
+  beforeEach(() => {
+    _resetPendingUnknownTurnsForTests();
+    _retryUnscoredRowsInTests(false);
+    m.hasFlooredUnknownTurn.mockResolvedValue(false);
+  });
+  afterEach(() => {
+    _retryUnscoredRowsInTests(false);
+    _resetPendingUnknownTurnsForTests();
+    vi.useRealTimers();
+  });
+
+  it('a written row keeps nothing in memory: the readers ask the database as before', async () => {
+    m.insertUnscoredTurnRow.mockResolvedValue(undefined);
+    expect(await recordUnscoredTurnRow(input)).toBe(true);
+    expect(holdsUnwrittenUnknownTurn(['lost_A'])).toBe(false);
+    expect(lostSafetyWriteCount()).toBe(0);
+    expect(await hasUnresolvedUnknownTurn(['lost_A'])).toBe(false);
+    expect(m.hasFlooredUnknownTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it('a failed write: the session reads UNKNOWN here without asking the database, and the loss is counted and logged', async () => {
+    m.insertUnscoredTurnRow.mockRejectedValue(new Error('db down'));
+    expect(await recordUnscoredTurnRow(input)).toBe(false);
+    expect(holdsUnwrittenUnknownTurn(['lost_A'])).toBe(true);
+    expect(holdsUnwrittenUnknownTurn(['another'])).toBe(false);
+    // The database says "nothing" (it has no row): the reader answers unknown anyway.
+    expect(await hasUnresolvedUnknownTurn(['other', 'lost_A'], 7, new Date())).toBe(true);
+    expect(m.hasFlooredUnknownTurn).not.toHaveBeenCalled();
+    // A session with no such turn still gets the database's answer.
+    expect(await hasUnresolvedUnknownTurn(['other'])).toBe(false);
+    expect(lostSafetyWriteCount()).toBe(1);
+    expect(logged.error).toHaveBeenCalledWith(
+      expect.objectContaining({ lostSafetyWrites: 1 }),
+      expect.stringMatching(/^LOST SAFETY WRITE: the unknown-turn row for lost_A.*kept in memory and retried/),
+    );
+  });
+
+  it('the write is retried in the background; when it lands the turn leaves memory and a re-score pass is asked for', async () => {
+    vi.useFakeTimers();
+    _retryUnscoredRowsInTests(true);
+    m.insertUnscoredTurnRow.mockRejectedValueOnce(new Error('db down')).mockRejectedValueOnce(new Error('still down'));
+    m.insertUnscoredTurnRow.mockResolvedValue(undefined);
+    await recordUnscoredTurnRow({ ...input, source: 'checkin' });
+    await vi.advanceTimersByTimeAsync(UNSCORED_ROW_RETRY_DELAYS_MS[0] + 1);
+    // The first retry failed too: counted again, still held.
+    expect(lostSafetyWriteCount()).toBe(2);
+    expect(holdsUnwrittenUnknownTurn(['lost_A'])).toBe(true);
+    await vi.advanceTimersByTimeAsync(UNSCORED_ROW_RETRY_DELAYS_MS[1] + 1);
+    expect(m.insertUnscoredTurnRow).toHaveBeenCalledTimes(3);
+    // The retry writes the same turn, with its source.
+    expect(m.insertUnscoredTurnRow).toHaveBeenLastCalledWith({ ...input, source: 'checkin' });
+    expect(holdsUnwrittenUnknownTurn(['lost_A'])).toBe(false);
+    expect(rescore.scheduleUnknownTurnRescore).toHaveBeenCalledTimes(1);
+    expect(lostSafetyWriteCount()).toBe(2);
+  });
+
+  it('a write that never lands is given up loudly, and the turn stays unknown here for the re-score window', async () => {
+    vi.useFakeTimers();
+    _retryUnscoredRowsInTests(true);
+    m.insertUnscoredTurnRow.mockRejectedValue(new Error('db down'));
+    await recordUnscoredTurnRow(input);
+    for (const delay of UNSCORED_ROW_RETRY_DELAYS_MS) await vi.advanceTimersByTimeAsync(delay + 1);
+    expect(m.insertUnscoredTurnRow).toHaveBeenCalledTimes(1 + UNSCORED_ROW_RETRY_DELAYS_MS.length);
+    expect(lostSafetyWriteCount()).toBe(1 + UNSCORED_ROW_RETRY_DELAYS_MS.length);
+    expect(logged.error).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.stringMatching(/LOST SAFETY WRITE.*GIVING UP/),
+    );
+    // No further attempt.
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    expect(m.insertUnscoredTurnRow).toHaveBeenCalledTimes(1 + UNSCORED_ROW_RETRY_DELAYS_MS.length);
+    expect(holdsUnwrittenUnknownTurn(['lost_A'])).toBe(true);
+    // Past the window it is no longer held (the same two hours a re-score has).
+    expect(holdsUnwrittenUnknownTurn(['lost_A'], Date.now() + PENDING_UNKNOWN_TURN_TTL_MS + 1)).toBe(false);
+    expect(PENDING_UNKNOWN_TURN_TTL_MS).toBe(2 * 60 * 60 * 1000);
+  });
+});
+
+describe('the sweep-only need (audit row 16, path b)', () => {
+  it('is not an assessor need: it can never be floored', () => {
+    expect(SWEEP_ONLY_NEED).toBe('sweep_only');
+    expect(isAssessorNeed(SWEEP_ONLY_NEED)).toBe(false);
+    expect((ASSESSOR_NEEDS as readonly string[]).includes(SWEEP_ONLY_NEED)).toBe(false);
+    expect(flooredNeedOf({ need: SWEEP_ONLY_NEED, floored: false })).toBeNull();
+    // Even a mark that wrongly said floored is not acted on.
+    expect(flooredNeedOf({ need: SWEEP_ONLY_NEED, floored: true })).toBeNull();
+    expect(flooredNeedOf({ need: 'safety_question', floored: true })).toBe('safety_question');
+    expect(flooredNeedOf({ need: 'safety_question', floored: false })).toBeNull();
+    expect(flooredNeedOf(undefined)).toBeNull();
   });
 });

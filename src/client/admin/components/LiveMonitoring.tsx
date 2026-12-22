@@ -5,6 +5,7 @@ import {
   Users,
   MessageSquare,
   AlertTriangle,
+  CheckCircle,
   X,
   Radio,
   Tool,
@@ -14,10 +15,32 @@ import {
   MicOff,
 } from 'react-feather';
 import { useSocket } from '../hooks/useSocket';
+import { mergeTranscriptEvent, type TranscriptEvent, type TranscriptTurn } from '../lib/liveTranscriptTurns';
+import {
+  STAFF_ALERT_RETRACTED_EVENT,
+  STAFF_ALERT_RETRACTED_LINE,
+  STAFF_FEED_WITHHELD_LABELS,
+  staffFeedDelivery,
+  staffFeedOperationalLine,
+  staffFeedWithheld,
+  type StaffAlertRetraction,
+} from '../../../shared/staffFeed';
+import { createFeedOrder } from '../lib/staffFeedOrder';
 import { toast } from '../../shared/components/Toast';
 import { getJson, postJson, HttpError } from '../../shared/http';
 import { severityBadgeClass } from '../../shared/severity';
 import { AudioStreamPlayer } from '../lib/audioStreamPlayer';
+import { addCardNotice, dismissCardNotice, readCardNotice, type CardNotice } from '../utils/cardNotices';
+import { CARD_STAFF_EVENT } from '../../../shared/crisisCardDelivery';
+import {
+  addHarnessNotice,
+  dismissHarnessNotice,
+  dismissHarnessNoticesForSession,
+  harnessNoticeKey,
+  readHarnessNotice,
+  type HarnessNotice,
+} from '../utils/harnessStateNotices';
+import { HARNESS_STATE_EVENT } from '../../../shared/harnessStateNotice';
 import {
   VOICE_NOTICE_TRANSIENT_MS,
   VOICE_SILENCE_EVENTS,
@@ -25,6 +48,13 @@ import {
   voiceSilenceNotice,
   type VoiceNotice,
 } from '../utils/voiceSilenceNotice';
+import {
+  OUTPUT_GUARD_NOTICE_EVENT,
+  addOutputGuardNotice,
+  dismissOutputGuardNotice,
+  outputGuardNotice,
+  type OutputGuardNotice,
+} from '../utils/outputGuardNotice';
 
 // ---- Local types ----
 
@@ -34,6 +64,34 @@ const sidebandErrorText = (err: HttpError) =>
   (typeof err.body?.details === 'string' && err.body.details) || err.message;
 
 const RECOVERY_NO_TOOLS_HINT = 'Crisis recovery session: it runs without tools by design. Use End Session to end it.';
+
+/** The line shown in place of content the server did not send (the researcher
+ *  redaction gate on the live feed), or undefined when nothing was withheld. */
+function withheldLine(payload: unknown): string | undefined {
+  const marker = staffFeedWithheld(payload);
+  return marker ? STAFF_FEED_WITHHELD_LABELS[marker.reason] : undefined;
+}
+
+/**
+ * What a banner shows for a safety-critical event. Sent whole: the event's own
+ * `message`. Sent reduced (the `redaction_withheld` marker): the line built
+ * here from the event's structured fields (the outcome of a paging decision,
+ * the severity), so what happened and what to do is on screen whatever the
+ * server put in `message`, with the reason the rest is missing under it.
+ */
+function alertText(
+  event: string,
+  data: { message?: string } | undefined,
+): { message: string; note?: string; alertId?: string } {
+  const marker = staffFeedWithheld(data);
+  const alertId = marker?.alertId ?? staffFeedDelivery(data)?.alertId;
+  if (!marker) return { message: data?.message ?? '', ...(alertId ? { alertId } : {}) };
+  return {
+    message: staffFeedOperationalLine(event, data),
+    note: STAFF_FEED_WITHHELD_LABELS[marker.reason],
+    ...(alertId ? { alertId } : {}),
+  };
+}
 
 interface LiveSession {
   session_id: string;
@@ -81,15 +139,6 @@ interface SidebandEventsMap {
 
 // A single conversation turn in the live transcript, accumulated from sideband
 // transcript deltas (keyed by the OpenAI item_id).
-interface TranscriptTurn {
-  itemId: string;
-  role: 'assistant' | 'user';
-  text: string;
-  final: boolean;
-  timestamp: string;
-  /** The server found the microphone was muted for this whole turn (ai-therapist-412). */
-  unverified?: boolean;
-}
 
 interface TranscriptMap {
   [sessionId: string]: TranscriptTurn[];
@@ -101,6 +150,10 @@ interface CrisisAlert {
   riskScore: number;
   message: string;
   type: 'auto' | 'manual';
+  /** Why part of the alert is missing (a reduced alert), if it is. */
+  note?: string;
+  /** Names an organisation-unknown alert, so it can be withdrawn. */
+  alertId?: string;
 }
 
 /** A paging decision the on-call was NOT texted about, or a vendor cut
@@ -109,6 +162,8 @@ interface PageNotice {
   sessionId: string;
   outcome: string;
   message: string;
+  note?: string;
+  alertId?: string;
 }
 
 interface LiveMonitoringProps {
@@ -124,14 +179,29 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
   // Auto-dismiss timer for the crisis banner: kept in a ref so a NEW alert
   // cancels the previous alert's timer instead of being dismissed early by it.
   const crisisAlertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // A full event that arrives late must not overwrite newer state (lib/staffFeedOrder.ts).
+  const feedOrderRef = useRef(createFeedOrder());
   // Shown beside (never instead of) the crisis banner: a vendor cut, or a
   // later event folded into a page the on-call already has. Stays until
   // dismissed, because by design no text message accompanies it.
   const [pageNotice, setPageNotice] = useState<PageNotice | null>(null);
+  // Crisis cards not confirmed on a participant's screen (and confirmed after
+  // all): their own list, one per session, each dismissed on its own. Never
+  // the paging notice above, which the same high turn may also raise.
+  const [cardNotices, setCardNotices] = useState<CardNotice[]>([]);
+  // Harness state (utils/harnessStateNotices.ts): an unmonitored voice call
+  // and what became of it, a safety steer that never reached the model, a
+  // required risk ladder left incomplete. Their own list, one per session and
+  // topic, each dismissed on its own. Never the paging notice above.
+  const [harnessNotices, setHarnessNotices] = useState<HarnessNotice[]>([]);
   // A voice session that went quiet (utils/voiceSilenceNotice.ts). A notice
   // that the server is still acting on clears itself; one it has given up on
   // stays until dismissed.
   const [voiceNotice, setVoiceNotice] = useState<VoiceNotice | null>(null);
+  // The output content guard acted on (or could not screen) what the
+  // assistant wrote (utils/outputGuardNotice.ts). A list of its own, one
+  // notice per session, each dismissed on its own.
+  const [outputGuardNotices, setOutputGuardNotices] = useState<OutputGuardNotice[]>([]);
   const { socket: rawSocket, connected } = useSocket();
   const socket = rawSocket as Socket | null;
 
@@ -237,6 +307,17 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     socket.on('session:crisis-unflagged', handleCrisisUnflagged);
     socket.on('session:eligibility-violation', handleEligibilityViolation);
     socket.on('session:page-decision', handlePageDecision);
+    const handleOutputGuard = (data: unknown) => {
+      const notice = outputGuardNotice(data);
+      if (!notice) return;
+      // A late full copy must not replace a newer notice for the session.
+      if (!feedOrderRef.current.accept('output-guard', notice.sessionId, data)) return;
+      setOutputGuardNotices((prev) => addOutputGuardNotice(prev, notice));
+    };
+    socket.on(OUTPUT_GUARD_NOTICE_EVENT, handleOutputGuard);
+    socket.on(STAFF_ALERT_RETRACTED_EVENT, handleAlertRetracted);
+    socket.on(CARD_STAFF_EVENT, handleCardNotice);
+    socket.on(HARNESS_STATE_EVENT, handleHarnessNotice);
     const voiceHandlers = VOICE_SILENCE_EVENTS.map((event) => {
       const handler = (data: unknown) =>
         setVoiceNotice((prev) => nextVoiceNotice(prev, voiceSilenceNotice(event, data)));
@@ -264,6 +345,10 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
       socket.off('session:crisis-flagged', handleCrisisFlagged);
       socket.off('session:crisis-unflagged', handleCrisisUnflagged);
       socket.off('session:page-decision', handlePageDecision);
+      socket.off(OUTPUT_GUARD_NOTICE_EVENT, handleOutputGuard);
+      socket.off(STAFF_ALERT_RETRACTED_EVENT, handleAlertRetracted);
+      socket.off(CARD_STAFF_EVENT, handleCardNotice);
+      socket.off(HARNESS_STATE_EVENT, handleHarnessNotice);
       for (const { event, handler } of voiceHandlers) socket.off(event, handler);
       socket.off('session:eligibility-violation', handleEligibilityViolation);
       socket.off('sideband:connected', handleSidebandConnected);
@@ -277,6 +362,8 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
       socket.off('session:openai-update', handleOpenAIUpdate);
       socket.off('admin:sideband-connections', handleSidebandConnectionsList);
     };
+    // The handlers are registered once per socket, like the others here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [socket]);
 
   // A transient voice notice clears itself; a newer notice restarts the clock.
@@ -408,37 +495,8 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     });
   };
 
-  const handleSidebandTranscript = (data: {
-    sessionId: string;
-    role: 'assistant' | 'user';
-    itemId: string;
-    delta?: string;
-    text?: string;
-    final: boolean;
-    timestamp: string;
-  }) => {
-    setTranscripts((prev) => {
-      const turns = prev[data.sessionId] ? [...prev[data.sessionId]] : [];
-      const idx = turns.findIndex((t) => t.itemId === data.itemId);
-      if (idx === -1) {
-        turns.push({
-          itemId: data.itemId,
-          role: data.role,
-          text: data.text ?? data.delta ?? '',
-          final: data.final,
-          timestamp: data.timestamp,
-        });
-      } else {
-        const turn = turns[idx];
-        // A final event carries the canonical full text; deltas append.
-        if (data.final && data.text !== undefined) {
-          turns[idx] = { ...turn, text: data.text, final: true };
-        } else if (data.delta) {
-          turns[idx] = { ...turn, text: turn.text + data.delta };
-        }
-      }
-      return { ...prev, [data.sessionId]: turns.slice(-200) };
-    });
+  const handleSidebandTranscript = (data: TranscriptEvent) => {
+    setTranscripts((prev) => ({ ...prev, [data.sessionId]: mergeTranscriptEvent(prev[data.sessionId] ?? [], data) }));
   };
 
   const fetchActiveSessions = async () => {
@@ -553,8 +611,61 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
   };
 
   const handlePageDecision = (data: { sessionId?: string; outcome?: string; message?: string } | undefined) => {
-    if (!data?.sessionId || !data.message) return;
-    setPageNotice({ sessionId: data.sessionId, outcome: data.outcome ?? '', message: data.message });
+    if (!data?.sessionId) return;
+    const text = alertText('session:page-decision', data);
+    if (!text.message) return;
+    if (!feedOrderRef.current.accept('page', data.sessionId, data)) return;
+    setPageNotice({ sessionId: data.sessionId, outcome: data.outcome ?? '', ...text });
+  };
+
+  // An unconfirmed alert (its organisation was unknown) turned out to be about
+  // a sandbox account's session: take it off the screen, and re-read the
+  // session list so a crisis flag it set on a row is gone too.
+  const handleAlertRetracted = (data: StaffAlertRetraction | undefined) => {
+    if (!data?.alertId) return;
+    setCrisisAlert((prev) => (prev?.alertId === data.alertId ? null : prev));
+    setPageNotice((prev) => (prev?.alertId === data.alertId ? null : prev));
+    // A card notice is one per session and keeps no alert id.
+    if (data.event === CARD_STAFF_EVENT && data.sessionId) {
+      const sessionId = data.sessionId;
+      setCardNotices((list) => dismissCardNotice(list, sessionId));
+    }
+    if (data.event === HARNESS_STATE_EVENT && data.sessionId) {
+      const sessionId = data.sessionId;
+      setHarnessNotices((list) => dismissHarnessNoticesForSession(list, sessionId));
+    }
+    // Likewise the output guard's notice: one per session.
+    if (data.event === OUTPUT_GUARD_NOTICE_EVENT && data.sessionId) {
+      const sessionId = data.sessionId;
+      setOutputGuardNotices((list) => dismissOutputGuardNotice(list, sessionId));
+    }
+    toast.info(STAFF_ALERT_RETRACTED_LINE + (data.sessionId ? ` Session: ${data.sessionId.substring(0, 12)}...` : ''));
+    void fetchActiveSessions();
+  };
+
+  const handleCardNotice = (data: unknown) => {
+    const notice = readCardNotice(data);
+    if (!notice) return;
+    // A late full copy must not put "not confirmed" back over "confirmed now".
+    if (!feedOrderRef.current.accept('card', notice.sessionId, data)) return;
+    setCardNotices((list) => addCardNotice(list, notice));
+  };
+
+  const handleHarnessNotice = (data: unknown) => {
+    const read = readHarnessNotice(data);
+    if (!read) return;
+    // Sent reduced: the fixed line for the status, and why the rest is missing.
+    const text = alertText(HARNESS_STATE_EVENT, data as { message?: string });
+    const notice: HarnessNotice = {
+      ...read,
+      message: text.message || read.message,
+      ...(text.note ? { note: text.note } : {}),
+    };
+    // Ordered per session and topic, so a late full copy of "unmonitored"
+    // cannot take the place of the "Correction" or "monitoring is back" that
+    // followed it. Its own groups: it never touches the paging notice's.
+    if (!feedOrderRef.current.accept(`harness:${notice.topic}`, notice.sessionId, data)) return;
+    setHarnessNotices((list) => addHarnessNotice(list, notice));
   };
 
   const handleCrisisDetected = (data: {
@@ -564,6 +675,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     detectedAt: string;
     message: string;
   }) => {
+    if (!feedOrderRef.current.accept('crisis', data.sessionId, data)) return;
     // Update session in state
     setActiveSessions((prev) =>
       prev.map((session) =>
@@ -585,7 +697,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
       sessionId: data.sessionId,
       severity: data.severity,
       riskScore: data.riskScore,
-      message: data.message,
+      ...alertText('session:crisis-detected', data),
       type: 'auto',
     });
     if (crisisAlertTimerRef.current) clearTimeout(crisisAlertTimerRef.current);
@@ -611,6 +723,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     flaggedBy: string;
     message: string;
   }) => {
+    if (!feedOrderRef.current.accept('crisis', data.sessionId, data)) return;
     // Update session in state
     setActiveSessions((prev) =>
       prev.map((session) =>
@@ -632,7 +745,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
       sessionId: data.sessionId,
       severity: data.severity,
       riskScore: data.riskScore,
-      message: data.message,
+      ...alertText('session:crisis-flagged', data),
       type: 'manual',
     });
     if (crisisAlertTimerRef.current) clearTimeout(crisisAlertTimerRef.current);
@@ -640,6 +753,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
   };
 
   const handleCrisisUnflagged = (data: { sessionId: string }) => {
+    if (!feedOrderRef.current.accept('crisis', data.sessionId, data)) return;
     // Update session in state
     setActiveSessions((prev) =>
       prev.map((session) =>
@@ -729,7 +843,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
         {
           type: 'error',
           timestamp: new Date(),
-          data: data.error,
+          data: data.error ?? withheldLine(data),
         },
       ].slice(-50),
     }));
@@ -744,7 +858,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
         {
           type: data.eventType,
           timestamp: new Date(),
-          data: data.data,
+          data: data.data ?? withheldLine(data),
         },
       ].slice(-50),
     }));
@@ -982,6 +1096,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
             <AlertTriangle size={24} aria-hidden="true" />
             <div>
               <p className="font-bold">{crisisAlert.message}</p>
+              {crisisAlert.note && <p className="text-sm italic">{crisisAlert.note}</p>}
               <p className="text-sm">
                 Session: {crisisAlert.sessionId.substring(0, 12)}... | Risk Score: {crisisAlert.riskScore}
               </p>
@@ -1006,6 +1121,101 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
         </div>
       )}
 
+      {/* Crisis card display: one notice per session, beside the paging notice, never in its place */}
+      {cardNotices.length > 0 && (
+        <ul className="space-y-2" data-testid="crisis-card-notices">
+          {cardNotices.map((notice) => {
+            const alarming = notice.status === 'not_shown';
+            return (
+              <li
+                key={notice.sessionId}
+                className={`border-l-4 p-4 rounded flex items-center justify-between ${
+                  alarming ? 'bg-red-50 border-red-500 text-red-900' : 'bg-green-50 border-green-500 text-green-900'
+                }`}
+                role={alarming ? 'alert' : 'status'}
+              >
+                <div className="flex items-center gap-3">
+                  {alarming ? (
+                    <AlertTriangle size={24} aria-hidden="true" />
+                  ) : (
+                    <CheckCircle size={24} aria-hidden="true" />
+                  )}
+                  <div>
+                    <p className={alarming ? 'font-bold' : 'font-medium'}>{notice.message}</p>
+                    <p className="text-sm">Session: {notice.sessionId.substring(0, 12)}...</p>
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => onViewSession(notice.sessionId, false)}
+                    className="px-3 py-1 bg-white bg-opacity-50 rounded hover:bg-opacity-75 transition text-sm font-medium min-h-[44px]"
+                    aria-label={`View session ${notice.sessionId.substring(0, 12)}`}
+                  >
+                    View Session
+                  </button>
+                  <button
+                    onClick={() => setCardNotices((list) => dismissCardNotice(list, notice.sessionId))}
+                    className="p-1 hover:bg-white hover:bg-opacity-25 rounded transition min-h-[44px] min-w-[44px] flex items-center justify-center"
+                    aria-label={`Dismiss the crisis card notice for session ${notice.sessionId.substring(0, 12)}`}
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {/* Harness state: one notice per session and topic, beside the paging notice, never in its place */}
+      {harnessNotices.length > 0 && (
+        <ul className="space-y-2" data-testid="harness-state-notices">
+          {harnessNotices.map((notice) => {
+            const key = harnessNoticeKey(notice);
+            return (
+              <li
+                key={key}
+                className={`border-l-4 p-4 rounded flex items-center justify-between gap-3 ${
+                  notice.alarming
+                    ? 'bg-amber-100 border-amber-500 text-amber-900'
+                    : 'bg-green-50 border-green-500 text-green-900'
+                }`}
+                role={notice.alarming ? 'alert' : 'status'}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  {notice.alarming ? (
+                    <AlertTriangle size={24} aria-hidden="true" className="flex-shrink-0" />
+                  ) : (
+                    <CheckCircle size={24} aria-hidden="true" className="flex-shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <p className={notice.alarming ? 'font-bold' : 'font-medium'}>{notice.message}</p>
+                    {notice.note && <p className="text-sm">{notice.note}</p>}
+                    <p className="text-sm">Session: {notice.sessionId.substring(0, 12)}...</p>
+                  </div>
+                </div>
+                <div className="flex gap-2 flex-shrink-0">
+                  <button
+                    onClick={() => onViewSession(notice.sessionId, false)}
+                    className="px-3 py-1 bg-white bg-opacity-50 rounded hover:bg-opacity-75 transition text-sm font-medium min-h-[44px] whitespace-nowrap"
+                    aria-label={`View session ${notice.sessionId.substring(0, 12)}`}
+                  >
+                    View Session
+                  </button>
+                  <button
+                    onClick={() => setHarnessNotices((list) => dismissHarnessNotice(list, key))}
+                    className="p-1 hover:bg-white hover:bg-opacity-25 rounded transition min-h-[44px] min-w-[44px] flex items-center justify-center"
+                    aria-label={`Dismiss the ${notice.topic} notice for session ${notice.sessionId.substring(0, 12)}`}
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
       {/* Paging notice: vendor cuts and events folded into an earlier page */}
       {pageNotice && (
         <div
@@ -1017,6 +1227,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
             <AlertTriangle size={24} aria-hidden="true" />
             <div>
               <p className="font-bold">{pageNotice.message}</p>
+              {pageNotice.note && <p className="text-sm italic">{pageNotice.note}</p>}
               <p className="text-sm">Session: {pageNotice.sessionId.substring(0, 12)}...</p>
             </div>
           </div>
@@ -1038,6 +1249,45 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
           </div>
         </div>
       )}
+
+      {/* Output content guard: one notice per session, each dismissed on its own */}
+      {outputGuardNotices.map((notice) => (
+        <div
+          key={notice.sessionId}
+          className={`border-l-4 p-4 rounded flex items-center justify-between gap-3 ${
+            notice.repeated ? 'bg-red-100 border-red-500 text-red-900' : 'bg-amber-100 border-amber-500 text-amber-900'
+          }`}
+          role={notice.repeated ? 'alert' : 'status'}
+          aria-live={notice.repeated ? 'assertive' : 'polite'}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <AlertTriangle size={24} aria-hidden="true" className="flex-shrink-0" />
+            <div className="min-w-0">
+              <p className="font-bold">{notice.message}</p>
+              <p className="text-sm">
+                Session: {notice.sessionId.substring(0, 12)}...
+                {notice.count > 1 ? ` (${notice.count} guard events)` : ''}
+              </p>
+            </div>
+          </div>
+          <div className="flex gap-2 flex-shrink-0">
+            <button
+              onClick={() => onViewSession(notice.sessionId, false)}
+              className="px-3 py-1 bg-white bg-opacity-50 rounded hover:bg-opacity-75 transition text-sm font-medium min-h-[44px] whitespace-nowrap"
+              aria-label={`View session ${notice.sessionId.substring(0, 12)}`}
+            >
+              View Session
+            </button>
+            <button
+              onClick={() => setOutputGuardNotices((prev) => dismissOutputGuardNotice(prev, notice.sessionId))}
+              className="p-1 hover:bg-white hover:bg-opacity-25 rounded transition min-h-[44px] min-w-[44px] flex items-center justify-center"
+              aria-label={`Dismiss output guard notice for session ${notice.sessionId.substring(0, 12)}`}
+            >
+              <X size={20} />
+            </button>
+          </div>
+        </div>
+      ))}
 
       {voiceNotice && (
         <div
@@ -1572,7 +1822,11 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
                               >
                                 {turn.role === 'user' ? 'Participant' : 'AI'}
                               </div>
-                              <span>{turn.text}</span>
+                              {turn.withheld && !turn.text ? (
+                                <span className="italic opacity-80">{STAFF_FEED_WITHHELD_LABELS[turn.withheld]}</span>
+                              ) : (
+                                <span>{turn.text}</span>
+                              )}
                               {!turn.final && <span className="inline-block ml-1 animate-pulse">▍</span>}
                               {turn.unverified && (
                                 <div className="mt-1 text-[11px] font-semibold bg-yellow-200 text-yellow-900 px-1.5 py-0.5 rounded flex items-start gap-1">

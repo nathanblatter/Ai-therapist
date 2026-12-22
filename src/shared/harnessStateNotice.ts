@@ -1,0 +1,105 @@
+// Staff notices about state the harness keeps for a session (harness PRD
+// rows 18 and 19): a voice call with no monitoring connection, a safety steer
+// that never reached the model, a required risk ladder left incomplete.
+//
+// Their own event and their own list on the dashboards, NEVER the paging
+// notice (`session:page-decision`): that notice is one sticky line, and one
+// of these arriving a moment later would replace "page NOT sent" or "NOT
+// RECORDED" with something that matters less. The name starts with
+// `session:crisis-`, so the staff fan-out treats the event as safety-critical
+// (utils/adminBroadcast.ts isSafetyCriticalEvent): when a session's
+// organisation cannot be determined in time it still reaches every
+// researcher, reduced to its status and the fixed line below.
+//
+// One notice per session AND topic on screen: a later notice about the same
+// topic replaces the earlier one (a "Correction", or "monitoring is back",
+// takes the place of the "unmonitored" notice it is about and never sits
+// beside it), and a notice about another topic or another session never
+// replaces anything.
+export const HARNESS_STATE_EVENT = 'session:crisis-harness-state';
+
+export type HarnessStateTopic = 'monitoring' | 'steer' | 'ladder';
+
+interface StatusFacts {
+  topic: HarnessStateTopic;
+  /** Something a person should act on (shown as an alert), or news that closes one. */
+  alarming: boolean;
+  /** The fixed-word line: shown when the event's own message was withheld. */
+  line: string;
+}
+
+export const HARNESS_STATE_STATUSES = {
+  unmonitored: {
+    topic: 'monitoring',
+    alarming: true,
+    line: 'UNMONITORED voice session: no monitoring connection, on a session with risk on record or a safety steer that could not be delivered. On-call NOT paged; the call is still running. Review the session.',
+  },
+  unmonitored_waiting: {
+    topic: 'monitoring',
+    alarming: true,
+    line: 'UNMONITORED voice session: no monitoring connection. On-call NOT paged yet: a server instance has just started and may be re-attaching. If monitoring is not back the session is ended as unmonitored and the on-call is paged.',
+  },
+  unmonitored_ended: {
+    topic: 'monitoring',
+    alarming: true,
+    line: 'UNMONITORED voice session: no monitoring connection. It is being ended as an unmonitored session and the on-call is paged.',
+  },
+  monitoring_back: {
+    topic: 'monitoring',
+    alarming: false,
+    line: 'Monitoring is back for this voice session. Nothing said while it was away was transcribed or scored.',
+  },
+  gap_found: {
+    topic: 'monitoring',
+    alarming: true,
+    line: 'Monitoring is back for this voice session after a gap that was not reported while it was open. Nothing said in the gap was transcribed or scored. Review the session.',
+  },
+  corrected: {
+    topic: 'monitoring',
+    alarming: false,
+    line: 'Correction: this voice session was reported as unmonitored, but its call had already finished. There was no monitoring gap.',
+  },
+  steer_never_injected: {
+    topic: 'steer',
+    alarming: true,
+    line: "A safety steer this session's risk asked for never reached the voice model. On-call NOT paged. Review the transcript.",
+  },
+  ladder_incomplete: {
+    topic: 'ladder',
+    alarming: true,
+    line: 'The structured risk check this session required is not complete. On-call NOT paged. Review the session.',
+  },
+  ladder_incomplete_after_cap: {
+    topic: 'ladder',
+    alarming: true,
+    line: 'The structured risk check this session required is still not complete after the model was asked three times; it is not asked again. On-call NOT paged. Review the session.',
+  },
+  ladder_incomplete_at_end: {
+    topic: 'ladder',
+    alarming: true,
+    line: 'This session ended with the structured risk check it required not complete. On-call NOT paged. Review the session.',
+  },
+} as const satisfies Record<string, StatusFacts>;
+
+export type HarnessStateStatus = keyof typeof HARNESS_STATE_STATUSES;
+
+export function isHarnessStateStatus(value: unknown): value is HarnessStateStatus {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(HARNESS_STATE_STATUSES, value);
+}
+
+/** What the server sends. `status` is a code; `message` a sentence composed by
+ *  code from enums and numbers (never participant text). */
+export interface HarnessStateNoticePayload {
+  sessionId: string;
+  status: HarnessStateStatus;
+  message: string;
+  riskScore: number | null;
+  at: string;
+}
+
+/** The fixed-word line for a status (and for one this build does not know). */
+export function harnessStateLine(status: unknown): string {
+  return isHarnessStateStatus(status)
+    ? HARNESS_STATE_STATUSES[status].line
+    : 'Session safety state changed. Review the session.';
+}

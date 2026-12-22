@@ -73,6 +73,9 @@ export interface EnqueueWorkItemOptions {
    *  no-opping (crisis re-flag, escalation reopen, renewed inactivity). The
    *  reactivated item re-notifies; open/acked duplicates stay silent. */
   reopen?: boolean;
+  /** With `reopen`: only an item closed BEFORE this moment is reactivated
+   *  (db insertWorkItem). */
+  reopenIfClosedBefore?: Date;
 }
 
 async function resolveRecipients(
@@ -175,6 +178,7 @@ export async function enqueueWorkItem(opts: EnqueueWorkItemOptions): Promise<Wor
       sourceId: opts.sourceId,
       isSandbox,
       reopen: opts.reopen,
+      ...(opts.reopenIfClosedBefore ? { reopenIfClosedBefore: opts.reopenIfClosedBefore } : {}),
     });
     if (!item) return null; // idempotent duplicate (still open/acked): no re-notify
 

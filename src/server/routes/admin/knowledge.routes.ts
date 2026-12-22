@@ -6,6 +6,7 @@
 import crypto from 'crypto';
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
+import { staffReadScope } from '../../middleware/caseload.js';
 import {
   listKnowledgeChunks,
   createKnowledgeChunk,
@@ -149,7 +150,12 @@ export default function knowledgeRoutes(): Router {
     try {
       const [stats, decisions] = await Promise.all([
         getRerankStats({ toolName }),
-        listRerankDecisions({ toolName, sessionId, limit: Number.isInteger(limit) ? limit : 100 }),
+        // Decisions carry session ids and conversation-derived query text:
+        // only those of sessions the caller may read (db/staffScope.ts).
+        listRerankDecisions(
+          { toolName, sessionId, limit: Number.isInteger(limit) ? limit : 100 },
+          await staffReadScope(req),
+        ),
       ]);
       res.json({ stats, decisions });
     } catch (error) {

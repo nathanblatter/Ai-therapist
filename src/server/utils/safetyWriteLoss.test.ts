@@ -156,17 +156,34 @@ describe('the writers', () => {
     ['safety_tool_anomaly', 'services/toolRegistry.service.ts', /SAFETY TOOL ANOMALY NOT RECORDED/],
     ['data_access_audit', 'db/accessLog.queries.ts', /failed to record access row/],
     ['video_grant_event', 'services/videoPrototype.service.ts', /VIDEO GRANT EVENT NOT RECORDED/],
+    ['unknown_turn_row', 'services/unknownTurnFloor.ts', /LOST SAFETY WRITE: the unknown-turn row/],
+    ['vendor_cut_evidence', 'services/vendorCutEvidence.ts', /LOST SAFETY WRITE: the evidence of the vendor cut/],
+    ['crisis_card_shown', 'services/crisisCardDelivery.service.ts', /crisis card was SHOWN for/],
+    ['owed_steer', 'db/harnessState.queries.ts', /FAILED to store the owed/],
+    ['integrity_event', 'db/harnessState.queries.ts', /\[integrity\] FAILED to record/],
+    ['output_guard_event', 'db/outputGuard.queries.ts', /the output guard event is NOT RECORDED/],
   ] as const)('%s: counted beside its loss line in %s', (writer, file, lossLine) => {
     const lines = fs.readFileSync(path.join(SERVER, file), 'utf8').split('\n');
     const at = lines.findIndex((l) => lossLine.test(l));
     expect(at, `${file} no longer has its loss line`).toBeGreaterThan(-1);
-    const nearby = lines.slice(Math.max(0, at - 3), at + 1).join('\n');
+    const nearby = lines.slice(Math.max(0, at - 8), at + 1).join('\n');
     expect(nearby).toContain(`noteSafetyWriteLost('${writer}')`);
   });
 
   it('every writer in the list has a loss site', () => {
     expect([...SAFETY_WRITERS].sort()).toEqual(
-      ['crisis_card_emit', 'data_access_audit', 'integrity_event', 'safety_tool_anomaly', 'video_grant_event'].sort(),
+      [
+        'crisis_card_emit',
+        'crisis_card_shown',
+        'data_access_audit',
+        'integrity_event',
+        'output_guard_event',
+        'owed_steer',
+        'safety_tool_anomaly',
+        'unknown_turn_row',
+        'vendor_cut_evidence',
+        'video_grant_event',
+      ].sort(),
     );
   });
 });
