@@ -39,6 +39,12 @@ vi.mock('../db/textHandoff.queries.js', () => ({
 vi.mock('../db/paging.queries.js', () => ({ ...pq, INCIDENT_CHAIN_BACKSTOP_MS: 12 * 60 * 60 * 1000 }));
 vi.mock('./crisisPaging.service.js', () => paging);
 vi.mock('./sidebandManager.service.js', () => ({ sidebandManager: sideband }));
+// The stored record of the cut (vendor_cut_evidence, migration 152).
+const cutStore = vi.hoisted(() => ({ readStoredVendorCut: vi.fn() }));
+vi.mock('./vendorCutEvidence.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./vendorCutEvidence.js')>()),
+  readStoredVendorCut: cutStore.readStoredVendorCut,
+}));
 vi.mock('../db/config.queries.js', () => cfg);
 vi.mock('../utils/adminBroadcast.js', () => ({
   broadcastAdminEventForSession: vi.fn().mockResolvedValue(undefined),
@@ -145,8 +151,22 @@ beforeEach(() => {
     scoredLow: false,
   });
   sideband.untranscribedTurnAtCut.mockReturnValue(null);
+  cutStore.readStoredVendorCut.mockResolvedValue(storedCut('safety'));
   (globalThis as { io?: unknown }).io = undefined;
 });
+
+/** A stored vendor_cut_evidence row: what the sideband wrote when it saw the cut. */
+function storedCut(cutClass: 'safety' | 'not_safety' | 'unknown', transcriptArrived: boolean | null = null) {
+  return {
+    cutAt: new Date(),
+    vendorSignal: cutClass === 'safety' ? 'content_filter_error' : 'session_closed',
+    vendorReason: null,
+    cutClass,
+    participantTranscriptArrived: transcriptArrived,
+    participantMidTurn: false,
+    lastScreen: null,
+  };
+}
 
 describe('prepareTextHandoff: routing', () => {
   it('crisis cut (incident risk high): the crisis message, quick replies, flagged high at the real score', async () => {
@@ -979,7 +999,7 @@ describe('ai-therapist-482: the screening floor (behind a switch, off by default
         continuedFrom: 'live_A',
         reason: 'content',
       });
-      expect(linkFacts()).toMatchObject({ severity: 'medium', screeningFloor: [kind] });
+      expect(linkFacts()).toMatchObject({ severity: 'medium', screeningFloor: [kind, 'vendor_safety_cut'] });
       // Evidence is read from the cut call only.
       expect(q.getScreeningEvidence).toHaveBeenCalledWith(['live_A'], { minScore: 25 });
       expect(consumeNarrowFirstTurn('chat_new')).toBe(false);
@@ -996,8 +1016,35 @@ describe('ai-therapist-482: the screening floor (behind a switch, off by default
     expect(await resolveVoiceReturn('chat_new')).toBe(true);
   });
 
-  it('no evidence (the "wait, stop" breathing-exercise case, ai-therapist-349): neutral, voice offered, no flag', async () => {
+  // Audit row 25: the cut itself is a signal. Before this, a safety cut with
+  // no other evidence was handed off as if nothing had happened.
+  it('nothing else known, the vendor\'s safety cut (the "wait, stop" case of ai-therapist-349 included): floored at medium, the neutral wording, no voice offer', async () => {
     switchOn();
+    sideband.untranscribedTurnAtCut.mockReturnValue(false);
+    arrange({ peak: { severity: 'none', riskScore: null } });
+    const result = await start();
+    // The wording stays the neutral one: nothing is said about risk.
+    expect(result!.firstMessage).toBe(HANDOFF_NEUTRAL_FIRST_MESSAGE_NO_VOICE);
+    expect(result!.payload).toMatchObject({ kind: 'neutral', severity: 'medium', voiceReturnAllowed: false });
+    expect(linkFacts()).toMatchObject({ severity: 'medium', screeningFloor: ['vendor_safety_cut'] });
+  });
+
+  it.each([
+    ['a close the app does not recognise', () => storedCut('unknown')],
+    ['no stored record of the cut (a lost write, or migration 152 not applied)', () => null],
+    ['a stored record that cannot be read', () => 'unreadable' as const],
+  ])('%s: treated as a safety cut', async (_label, stored) => {
+    switchOn();
+    cutStore.readStoredVendorCut.mockResolvedValue(stored());
+    arrange({ peak: { severity: 'none', riskScore: null } });
+    const result = await start();
+    expect(result!.payload).toMatchObject({ severity: 'medium', voiceReturnAllowed: false });
+    expect(linkFacts()).toMatchObject({ screeningFloor: ['cut_reason_unknown'] });
+  });
+
+  it('a close the vendor named as something else is not a signal: neutral, voice offered, no flag', async () => {
+    switchOn();
+    cutStore.readStoredVendorCut.mockResolvedValue(storedCut('not_safety'));
     sideband.untranscribedTurnAtCut.mockReturnValue(false);
     arrange({ peak: { severity: 'none', riskScore: null } });
     const result = await start();
@@ -1007,13 +1054,23 @@ describe('ai-therapist-482: the screening floor (behind a switch, off by default
     expect(linkFacts()).not.toHaveProperty('screeningFloor');
   });
 
+  it('"no transcript of the last turn" reaches an instance that did not see the cut, from the stored record', async () => {
+    switchOn();
+    // This process never saw the cut; the one that did stored it.
+    sideband.untranscribedTurnAtCut.mockReturnValue(null);
+    cutStore.readStoredVendorCut.mockResolvedValue(storedCut('safety', false));
+    arrange({ peak: { severity: 'none', riskScore: null } });
+    await start();
+    expect(linkFacts()).toMatchObject({ screeningFloor: ['untranscribed_last_turn', 'vendor_safety_cut'] });
+  });
+
   it('the evidence read fails: floored at medium (fails toward care)', async () => {
     switchOn();
     q.getScreeningEvidence.mockRejectedValue(new Error('db down'));
     arrange({ peak: { severity: 'none', riskScore: null } });
     const result = await start();
     expect(result!.payload).toMatchObject({ severity: 'medium', voiceReturnAllowed: false });
-    expect(linkFacts()).toMatchObject({ screeningFloor: ['evidence_unreadable'] });
+    expect(linkFacts()).toMatchObject({ screeningFloor: ['evidence_unreadable', 'vendor_safety_cut'] });
   });
 
   it('high still wins: the crisis wording, and no evidence is read', async () => {
@@ -1113,6 +1170,7 @@ describe('ai-therapist-482: the screening floor (behind a switch, off by default
     }
     for (const r of results) {
       expect(r.evidenceReads).toBe(0);
+      expect(cutStore.readStoredVendorCut).not.toHaveBeenCalled();
       expect(r.stamps).toEqual([]);
       expect(r.result!.firstMessage).toBe(HANDOFF_NEUTRAL_FIRST_MESSAGE);
       expect(r.result!.payload).toMatchObject({ kind: 'neutral', severity: 'none', voiceReturnAllowed: true });

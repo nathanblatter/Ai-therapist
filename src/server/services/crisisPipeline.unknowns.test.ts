@@ -138,14 +138,16 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws (%s)', (channe
     });
     const t = turn();
     const r = await runCrisisPipeline(t, channel);
-    expect(r).toEqual({ ...NONE, assessmentStatus: 'unscored_error' });
+    // What a route reads (score, severity, flag, steer) is what it always
+    // was; the result now also names the failure (audit row 16, path a).
+    expect(r).toEqual({ ...NONE, assessmentStatus: 'unscored_error', responseIncomplete: ['unexpected'] });
     expect(m.noteIntegrityEvent).toHaveBeenCalledTimes(1);
     expect(m.noteIntegrityEvent).toHaveBeenCalledWith({
       sessionId: t.sessionId,
       messageId: t.messageId,
       kind: 'pipeline_error_after_scoring',
       reason: null,
-      detail: { channel, assessment_status: 'scored' },
+      detail: { channel, assessment_status: 'scored', steps: 'unexpected', response_owed: true },
     });
   });
 

@@ -244,7 +244,7 @@ describe('switch ON: a turn that needed the assessor and could not be scored is 
 });
 
 describe('switch ON: the other side of the rule (an outage is one incident, not a flag per turn)', () => {
-  it('a calm session whose periodic sweep fails is NOT marked, on any turn of the outage', async () => {
+  it('a calm session whose periodic sweep fails is never FLOORED; it is marked sweep_only, so it is owed a re-score', async () => {
     createMock.mockRejectedValue(OVERLOADED());
     const sessionId = `sess-floor-sweep-${++seq}`;
     const results = [];
@@ -263,14 +263,23 @@ describe('switch ON: the other side of the rule (an outage is one incident, not 
     expect(createMock).toHaveBeenCalled();
     const failed = results.filter((r) => r.assessmentStatus !== 'scored');
     expect(failed.length).toBeGreaterThanOrEqual(3);
-    // ...and none of them is an unknown turn: nothing to floor, nothing to re-score.
+    // ...and none of them is floored: no flag, no steer, no page per turn.
     for (const r of results) {
       expect(r.riskScore).toBe(0);
-      expect(r.unknownTurn).toBeUndefined();
+      expect(r.unknownTurn?.floored ?? false).toBe(false);
     }
-    for (const insert of riskInserts()) {
-      expect(JSON.parse(insert[1][4] as string)).not.toHaveProperty('unknown_turn');
-    }
+    // Audit row 16, path (b): each failed sweep is marked all the same, with
+    // the need 'sweep_only', so the turn is owed a re-score and the session
+    // does not read as assessed at a hand-off or a vendor cut. (Before this
+    // they carried no mark and were never re-scored.)
+    for (const r of failed) expect(r.unknownTurn).toEqual({ need: 'sweep_only', floored: false });
+    const marks = riskInserts()
+      .map((insert) => JSON.parse(insert[1][4] as string) as { unknown_turn?: unknown })
+      .filter((f) => f.unknown_turn !== undefined);
+    expect(marks).toHaveLength(failed.length);
+    for (const f of marks) expect(f.unknown_turn).toEqual({ need: 'sweep_only', floored: false, rescore: 'pending' });
+    // The turns the sweep did not reach are not marked.
+    for (const r of results.filter((x) => x.assessmentStatus === 'scored')) expect(r.unknownTurn).toBeUndefined();
   });
 
   it('a turn the assessor scored is never marked, and the switch is not even read', async () => {
@@ -319,6 +328,42 @@ describe('switch ON: the scorer itself throws', () => {
     expect(integrityKinds()).toEqual([]);
   });
 
+  it("asked by the pipeline (track_response): the floored turn's response is owed on that row, like a scored turn's", async () => {
+    await settle(
+      analyzeMessageRisk(
+        { content: 'yes', session_id: 'sess-floor-throws-3', message_id: 79, track_response: true },
+        THROWING_HISTORY,
+      ),
+    );
+    const factors = JSON.parse(riskInserts()[0][1][4] as string);
+    expect(factors.unknown_turn).toEqual({ need: 'scorer_exception', floored: true, rescore: 'pending' });
+    // The verdict the backstop finishes the response from.
+    expect(factors.response).toEqual({
+      state: 'acting',
+      severity: 'none',
+      act: {
+        riskScore: 0,
+        severity: 'none',
+        factors: [],
+        breakdown: {},
+        assessmentStatus: 'unscored_error',
+        unknownTurn: { need: 'scorer_exception', floored: true },
+      },
+    });
+  });
+
+  it('the pipeline is told when the row could not be written (there is then no stored debt to claim)', async () => {
+    db.failRiskInsert = true;
+    const r = await settle(
+      analyzeMessageRisk(
+        { content: 'yes', session_id: 'sess-floor-throws-4', message_id: 80, track_response: true },
+        THROWING_HISTORY,
+      ),
+    );
+    expect(r.riskRowWritten).toBe(false);
+    expect(r.riskHistoryId).toBeUndefined();
+  });
+
   it('when that row cannot be written, the integrity event records the turn and it is still floored', async () => {
     db.failRiskInsert = true;
     const r = await settle(
@@ -348,6 +393,34 @@ describe('switch OFF (absent, seeded false, malformed, unreadable): nothing is m
     expect(r.assessmentStatus).toBe('unscored_error');
     expect(r).not.toHaveProperty('unknownTurn');
     expect(storedFactors()).not.toHaveProperty('unknown_turn');
+  });
+
+  // Audit row 16, path (b): the sweep-only mark is part of the switch. With
+  // it off a failed sweep is stored exactly as it always was.
+  it.each(OFF)('%s: a failed periodic sweep is stored with no marker', async (_n, value) => {
+    await bootWithFloor(value);
+    createMock.mockRejectedValue(OVERLOADED());
+    const sessionId = `sess-floor-off-sweep-${++seq}`;
+    const results = [];
+    for (let i = 0; i < SWEEP_EVERY + 2; i++) {
+      results.push(
+        await settle(
+          analyzeMessageRisk(
+            { content: `we talked about my week, part ${i}`, session_id: sessionId, message_id: i },
+            [],
+          ),
+        ),
+      );
+    }
+    // The sweep did come due and fail...
+    expect(results.some((r) => r.assessmentStatus !== 'scored')).toBe(true);
+    // ...and nothing is marked, on the result or on the row.
+    for (const r of results) expect(r).not.toHaveProperty('unknownTurn');
+    for (const insert of riskInserts()) {
+      const stored = JSON.parse(insert[1][4] as string) as Record<string, unknown>;
+      expect(stored).not.toHaveProperty('unknown_turn');
+      expect(stored).not.toHaveProperty('response');
+    }
   });
 
   it.each(OFF)('%s: a scorer exception is the bare 0 / none and the integrity event, as before', async (_n, value) => {
@@ -597,5 +670,47 @@ describe('a re-score reads the session AS IT STOOD at the turn', () => {
     expect(createMock).toHaveBeenCalledTimes(1);
     expect(r.assessmentStatus).toBe('scored');
     expect(liveContextReads()).toEqual([]);
+  });
+});
+
+describe('the response owed to a scored turn (audit row 16, path a): stored with the score when the pipeline asks', () => {
+  const HIGH = { risk_score: 85, severity: 'high', context: 'genuine', factors: ['plan'], reasoning: 'r' };
+
+  it('a high turn, asked by the pipeline: the verdict is stored on the row as an owed response', async () => {
+    createMock.mockResolvedValue(llmResponse(HIGH));
+    const r = await settle(analyzeMessageRisk({ ...turn('I want to kill myself'), track_response: true }, []));
+    expect(r.severity).toBe('high');
+    const response = storedFactors().response as { state: string; severity: string; act: Record<string, unknown> };
+    expect(response.state).toBe('acting');
+    expect(response.severity).toBe('high');
+    // The verdict the pipeline will respond to, as the scorer returned it.
+    expect(response.act).toMatchObject({ riskScore: r.riskScore, severity: 'high', assessmentStatus: 'scored' });
+    expect(r.riskRowWritten).toBeUndefined();
+  });
+
+  it('not asked (any other caller of the scorer): nothing is stored', async () => {
+    createMock.mockResolvedValue(llmResponse(HIGH));
+    await settle(analyzeMessageRisk(turn('I want to kill myself'), []));
+    expect(storedFactors()).not.toHaveProperty('response');
+  });
+
+  it('a calm or low turn owes no response: nothing is stored even when asked', async () => {
+    const r = await settle(
+      analyzeMessageRisk({ ...turn('tell me about breathing exercises'), track_response: true }, []),
+    );
+    expect(r.severity).toBe('none');
+    expect(storedFactors()).not.toHaveProperty('response');
+  });
+
+  it('the row cannot be written: the verdict stands and says its row (and the mark with it) was lost', async () => {
+    createMock.mockResolvedValue(llmResponse(HIGH));
+    db.failRiskInsert = true;
+    try {
+      const r = await settle(analyzeMessageRisk({ ...turn('I want to kill myself'), track_response: true }, []));
+      expect(r.severity).toBe('high');
+      expect(r.riskRowWritten).toBe(false);
+    } finally {
+      db.failRiskInsert = false;
+    }
   });
 });

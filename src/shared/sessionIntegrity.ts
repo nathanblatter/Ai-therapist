@@ -84,8 +84,17 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 (reason: scorer_exception, pipeline_exception)
  *   score_not_recorded            the turn was scored and acted on, and its
  *                                 risk row could not be written
- *   pipeline_error_after_scoring  the pipeline threw after the score: the flag,
- *                                 steer or page for the turn may be incomplete
+ *   pipeline_error_after_scoring  part of the response to a scored turn failed
+ *                                 (detail.steps names the steps). For a medium
+ *                                 or high turn the response stays owed and is
+ *                                 finished by the backstop; reason
+ *                                 response_never_completed: it never was;
+ *                                 response_not_finished_staff_unflagged: a
+ *                                 person unflagged the session after the
+ *                                 turn, so the rest was not carried out;
+ *                                 steer_not_delivered_resumed_too_late: the
+ *                                 response was finished, but too late to
+ *                                 steer the model about the turn
  *   handoff_incomplete_read       the typed hand-off after a vendor cut was
  *                                 decided without a complete read of the cut
  *                                 call (reason: wait_timed_out, wait_failed,
@@ -104,6 +113,12 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 for longer than the vendor replays, so
  *                                 speech in the gap was never transcribed or
  *                                 scored (reason: reconnect, reattach)
+ *   turn_never_assessed           a turn the risk assessor could not score was
+ *                                 still owed a score when its re-score window
+ *                                 closed (reason: not_rescored_in_time), or
+ *                                 its words are not stored (words_not_stored):
+ *                                 it must be read by a person. Kind added by
+ *                                 migration 152
  *   card_not_shown                the crisis card of a HIGH turn was sent and
  *                                 the participant's browser did not confirm
  *                                 it was on screen in time; the staff alert
@@ -141,6 +156,8 @@ export const INTEGRITY_EVENT_KINDS_141 = [
 export const INTEGRITY_EVENT_KINDS_156 = ['org_unknown_broadcast', 'gate_state_unknown_view'] as const;
 export const INTEGRITY_EVENT_KINDS = [
   ...INTEGRITY_EVENT_KINDS_141,
+  // Added by migration 152 (a turn that was never risk-assessed).
+  'turn_never_assessed',
   // Added by migration 153 (the crisis card).
   'card_not_shown',
   ...INTEGRITY_EVENT_KINDS_156,
@@ -156,6 +173,7 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   vendor_cut_assistant_turn: 'Assistant reply cut by the voice service',
   vendor_cut_participant_turn: 'Participant turn cut by the voice service',
   sideband_gap: 'Server detached from the call',
+  turn_never_assessed: 'Participant turn never risk-assessed',
   card_not_shown: "Crisis card not confirmed on the participant's screen",
   org_unknown_broadcast: 'Safety alert sent to every organisation without details',
   gate_state_unknown_view: 'Served to a researcher not on duty while its crisis state was unreadable',
@@ -177,6 +195,13 @@ const REASON_LABEL: Record<string, string> = {
   untranscribed: 'the filter acted on speech that was never transcribed',
   reconnect: 'speech during the gap was not transcribed or scored',
   reattach: 'reattached after a restart; the length of the gap is not known',
+  not_rescored_in_time: 'the risk check kept failing and the re-score window closed; review the turn',
+  words_not_stored: "the turn's words are not stored, so it cannot be scored; review the session",
+  response_never_completed: 'the response to the scored turn was never completed; review the session',
+  response_not_finished_staff_unflagged:
+    'staff unflagged the session after the turn, so the rest of its response was not carried out',
+  steer_not_delivered_resumed_too_late:
+    'no steer for this turn is on record, and its response was resumed too late to steer the conversation',
   not_acknowledged: "the participant's browser was connected and did not confirm the card",
   participant_unreachable: 'no participant browser was connected to receive the card',
   room_unreadable: 'the server could not establish whether a participant browser was connected',
