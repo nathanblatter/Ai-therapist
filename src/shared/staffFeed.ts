@@ -32,6 +32,8 @@
  *                                the classification table: only fields known
  *                                to be safe are sent
  */
+import { CARD_SHOWN_AFTER_ALERT_MESSAGE } from './crisisCardDelivery.js';
+
 export const STAFF_FEED_WITHHELD_REASONS = [
   'monitoring_duty_required',
   'organization_unknown',
@@ -133,6 +135,12 @@ export interface StaffAlertRetraction {
 export const STAFF_ALERT_RETRACTED_LINE =
   'An unconfirmed alert was withdrawn: the session belongs to a sandbox account, not a participant.';
 
+/** A high crisis card nobody confirmed, when the full notice (which says how
+ *  long ago it was sent) cannot be shown: the fact and what to do. */
+export const CARD_NOT_SHOWN_LINE =
+  'CRISIS CARD NOT CONFIRMED ON SCREEN: the participant may not have seen the crisis numbers (988, text line, 911). ' +
+  'Consider reaching the participant another way.';
+
 // ---- the operational line of a safety-critical event --------------------------
 //
 // What happened and what to do about it, built ONLY from the event's
@@ -210,6 +218,14 @@ export function staffFeedOperationalLine(event: string, payload: unknown): strin
       const from = code(p.previousLimitMinutes);
       const to = code(p.ceilingMinutes);
       return 'Session time limit lifted for a crisis' + (from && to ? ` (${from} -> ${to} minutes)` : '');
+    }
+    case 'session:crisis-card-status': {
+      if (p.status === 'shown_after_alert') return CARD_SHOWN_AFTER_ALERT_MESSAGE;
+      if (p.status === 'not_shown') {
+        const why = code(p.reason);
+        return CARD_NOT_SHOWN_LINE + (why ? ` (${why})` : '');
+      }
+      return `Crisis card status: ${code(p.status) ?? 'not stated'}. Review the session.`;
     }
     case 'session:crisis-output-guard':
       return `Output content guard acted on an assistant reply (${code(p.outcome) ?? 'outcome not stated'})`;

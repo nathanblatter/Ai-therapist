@@ -47,6 +47,8 @@ describe('emitVoiceMediumResources', () => {
       severity: 'medium',
       riskScore: 55,
       reason: 'medium_risk',
+      // Every card carries the id the browser confirms it with (shared/crisisCardDelivery.ts).
+      emitId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
   });
 
@@ -57,6 +59,8 @@ describe('emitVoiceMediumResources', () => {
       severity: 'medium',
       riskScore: null,
       reason: 'unknown_turn',
+      // Every card carries the id the browser confirms it with (shared/crisisCardDelivery.ts).
+      emitId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
   });
 
@@ -129,6 +133,8 @@ describe('a participant who joins after the card was raised (replayed like the h
       severity: 'medium',
       riskScore: 55,
       reason: 'medium_risk',
+      // Every card carries the id the browser confirms it with (shared/crisisCardDelivery.ts).
+      emitId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
     // A second socket (a reconnect) does not get it again.
     const again = vi.fn();
@@ -165,7 +171,10 @@ describe('a participant who joins after the card was raised (replayed like the h
     const send = vi.fn();
     expect(noteParticipantJoined('live_1', send, 2_000)).toBe(true);
     expect(send.mock.calls).toEqual([
-      ['session:crisis-emergency', { sessionId: 'live_1', severity: 'high', riskScore: 90, reason: 'high_risk' }],
+      [
+        'session:crisis-emergency',
+        { sessionId: 'live_1', severity: 'high', riskScore: 90, reason: 'high_risk', emitId: expect.any(String) },
+      ],
     ]);
     expect(noteParticipantJoined('live_2', vi.fn(), 2_000)).toBe(false);
   });
@@ -186,7 +195,16 @@ describe('the record of the voice medium card sent (crisis_resource_emits)', () 
     expect(emit).toHaveBeenCalledWith(VOICE_MEDIUM_RESOURCES_EVENT, expect.objectContaining({ reason: 'medium_risk' }));
     await _settleBackgroundForTests();
     expect(insertCrisisResourceEmit.mock.calls).toEqual([
-      [{ sessionId: 'live_1', reason: 'voice_medium_risk', severity: 'medium', riskScore: 55, delivery: 'room_emit' }],
+      [
+        {
+          sessionId: 'live_1',
+          reason: 'voice_medium_risk',
+          severity: 'medium',
+          riskScore: 55,
+          delivery: 'room_emit',
+          emitKey: emit.mock.calls[0][1].emitId,
+        },
+      ],
     ]);
   });
 
@@ -201,6 +219,7 @@ describe('the record of the voice medium card sent (crisis_resource_emits)', () 
           severity: 'medium',
           riskScore: null,
           delivery: 'room_emit',
+          emitKey: emit.mock.calls[0][1].emitId,
         },
       ],
     ]);

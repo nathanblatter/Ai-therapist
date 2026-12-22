@@ -337,6 +337,21 @@ describe('migration 141 agrees with the code', () => {
     expect(sql156).not.toMatch(/CHECK \(kind IN \('turn_unscored'/);
   });
 
+  it('a kind a later migration adds is added to the constraint as it stands', () => {
+    // Migration 153 widens the CHECK in place for card_not_shown.
+    const ADDED_LATER: Record<string, string> = { card_not_shown: '153_crisis_card_shown.sql' };
+    for (const [kind, file] of Object.entries(ADDED_LATER)) {
+      expect(INTEGRITY_EVENT_KINDS).toContain(kind);
+      const later = readFileSync(fileURLToPath(new URL(`../../database/migrations/${file}`, import.meta.url)), 'utf8');
+      // It adds the value to the constraint as it stands (keeping every other
+      // kind), and fails loudly rather than leave the kind out.
+      expect(later).toContain(`replace(def, 'ARRAY[', 'ARRAY[''${kind}''::character varying, ')`);
+      expect(later).toMatch(
+        /RAISE EXCEPTION 'migration 153: session_integrity_events_kind_check has an unexpected form/,
+      );
+    }
+  });
+
   it('the view has one column per shared flag, in order, then any_flag and the counts', () => {
     const view = sql.slice(
       sql.indexOf('CREATE OR REPLACE VIEW session_integrity_flags'),

@@ -16,6 +16,7 @@ import {
 import EscalationComposer from './escalations/EscalationComposer';
 import FlaggedMessageRow, { useFlaggedMessageEvents } from './FlaggedMessageRow';
 import RiskCheckLadder from './RiskCheckLadder';
+import CrisisCardDelivery from './CrisisCardDelivery';
 import CrisisAdjudication, { type AdjudicationSummary } from './CrisisAdjudication';
 import { formatDateTime } from '../../shared/format';
 import { pageRetryLabel, type PageRetryState } from '../utils/pageRetryLabel';
@@ -545,6 +546,7 @@ export default function CrisisManagement({ onOpenMessages }: CrisisManagementPro
                             reviewer opens the panel. */}
                         <div className="mt-4">
                           <RiskCheckLadder sessionId={sessionId} />
+                          <CrisisCardDelivery sessionId={sessionId} />
                         </div>
                       </div>
                     )}

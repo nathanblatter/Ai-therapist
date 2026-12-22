@@ -12,7 +12,7 @@
 //
 // The rule, per session and per group of events that share one piece of
 // screen state ('crisis': detected, flagged, unflagged; 'page': the paging
-// notice):
+// notice; 'card': what is known about the crisis card's display):
 //   - an event sent when it happened is always applied, and becomes the state
 //     held;
 //   - a late copy is applied when the state held IS the alert it completes

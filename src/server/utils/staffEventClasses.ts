@@ -125,6 +125,9 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   'session:crisis-wind-down': keeps(NONE, 'injected'),
   'session:crisis-emergency': keeps(NONE, 'subject'),
   'session:crisis-timer-extended': keeps(NONE, 'previousLimitMinutes', 'ceilingMinutes'),
+  // What is known about a crisis card's display (services/crisisCardDelivery.service.ts):
+  // a status, a reason code and a fixed sentence. Nothing a participant said.
+  'session:crisis-card-status': keeps(NONE, 'reason'),
   'session:eligibility-violation': NONE,
   'session:moderation-terminated': NONE,
   'session:page-decision': keeps(NONE, 'foldedIntoSessionId', 'foldedIntoActionId'),

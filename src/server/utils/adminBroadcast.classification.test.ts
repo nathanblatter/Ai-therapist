@@ -39,6 +39,8 @@ const CALLS: Array<{ re: RegExp; what: string }> = [
 const INDIRECT: Record<string, string[]> = {
   // inputScreen.service.ts: export const INPUT_SCREENED_EVENT = 'session:input-screened'
   INPUT_SCREENED_EVENT: ['session:input-screened'],
+  // shared/crisisCardDelivery.ts: export const CARD_STAFF_EVENT = 'session:crisis-card-status'
+  CARD_STAFF_EVENT: ['session:crisis-card-status'],
   // The helpers' own parameters and pass-throughs (adminBroadcast.ts,
   // researcherRooms.ts, escalations.routes.ts emitEscalationEvent).
   event: [],
@@ -72,7 +74,15 @@ describe('every event sent through the staff broadcast helpers is classified', (
   });
 
   it('no call site passes an event name the scan cannot read', () => {
-    expect(unresolved).toEqual([]);
+    expect(
+      unresolved,
+      unresolved.length === 0
+        ? undefined
+        : '\n\nA staff broadcast is called with an event name that is not a string literal:\n' +
+            unresolved.map((line) => `  ${line}`).join('\n') +
+            '\n\nAdd the constant to INDIRECT at the top of this file with the event name(s) it stands for,\n' +
+            "for example  MY_EVENT: ['session:my-event'],  and then classify each name: the next test says how.\n",
+    ).toEqual([]);
   });
 
   it('every event name found in the source is in the table', () => {
@@ -332,6 +342,18 @@ describe('minimalPayload: what crosses an organisation boundary', () => {
       { sessionId: 's1', previousLimitMinutes: 30, ceilingMinutes: 60, extendedAt: at },
       [],
       /^Session time limit lifted for a crisis \(30 -> 60 minutes\) \[/,
+    ],
+    [
+      'session:crisis-card-status',
+      {
+        sessionId: 's1',
+        status: 'not_shown',
+        reason: 'not_acknowledged',
+        message: 'CRISIS CARD NOT CONFIRMED ON SCREEN: the crisis card for this session was sent 20 s ago',
+        at: '2026-12-22T00:00:00.000Z',
+      },
+      ['message'],
+      /^CRISIS CARD NOT CONFIRMED ON SCREEN: the participant may not have seen the crisis numbers \(988, text line, 911\)\. Consider reaching the participant another way\. \(not_acknowledged\) \[/,
     ],
     [
       'session:crisis-output-guard',
