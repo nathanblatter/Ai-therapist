@@ -80,7 +80,7 @@ export interface SwitchSubstrate {
  * a digest of DATABASE_URL and restores it when a process starts while the
  * database cannot be read; a run with switches on must never leave "X is ON"
  * there. Every harness process switches the file off in its env guards
- * (cli.ts: SAFETY_SWITCH_STATE_FILE=off, before the app is imported); this is
+ * (noSwitchStateFile.ts: SAFETY_SWITCH_STATE_FILE=off, imported first by every entry point); this is
  * the check that it took.
  */
 export async function confirmSwitchesInForce(keys: readonly string[], substrate: SwitchSubstrate): Promise<void> {

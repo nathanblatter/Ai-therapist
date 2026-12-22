@@ -1162,3 +1162,22 @@ describe('withDelayNotice: the text of a late page', () => {
     expect(parts[0]).toMatch(/Why: RISK SCORE 80\/100/);
   });
 });
+
+// Third audit 4(c): the sweep reports its own passes (utils/sweepLiveness.ts).
+describe('the page-retry sweep reports its liveness', () => {
+  it('a pass that cannot read the undelivered pages is a failed pass; one that can is a good one', async () => {
+    const live = await import('../utils/sweepLiveness.js');
+    live._resetSweepLivenessForTests();
+    live.sweepStarted('page_retry', 180_000);
+    for (let i = 0; i < live.SWEEP_FAILING_AFTER_TICKS; i++) {
+      vi.mocked(pagingQueries.getOpenPageRetries).mockRejectedValueOnce(new Error('db down'));
+      await sweepPageRetries();
+    }
+    expect(live.sweepReading('page_retry')).toMatchObject({ problem: 'failing', consecutiveFailures: 3 });
+    expect(live.sweepReading('page_retry').lastTickAt).not.toBeNull();
+    await sweepPageRetries();
+    expect(live.sweepReading('page_retry')).toMatchObject({ problem: null, consecutiveFailures: 0 });
+    expect(live.sweepReading('page_retry').lastOkAt).not.toBeNull();
+    live._resetSweepLivenessForTests();
+  });
+});

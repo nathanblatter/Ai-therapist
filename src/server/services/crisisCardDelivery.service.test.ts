@@ -1229,3 +1229,21 @@ describe('without migration 153 a demo or harness session is still told apart, f
     expect(alerts().map((a) => a.sessionId)).toEqual(['live_1']);
   });
 });
+
+// Third audit 4(c): the sweep reports its own passes (utils/sweepLiveness.ts).
+describe('the card delivery sweep reports its liveness', () => {
+  it('a pass whose read of overdue cards fails is a failed pass; one that can read is a good one', async () => {
+    const live = await import('../utils/sweepLiveness.js');
+    live._resetSweepLivenessForTests();
+    live.sweepStarted('card_delivery_sweep', 10_000);
+    await delivery.runCardSweep();
+    expect(live.sweepReading('card_delivery_sweep')).toMatchObject({ problem: null, consecutiveFailures: 0 });
+    expect(live.sweepReading('card_delivery_sweep').lastOkAt).not.toBeNull();
+    for (let i = 0; i < live.SWEEP_FAILING_AFTER_TICKS; i++) {
+      vi.mocked(cardQueries.getOverdueUnshownHighCards).mockRejectedValueOnce(new Error('db down'));
+      await delivery.runCardSweep();
+    }
+    expect(live.sweepReading('card_delivery_sweep')).toMatchObject({ problem: 'failing', consecutiveFailures: 3 });
+    live._resetSweepLivenessForTests();
+  });
+});

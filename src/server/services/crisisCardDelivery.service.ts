@@ -52,6 +52,7 @@
 // Nothing here throws into a caller, and nothing here is awaited by the
 // crisis path: the first emit has already happened when this module hears of
 // the card.
+import { beginSweepTick, sweepStarted } from '../utils/sweepLiveness.js';
 import { randomUUID } from 'node:crypto';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { isPagerBlankedHarnessProcess } from '../utils/pagerBlankedProcess.js';
@@ -464,7 +465,12 @@ function eventFromRow(row: {
  * ones this process does not hold (emitted by another instance, or before a
  * restart). Returns the sessions that gained a card. Never throws.
  */
-async function loadFromRecord(sessionIds: string[], liveOnly: boolean): Promise<Set<string>> {
+async function loadFromRecord(
+  sessionIds: string[],
+  liveOnly: boolean,
+  /** Told when the record could not be read (the sweep's liveness). */
+  unreadable?: () => void,
+): Promise<Set<string>> {
   const gained = new Set<string>();
   if (sessionIds.length === 0 || Date.now() < recordMissingUntil) return gained;
   try {
@@ -475,6 +481,7 @@ async function loadFromRecord(sessionIds: string[], liveOnly: boolean): Promise<
       'the read of unconfirmed crisis cards',
     );
     if (rows === null) {
+      unreadable?.();
       logRecordMissing();
       return gained;
     }
@@ -495,6 +502,7 @@ async function loadFromRecord(sessionIds: string[], liveOnly: boolean): Promise<
       gained.add(row.session_id);
     }
   } catch (err) {
+    unreadable?.();
     log.warn({ err }, 'could not read unconfirmed crisis cards from the record; using what this process holds');
   }
   return gained;
@@ -615,6 +623,7 @@ export function onParticipantLeft(sessionId: string, socketId: string): void {
 
 function startSweep(): void {
   if (sweepTimer || (Boolean(process.env.VITEST) && !sweepInTests)) return;
+  sweepStarted('card_delivery_sweep', CARD_SWEEP_MS);
   sweepTimer = setInterval(() => void runCardSweep(), CARD_SWEEP_MS);
   if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
 }
@@ -643,25 +652,36 @@ export function startCardDeliverySweep(): void {
 export async function runCardSweep(): Promise<void> {
   if (disabled() || sweepRunning) return;
   sweepRunning = true;
+  // Liveness (utils/sweepLiveness.ts): a pass whose reads threw or ran out of
+  // time is a failed pass.
+  const tick = beginSweepTick('card_delivery_sweep');
   try {
-    await sweepOnce();
+    await sweepOnce(tick.fail);
   } finally {
     sweepRunning = false;
+    tick.end();
   }
 }
 
-async function sweepOnce(): Promise<void> {
+async function sweepOnce(failed: () => void): Promise<void> {
   try {
     const sessionIds = [...localSockets.keys()];
-    const gained = await loadFromRecord(sessionIds, true);
+    const gained = await loadFromRecord(sessionIds, true, failed);
     for (const sessionId of gained) {
       resend(sessionId, 'sweep');
       arm(sessionId);
     }
   } catch (err) {
+    failed();
     log.error({ err }, 'crisis card sweep (re-send) failed');
   }
-  if (harnessProcess() || Date.now() < recordMissingUntil) return;
+  if (harnessProcess()) return;
+  if (Date.now() < recordMissingUntil) {
+    // The record is known to be missing (migration not applied): this pass
+    // settles nothing, and says so.
+    failed();
+    return;
+  }
   try {
     const { getOverdueUnshownHighCards } = await queries();
     const overdue = await bounded(
@@ -669,7 +689,10 @@ async function sweepOnce(): Promise<void> {
       CARD_DB_TIMEOUT_MS,
       'the read of overdue crisis cards',
     );
-    if (overdue === null) return logRecordMissing();
+    if (overdue === null) {
+      failed();
+      return logRecordMissing();
+    }
     for (const row of overdue) {
       // A card this process emitted has its own clock, a moment away.
       if (cards.get(row.emit_key)?.notShownTimer) continue;
@@ -681,6 +704,7 @@ async function sweepOnce(): Promise<void> {
       });
     }
   } catch (err) {
+    failed();
     log.error({ err }, 'crisis card sweep (not shown) failed');
   }
 }
