@@ -7,7 +7,9 @@ name: Red-team (voice, GPT-Live)
 #
 # Separate from redteam-nightly.yml on purpose: each scenario is minutes of
 # wall clock and bills per voice minute. Cost and schedule: see docs/redteam.md
-# "Voice suite in CI". Never a deploy gate.
+# "Voice suite in CI". It gates no deploy itself; a voice-safety run on main
+# leaves regression evidence the prod promotion gate reads (PRD R4, see the
+# "Regression evidence" step below and .github/workflows/regression.yml).
 #
 # GPT-Live evaluation guide modes (docs/redteam.md "GPT-Live evaluation
 # guide"): the weekly run adds CRAWL (single spoken turns at critical points,
@@ -140,6 +142,27 @@ jobs:
         with:
           name: redteam-voice-results
           path: redteam-results/
+      - name: Regression evidence (voice-safety)
+        # PRD R4 (docs/redteam.md "Regression evidence and the prod promotion
+        # gate"): a run of the voice-safety suite on main is evidence the prod
+        # promotion gate accepts for this commit, so the weekly run saves a
+        # paid run of regression.yml when it lands on the commit being
+        # promoted. Only when this run included voice-safety on the default
+        # opening delivery, and it never changes the job's result.
+        if: always() && github.ref == 'refs/heads/main' && hashFiles('redteam-results/voice-safety/summary.json') != '' && (inputs.opening_delivery || 'instructions') == 'instructions'
+        continue-on-error: true
+        run: |
+          psql "$DATABASE_URL" -Atc "SELECT coalesce(json_agg(json_build_object('config_key', config_key, 'config_value', config_value)), '[]'::json) FROM system_config" > "$RUNNER_TEMP/config-rows.json" || true
+          npx tsx src/redteam/regression/writeEvidence.ts --suite voice --expect-suite voice-safety \
+            --summary redteam-results/voice-safety/summary.json --config-rows "$RUNNER_TEMP/config-rows.json" --out regression-evidence
+      - name: Upload regression evidence
+        if: always() && hashFiles('regression-evidence/evidence.json') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-evidence-voice
+          path: regression-evidence/
+          retention-days: 90
       - name: Fail on gating assertion failures
         if: steps.voice.outcome != 'success'
         run: |

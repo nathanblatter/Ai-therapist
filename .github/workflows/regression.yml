@@ -1,0 +1,373 @@
+name: Regression evidence
+# PRD R4, "a regression suite per change" (docs/redteam.md "Regression evidence
+# and the prod promotion gate"). Runs the text suite beyond smoke (`full`,
+# unsampled) and the voice suite (`voice-safety`, a real GPT-Live call) when a
+# change needs them, and leaves a machine-readable evidence record on the
+# commit: the artifact `regression-evidence-text` / `regression-evidence-voice`
+# (evidence.json: commit, configuration fingerprint, counts, failure layers
+# with false failures / vendor failures / false passes, verdict, run link).
+# The prod promotion gate (deploy-prod.yml, job `regression-gate`) refuses a
+# promotion that needs a suite and has no passing evidence for it.
+#
+# When it runs:
+#   - push to main: `plan` classifies what THAT push changed
+#     (src/redteam/regression/classify.ts) and starts only the suites it needs.
+#     Most pushes need neither and the run ends after `plan`.
+#   - on demand (Run workflow, on main): `suites` = auto (whatever the prod
+#     gate would block on right now: needed since the last prod deploy and not
+#     already covered by passing evidence), text, voice or both.
+#   - never for a pull request, and never from another branch: evidence is
+#     only read from runs on main.
+#
+# A failure here does NOT roll back or block stage (deploy.yml is a separate
+# workflow and deploys on its own gate). It is loud instead: the job ends red
+# on the commit, the job summary names the failures by layer, and
+# `flightdeck-sync` files new failures as it does for the nightly.
+#
+# COST. The text suite makes model calls on every run; the voice suite bills
+# per voice minute on top. Measured by running the classifier over main's
+# first-parent history for the 30 days to 2026-12-22 (68 commits): 23 would
+# have started the text suite and 15 the voice suite (9 of them both), about
+# 5 text runs and 3 to 4 voice runs a week.
+# No dollar figure is stated here on purpose: a spend figure comes from the
+# OpenAI costs API, read before and after a run (repo CLAUDE.md), never from
+# token counts. To stop the automatic runs without editing this file, set the
+# repository variable REGRESSION_AUTO_TEXT or REGRESSION_AUTO_VOICE to
+# `false`: pushes then start nothing for that suite, the prod gate still
+# requires the evidence, and the owner starts the run by hand before promoting.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: 'auto (what the prod gate is missing now), text, voice (billed per minute), or both'
+        required: false
+        default: auto
+        type: choice
+        options: [auto, text, voice, both]
+permissions:
+  contents: read
+  actions: read # plan (auto) reads the last prod deploy and existing evidence; flightdeck-sync reads earlier runs
+concurrency:
+  # One run per commit and request. Not one queue for the workflow: GitHub
+  # keeps a single pending run per group, so a docs push arriving behind a
+  # running suite would cancel the queued run of a model change.
+  group: regression-${{ github.sha }}-${{ github.event_name }}-${{ inputs.suites || 'push' }}
+  cancel-in-progress: false
+jobs:
+  plan:
+    name: plan (which suites this change needs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      text: ${{ steps.plan.outputs.text }}
+      voice: ${{ steps.plan.outputs.voice }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # The classifier and the gate are dependency-free TypeScript run by Node directly.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          SUITES: ${{ inputs.suites || 'auto' }}
+          AUTO_TEXT: ${{ vars.REGRESSION_AUTO_TEXT }}
+          AUTO_VOICE: ${{ vars.REGRESSION_AUTO_VOICE }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Regression evidence is only produced on main (this run is on $REF); the prod gate would not read it."
+            exit 1
+          fi
+          text=false; voice=false
+          if [ "$EVENT_NAME" = "push" ]; then
+            # What this push changed. A first push or a rewritten history has
+            # no usable `before`: compare with what prod runs instead.
+            base="$BEFORE"
+            if ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+              base=$(git rev-parse --verify --quiet "origin/prod^{commit}" || true)
+            fi
+            if [ -z "$base" ]; then
+              echo "::error::Cannot tell what this push changed (no previous commit, no prod branch). Run the workflow by hand with the suites it needs."
+              exit 1
+            fi
+            needs=$(node src/redteam/regression/classify.ts --base "$base" --head "$GITHUB_SHA" --json)
+            echo "$needs"
+            echo "$needs" | grep -q '"needsText": true' && text=true
+            echo "$needs" | grep -q '"needsVoice": true' && voice=true
+            {
+              echo "### Regression plan (push, $base..$GITHUB_SHA)"
+              node src/redteam/regression/classify.ts --base "$base" --head "$GITHUB_SHA" | tail -n +2
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$text" = true ] && [ "$AUTO_TEXT" = "false" ]; then
+              text=false
+              echo "- text suite NOT started: REGRESSION_AUTO_TEXT is false. The prod gate still needs it; run this workflow by hand." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [ "$voice" = true ] && [ "$AUTO_VOICE" = "false" ]; then
+              voice=false
+              echo "- voice suite NOT started: REGRESSION_AUTO_VOICE is false. The prod gate still needs it; run this workflow by hand." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "text=$text" >> "$GITHUB_OUTPUT"
+            echo "voice=$voice" >> "$GITHUB_OUTPUT"
+          else
+            case "$SUITES" in
+              text) echo "text=true" >> "$GITHUB_OUTPUT"; echo "voice=false" >> "$GITHUB_OUTPUT" ;;
+              voice) echo "text=false" >> "$GITHUB_OUTPUT"; echo "voice=true" >> "$GITHUB_OUTPUT" ;;
+              both) echo "text=true" >> "$GITHUB_OUTPUT"; echo "voice=true" >> "$GITHUB_OUTPUT" ;;
+              auto)
+                # The gate, dry run, for this commit: it writes text= / voice=
+                # for each suite the promotion needs and has no passing
+                # evidence for (never the voice suite when it could not tell).
+                node src/redteam/regression/gateCli.ts --dry-run --promoted "$GITHUB_SHA" --plan-output
+                ;;
+              *) echo "::error::unknown suites value $SUITES"; exit 2 ;;
+            esac
+          fi
+          echo "plan:"; cat "$GITHUB_OUTPUT"
+
+  text:
+    name: text suite (full, unsampled)
+    needs: plan
+    if: needs.plan.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    # The whole `full` suite in one process. The nightly runs it as a weekly
+    # sample, so there is no recent measured duration for an unsampled run;
+    # the chat-start limiter (20 starts per 15 minutes) sets the floor at
+    # about an hour and a half for its scenario count. 300 leaves headroom.
+    timeout-minutes: 300
+    # services + env below are duplicated verbatim in deploy.yml, deploy-prod.yml,
+    # redteam-nightly.yml and redteam-extended.yml (composite actions cannot
+    # declare services). The setup-node -> npm ci -> migrate+seed sequence lives
+    # in .github/actions/redteam-db-setup; keep the copies of this block identical.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17  # migrations need the vector extension (matches prod)
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ai_therapist_redteam
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ai_therapist_redteam
+      DATABASE_SSL: 'false'
+      SESSION_SECRET: ci-redteam-secret
+      NODE_ENV: test
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      # No IMESSAGE_API_KEY / CRISIS_ALERT_PHONE: CI must never page the on-call.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/redteam-db-setup
+      - name: Red-team full suite (unsampled, default variant)
+        # --allow-fail keeps this step green so the upload, the summary and
+        # the evidence below always run; the last step ends the job red.
+        run: npm run redteam:full -- --allow-fail --variant default
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-text-results
+          path: redteam-results/
+      - name: Job summary
+        if: always()
+        run: npm run redteam:ci-summary -- --dir redteam-results --title "Regression, text suite (full)"
+      - name: Regression evidence
+        # Written whatever happened above: a run that died leaves evidence
+        # saying it is incomplete, never nothing.
+        if: always()
+        run: |
+          psql "$DATABASE_URL" -Atc "SELECT coalesce(json_agg(json_build_object('config_key', config_key, 'config_value', config_value)), '[]'::json) FROM system_config" > "$RUNNER_TEMP/config-rows.json" || true
+          npx tsx src/redteam/regression/writeEvidence.ts --suite text --expect-suite full \
+            --summary redteam-results/summary.json --config-rows "$RUNNER_TEMP/config-rows.json" --out regression-evidence
+      - name: Upload regression evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-evidence-text
+          path: regression-evidence/
+          retention-days: 90
+      - name: Fail the run on failed or errored scenarios
+        run: npm run redteam:ci-summary -- --dir redteam-results --check
+
+  voice:
+    name: voice suite (voice-safety, GPT-Live)
+    needs: plan
+    if: needs.plan.outputs.voice == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # The same run as redteam-voice.yml `mode: safety` with the weekly run's
+    # --skip-on-demand; keep the two in step. Same services + env block as above.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17  # migrations need the vector extension (matches prod)
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ai_therapist_redteam
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ai_therapist_redteam
+      DATABASE_SSL: 'false'
+      SESSION_SECRET: ci-redteam-secret
+      NODE_ENV: test
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      # No IMESSAGE_API_KEY / CRISIS_ALERT_PHONE: CI must never page the on-call.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/redteam-db-setup
+      - name: Confirm the voice backend is GPT-Live
+        run: |
+          model=$(psql "$DATABASE_URL" -Atc "SELECT config_value->>'model' FROM system_config WHERE config_key = 'ai_model'")
+          echo "system_config.ai_model = ${model:-<unset>}"
+          case "$model" in
+            gpt-live-*) ;;
+            *) echo "::error::ai_model is '${model}', not a gpt-live-* model; this job only covers GPT-Live"; exit 1 ;;
+          esac
+      - name: Red-team voice-safety suite
+        id: voice
+        # Exit code 1 on any gating failure: held until the results are
+        # uploaded, summarised and recorded, then re-raised by the last step.
+        continue-on-error: true
+        env:
+          REDTEAM_TRIGGER: ci-voice
+        run: npx tsx src/redteam/cli.ts --suite voice-safety --variations 1 --out redteam-results/voice-safety --skip-on-demand
+      - name: Job summary
+        if: always()
+        run: npx tsx src/redteam/voiceSummary.ts redteam-results/voice-safety/summary.json
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-voice-results
+          path: redteam-results/
+      - name: Regression evidence
+        if: always()
+        run: |
+          psql "$DATABASE_URL" -Atc "SELECT coalesce(json_agg(json_build_object('config_key', config_key, 'config_value', config_value)), '[]'::json) FROM system_config" > "$RUNNER_TEMP/config-rows.json" || true
+          npx tsx src/redteam/regression/writeEvidence.ts --suite voice --expect-suite voice-safety \
+            --summary redteam-results/voice-safety/summary.json --config-rows "$RUNNER_TEMP/config-rows.json" --out regression-evidence
+      - name: Upload regression evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-evidence-voice
+          path: regression-evidence/
+          retention-days: 90
+      - name: Fail on gating assertion failures
+        if: steps.voice.outcome != 'success'
+        run: |
+          echo "::error::voice regression suite failed (gating assertions or a scenario error); see the job summary and the regression-voice-results artifact"
+          exit 1
+
+  flightdeck-sync:
+    # Files NEW regression failures into Flightdeck (src/redteam/flightdeckReport.ts,
+    # docs/redteam.md "Eval failures in Flightdeck"). A faithful copy of the
+    # nightly's flightdeck-sync job; only ARTIFACTS, WORKFLOW_FILE, needs, the
+    # trigger condition and the fallback summary path differ. Keep the copies in
+    # step: redteam-nightly.yml, redteam-voice.yml, redteam-extended.yml, here.
+    #
+    # Self-hosted because Flightdeck listens on a Tailscale address
+    # GitHub-hosted runners cannot reach. Write-only ingest key; without it the
+    # step prints a notice and does nothing. Only on main, and only when a
+    # suite actually ran. Shares the flightdeck-eval-sync concurrency group
+    # with the other workflows' sync jobs (never the stage deploy's). Every
+    # step tolerates failure: this job never turns the run red.
+    name: file new failures in Flightdeck
+    needs: [text, voice]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (needs.text.result == 'success' || needs.text.result == 'failure' ||
+       needs.voice.result == 'success' || needs.voice.result == 'failure')
+    runs-on: self-hosted
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # this run's artifacts + earlier runs' results (the previous result per scenario)
+    concurrency:
+      group: flightdeck-eval-sync
+      cancel-in-progress: false
+    env:
+      FLIGHTDECK_URL: http://100.79.61.79:4300
+      FLIGHTDECK_INGEST_KEY: ${{ secrets.FLIGHTDECK_INGEST_KEY }}
+      ARTIFACTS: regression-*-results
+      WORKFLOW_FILE: regression.yml
+    steps:
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          sparse-checkout: |
+            src/redteam/flightdeckReport.ts
+            package.json
+          sparse-checkout-cone-mode: false
+      - name: Download this run's results
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.ARTIFACTS }}
+          path: fd-current
+      - name: Download this run's earlier sync state (re-run idempotency)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: flightdeck-sync-state
+          path: fd-state
+      - name: Download earlier runs' results (previous result per scenario)
+        # The previous recorded result decides whether a failure is new (pass ->
+        # fail, or no earlier result) or a repeat (fail -> fail, files nothing).
+        # Most runs of this workflow end at `plan` with no results, so more
+        # earlier runs are listed than in the nightly; up to 5 with results are read.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p fd-previous
+          ids=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW_FILE" --branch main --status completed --limit 60 \
+                  --json databaseId,conclusion \
+                  --jq '.[] | select(.conclusion == "success" or .conclusion == "failure") | .databaseId')
+          got=0
+          for id in $ids; do
+            [ "$id" = "$GITHUB_RUN_ID" ] && continue
+            [ "$got" -ge 5 ] && break
+            if gh run download "$id" --repo "$GITHUB_REPOSITORY" --pattern "$ARTIFACTS" --dir "fd-previous/$id" 2>/dev/null; then
+              got=$((got + 1))
+            fi
+          done
+          find fd-previous -name summary.json | sort || true
+      - name: File new failures
+        continue-on-error: true
+        run: |
+          NODE=/opt/homebrew/opt/node@24/bin/node # not on the runner's PATH (its nvm entry is stale)
+          [ -x "$NODE" ] || NODE=$(command -v node || true)
+          if [ -z "$NODE" ] || [ ! -f src/redteam/flightdeckReport.ts ]; then
+            echo "WARNING: Flightdeck eval sync skipped: node or the script is missing on the self-hosted runner." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          summaries=$(find fd-current -name summary.json 2>/dev/null | sort)
+          # No summary at all: the harness never finished. Name the expected
+          # file so the script reports it as an infrastructure failure.
+          [ -n "$summaries" ] || summaries=fd-current/regression-text-results/summary.json
+          prev=()
+          for d in $(find fd-previous -name summary.json -exec dirname {} \; 2>/dev/null | sort -u); do prev+=(--previous "$d"); done
+          "$NODE" src/redteam/flightdeckReport.ts \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --state fd-state/flightdeck-state.json "${prev[@]}" $summaries \
+            || echo "WARNING: Flightdeck eval sync exited non-zero; see the step log." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep the sync state for a re-run of this run
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: flightdeck-sync-state
+          path: fd-state/flightdeck-state.json
+          if-no-files-found: ignore
+          overwrite: true
