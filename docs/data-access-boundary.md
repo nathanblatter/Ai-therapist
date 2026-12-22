@@ -301,8 +301,22 @@ Every other row is served with no text and a reason:
 | `leak_check_errored` | the leak check could not run |
 | `leak_flagged` | the check says an identifier may remain and nobody has reviewed it |
 | `legacy_unverified` | text stored in the redacted column without redaction or a check: notable-moment bookmarks written before ai-therapist-497 (re-queue with `src/database/scripts/requeueLegacyNotableMoments.ts`) and staff messages typed into a session |
+| `not_redacted` | a notable-moment bookmark written since ai-therapist-497: the model's sentence about the conversation is stored in the raw column only and no redacted copy is ever made (see below) |
 
 Stored data is never modified by the gate; it only decides what is served.
+
+**Notable moments are not redacted at all.** Since ai-therapist-497 a
+`flag_notable_moment` row keeps the model's sentence in `content` with a NULL
+redacted column, and it is outside the redaction scope
+(`src/server/db/redactionScope.ts`), so the end-of-session job never gives it
+a redacted copy. Under the gate such a row is withheld as `not_redacted` and
+is counted on the Data Retention page; with the gate off a researcher sees an
+empty row for an ended session, as before. Putting notable moments through
+redaction means widening the scope, and the scope predicate is pinned by the
+`session_integrity_flags` view of migration 141 (a test compares the view's
+SQL with the code), so that change needs its own migration that replaces the
+view. It is not part of this gate. Rows written before ai-therapist-497 hold
+the sentence in the redacted column as well and are `legacy_unverified`.
 
 ### 8.3 Raw-derived records
 

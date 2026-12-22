@@ -31,6 +31,10 @@ export const REDACTION_HOLD_REASONS = [
   /** Text that was written into the redacted column without going through
    *  redaction or a check (old notable-moment bookmarks, staff messages). */
   'legacy_unverified',
+  /** A notable-moment bookmark: the model's sentence about the conversation,
+   *  stored in the raw column only. These rows are outside the redaction
+   *  scope, so no redacted copy is ever made and there is nothing to serve. */
+  'not_redacted',
 ] as const;
 
 export type RedactionHoldReason = (typeof REDACTION_HOLD_REASONS)[number];
@@ -47,6 +51,7 @@ export const REDACTION_HOLD_LABELS: Record<RedactionHoldReason, string> = {
   leak_check_errored: 'Pending verification: the leak check could not run',
   leak_flagged: 'Pending verification: the leak check flagged this message for review',
   legacy_unverified: 'Pending verification: this text was stored without redaction and has not been checked',
+  not_redacted: 'Withheld: this note was written from the unredacted conversation and has no redacted copy',
 };
 
 /** Short names for the Data Retention breakdown. */
@@ -57,6 +62,7 @@ export const REDACTION_HOLD_SHORT_LABELS: Record<RedactionHoldReason, string> = 
   leak_check_errored: 'Leak check errored',
   leak_flagged: 'Leak flagged, not reviewed',
   legacy_unverified: 'Legacy unverified text',
+  not_redacted: 'Notable moment, never redacted',
 };
 
 /**

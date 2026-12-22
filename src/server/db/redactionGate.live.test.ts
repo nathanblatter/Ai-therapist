@@ -3,19 +3,20 @@
 // beside an ungated one, the Data Retention breakdown, the duty state read
 // from the data-access audit, and the legacy notable-moment listing. Run on
 // actual jsonb rows in every shape the pipeline has written.
-// Skipped unless asked for:
+// Run by CI (the sql-tests job of .github/workflows/pr-verify.yml); skipped
+// in the unit suite unless asked for:
 //
 //   REDACTION_GATE_SQL_DATABASE_URL=postgresql://.../rt_scratch_db \
 //     npx vitest run src/server/db/redactionGate.live.test.ts
 //
 // The database must be a THROWAWAY one at the migration head
-// (src/database/scripts/migrateFromScratch.ts) with nothing else in it: the
-// breakdown is counted over the whole database. The file refuses any database
+// (src/database/scripts/migrateFromScratch.ts). The file refuses any database
 // whose name does not start with `rt_` or contain `scratch`. It writes rows
 // under throwaway users and deletes them afterwards. No OpenAI call: the
 // re-queue test passes a fake redactor and a fake verifier.
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import pg from 'pg';
+import { REDACTION_HOLD_REASONS } from '../../shared/researcherRedactionGate.js';
 
 const URL_ = process.env.REDACTION_GATE_SQL_DATABASE_URL ?? '';
 const dbName = (() => {
@@ -157,11 +158,24 @@ const SHAPES: Record<string, Shape> = {
     metadata: { category: 'disclosure', reason: 'Sarah told me about her brother' },
     expected: 'legacy_unverified',
   },
+  // Since ai-therapist-497: the model's sentence in the raw column only, and
+  // out of the redaction scope, so it never gets a redacted copy. Withheld by
+  // name, not served as an empty row.
   newNotableMoment: {
     role: 'system',
     type: 'notable_moment',
+    content: '[disclosure] Sarah told me about her brother',
     redacted: null,
-    metadata: { category: 'disclosure', reason: 'x' },
+    metadata: { category: 'disclosure', reason: 'Sarah told me about her brother' },
+    expected: 'not_redacted',
+  },
+  // The same row after the retention wipe cleared its raw text: nothing left.
+  wipedNotableMoment: {
+    role: 'system',
+    type: 'notable_moment',
+    content: null,
+    redacted: null,
+    metadata: { category: 'disclosure' },
     expected: null,
   },
   adminMessage: {
@@ -194,11 +208,16 @@ const SHAPES: Record<string, Shape> = {
 };
 
 const HELD = Object.entries(SHAPES).filter(([, s]) => s.expected !== null);
+type Breakdown = Awaited<ReturnType<typeof getUnverifiedSessionBreakdown>>;
+let baseline: Breakdown;
+let baselineDayOld: Breakdown;
 
 describe.skipIf(!LIVE)('researcher redaction gate against a scratch Postgres (harness PRD R3)', () => {
   beforeAll(async () => {
     pool = new pg.Pool({ connectionString: URL_, max: 4 });
     holder.pool = pool;
+    baseline = await getUnverifiedSessionBreakdown();
+    baselineDayOld = await getUnverifiedSessionBreakdown(60 * 24);
     const org = await q(`SELECT org_id FROM organizations ORDER BY org_id LIMIT 1`);
     const orgId = org.rows[0].org_id as number;
     userId = (
@@ -377,28 +396,26 @@ describe.skipIf(!LIVE)('researcher redaction gate against a scratch Postgres (ha
   });
 
   it('the Data Retention breakdown counts sessions and messages by reason, and a clean session not at all', async () => {
+    // Counted over the whole database, so everything is compared with the
+    // reading taken before this file wrote a row (CI shares one database).
     const b = await getUnverifiedSessionBreakdown();
-    // The scratch database holds only this file's sessions.
-    expect(b.sessions).toBe(2);
-    expect(b.sessionsStillCrisisFlagged).toBe(1);
-    const expectedMessages: Record<string, number> = {};
-    for (const [, s] of HELD) expectedMessages[s.expected!] = (expectedMessages[s.expected!] ?? 0) + 1;
+    expect(b.sessions - baseline.sessions).toBe(2);
+    expect(b.sessionsStillCrisisFlagged - baseline.sessionsStillCrisisFlagged).toBe(1);
+    const expectedMessages: Record<string, number> = Object.fromEntries(REDACTION_HOLD_REASONS.map((r) => [r, 0]));
+    for (const [, s] of HELD) expectedMessages[s.expected!] += 1;
     expectedMessages.leak_check_pending += 1; // the flagged session's row
-    expect(b.messagesByReason).toEqual({
-      redaction_failed: 0,
-      redaction_pending: 0,
-      leak_check_pending: 0,
-      leak_check_errored: 0,
-      leak_flagged: 0,
-      legacy_unverified: 0,
-      ...expectedMessages,
-    });
-    expect(b.sessionsByReason.leak_check_pending).toBe(2);
-    expect(b.sessionsByReason.legacy_unverified).toBe(1);
-    expect(b.sessionsByReason.leak_flagged).toBe(1);
+    const added = (now: Record<string, number>, before: Record<string, number>) =>
+      Object.fromEntries(REDACTION_HOLD_REASONS.map((r) => [r, now[r] - before[r]]));
+    expect(added(b.messagesByReason, baseline.messagesByReason)).toEqual(expectedMessages);
+    // Every reason occurs in the first session; the flagged one adds a second
+    // session to leak_check_pending. The verified session adds nothing.
+    expect(added(b.sessionsByReason, baseline.sessionsByReason)).toEqual(
+      Object.fromEntries(REDACTION_HOLD_REASONS.map((r) => [r, r === 'leak_check_pending' ? 2 : 1])),
+    );
     expect(b.oldestEndedAt).not.toBeNull();
-    // A session that ended a moment ago is not counted yet.
-    expect((await getUnverifiedSessionBreakdown(60 * 24)).sessions).toBe(0);
+    // A session that ended two hours ago is not counted at a one-day minimum age.
+    const dayOld = await getUnverifiedSessionBreakdown(60 * 24);
+    expect(dayOld.sessions).toBe(baselineDayOld.sessions);
   });
 
   it('the recheck listing: errored rows only by default; with includeUnchecked also the leak_check_pending ones', async () => {

@@ -32,9 +32,9 @@ const panel = (unverified: UnverifiedBreakdown | null, gate_enabled = false) =>
   );
 
 describe('a withheld message', () => {
-  it('every reason has wording that says the text is pending verification', () => {
+  it('every reason has wording that says the text is withheld or pending verification', () => {
     for (const reason of REDACTION_HOLD_REASONS) {
-      expect(REDACTION_HOLD_LABELS[reason]).toMatch(/^Pending verification: /);
+      expect(REDACTION_HOLD_LABELS[reason]).toMatch(/^(Pending verification|Withheld): /);
       expect(REDACTION_HOLD_SHORT_LABELS[reason].length).toBeGreaterThan(0);
       expect(renderToStaticMarkup(createElement(RedactionHoldNote, { reason }))).toContain(
         REDACTION_HOLD_LABELS[reason],

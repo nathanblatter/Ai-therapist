@@ -26,6 +26,14 @@ describe('redactionHoldReasonSql', () => {
     }
   });
 
+  it('a notable moment with raw text and no redacted copy is withheld by name, before the out-of-scope pass-through', () => {
+    const sql = redactionHoldReasonSql('m');
+    const named = sql.indexOf("m.message_type = 'notable_moment'");
+    expect(named).toBeGreaterThan(-1);
+    expect(sql.slice(named, named + 200)).toContain("THEN 'not_redacted'");
+    expect(named).toBeLessThan(sql.indexOf('THEN NULL'));
+  });
+
   it('a passing check must be a literal false: null and absent are not', () => {
     expect(redactionHoldReasonSql('m')).toContain("(m.metadata->'redaction_check'->>'flagged') = 'false'");
   });

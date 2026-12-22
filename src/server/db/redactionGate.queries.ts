@@ -130,7 +130,8 @@ function emptyByReason(): Record<RedactionHoldReason, number> {
  * switch would withhold. Same population as the redaction backlog: ended
  * sessions older than `minAgeMinutes`, sandbox accounts and demo sessions
  * excluded. Every message row is classified, in scope for redaction or not
- * (that is where the legacy unverified text lives). Counts and one timestamp
+ * (that is where the legacy unverified text lives, and the notable-moment
+ * notes that never get a redacted copy). Counts and one timestamp
  * only: no message text, no session ids.
  */
 export async function getUnverifiedSessionBreakdown(
@@ -154,7 +155,7 @@ export async function getUnverifiedSessionBreakdown(
           AND ts.ended_at < NOW() - make_interval(mins => $1::int)
           AND ts.is_demo IS NOT TRUE
           AND u.is_sandbox IS NOT TRUE
-          AND (m.content_redacted IS NOT NULL OR ${redactableRowsSql('m')})
+          AND (m.content_redacted IS NOT NULL OR ${redactableRowsSql('m')} OR m.message_type = 'notable_moment')
      ),
      only_held AS (SELECT * FROM held WHERE reason IS NOT NULL),
      totals AS (

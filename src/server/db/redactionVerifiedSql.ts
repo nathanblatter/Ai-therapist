@@ -26,6 +26,14 @@
 //     and that contains nothing of the participant (BY_CONSTRUCTION below);
 //   - the leak check ran on this text, answered, and did not flag it.
 //
+// One kind of row outside the scope is withheld by name: a notable-moment
+// bookmark (flag_notable_moment, ai-therapist-497) stores the model's sentence
+// about the conversation in `content` with a NULL redacted column, and the
+// redaction job never visits it (db/redactionScope.ts; the scope predicate is
+// pinned by the session_integrity_flags view of migration 141, so widening it
+// needs its own migration). It has no text to serve, and it says so
+// ('not_redacted') instead of reading as an empty row.
+//
 // Everything else is withheld. In particular a row that was never checked is
 // 'leak_check_pending': unknown, and unknown is not clean. So is a row whose
 // text was edited after its last check (metadata.edited_at is written by
@@ -125,6 +133,8 @@ export function redactionHoldReasonSql(alias?: string): string {
   const meta = `COALESCE(${q}metadata, '{}'::jsonb)`;
   const reason = (r: RedactionHoldReason) => `'${r}'`;
   return `(CASE
+      WHEN ${q}content_redacted IS NULL AND ${q}message_type = 'notable_moment'
+           AND btrim(COALESCE(${q}content, '')) <> '' THEN ${reason('not_redacted')}
       WHEN ${q}content_redacted IS NULL AND NOT ${inScope} THEN NULL
       WHEN ${q}content_redacted IS NULL AND (${meta} ? 'redaction_error') THEN ${reason('redaction_failed')}
       WHEN ${q}content_redacted IS NULL THEN ${reason('redaction_pending')}

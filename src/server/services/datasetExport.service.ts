@@ -1245,7 +1245,7 @@ export const GATED_TRANSCRIPT_FILES: DatasetFileSpec[] = [
         source: 'db/redactionVerifiedSql.ts redactionHoldReasonSql',
         values: REDACTION_HOLD_REASONS.join(', '),
         notes:
-          'Why the text of this row is withheld; empty when the text is exported. redaction_failed: redaction was attempted and failed or was rejected. redaction_pending: not redacted yet. leak_check_pending: redacted, but the leak check has not run on this text (never checked, or edited since its last check). leak_check_errored: the check could not run. leak_flagged: the check says an identifier may remain and nobody has reviewed it. legacy_unverified: text stored in the redacted column without redaction or a check. Unknown is never exported as clean.',
+          'Why the text of this row is withheld; empty when the text is exported. redaction_failed: redaction was attempted and failed or was rejected. redaction_pending: not redacted yet. leak_check_pending: redacted, but the leak check has not run on this text (never checked, or edited since its last check). leak_check_errored: the check could not run. leak_flagged: the check says an identifier may remain and nobody has reviewed it. legacy_unverified: text stored in the redacted column without redaction or a check. not_redacted: a notable-moment note with no redacted copy (only where such rows are exported). Unknown is never exported as clean.',
       },
       {
         name: 'unverified_speech',

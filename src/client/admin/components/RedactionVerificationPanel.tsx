@@ -38,6 +38,8 @@ const REASON_EXPLANATION: Record<RedactionHoldReason, string> = {
   leak_flagged: 'The leak check says an identifier may remain. Cleared by a review in Redaction Review.',
   legacy_unverified:
     'Text stored in the redacted column without redaction or a check: old notable-moment bookmarks (requeueLegacyNotableMoments script) and staff messages typed into a session.',
+  not_redacted:
+    'A notable-moment bookmark: the model wrote it from the unredacted conversation and it has no redacted copy. Notable moments are not put through redaction, so these stay withheld (a change to the redaction scope would be needed).',
 };
 
 export function unverifiedHeadline(v: RedactionVerification): string {
