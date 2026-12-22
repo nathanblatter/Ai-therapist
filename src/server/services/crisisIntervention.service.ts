@@ -596,6 +596,7 @@ export function shouldSteer(sessionId: string, riskScore: number, force = false)
 export function clearSteeringState(sessionId: string): void {
   steeringLastSent.delete(sessionId);
   pendingSteers.delete(sessionId);
+  steerSuperseded.delete(sessionId);
   pendingLadder.delete(sessionId);
   riskCheckRequiredAt.delete(sessionId);
   riskCheckUndeliveredNotedAt.delete(sessionId);
@@ -823,6 +824,32 @@ function holdSteer(sessionId: string, steer: Omit<PendingSteer, 'at'>, opts: { c
   pendingSteers.set(sessionId, { ...steer, at: now });
 }
 
+/** When a newer steer last reached the model, by session, and its rank. */
+const steerSuperseded = new Map<string, { rank: 1 | 2; at: number }>();
+
+/**
+ * A newer steer of this rank reached the model the ordinary way: a copy held
+ * here of the same or a lower rank no longer answers the latest turn, exactly
+ * like its stored row (supersedeOwedSteers). Also one that is being sent at
+ * this moment: it is not put back if that send fails.
+ */
+function dropHeldSteer(sessionId: string, rank: 1 | 2): void {
+  steerSuperseded.set(sessionId, { rank, at: Date.now() });
+  if (steerSuperseded.size > 1000) {
+    for (const id of steerSuperseded.keys()) {
+      if (steerSuperseded.size <= 500) break;
+      if (id !== sessionId) steerSuperseded.delete(id);
+    }
+  }
+  const held = pendingSteers.get(sessionId);
+  if (held && held.rank <= rank) pendingSteers.delete(sessionId);
+}
+
+function supersededSince(sessionId: string, held: PendingSteer): boolean {
+  const newer = steerSuperseded.get(sessionId);
+  return newer !== undefined && newer.rank >= held.rank && newer.at >= held.at;
+}
+
 /** Test hook. */
 export function _pendingSteerCountForTests(): number {
   return pendingSteers.size;
@@ -1022,7 +1049,9 @@ async function deliverHeldCopy(
       // steer whose stored row could not be written is not lost with this
       // one attempt (audit 484 recount 3, path 16). The sweep tries it again
       // until it is too old; the failure is logged once per copy.
-      if (!pendingSteers.has(sessionId)) pendingSteers.set(sessionId, { ...held, failedOnce: true });
+      if (!pendingSteers.has(sessionId) && !supersededSince(sessionId, held)) {
+        pendingSteers.set(sessionId, { ...held, failedOnce: true });
+      }
       if (held.failedOnce) return null;
     }
     await logInterventionAction(sessionId, held.rank === 2 ? 'safety_protocol' : 'risk_steering', {
@@ -1290,6 +1319,7 @@ export async function maybeSteerSession(
     delivered = true;
     // An older debt of this rank no longer answers the latest turn.
     supersedeOwedSteers(sessionId, ['risk_steering']);
+    dropHeldSteer(sessionId, 1);
     if (crisisLine) markVoiceCrisisLineRequested(sessionId);
     if (attach) {
       markVoiceHeadsUpRequested(sessionId, {
@@ -1722,6 +1752,7 @@ async function executeHighRiskResponse(
         protocolInjected = true;
         // Older debts no longer answer the latest turn.
         supersedeOwedSteers(sessionId, ['safety_protocol', 'risk_steering']);
+        dropHeldSteer(sessionId, 2);
         await logInterventionAction(sessionId, 'safety_protocol', {
           riskScore,
           ...subjectDetail,

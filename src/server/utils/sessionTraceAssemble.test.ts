@@ -1350,6 +1350,27 @@ describe('other shapes', () => {
     expect(line('declared_after_call_finished', { was: 'unmonitored_end_failed' })).toContain(
       'an attempt to end the session as unmonitored failed',
     );
+    expect(line('unmonitored_already_ended', { attempts: 2, page: 'delivered' })).toBe(
+      'Unmonitored session: it had already ended when the server went to end it as unmonitored ' +
+        '(attempt 2; on-call page delivered)',
+    );
+    expect(line('monitoring_back', { attempts: 2, page: 'delivered' })).toMatch(
+      /^Monitoring is back: the server stopped trying to end the session/,
+    );
+    expect(line('declared_after_call_finished', { was: 'monitoring_back' })).toContain(
+      'the server went to end the session and did not have to',
+    );
+    const unknown = find(
+      assembleSessionTrace(
+        records([session('s')], {
+          integrityEvents: readOk([
+            integrity('s', 100, 'monitoring_state_unknown', 'socket_closed_no_word', { detail: { gap_ms: 41_000 } }),
+          ]),
+        }),
+      ).events,
+      (e) => e.kind === 'integrity_event',
+    ).summary;
+    expect(unknown).toMatch(/^Call state unknown: .*\(no monitoring connection for 41 s when recorded\)$/);
     for (const reason of ['unmonitored_ended', 'unmonitored_end_failed', 'unmonitored_no_risk']) {
       expect(line(reason, {})).not.toContain('the length of the gap is not known');
     }

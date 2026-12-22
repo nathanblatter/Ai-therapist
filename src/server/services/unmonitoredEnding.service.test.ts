@@ -8,6 +8,19 @@ vi.mock('./harnessStateNotice.js', () => ({ emitHarnessStateNotice: m.emit }));
 vi.mock('./sessionIntegrity.service.js', () => ({ noteIntegrityEvent: m.noteIntegrityEvent }));
 vi.mock('./crisisAlert.service.js', () => ({ sendCrisisAlert: m.sendCrisisAlert }));
 
+// The row is not available here (no migration 159): this process's memory
+// alone. With it: unmonitoredPages.test.ts.
+vi.mock('../db/harnessState.queries.js', () => ({ sessionParticipation: async () => 'participant' }));
+vi.mock('../db/unmonitoredEnd.queries.js', () => ({
+  claimEndPage: async () => ({ claim: 'unavailable' }),
+  recordEndPage: async () => false,
+  claimEndCorrection: async () => false,
+  recordEndFailure: async () => null,
+  claimEndAttempt: async () => ({ claim: 'unavailable' }),
+  sidebandOpenedWithin: async () => false,
+  readEndState: async () => null,
+}));
+
 import {
   _resetUnmonitoredEndingsForTests,
   forgetUnmonitoredEnd,
@@ -15,7 +28,6 @@ import {
   settleUnmonitoredEnd,
   unmonitoredEndBackoffMs,
   unmonitoredEndDue,
-  unmonitoredEndPaged,
   UNMONITORED_END_RETRY_BASE_MS,
   UNMONITORED_END_RETRY_MAX_MS,
 } from './unmonitoredEnding.service.js';
@@ -60,22 +72,20 @@ describe('the backoff', () => {
     expect(unmonitoredEndBackoffMs(3)).toBe(40_000);
     expect(unmonitoredEndBackoffMs(20)).toBe(UNMONITORED_END_RETRY_MAX_MS);
   });
-  it('a session never tried is due; a failed one is not until its backoff is over; forgetting it makes it due', () => {
+  it('a session never tried is due; a failed one is not until its backoff is over; forgetting it makes it due', async () => {
     expect(unmonitoredEndDue('s1')).toBe(true);
-    const settled = settle({ result: 'failed', page: 'delivered', failure: 'end_failed' });
+    const settled = await settle({ result: 'failed', page: 'delivered', failure: 'end_failed' });
     expect(settled.retryInMs).toBe(UNMONITORED_END_RETRY_BASE_MS);
     expect(unmonitoredEndDue('s1')).toBe(false);
     expect(unmonitoredEndDue('s1', Date.now() + UNMONITORED_END_RETRY_BASE_MS + 1)).toBe(true);
-    expect(unmonitoredEndPaged('s1')).toBe(true);
     forgetUnmonitoredEnd('s1');
     expect(unmonitoredEndDue('s1')).toBe(true);
-    expect(unmonitoredEndPaged('s1')).toBe(false);
   });
 });
 
 describe('the words follow from the outcome', () => {
-  it('ended and paged', () => {
-    settle({ result: 'ended', page: 'delivered' });
+  it('ended and paged', async () => {
+    await settle({ result: 'ended', page: 'delivered' });
     expect(m.emit.mock.calls).toEqual([
       [
         's1',
@@ -85,15 +95,15 @@ describe('the words follow from the outcome', () => {
     ]);
     expect(m.noteIntegrityEvent.mock.calls[0][0]).toMatchObject({ kind: 'sideband_gap', reason: 'unmonitored_ended' });
   });
-  it('ended, page not delivered', () => {
-    settle({ result: 'ended', page: 'not_delivered' });
+  it('ended, page not delivered', async () => {
+    await settle({ result: 'ended', page: 'not_delivered' });
     expect(m.emit.mock.calls[0][1]).toBe('unmonitored_ended_not_paged');
     expect(m.emit.mock.calls[0][2]).toBe(
       `Unmonitored session: ${WHAT} It was ended as an unmonitored session. The on-call page was NOT delivered. Review the session.`,
     );
   });
-  it('failed: never "ended", never "being ended"', () => {
-    settle({ result: 'failed', page: 'not_delivered', failure: 'end_failed' });
+  it('failed: never "ended", never "being ended"', async () => {
+    await settle({ result: 'failed', page: 'not_delivered', failure: 'end_failed' });
     expect(m.emit.mock.calls[0][1]).toBe('unmonitored_end_failed');
     expect(m.emit.mock.calls[0][2]).toBe(
       `Unmonitored session: ${WHAT} Ending it FAILED (attempt 1): the call may still be running with no crisis detection. ` +
@@ -101,13 +111,13 @@ describe('the words follow from the outcome', () => {
     );
     expect(m.sendCrisisAlert).not.toHaveBeenCalled();
   });
-  it('not active: nothing is said and nothing is recorded as an ending', () => {
-    expect(settle({ result: 'not_active', page: 'not_attempted' }).retryInMs).toBeNull();
+  it('not active: nothing is said and nothing is recorded as an ending', async () => {
+    expect((await settle({ result: 'not_active', page: 'not_attempted' })).retryInMs).toBeNull();
     expect(m.emit).not.toHaveBeenCalled();
     expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
   });
-  it('the sideband path says nothing when its ending works the first time (as before), and records it', () => {
-    settle({ result: 'ended', page: 'delivered' }, { source: 'sideband' });
+  it('the sideband path says nothing when its ending works the first time (as before), and records it', async () => {
+    await settle({ result: 'ended', page: 'delivered' }, { source: 'sideband' });
     expect(m.emit).not.toHaveBeenCalled();
   });
   it('every new status has a fixed line, and every new reason a trace line', () => {
@@ -115,6 +125,7 @@ describe('the words follow from the outcome', () => {
       'unmonitored_ended',
       'unmonitored_ended_not_paged',
       'unmonitored_end_failed',
+      'unmonitored_already_ended',
       'steer_not_stored',
     ] as const) {
       expect(HARNESS_STATE_STATUSES[status].alarming).toBe(true);
@@ -122,7 +133,13 @@ describe('the words follow from the outcome', () => {
     }
     expect(HARNESS_STATE_STATUSES.unmonitored_end_failed.topic).toBe('monitoring');
     expect(HARNESS_STATE_STATUSES.steer_not_stored.topic).toBe('steer');
-    for (const reason of ['unmonitored_ended', 'unmonitored_end_failed', 'unmonitored_no_risk']) {
+    for (const reason of [
+      'unmonitored_ended',
+      'unmonitored_end_failed',
+      'unmonitored_already_ended',
+      'monitoring_back',
+      'unmonitored_no_risk',
+    ]) {
       expect(describeIntegrityEvent({ kind: 'sideband_gap', reason })).not.toBe(
         `Server detached from the call: ${reason}`,
       );

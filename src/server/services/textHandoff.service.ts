@@ -523,7 +523,12 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
   // (and that has not been re-scored since) is not "none" or "medium". It is
   // unknown, the path an unscored turn at the cut already takes. High stands.
   if (unknownFloorOn && call.severity !== 'high' && call.severity !== 'unknown') {
-    if (await hasUnresolvedUnknownTurn(seededFrom)) {
+    // (With sideband_gap_enforcement on a monitoring gap counts as one: this
+    // call's own, not an earlier session's.)
+    const unresolved = sidebandGapEnforcementOn()
+      ? await hasUnresolvedUnknownTurn(seededFrom, null, null, [continuedFrom])
+      : await hasUnresolvedUnknownTurn(seededFrom);
+    if (unresolved) {
       log.warn(`[handoff] ${short}...'s chain holds a turn that could not be assessed; risk treated as unknown`);
       call = { severity: 'unknown', riskScore: null };
     }
@@ -540,9 +545,11 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
   // never "none". With the switch off the read is off the hand-off's path
   // and nothing below it differs.
   if (sidebandGapEnforcementOn()) {
-    // With the switch on, ANY gap longer than the vendor's replay counts
-    // (audit 484 recount 3, row 18 residual 3): what was said in it was
-    // never scored and cannot be scored later.
+    // With the switch on, any gap of THIS call in which speech could have
+    // been missed counts (audit 484 recount 3, row 18 residual 3): measured
+    // longer than the vendor's replay, or declared. What was said in it was
+    // never scored and cannot be scored later. Of the earlier sessions of
+    // the chain, only a gap declared on risk, as before.
     const debt = await readHandoffSteerDebt(seededFrom, HANDOFF_RISK_READ_TIMEOUT_MS, { anyGap: true });
     if (debt !== 'none' && debt !== 'unavailable') {
       noteIncompleteHandoffRead(input.chatSessionId, continuedFrom, handoffDebtReason(debt));

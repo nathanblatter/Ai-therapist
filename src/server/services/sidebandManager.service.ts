@@ -1316,11 +1316,7 @@ export class SidebandManager {
    * and page the study team, because this is an operational failure a human
    * needs to know about rather than a console line.
    */
-  private async failClosedUnmonitored(
-    sessionId: string,
-    reason: string,
-    opts: { skipPage?: boolean } = {},
-  ): Promise<UnmonitoredEndOutcome> {
+  private async failClosedUnmonitored(sessionId: string, reason: string): Promise<UnmonitoredEndOutcome> {
     // What became of it is RETURNED (harness PRD row 18): a caller records
     // "ended" and tells staff so only once that is true, and retries when it
     // is not. An outcome that is not known is 'failed', never 'ended'.
@@ -1345,31 +1341,28 @@ export class SidebandManager {
       );
 
       // Alert first: if the teardown itself fails, the page still went out.
-      // (A retry of an ending whose page was delivered does not page again.)
-      if (!opts.skipPage) {
-        try {
-          const { sendCrisisAlert } = await import('./crisisAlert.service.js');
-          const delivered = await sendCrisisAlert(
-            `AI-Therapist: voice session ${sessionId.substring(0, 12)}... lost its monitoring connection ` +
-              `(${reason}) and was ended automatically. No crisis detection was running on that session ` +
-              'after the disconnect. Review the transcript.',
-          );
-          page = delivered === true ? 'delivered' : 'not_delivered';
-        } catch (err) {
-          page = 'not_delivered';
-          console.error('[Live] Failed to page on unmonitored session:', err);
-        }
-      }
+      // ONE page per monitoring gap, whichever trigger, attempt or app
+      // instance gets here first (unmonitoredEnding pageUnmonitoredOnce).
+      const { pageUnmonitoredOnce } = await import('./unmonitoredEnding.service.js');
+      page = await pageUnmonitoredOnce(
+        sessionId,
+        `AI-Therapist: voice session ${sessionId.substring(0, 12)}... lost its monitoring connection ` +
+          `(${reason}) and was ended automatically. No crisis detection was running on that session ` +
+          'after the disconnect. Review the transcript.',
+      );
 
       try {
         const { serverEndSession } = await import('./sessionLifecycle.service.js');
-        await serverEndSession(sessionId, {
+        const endedHere = await serverEndSession(sessionId, {
           endedBy: 'system',
           reason: 'sideband_lost',
           message:
             'Your session ended because the connection to our monitoring system was lost. ' +
             'Nothing you shared was lost. You can start a new session whenever you are ready.',
         });
+        // The participant (or another path) ended it between the status read
+        // and here: this call ended nothing, and nothing may say it did.
+        if (endedHere === false) return { result: 'not_active', page };
       } catch (err) {
         console.error(`[Live] failClosedUnmonitored could not end ${sessionId.substring(0, 12)}...:`, err);
         // The ending threw. It may have got as far as the status change: only
@@ -1405,21 +1398,20 @@ export class SidebandManager {
    * vendor rejected, a reconnect that ran out): an ending that FAILED is put
    * on record, staff are told the call may still be running, and it is tried
    * again with a backoff (services/unmonitoredEnding.service). When the
-   * ending works, nothing here differs from before. Never throws.
+   * first attempt works, nothing here differs from before. Never throws.
    */
   private async failClosedOrRetry(sessionId: string, reason: string): Promise<void> {
     try {
-      const outcome = (await this.failClosedUnmonitored(sessionId, reason)) as UnmonitoredEndOutcome | undefined;
-      // An outcome that is not known is not "ended".
-      if (outcome && outcome.result !== 'failed') return;
-      const { retryUnmonitoredEnd } = await import('./unmonitoredEnding.service.js');
-      retryUnmonitoredEnd({ sessionId, reason, first: outcome }, async (skipPage) => {
-        // Monitoring came back between attempts (the browser rejoined and the
-        // attach worked): the session is no longer unmonitored, so it is not
-        // ended for a gap that is over.
-        if (this.isConnected(sessionId)) return { result: 'not_active', page: 'not_attempted' };
-        return this.failClosedUnmonitored(sessionId, reason, { skipPage });
-      });
+      const outcome = await this.failClosedUnmonitored(sessionId, reason);
+      const { handleSidebandEnding } = await import('./unmonitoredEnding.service.js');
+      await handleSidebandEnding({ sessionId, reason, outcome }, async () =>
+        // Monitoring came back here between attempts: the session is not
+        // ended for a gap that is over. (Another instance's is read from the
+        // watch row before this is called.)
+        this.isConnected(sessionId)
+          ? { result: 'not_active', page: 'not_attempted', why: 'monitoring_back' }
+          : this.failClosedUnmonitored(sessionId, reason),
+      );
     } catch (err) {
       console.error(`[Live] could not handle the failed ending of ${sessionId.substring(0, 12)}...:`, err);
     }
@@ -2359,12 +2351,8 @@ export class SidebandManager {
    * takes. Returns what became of it (ended, not active, or FAILED: the
    * caller records and retries). Never throws.
    */
-  async endUnmonitoredSession(
-    sessionId: string,
-    reason: string,
-    opts: { skipPage?: boolean } = {},
-  ): Promise<UnmonitoredEndOutcome> {
-    return this.failClosedUnmonitored(sessionId, reason, opts);
+  async endUnmonitoredSession(sessionId: string, reason: string): Promise<UnmonitoredEndOutcome> {
+    return this.failClosedUnmonitored(sessionId, reason);
   }
 
   private startKeepalive(sessionId: string): void {
@@ -4181,6 +4169,9 @@ export class SidebandManager {
         `[Live] Sideband for ${sessionId.substring(0, 12)}... closed normally (1000) WITHOUT session.closed: ` +
           'whether the call ended is not known. No reconnect is scheduled; the gap watch judges it.',
       );
+      void import('./sidebandGapWatch.service.js')
+        .then((m) => m.noteSidebandStateUnknown(sessionId))
+        .catch((err: unknown) => console.error('[Live] Could not mark the call state as unknown:', err));
     }
 
     // Flush pending fragments before losing them with the connection.

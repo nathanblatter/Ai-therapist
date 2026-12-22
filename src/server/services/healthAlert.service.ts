@@ -28,6 +28,7 @@ const log = createLogger('healthAlert');
 export type AlertingComponent =
   | 'paging'
   | 'vendor'
+  | 'gap_watch'
   | 'safety_switches'
   | 'safety_writes'
   | 'safety_jobs'
@@ -36,6 +37,7 @@ export type AlertingComponent =
 const LABEL: Record<AlertingComponent, string> = {
   paging: 'On-call paging',
   vendor: 'Voice vendor connection',
+  gap_watch: 'Monitoring gap watch',
   safety_switches: 'Safety switches',
   safety_writes: 'Background safety records',
   safety_jobs: 'Background safety jobs',
@@ -86,6 +88,15 @@ export function raiseComponentDegraded(
     log.error({ err }, `[health] failed to raise the ${component} alert`);
     return false;
   }
+}
+
+/**
+ * The reading an open incident was raised on is no longer known, which is
+ * not "recovered": forget the incident without telling anybody it is over, so
+ * that the next failure of the component is announced. Never throws.
+ */
+export function dropComponentIncident(component: AlertingComponent): void {
+  open.delete(component);
 }
 
 /** The component recovered. Sends one notice if an incident was open; returns

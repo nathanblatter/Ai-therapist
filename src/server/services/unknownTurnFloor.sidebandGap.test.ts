@@ -52,6 +52,12 @@ describe('sideband_gap_enforcement ON: a monitoring gap is an unknown turn nothi
     expect(m.hasMonitoringGapOnRecord.mock.calls).toEqual([[['a'], 7, since]]);
   });
 
+  it('a hand-off: unknown turns of the whole chain, gaps of the call handed off only', async () => {
+    await hasUnresolvedUnknownTurn(['first', 'call'], null, null, ['call']);
+    expect(m.hasFlooredUnknownTurn.mock.calls).toEqual([[['first', 'call'], null, null]]);
+    expect(m.hasMonitoringGapOnRecord.mock.calls).toEqual([[['call'], null, null]]);
+  });
+
   it('no gap and no unknown turn: resolved', async () => {
     expect(await hasUnresolvedUnknownTurn(['a'])).toBe(false);
     expect(m.hasMonitoringGapOnRecord.mock.calls).toEqual([[['a'], null, null]]);

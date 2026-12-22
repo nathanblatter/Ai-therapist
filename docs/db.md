@@ -533,6 +533,26 @@ switch rows and puts 147's view back (open debts and the gap history are lost, n
 Tested against a real Postgres by `src/server/db/harnessState.queries.live.test.ts`
 (`HARNESS_STATE_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
 
+## What was done about ending an unmonitored session (migration 159, review of PR 197)
+
+Seven nullable columns on `sideband_watch`, so that the on-call page and the retry backoff
+hold across app instances and restarts (docs/crisis.md, "How many pages"):
+`end_incident_at`, `end_paged_at`, `end_page_delivered`, `end_correction_at`,
+`end_attempts`, `end_first_failed_at`, `end_next_attempt_at`. They describe the current
+monitoring gap and are current only while `end_incident_at >= seen_at`; the next heartbeat
+makes them stale without naming them. Access: `src/server/db/unmonitoredEnd.queries.ts`.
+
+It also adds the integrity event kind `monitoring_state_unknown` to the CHECK (from the kinds
+it already allows, as migration 156 does). The `session_integrity_flags` view is unchanged
+and does not read it. `sideband_watch.closed_reason = 'state_unknown'` with `closed_at` NULL
+is the same fact on the watch row, and needs no migration.
+
+Additive and idempotent; needs 141 and 154. Until it is applied: one first page per incident
+in each process, no correction page, the backoff per process, the kind not written. Rollback:
+`159_unmonitored_end_state_rollback.sql` drops the columns, deletes the rows of that kind and
+takes it out of the CHECK. Tested by `src/server/db/unmonitoredEnd.queries.live.test.ts`
+(`HARNESS_STATE_SQL_DATABASE_URL`, `sql-tests` CI job).
+
 ## Crisis pipeline fail-closed (migration 152, harness PRD wave 3, audit rows 16 and 25)
 
 `152_crisis_pipeline_fail_closed.sql`: additive, idempotent, seeds no `system_config` row.

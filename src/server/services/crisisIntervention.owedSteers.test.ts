@@ -547,6 +547,38 @@ describe('a memory copy for the debts that had none', () => {
     );
   });
 
+  // Review of PR 197, bound (i): the stored row was superseded, the copy was not.
+  it('a NEWER steer of the same rank that reached the model clears the copy: the old text is not sent after it', async () => {
+    const id = fresh();
+    m.sideband.injectMessage.mockRejectedValueOnce(new Error('socket is not open'));
+    await maybeSteerSession(id, 55, 'medium');
+    expect(sessionsWithHeldSteer()).toContain(id);
+    m.sideband.injectMessage.mockResolvedValue(true);
+    m.sideband.getActiveConnections.mockReturnValue([id]);
+    await executeGraduatedResponse(id, 'high', 92);
+    await _settleBackgroundForTests();
+    expect(sessionsWithHeldSteer()).not.toContain(id);
+    noStore();
+    await deliverPendingSteer(id, 'sweep');
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+  });
+
+  it('a copy whose own send was under way when the newer steer landed is not put back', async () => {
+    const id = fresh();
+    m.sideband.injectMessage.mockRejectedValueOnce(new Error('socket is not open'));
+    await maybeSteerSession(id, 55, 'medium');
+    noStore();
+    m.sideband.getActiveConnections.mockReturnValue([id]);
+    m.sideband.injectMessage.mockResolvedValue(true);
+    m.sideband.tryInject.mockImplementation(async () => {
+      await executeGraduatedResponse(id, 'high', 92);
+      return false;
+    });
+    await deliverPendingSteer(id, 'sweep');
+    await _settleBackgroundForTests();
+    expect(sessionsWithHeldSteer()).not.toContain(id);
+  });
+
   it('a held copy that cannot be sent is KEPT and tried again (it used to be dropped after one attempt)', async () => {
     const id = fresh();
     m.sideband.isConnected.mockReturnValue(false);

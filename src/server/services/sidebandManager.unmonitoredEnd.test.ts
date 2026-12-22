@@ -55,8 +55,7 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const sb = sidebandManager as any;
 const ID = 'sess_unmonitored_end_1';
-const end = (opts?: { skipPage?: boolean }) =>
-  sidebandManager.endUnmonitoredSession(ID, 'no monitoring for 45 s', opts);
+const end = () => sidebandManager.endUnmonitoredSession(ID, 'no monitoring for 45 s');
 const staffEvents = (name: string) => m.broadcast.mock.calls.filter((c) => c[1] === name);
 const notices = () =>
   staffEvents('session:crisis-harness-state').map((c) => c[2] as { status: string; message: string });
@@ -142,9 +141,10 @@ describe('what became of ending an unmonitored session', () => {
     expect(m.serverEndSession).toHaveBeenCalledTimes(1);
   });
 
-  it('a retry of an ending whose page was delivered does not page again', async () => {
-    expect(await end({ skipPage: true })).toEqual({ result: 'ended', page: 'not_attempted' });
-    expect(m.sendCrisisAlert).not.toHaveBeenCalled();
+  it('the participant ended it between the status read and the ending: NOT "ended by the server"', async () => {
+    m.serverEndSession.mockResolvedValue(false);
+    expect(await end()).toEqual({ result: 'not_active', page: 'delivered' });
+    expect(staffEvents('sideband:unmonitored')).toEqual([]);
   });
 });
 
@@ -169,7 +169,7 @@ describe("the sideband's own callers (attach rejected, reconnect exhausted)", ()
     expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
   });
 
-  it('THE ENDING FAILS: an integrity event, a notice that the call may still be running, a correction page, and a retry', async () => {
+  it('THE ENDING FAILS: an integrity event, a notice that the call may still be running, NO correction page yet, and a retry', async () => {
     vi.useFakeTimers();
     m.serverEndSession.mockRejectedValue(new Error('update failed'));
     await failClosed();
@@ -183,14 +183,13 @@ describe("the sideband's own callers (attach rejected, reconnect exhausted)", ()
     expect(notices()[0].message).toMatch(/sideband reconnect exhausted after 3 attempts/);
     expect(notices()[0].message).toMatch(/Ending it FAILED \(attempt 1\)/);
     await vi.advanceTimersByTimeAsync(0);
-    expect(m.sendCrisisAlert).toHaveBeenCalledTimes(2);
-    expect(String(m.sendCrisisAlert.mock.calls[1][0])).toMatch(/CORRECTION/);
+    expect(m.sendCrisisAlert).toHaveBeenCalledTimes(1);
 
     // The retry: no second page; this time it works.
     m.serverEndSession.mockResolvedValue(true);
     await vi.advanceTimersByTimeAsync(unmonitoredEndBackoffMs(1) + 5);
     expect(m.serverEndSession).toHaveBeenCalledTimes(2);
-    expect(m.sendCrisisAlert).toHaveBeenCalledTimes(2);
+    expect(m.sendCrisisAlert).toHaveBeenCalledTimes(1);
     expect(events().at(-1)).toMatchObject({ reason: 'unmonitored_ended', detail: { attempts: 2, page: 'delivered' } });
     expect(notices().at(-1)).toMatchObject({ status: 'unmonitored_ended' });
     expect(notices().at(-1)!.message).toMatch(/It was ended as an unmonitored session \(on attempt 2\)/);
@@ -223,7 +222,9 @@ describe("the sideband's own callers (attach rejected, reconnect exhausted)", ()
     m.serverEndSession.mockResolvedValue(true);
     await vi.advanceTimersByTimeAsync(unmonitoredEndBackoffMs(1) + 5);
     expect(m.serverEndSession).toHaveBeenCalledTimes(1);
-    expect(notices().map((n) => n.status)).toEqual(['unmonitored_end_failed']);
+    // The alarming notice does not stay up: the true outcome takes its place.
+    expect(notices().map((n) => n.status)).toEqual(['unmonitored_end_failed', 'monitoring_back']);
+    expect(events().at(-1)).toMatchObject({ reason: 'monitoring_back' });
     expect(vi.getTimerCount()).toBe(0);
     connected.mockRestore();
   });

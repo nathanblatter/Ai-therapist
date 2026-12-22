@@ -140,4 +140,27 @@ describe('startBackgroundJobs', () => {
 
     expect(m.logError).toHaveBeenCalledTimes(1);
   });
+
+  it('it is tried again until it has run once (Postgres up after the app), and then never again', async () => {
+    m.reattach.mockRejectedValueOnce(new Error('ECONNREFUSED')).mockRejectedValueOnce(new Error('starting up'));
+    await startBackgroundJobs();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(m.reattach).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(m.reattach).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(m.reattach).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    expect(m.reattach).toHaveBeenCalledTimes(3);
+  });
+
+  it('one that never works stops after two hours', async () => {
+    m.reattach.mockRejectedValue(new Error('down'));
+    await startBackgroundJobs();
+    await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000 + 60_000);
+    const n = m.reattach.mock.calls.length;
+    expect(n).toBeGreaterThan(100);
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    expect(m.reattach).toHaveBeenCalledTimes(n);
+  });
 });

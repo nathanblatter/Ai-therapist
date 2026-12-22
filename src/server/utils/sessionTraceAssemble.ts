@@ -1013,12 +1013,17 @@ function buildDrafts(records: TraceRecords): Built {
                 ? 'recorded and staff alerted; the server then went to end the session as unmonitored (what became of that is its own entry)'
                 : 'recorded and staff alerted, the call kept running'
           })`;
-      } else if (kind === 'sideband_gap' && str(row.reason) === 'unmonitored_no_risk') {
+      } else if (
+        (kind === 'sideband_gap' && str(row.reason) === 'unmonitored_no_risk') ||
+        kind === 'monitoring_state_unknown'
+      ) {
         const gap = num(detail.gap_ms);
         extra = ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} when recorded`})`;
       } else if (
         kind === 'sideband_gap' &&
-        (str(row.reason) === 'unmonitored_ended' || str(row.reason) === 'unmonitored_end_failed')
+        ['unmonitored_ended', 'unmonitored_end_failed', 'unmonitored_already_ended', 'monitoring_back'].includes(
+          str(row.reason) ?? '',
+        )
       ) {
         const attempts = num(detail.attempts);
         const retry = num(detail.retry_in_s);
@@ -1037,7 +1042,9 @@ function buildDrafts(records: TraceRecords): Built {
         extra =
           str(detail.was) === 'unmonitored_ended'
             ? ' (what followed that declaration: the session was ended as unmonitored)'
-            : ' (what followed that declaration: an attempt to end the session as unmonitored failed)';
+            : str(detail.was) !== 'unmonitored_end_failed'
+              ? ' (what followed that declaration: the server went to end the session and did not have to)'
+              : ' (what followed that declaration: an attempt to end the session as unmonitored failed)';
       } else if (kind === 'sideband_gap' && str(row.reason) === 'reattached_after_gap') {
         const gap = num(detail.gap_ms);
         extra =

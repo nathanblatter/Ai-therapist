@@ -28,8 +28,12 @@
 // row 18 residual 5): the component reads 'unknown' with
 // `sideband_gap:unreadable`, and when migration 154 is not applied on the
 // database, `sideband_gap:migration_154_missing` (no gap is judged and no
-// owed steer is stored there, which is not "no gaps"). One staff alert per
-// incident; the next reading that works ends it.
+// owed steer is stored there, which is not "no gaps"). That state has its OWN
+// alert (healthAlert component `gap_watch`): it can last for as long as a
+// migration is not applied, and it must never hold the vendor's incident open,
+// because an open incident swallows the next alert ("voice sessions are
+// failing to start"). One staff alert per incident; the next reading that
+// works ends it.
 //
 // SUSTAINED_VENDOR_FAILURES failures in a row on one signal, with no success
 // on that signal between them, is an incident: the component reads 'degraded'
@@ -47,7 +51,7 @@
 // Carries the error class only (kind, HTTP status). Never a session id, never
 // the vendor's error body.
 import { createLogger } from '../utils/logger.js';
-import { clearComponentDegraded, raiseComponentDegraded } from './healthAlert.service.js';
+import { clearComponentDegraded, dropComponentIncident, raiseComponentDegraded } from './healthAlert.service.js';
 
 const log = createLogger('vendorHealth');
 
@@ -88,6 +92,9 @@ let gap: { sessions: number; longestGapMs: number; since: number } | null = null
 /** The gap watch cannot read its store: the reading above is not current. */
 export type GapUnreadableWhy = 'unreadable' | 'migration_154_missing';
 let gapUnknown: { why: GapUnreadableWhy; since: number } | null = null;
+/** The open `vendor` incident was raised for unmonitored sessions, not for a
+ *  failing signal: a signal that starts failing meanwhile is still announced. */
+let incidentIsGap = false;
 
 /** Test hook: forget all state. */
 export function _resetVendorHealthForTests(): void {
@@ -97,6 +104,7 @@ export function _resetVendorHealthForTests(): void {
   state.sideband = fresh();
   gap = null;
   gapUnknown = null;
+  incidentIsGap = false;
 }
 
 function failing(signal: VendorSignal): boolean {
@@ -155,14 +163,20 @@ export function vendorHealthSnapshot(): VendorHealthSnapshot {
 /** A mint or a sideband attach worked. Never throws. */
 export function noteVendorSuccess(signal: VendorSignal): void {
   try {
-    const wasDegraded = failing('mint') || failing('sideband') || gap !== null || gapUnknown !== null;
+    const wasFailing = failing('mint') || failing('sideband');
+    const wasDegraded = wasFailing || gap !== null;
     const s = state[signal];
     s.lastSuccessAt = Date.now();
     s.consecutiveFailures = 0;
     s.firstFailureAt = null;
     s.lastError = null;
-    const stillDegraded = failing('mint') || failing('sideband') || gap !== null || gapUnknown !== null;
-    if (stillDegraded) return;
+    const stillDegraded = failing('mint') || failing('sideband') || gap !== null;
+    if (stillDegraded) {
+      // What is left open is the unmonitored sessions' incident: the next
+      // failure of a signal is announced, not swallowed by it.
+      if (wasFailing && !failing('mint') && !failing('sideband')) incidentIsGap = true;
+      return;
+    }
     if (wasDegraded || okSince === null) okSince = Date.now();
     if (wasDegraded) clearComponentDegraded('vendor');
   } catch (err) {
@@ -180,6 +194,10 @@ export function noteVendorFailure(signal: VendorSignal, error: string): void {
     s.lastError = errorClass(error);
     if (!failing(signal)) return;
     okSince = null;
+    if (incidentIsGap) {
+      dropComponentIncident('vendor');
+      incidentIsGap = false;
+    }
     const snapshot = vendorHealthSnapshot();
     raiseComponentDegraded('vendor', {
       since: snapshot.since,
@@ -205,11 +223,14 @@ export function noteVendorFailure(signal: VendorSignal, error: string): void {
 export function noteSidebandGapSessions(reading: { sessions: number; longestGapMs: number; since: Date | null }): void {
   try {
     // A reading that worked: the store is readable again.
-    const wasUnknown = gapUnknown !== null;
-    gapUnknown = null;
+    if (gapUnknown !== null) {
+      gapUnknown = null;
+      clearComponentDegraded('gap_watch');
+    }
     if (reading.sessions <= 0) {
-      if (gap === null && !wasUnknown) return;
+      if (gap === null) return;
       gap = null;
+      incidentIsGap = false;
       if (failing('mint') || failing('sideband')) return;
       if (okSince === null && (state.mint.lastSuccessAt !== null || state.sideband.lastSuccessAt !== null)) {
         okSince = Date.now();
@@ -217,7 +238,7 @@ export function noteSidebandGapSessions(reading: { sessions: number; longestGapM
       clearComponentDegraded('vendor');
       return;
     }
-    const opened = gap === null || wasUnknown;
+    const opened = gap === null;
     gap = {
       sessions: reading.sessions,
       longestGapMs: Math.max(0, reading.longestGapMs),
@@ -225,13 +246,14 @@ export function noteSidebandGapSessions(reading: { sessions: number; longestGapM
     };
     if (!opened) return;
     const snapshot = vendorHealthSnapshot();
-    raiseComponentDegraded('vendor', {
+    const raised = raiseComponentDegraded('vendor', {
       since: snapshot.since,
       detail: snapshot.detail,
       message:
         `${reading.sessions} live voice session(s) with risk on record have had no monitoring connection for ` +
         `${Math.round(gap.longestGapMs / 1000)} s: the server cannot steer the model or run its tools there`,
     });
+    if (raised) incidentIsGap = true;
   } catch (err) {
     log.error({ err }, '[vendor] failed to record the sideband gap reading');
   }
@@ -241,23 +263,30 @@ export function noteSidebandGapSessions(reading: { sessions: number; longestGapM
  * The gap watch could not read its store (for several passes in a row, or
  * because migration 154 is not applied): the last gap reading is dropped and
  * the component reads 'unknown', never the value it last had. Raises ONE
- * staff alert when it starts (healthAlert.service: a log line and a
- * dashboard event, never a page); noteSidebandGapSessions ends it. Never
- * throws.
+ * staff alert of its own when it starts (healthAlert.service component
+ * `gap_watch`: a log line and a dashboard event, never a page), and leaves
+ * the vendor's incident to the vendor's signals; noteSidebandGapSessions ends
+ * it. Never throws.
  */
 export function noteSidebandGapUnreadable(why: GapUnreadableWhy): void {
   try {
     if (gapUnknown !== null && gapUnknown.why === why) return;
     const opened = gapUnknown === null;
     gapUnknown = { why, since: gapUnknown?.since ?? Date.now() };
-    // The reading it replaces was taken before the store went away.
+    // The reading it replaces was taken before the store went away. An
+    // incident raised on it is forgotten, not announced as over.
     gap = null;
-    okSince = null;
+    if (incidentIsGap) {
+      dropComponentIncident('vendor');
+      incidentIsGap = false;
+    }
+    if (okSince === null && !failing('mint') && !failing('sideband')) {
+      if (state.mint.lastSuccessAt !== null || state.sideband.lastSuccessAt !== null) okSince = Date.now();
+    }
     if (!opened) return;
-    const snapshot = vendorHealthSnapshot();
-    raiseComponentDegraded('vendor', {
-      since: snapshot.since,
-      detail: snapshot.detail,
+    raiseComponentDegraded('gap_watch', {
+      since: new Date(gapUnknown.since).toISOString(),
+      detail: `sideband_gap:${why}`,
       message:
         why === 'migration_154_missing'
           ? 'monitoring gaps on live voice sessions are NOT being judged and owed safety steers are NOT stored: ' +

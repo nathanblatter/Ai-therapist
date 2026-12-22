@@ -1340,26 +1340,130 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
     });
   });
 
+  // Review of PR 197, bound (h): a socket that closed normally with no word.
+  describe('a call whose state is not known', () => {
+    const silentCall = async () => {
+      const s = await session();
+      await hs.beatSidebandWatch([s], 'a', { attach: true });
+      await lastSeen(s, 45);
+      expect(await hs.markCallStateUnknown(s)).toBe(true);
+      return s;
+    };
+    const flag = async (s: string) =>
+      (await q(`SELECT sideband_gap FROM session_integrity_flags WHERE session_id = $1`, [s])).rows[0]?.sideband_gap;
+    const claim = (s: string) =>
+      hs.claimUnmonitored({ sessionId: s, afterSeconds: 30, basis: 'state_unknown', enforced: false });
+
+    it('is recorded with its own kind and does NOT set the sideband_gap flag', async () => {
+      const s = await silentCall();
+      const mine = ((await hs.getCalmGapCandidates(30)) ?? []).filter((c) => c.session_id === s);
+      expect(mine).toEqual([expect.objectContaining({ state_unknown: true })]);
+      expect(await claim(s)).not.toBeNull();
+      expect(await hs.insertStateUnknownEvent(s, { gap_ms: 45_000, basis: 'state_unknown' })).toBe(true);
+      expect(await flag(s)).toBe(false);
+      expect((await hs.getUnmonitoredNow())!.sessions).toBe(0);
+      expect(await hs.getSteerDebt([s])).toMatchObject({ unmonitoredGap: false, gapOnRecord: true });
+    });
+
+    it('risk on record: still a candidate for the real declaration', async () => {
+      const s = await silentCall();
+      await claim(s);
+      await mediumScore(s);
+      expect((await candidates()).map((c) => c.session_id)).toEqual([s]);
+    });
+
+    it('a sideband attaches after all: it was a gap, the beat says what it had been called', async () => {
+      const s = await silentCall();
+      await claim(s);
+      expect(await hs.beatSidebandWatch([s], 'b', { attach: true })).toEqual([
+        { session_id: s, gap_ms: expect.any(Number), basis: 'state_unknown' },
+      ]);
+      expect(await hs.getSteerDebt([s])).toMatchObject({ unmonitoredGap: true });
+      expect((await q(`SELECT closed_reason FROM sideband_watch WHERE session_id = $1`, [s])).rows[0]).toEqual({
+        closed_reason: null,
+      });
+    });
+
+    it('the finish is seen after all: the record says so', async () => {
+      const s = await silentCall();
+      await claim(s);
+      await hs.insertStateUnknownEvent(s, { gap_ms: 45_000, basis: 'state_unknown' });
+      const closed = await hs.closeSidebandWatch(s, 'vendor_closed', { finishedMsAgo: 40_000, correct: true });
+      expect(closed.corrected).toEqual([expect.objectContaining({ recordedOnly: true })]);
+      expect(await hs.hasMonitoringGapOnRecord([s], null, null)).toBe(false);
+      expect(await flag(s)).toBe(false);
+    });
+  });
+
+  it("whose session it is: a participant's, or not", async () => {
+    hs._resetSessionParticipationForTests();
+    expect(await hs.sessionParticipation(await session())).toBe('participant');
+    expect(await hs.sessionParticipation(await session({ owner: demoUserId }))).toBe('not_participant');
+    expect(await hs.sessionParticipation(await session({ owner: sandboxUserId }))).toBe('not_participant');
+    expect(await hs.sessionParticipation(await session({ owner: harnessUserId }))).toBe('not_participant');
+    expect(await hs.sessionParticipation(await session({ isDemo: true }))).toBe('not_participant');
+    expect(await hs.sessionParticipation(`${tag}_nobody`)).toBe('unknown');
+  });
+
   // The gap as an unknown turn (services/unknownTurnFloor), and what the
   // server holds of how a call finished (row 25).
   describe('a monitoring gap on record, by session and by participant', () => {
-    const gapEvent = (s: string, reason: string, ago = '1 minute') =>
+    const gapEvent = (s: string, reason: string, ago = '1 minute', detail: Record<string, unknown> = {}) =>
       q(
         `INSERT INTO session_integrity_events (session_id, kind, reason, detail, occurred_at)
-         VALUES ($1, 'sideband_gap', $2, '{}'::jsonb, now() - $3::interval)`,
-        [s, reason, ago],
+         VALUES ($1, 'sideband_gap', $2, $4::jsonb, now() - $3::interval)`,
+        [s, reason, ago, JSON.stringify(detail)],
       );
 
-    it.each(['unmonitored', 'unmonitored_no_risk', 'reattach', 'reconnect_gap'])(
-      'a "%s" event is a gap on record',
-      async (reason) => {
-        const s = await session();
-        expect(await hs.hasMonitoringGapOnRecord([s], null, null)).toBe(false);
-        await gapEvent(s, reason);
-        expect(await hs.hasMonitoringGapOnRecord([s], null, null)).toBe(true);
-        expect(await hs.getSteerDebt([s])).toMatchObject({ gapOnRecord: true });
-      },
-    );
+    // Review of PR 197, bound (g): MEASURED longer than the replay, or declared.
+    it.each([
+      ['unmonitored', {}, true],
+      ['unmonitored_ended', {}, true],
+      ['unmonitored_no_risk', { gap_ms: 41_000 }, true],
+      ['reattached_after_gap', { gap_ms: 62_000 }, true],
+      ['reconnect_gap', { away_ms: 9_000 }, true],
+      ['reconnect_gap', { away_ms: 1_200 }, false],
+      ['reconnect_gap', {}, false],
+      // Every live session, on every deploy: nothing was measured.
+      ['reattach', {}, false],
+      ['reattach', { gap_ms: 'long' }, false],
+    ] as const)('a "%s" event with %j is a gap on record: %s', async (reason, detail, counts) => {
+      const s = await session();
+      expect(await hs.hasMonitoringGapOnRecord([s], null, null)).toBe(false);
+      await gapEvent(s, reason, '1 minute', detail);
+      expect(await hs.hasMonitoringGapOnRecord([s], null, null)).toBe(counts);
+      expect(await hs.getSteerDebt([s])).toMatchObject({ gapOnRecord: counts });
+    });
+
+    it("a hand-off reads the gaps of the call handed off (the last of the chain), not an earlier call's", async () => {
+      const first = await session();
+      const call = await session();
+      await gapEvent(first, 'unmonitored_no_risk', '1 hour', { gap_ms: 41_000 });
+      await hs.beatSidebandWatch([first], 'a', { attach: true });
+      await q(
+        `UPDATE sideband_watch SET last_gap_ms = 9000, unmonitored_gap_ms = 41000, unmonitored_basis = 'no_risk' WHERE session_id = $1`,
+        [first],
+      );
+      expect(await hs.getSteerDebt([first, call])).toMatchObject({ unmonitoredGap: false, gapOnRecord: false });
+      expect(await hs.getSteerDebt([call, first])).toMatchObject({ unmonitoredGap: true, gapOnRecord: true });
+      // A gap DECLARED on risk in an earlier session of the chain counts, as it did on main.
+      await q(`UPDATE sideband_watch SET unmonitored_basis = 'risk_on_record' WHERE session_id = $1`, [first]);
+      expect(await hs.getSteerDebt([first, call])).toMatchObject({ unmonitoredGap: true });
+    });
+
+    it('a re-attach after a short measured gap keeps its length; one inside a beat interval plus the replay does not', async () => {
+      const away = await session();
+      const deploy = await session();
+      await hs.beatSidebandWatch([away, deploy], 'a', { attach: true });
+      await lastSeen(away, 25);
+      await lastSeen(deploy, 12);
+      expect(await hs.takeAttachGaps([away, deploy], 'b', 30)).toEqual([]);
+      await hs.beatSidebandWatch([away, deploy], 'b', { attach: true });
+      expect(await hs.hasMonitoringGapOnRecord([away], null, null)).toBe(true);
+      expect(await hs.getSteerDebt([away])).toMatchObject({ unmonitoredGap: false, gapOnRecord: true });
+      expect(await hs.hasMonitoringGapOnRecord([deploy], null, null)).toBe(false);
+      expect(await hs.getSteerDebt([deploy])).toMatchObject({ unmonitoredGap: false, gapOnRecord: false });
+    });
 
     it('a corrected false declaration is not', async () => {
       const s = await session();

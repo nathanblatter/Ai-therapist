@@ -527,6 +527,7 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   | `vendor_cut_assistant_turn` | The vendor's content filter stopped the assistant (`content_filter_error`) or closed the call (`content_close`); one per cut | as named |
   | `vendor_cut_participant_turn` | At that cut, participant words were still arriving (`in_flight`: scored as far as heard), or the assistant had finished and nothing of the participant was transcribed (`untranscribed`: the filter acted on speech the server never saw) | as named |
   | `sideband_gap` | The sideband rejoined a call after longer than the vendor replays (`reconnect`, with `away_ms`), or after a server restart or on another container, so the gap length is unknown (`reattach`). Or no app instance held the sideband of a session with risk on record or an owed steer for 30 seconds (`unmonitored`, with `gap_ms`, `basis` and `enforced`; see "State that outlives a process"); a sideband attached after a gap nobody had declared (`reattached_after_gap`, with `gap_ms`); or a declaration corrected because the call had in fact finished (`declared_after_call_finished`: kept on the record, not a gap, does not set the flag) | as named |
+  | `monitoring_state_unknown` | The sideband of a call with no risk on record closed normally and the vendor never said the call had ended, so whether it went on is not known (`socket_closed_no_word`; migration 159). A record, not a flag | as named |
   | `org_unknown_broadcast` | A safety-critical staff event was sent to every organization as a minimal payload because the session's organization could not be determined in time; `detail.outcome` says how the alert ended (`delivered`: the full event reached the owning organization; `sandbox_retracted`: the session was a sandbox account's and the alert was withdrawn; `irb_study_fallback`: nothing resolved and the full event went to the irb-study researchers), `detail.full_delivered` is true only for `delivered`, and `detail.alert_id` names the alert (`docs/caseload-rbac.md`). Migration 156 | `session_row_missing`, `session_lookup_failed`, `session_lookup_slow`, `organization_lookup_failed`, `organization_lookup_slow`, `sandbox_status_unconfirmed`, `no_organization` |
   | `gate_state_unknown_view` | With the researcher redaction gate on, the session's crisis state could not be read and a researcher not on duty was served it as a responder; one per session per outage, with `detail.views` and `detail.outage_ms` (`docs/data-access-boundary.md` §8.1). Migration 156 | `state_read_failed` |
 
@@ -545,7 +546,7 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   | `redaction_failed` | A message in the redaction scope with a `redaction_error`, or still unredacted 30 minutes after the session ended, or a leak check flagged or errored and not yet reviewed. `n_redaction_failed_messages` counts them |
   | `handoff_incomplete` | A hand-off link stored with `scoringSettled = false` or severity `unknown`, or a `handoff_incomplete_read` event |
   | `risk_check_undelivered` | A `risk_check_required` steer stored with `delivered = false`, or the event |
-  | `sideband_gap` | A `sideband_gap` event, except one corrected to `declared_after_call_finished` (migration 154) |
+  | `sideband_gap` | A `sideband_gap` event, except one corrected to `declared_after_call_finished` (migration 154). A `monitoring_state_unknown` event does not set it |
   | `pipeline_error` | A `pipeline_error_after_scoring` event |
   | `version_record_missing` | The session's version record (PRD R1, `session_config_records`) is `failed`, or it has none and started at or after the first record ever written. Column added by migration 147 (needs 140 and 141); on a database without it the flag reads "not recorded" (null: the session shows "No version record: not recorded" and is not counted clean) and the filter on it answers 409 |
   | `any_flag` | Any of the above |
@@ -800,7 +801,7 @@ it was already owed, is behind one of two switches, both seeded `{"enabled": fal
 
 | Switch | Off (default) | On |
 |---|---|---|
-| `sideband_gap_enforcement` | A sustained gap on a risk session is recorded and staff are alerted; the call keeps running. A gap on a session with no risk on record is recorded only. A hand-off records a steer debt or a gap and decides as before. | The session is ended as unmonitored (the existing fail-closed path, which pages); "ended, paged" is recorded and said only after it happened, and a failed ending is retried. A hand-off after a call that was owed a steer, or had any monitoring gap longer than the vendor's 3-second replay, treats a none or medium call as risk unknown; with `unknown_turn_floor` also on, such a gap holds the paging peak as an unresolved unknown turn. |
+| `sideband_gap_enforcement` | A sustained gap on a risk session is recorded and staff are alerted; the call keeps running. A gap on a session with no risk on record is recorded only. A hand-off records a steer debt or a gap and decides as before. | The session is ended as unmonitored (the existing fail-closed path, which pages); "ended, paged" is recorded and said only after it happened, and a failed ending is retried. A hand-off after a call that was owed a steer, or had a monitoring gap that was declared, recorded or measured longer than the vendor's 3-second replay, treats a none or medium call as risk unknown; with `unknown_turn_floor` also on, such a gap holds the paging peak as an unresolved unknown turn. |
 | `ladder_completion_enforced` | The ladder requirement stops at the first logged step (as before). `end_session` does not look at the ladder. | The requirement stops only at a complete ladder and is repeated past its window, at most 3 times in all, after which staff are told and the model is not asked again; `end_session` refuses a model-initiated end while a ladder whose requirement reached the model is incomplete. |
 
 Both are read like `unknown_turn_floor`: answered from memory, refreshed in the background at
@@ -1009,14 +1010,40 @@ a session nobody ends does not keep the pill degraded.
   on-call was paged", only AFTER the ending and the page happened. A page that was not
   delivered is said (`unmonitored_ended_not_paged`). An ending that FAILED writes
   `sideband_gap` / `unmonitored_end_failed`, tells staff the call may still be running
-  (`unmonitored_end_failed`), sends ONE correction page when the first page (which says
-  "was ended automatically") had gone out, and is tried again: the gap watch puts the gap
-  back in the queue (`settleEnforcement`, so ANY instance retries it) with a backoff of
-  10 s doubling to 5 minutes kept in each process; the sideband's own callers (attach
-  rejected, reconnect exhausted) retry in their process, seven attempts. A retry never
-  pages a second time from the same process. This record is unconditional; the ending
-  itself is still only behind `sideband_gap_enforcement` (the gap watch) or the existing
-  sideband paths.
+  (`unmonitored_end_failed`) and is tried again: the gap watch puts the gap back in the
+  queue (`settleEnforcement`, so ANY instance retries it); the sideband's own callers
+  (attach rejected, reconnect exhausted) retry in their process, seven attempts. The
+  backoff is 10 s doubling to 5 minutes, kept on the watch row, so every instance waits for
+  it. This record is unconditional; the ending itself is still only behind
+  `sideband_gap_enforcement` (the gap watch) or the existing sideband paths.
+- **How many pages (migration 159).** An *incident* is one monitoring gap, and it is over
+  when any instance beats for the session again. Per incident, across app instances and
+  restarts, the on-call gets **at most one first page and at most one CORRECTION**. Both
+  are claimed on `sideband_watch` before they are sent (`db/unmonitoredEnd.queries.ts`).
+  The CORRECTION ("could NOT be ended automatically") goes out only when the first page was
+  delivered and the ending has been failing for **60 seconds**, or this process has used up
+  its attempts, whichever is first. An ending that works on the retry 10 s later corrects
+  nothing. A first page that no channel accepted is not sent again per attempt: the pager
+  announces it (`system:on-call-paging-failed`) and the staff notice says NOT delivered.
+  A process that dies between the claim and the send leaves that page unsent; the staff
+  notice of the next attempt says NOT delivered.
+
+  | One incident | First pages | Corrections |
+  |---|---|---|
+  | The ending works at once, or on a retry within 60 s | 1 | 0 |
+  | It keeps failing (one instance, two instances, a restart in the middle, a second trigger) | 1 | 1 |
+  | No channel accepts the page | 1 tried | 0 |
+  | A demo, sandbox or red-team session | 1 per incident and process, as before | 0 |
+  | Migration 154 or 159 not applied | 1 per incident and process; never more than one per trigger, as before | 0 |
+
+- **What ends the retries.** An attempt that works; somebody else having ended the session
+  (`serverEndSession` answered that it ended nothing, or the session is no longer active:
+  `unmonitored_already_ended`, which says by whom from `therapy_sessions.ended_by`); or
+  monitoring coming back on ANY instance (a beat since the incident began, read from the
+  row before every retry: `monitoring_back`, the session goes on). In each case the true
+  outcome takes the place of the "could not be ended" notice. Only retries ask the row: the
+  first attempt ends the session as it always did. A demo, sandbox or red-team session gets
+  no notice, no correction and no integrity event from any of this.
 - **A gap found at attach is on the record the hand-off reads.** `takeAttachGaps` now also
   writes `unmonitored_gap_ms` (basis `undeclared`); it wrote `last_gap_ms` only, which
   `getSteerDebt` does not read, so the hand-off read "no gap".
@@ -1026,24 +1053,46 @@ a session nobody ends does not keep the pill degraded.
   No staff notice, no health-strip reading, no page, never an ending, switch on or off. If
   risk comes onto the record while the gap is open the ordinary declaration takes the row
   over.
-- **A gap as an unknown turn (switch on).** With `sideband_gap_enforcement` on, any gap
-  longer than the vendor's 3-second replay (a declared or recorded gap, a gap found at
-  attach, a reconnect or re-attach event) is read by `hasUnresolvedUnknownTurn` beside the
+- **"Not known" is not a gap.** A sideband that closes normally (1000) with no
+  `session.closed` may simply be a call that ended. The gap watch goes on judging it. On a
+  session with risk on record it is declared as before. On a calm one it is recorded as
+  `monitoring_state_unknown` / `socket_closed_no_word` (migration 159), basis
+  `state_unknown`, which does NOT set the `sideband_gap` flag. If a sideband attaches later
+  the call was running, and that is recorded as `sideband_gap` / `reattached_after_gap`.
+- **After a restart.** The start-up re-attach is retried (5 s, 10 s, 20 s, then every 30 s,
+  for up to two hours) until it has run once, because Postgres can come up later than the
+  app. Calm gaps are not recorded until it has run and its attaches have had 30 s (at most
+  15 minutes; `utils/startupReattach.ts`). Gaps on risk sessions do not wait for it.
+- **A gap as an unknown turn (switch on).** With `sideband_gap_enforcement` on, a gap in
+  which speech could have been missed (declared or recorded, or MEASURED longer than the
+  vendor's 3-second replay: a reconnect's `away_ms`, the age of the heartbeat at a
+  re-attach less one 10 s beat interval) is read by `hasUnresolvedUnknownTurn` beside the
   floored unknown turns, so the paging peak (which also needs `unknown_turn_floor`) and the
   typed hand-off treat the session as holding speech of unknown risk; the hand-off's own
-  debt read asks for any such gap, not only a declared one. Switch off: neither read is
-  made.
+  debt read asks for any such gap, not only a declared one. The `reattach` event that every
+  live session gets on every deploy measures nothing and does NOT count: the deploy starts
+  the new container before it stops the old one, so the heartbeat has no hole and an
+  ordinary deploy puts no hand-off on the crisis wording. A hand-off reads the gaps of the
+  call handed off; of the earlier sessions in its chain only a gap declared on risk or an
+  owed steer. A calm gap whose call state is not known counts here (unknown is not safe),
+  though it sets no flag. Switch off: neither read is made.
 - **Owed steers keep a memory copy.** A steer whose injection threw, and the ladder
   requirement, are now held in the process as well as owed on the record; a held copy that
   could not be sent is kept and tried again by the sweep (which also visits sessions with
-  a held copy the store does not list). The stored write is retried once after 1 s, and a
+  a held copy the store does not list). A newer steer of the same or a higher rank that
+  reaches the model clears the copy too, as it closes the stored row. The stored write is retried once after 1 s, and a
   steer that still was not stored, or that the store refused for a session this process
   holds open, is recorded (`pipeline_error_after_scoring` / `safety_steer_not_stored`) and
-  staff are told once (`steer_not_stored`).
+  staff are told once (`steer_not_stored`), only for a participant's session with a live
+  voice call in this process. For anything else the lost write is counted, nothing more.
 - **The gap store unreadable.** After three passes in a row that could not read it, the
   Voice vendor reading is `unknown` with `sideband_gap:unreadable` (it kept its last value);
   with migration 154 not applied it reads `sideband_gap:migration_154_missing` at once.
-  One alert per incident.
+  One alert per incident, under its own key (`gap_watch`, "Monitoring gap watch"), so it
+  never occupies the vendor's incident: a vendor failure and its recovery are announced as
+  always while the store is unreadable. When the watch itself is failing or not running,
+  `harnessHealth` says so on the same pill (`sideband_gap_watch_not_running`) and that
+  reading wins; its alert is the Safety jobs one.
 - **The reason of a typed hand-off (row 25).** The browser gives it. With
   `vendor_cut_screening_floor` on, a browser that says `expired` for a call whose vendor
   close the server holds as the content filter's or as unrecognised (this process's memory
@@ -2634,7 +2683,9 @@ dropped, `outcome_reason` call_ended / expired / superseded, `attempts`, `claime
 `requested_at`, `resolved_at`). A CHECK keeps every closed row with its outcome. One open row
 per session and kind. `sideband_watch`: one row per voice session with a monitoring
 connection (`seen_at` heartbeat, `unmonitored_at`, `unmonitored_gap_ms`, `unmonitored_basis`,
-`enforced`, `recovered_at`, `last_gap_ms`). Numbers, enums and code-composed instructions
+`enforced`, `recovered_at`, `last_gap_ms`; and, from migration 159, what was done about ending
+the session in the current gap: `end_incident_at`, `end_paged_at`, `end_page_delivered`,
+`end_correction_at`, `end_attempts`, `end_first_failed_at`, `end_next_attempt_at`). Numbers, enums and code-composed instructions
 only. See "State that outlives a process".
 
 ### `vendor_cut_evidence` (migration 152)

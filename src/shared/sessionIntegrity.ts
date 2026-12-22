@@ -158,6 +158,13 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 caseload_lookup_failed or
  *                                 session_owner_unresolved; detail.outcome
  *                                 delivered_late or not_delivered)
+ *   monitoring_state_unknown      the monitoring socket of a voice call closed
+ *                                 normally and the vendor never said the call
+ *                                 had ended (reason: socket_closed_no_word):
+ *                                 it may simply have ended. Sets no flag. A
+ *                                 sideband that attaches to it later proves
+ *                                 it was a gap, and that is a sideband_gap
+ *                                 event of its own (migration 159)
  */
 export const INTEGRITY_EVENT_KINDS_141 = [
   'turn_unscored',
@@ -174,6 +181,9 @@ export const INTEGRITY_EVENT_KINDS_141 = [
 export const INTEGRITY_EVENT_KINDS_156 = ['org_unknown_broadcast', 'gate_state_unknown_view'] as const;
 /** Kind added to the CHECK by migration 157 (the care team was not notified). */
 export const INTEGRITY_EVENT_KINDS_157 = ['care_team_not_notified'] as const;
+/** Added to the CHECK by migration 159. A record, not a flag: the view
+ *  session_integrity_flags does not read it. */
+export const INTEGRITY_EVENT_KINDS_159 = ['monitoring_state_unknown'] as const;
 export const INTEGRITY_EVENT_KINDS = [
   ...INTEGRITY_EVENT_KINDS_141,
   // Added by migration 152 (a turn that was never risk-assessed).
@@ -182,6 +192,7 @@ export const INTEGRITY_EVENT_KINDS = [
   'card_not_shown',
   ...INTEGRITY_EVENT_KINDS_156,
   ...INTEGRITY_EVENT_KINDS_157,
+  ...INTEGRITY_EVENT_KINDS_159,
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
@@ -197,6 +208,7 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   turn_never_assessed: 'Participant turn never risk-assessed',
   card_not_shown: "Crisis card not confirmed on the participant's screen",
   org_unknown_broadcast: 'Safety alert sent to every organisation without details',
+  monitoring_state_unknown: 'Whether the call was still running is not known',
   gate_state_unknown_view: 'Served to a researcher not on duty while its crisis state was unreadable',
   care_team_not_notified: "A safety alert did not reach the participant's care team when it happened",
 };
@@ -272,6 +284,13 @@ const REASON_LINE: Record<string, string> = {
     'Unmonitored session ended: the server ended the session as unmonitored (written after the ending happened)',
   'sideband_gap:unmonitored_end_failed':
     'Unmonitored session NOT ended: the server tried to end the session as unmonitored and the ending failed; the call may have gone on unmonitored',
+  'sideband_gap:unmonitored_already_ended':
+    'Unmonitored session: it had already ended when the server went to end it as unmonitored',
+  'sideband_gap:monitoring_back':
+    'Monitoring is back: the server stopped trying to end the session as unmonitored (what was said in the gap was not transcribed or scored)',
+  'monitoring_state_unknown:socket_closed_no_word':
+    'Call state unknown: the monitoring connection closed normally and the voice service never said the call had ended, so it is not known whether the call went on unmonitored (it sets no flag)',
+  'monitoring_state_unknown:declared_after_call_finished': 'Call state known after all: the call had already finished',
   'pipeline_error_after_scoring:safety_steer_not_stored':
     'Safety steer not stored: a steer the crisis pipeline asked for could not be put in the owed-steer store and was held in one server process only',
   'sideband_gap:reattached_after_gap':

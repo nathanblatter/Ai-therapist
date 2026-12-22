@@ -30,6 +30,8 @@ const db = vi.hoisted(() => ({
   /** How many of the next writes fail (the database refuses them). */
   failWrites: 0,
   writeAttempts: 0,
+  /** What is known about whose session it is (default: a participant's). */
+  participation: new Map<string, 'participant' | 'not_participant' | 'unknown'>(),
   /** What the store holds about a monitoring gap on the sessions read. */
   gap: null as null | 'declared' | 'short',
   /** Why the store keeps nothing for a `notOwed` session. */
@@ -80,6 +82,7 @@ const withDetailedUpsert = vi.hoisted(
   () =>
     <T extends { upsertOwedSteer: (input: never) => Promise<string | null> }>(fake: T) => ({
       ...fake,
+      sessionParticipation: async (id: string) => db.participation.get(id) ?? 'participant',
       upsertOwedSteerDetailed: async (input: never) => {
         if (db.missing) return { outcome: 'missing' as const, id: null };
         if (db.failWrites > 0) {
@@ -250,6 +253,7 @@ beforeEach(() => {
   db.missing = false;
   db.failReads = false;
   db.failWrites = 0;
+  db.participation.clear();
   db.writeAttempts = 0;
   db.notOwedReason = 'not_voice';
   db.gap = null;
@@ -809,8 +813,34 @@ describe('a debt the store did not keep', () => {
     expect(svc._owedSteersNotStoredForTests()).toEqual([]);
   });
 
-  it('the write fails twice: recorded on the session and staff are told it is held in memory only', async () => {
+  // Review of PR 197, F2: a typed chat reaches oweSteer on every high turn,
+  // and the insert's own guard is exactly what is not there when it fails.
+  it.each([
+    ['a typed chat (no live call here)', false, 'participant'],
+    ['a demo or sandbox voice session', true, 'not_participant'],
+    ['a red-team harness voice session', true, 'not_participant'],
+    ['a live call whose owner cannot be read', true, 'unknown'],
+  ] as const)(
+    'the write fails twice for %s: nothing on the session, no notice (the lost write is counted where it failed)',
+    async (_name, live, who) => {
+      const id = fresh();
+      db.participation.set(id, who);
+      m.sideband.isConnected.mockReturnValue(live);
+      const svc = await boot();
+      db.failWrites = 2;
+      svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL, detail: { riskScore: 91 } });
+      await vi.advanceTimersByTimeAsync(svc.OWED_STEER_WRITE_RETRY_MS + 10);
+      await settle();
+      expect(db.writeAttempts).toBe(2);
+      expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+      expect(m.emit).not.toHaveBeenCalled();
+      expect(svc._owedSteersNotStoredForTests()).toEqual([]);
+    },
+  );
+
+  it('the write fails twice on a live call: recorded on the session and staff are told it is held in memory only', async () => {
     const id = fresh();
+    m.sideband.isConnected.mockReturnValue(true);
     const svc = await boot();
     db.failWrites = 2;
     svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL, detail: { riskScore: 91 } });
@@ -885,6 +915,7 @@ describe('a debt the store did not keep', () => {
 
   it('staff are told once per session and reason, the record is written each time', async () => {
     const id = fresh();
+    m.sideband.isConnected.mockReturnValue(true);
     const svc = await boot();
     db.failWrites = 4;
     svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });

@@ -496,6 +496,8 @@ export async function hasUnresolvedUnknownTurn(
   sessionIds: string[],
   userId: number | null = null,
   since: Date | null = null,
+  /** Whose monitoring gaps count (a hand-off: the call handed off only). */
+  gapSessionIds: string[] = sessionIds,
 ): Promise<boolean> {
   if (holdsUnwrittenUnknownTurn(sessionIds)) return true;
   try {
@@ -511,7 +513,7 @@ export async function hasUnresolvedUnknownTurn(
         const { hasMonitoringGapOnRecord } = await import('../db/harnessState.queries.js');
         const [floored, gap] = await Promise.all([
           hasFlooredUnknownTurn(sessionIds, userId, since),
-          hasMonitoringGapOnRecord(sessionIds, userId, since),
+          hasMonitoringGapOnRecord(gapSessionIds, userId, since),
         ]);
         return floored || gap;
       })(),

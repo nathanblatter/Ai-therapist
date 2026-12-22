@@ -49,6 +49,7 @@ import {
   markOwedSteerInjected,
   markOwedSteersInjected,
   releaseOwedSteer,
+  sessionParticipation,
   upsertOwedSteerDetailed,
   type DroppedOwedSteer,
   type OwedSteerWrite,
@@ -94,6 +95,26 @@ async function liveCallHere(sessionId: string): Promise<boolean> {
   try {
     const { sidebandManager } = await import('./sidebandManager.service.js');
     return sidebandManager.isConnected(sessionId) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * May a steer that is not in the store be reported on this session? Only when
+ * this process holds a live voice call for it (nobody else is owed one: a
+ * typed chat reaches oweSteer on every high turn) and it is known to be a
+ * study participant's (never a demo, sandbox or red-team session). The store
+ * is what normally answers both, and here the store is what failed. A
+ * session this process has beaten for is known without the database; one
+ * that is not known is not reported on, because the report is a record in the
+ * session's research data: the lost write is still counted (safety_writes on
+ * the health strip) and logged. Never throws.
+ */
+async function reportable(sessionId: string): Promise<boolean> {
+  if (!(await liveCallHere(sessionId))) return false;
+  try {
+    return (await sessionParticipation(sessionId)) === 'participant';
   } catch {
     return false;
   }
@@ -232,14 +253,16 @@ export function oweSteer(input: OweSteerInput): void {
         write = await upsertOwedSteerDetailed(input);
       }
       if (write.outcome === 'failed') {
-        noteOwedSteerNotStored(input, 'write_failed');
+        // Counted as a lost safety write where it failed; reported on the
+        // session only when a steer is really owed there.
+        if (await reportable(input.sessionId)) noteOwedSteerNotStored(input, 'write_failed');
       } else if (
         write.outcome === 'not_owed' &&
         (write.reason === 'session_not_active' ||
           write.reason === 'call_closed' ||
           write.reason === 'no_session' ||
           write.reason === 'unknown') &&
-        (await liveCallHere(input.sessionId))
+        (await reportable(input.sessionId))
       ) {
         // The store says there is no live call to owe it to, and this
         // process is holding one open: the record is wrong, not the debt.
@@ -591,9 +614,10 @@ export async function sweepOwedSteers(): Promise<{ closed: number; sessionsOwed:
  *                  did before the store existed)
  *   'unknown'      the read failed or ran out of time: NOT "none"
  * `anyGap` (the caller passes it only with sideband_gap_enforcement on):
- * count ANY monitoring gap longer than the vendor's replay as a gap, not
- * only one on the watch row (a reconnect of a few seconds, a re-attach of
- * unknown length): speech in it was never transcribed or scored.
+ * count every monitoring gap of the call handed off (the last id) in which
+ * speech could have been missed, not only one on the watch row: a reconnect
+ * MEASURED longer than the vendor's replay, a gap whose call state is not
+ * known. A re-attach with no measured length does not count (getSteerDebt).
  * Never throws.
  */
 export async function readHandoffSteerDebt(
