@@ -96,7 +96,9 @@ A text that starts **"DELAYED 21 min: "** is a page that could not be sent
 when it happened (the paging channels were failing) and has now got through on
 a retry. Its second line says when it was first attempted. Everything else in
 it is as it was at that time, so open the session and check where things stand
-now. A page that cannot be sent is retried for up to 2 hours; it is dropped
+now. If it says "A LATER page for this participant has already been delivered",
+you have already had a newer text about them: the delayed one is about an
+earlier event that the newer text did not report. A page that cannot be sent is retried for up to 2 hours; it is dropped
 earlier if staff clear the session's flag or a newer page about the same
 participant reaches you. If it is never delivered the dashboard says "Page NOT
 DELIVERED after n retries ... On-call has NOT been told."

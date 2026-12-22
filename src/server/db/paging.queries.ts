@@ -482,9 +482,12 @@ export async function finishSilenceCheck(
 //   { state: 'pending', attempts: n, nextAttemptAt, log: [...] }
 //                                                  an attempt failed; owed again
 //   { state: 'delivered' | 'superseded' | 'acknowledged' | 'capped'
-//          | 'suppressed' | 'disabled', ... }      terminal, never sent again
+//          | 'suppressed', ... }                   terminal, never sent again
 //   { state: 'not_retried', reason }               written with the row when
 //                                                  no retry is owed at all
+//                                                  (paging switched off; a
+//                                                  pager-blanked harness
+//                                                  process wrote the row)
 // Rows written before this existed carry no `retry` and are never selected,
 // so a deploy does not send a burst of old pages. No migration: it is JSON on
 // a row that already exists. The first attempt is due `firstDelaySeconds`
@@ -493,6 +496,19 @@ export async function finishSilenceCheck(
 
 const PAGE_RETRY_ROW_SQL = `ia.action_type = 'crisis_sms_alert'
         AND ia.action_details #>> '{paging,decision}' = 'not_delivered'`;
+
+/**
+ * A session of the red-team harness: owned by a harness account (every one is
+ * named `redteam_...`: utils/harness HARNESS_USERNAME, redteam/memoryFixtures),
+ * or carrying the harness's session id prefix while it has no owner. The
+ * second half is what `is_demo` misses: a realtime-text harness session
+ * (`redteam_rt_...`) is created by an agent that never logs in, so it is
+ * anonymous and not is_demo, and is only attached to the harness account
+ * later. A session a real account owns never matches, whatever its id.
+ */
+const harnessSessionSql = (ts: string): string =>
+  `(EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ${ts}.user_id AND hu.username LIKE 'redteam\\_%')
+          OR (${ts}.user_id IS NULL AND ${ts}.session_id LIKE 'redteam\\_%'))`;
 
 /** Pending, or claimed longer ago than `$<staleParam>` seconds. */
 const pageRetryOpenSql = (staleParam: number): string =>
@@ -522,7 +538,8 @@ export interface OpenPageRetryRow {
  * `staleClaimSeconds` ago by an instance that never reported back. The most
  * serious first and, within a level, the newest first: when the pager comes
  * back the page that says the most goes out first and covers the rest.
- * Harness and demo sessions are left out, as for the silence check.
+ * Harness and demo sessions are left out, as for the silence check, and so
+ * are harness sessions that are not is_demo (harnessSessionSql).
  */
 export async function getOpenPageRetries(
   lookbackSeconds: number,
@@ -545,6 +562,7 @@ export async function getOpenPageRetries(
       WHERE ${PAGE_RETRY_ROW_SQL}
         AND ia.performed_at >= now() - make_interval(secs => $1::double precision)
         AND ts.is_demo IS NOT TRUE
+        AND NOT ${harnessSessionSql('ts')}
         AND ${pageRetryOpenSql(2)}
       ORDER BY COALESCE((ia.action_details #>> '{paging,level}')::int, 0) DESC, ia.performed_at DESC
       LIMIT 200`,
@@ -569,9 +587,13 @@ export interface ClaimedPageRetry {
   paging: Record<string, unknown>;
   attempts: number;
   isDemo: boolean;
+  /** A red-team harness session (harnessSessionSql), is_demo or not. */
+  isHarness: boolean;
   /** Staff removed the session's crisis flag after the page was attempted. */
   unflaggedSince: boolean;
-  /** An escalation for the session was acknowledged or resolved after it. */
+  /** An escalation for the session that was RAISED at or after the page's
+   *  first attempt has been acknowledged or resolved. An older escalation,
+   *  about whatever it was about, says nothing about this page. */
   escalationHandledSince: boolean;
 }
 
@@ -598,6 +620,7 @@ export async function claimPageRetry(
     action_details: unknown;
     attempts: number | string | null;
     is_demo: boolean | null;
+    is_harness: boolean | null;
     unflagged_since: boolean | null;
     escalation_handled: boolean | null;
   }>(
@@ -615,11 +638,14 @@ export async function claimPageRetry(
                 EXTRACT(EPOCH FROM (now() - ia.performed_at)) * 1000 AS age_ms,
                 COALESCE((ia.action_details #>> '{paging,retry,attempts}')::int, 0) AS attempts,
                 (SELECT ts.is_demo FROM therapy_sessions ts WHERE ts.session_id = ia.session_id) AS is_demo,
+                (SELECT ${harnessSessionSql('ts')}
+                   FROM therapy_sessions ts WHERE ts.session_id = ia.session_id) AS is_harness,
                 (SELECT ts.crisis_unflagged_at > ia.performed_at
                    FROM therapy_sessions ts WHERE ts.session_id = ia.session_id) AS unflagged_since,
                 EXISTS (SELECT 1 FROM escalations e
                          WHERE e.session_id = ia.session_id
-                           AND (e.acknowledged_at > ia.performed_at OR e.resolved_at > ia.performed_at)
+                           AND e.created_at >= ia.performed_at
+                           AND (e.acknowledged_at IS NOT NULL OR e.resolved_at IS NOT NULL)
                        ) AS escalation_handled`,
     [actionId, staleClaimSeconds, claimedBy, firstDelaySeconds, slackSeconds],
   );
@@ -635,21 +661,25 @@ export async function claimPageRetry(
     paging: paging !== null && typeof paging === 'object' ? (paging as Record<string, unknown>) : {},
     attempts: Number(row.attempts ?? 0),
     isDemo: row.is_demo === true,
+    isHarness: row.is_harness === true,
     unflaggedSince: row.unflagged_since === true,
     escalationHandledSince: row.escalation_handled === true,
   };
 }
 
 /**
- * Hand a claimed retry back as still owed after an attempt no channel
- * accepted: the attempt is counted and appended to the retry's log, and the
- * next one is due `delaySeconds` from now. Returns whether this call did it.
+ * Hand a claimed retry back as still owed, the next attempt due
+ * `delaySeconds` from now. After an attempt no channel accepted, `attempts`
+ * is one more and `logEntry` is appended to the retry's log. When nothing
+ * was attempted (paging switched off), `attempts` is unchanged, there is no
+ * log entry and `extra` says since when. Returns whether this call did it.
  */
 export async function releasePageRetry(
   actionId: number,
   attempts: number,
   delaySeconds: number,
-  logEntry: Record<string, unknown>,
+  logEntry: Record<string, unknown> | null,
+  extra: Record<string, unknown> = {},
 ): Promise<boolean> {
   const updated = await pool.query(
     `UPDATE intervention_actions ia
@@ -657,6 +687,7 @@ export async function releasePageRetry(
               ia.action_details,
               '{paging,retry}',
               ((ia.action_details #> '{paging,retry}') - 'claimedAt' - 'claimedBy')
+                || $5::jsonb
                 || jsonb_build_object(
                      'state', 'pending',
                      'attempts', $2::int,
@@ -665,12 +696,12 @@ export async function releasePageRetry(
                      'log', COALESCE(ia.action_details #> '{paging,retry,log}', '[]'::jsonb) || $4::jsonb))
       WHERE ia.action_id = $1
         AND ia.action_details #>> '{paging,retry,state}' = 'running'`,
-    [actionId, attempts, delaySeconds, JSON.stringify([logEntry])],
+    [actionId, attempts, delaySeconds, JSON.stringify(logEntry ? [logEntry] : []), JSON.stringify(extra)],
   );
   return (updated.rowCount ?? 0) > 0;
 }
 
-export type PageRetryEndState = 'delivered' | 'superseded' | 'acknowledged' | 'capped' | 'suppressed' | 'disabled';
+export type PageRetryEndState = 'delivered' | 'superseded' | 'acknowledged' | 'capped' | 'suppressed';
 
 /**
  * Record how a retry ended. Terminal: a finished retry is never selected or
@@ -732,7 +763,8 @@ export async function getPageRetryCounts(lookbackSeconds: number): Promise<PageR
                JOIN therapy_sessions ts ON ts.session_id = ia.session_id
               WHERE ${PAGE_RETRY_ROW_SQL}
                 AND ia.performed_at >= now() - make_interval(secs => $1::double precision)
-                AND ts.is_demo IS NOT TRUE) s`,
+                AND ts.is_demo IS NOT TRUE
+                AND NOT ${harnessSessionSql('ts')}) s`,
     [lookbackSeconds],
   );
   const row = result.rows[0];

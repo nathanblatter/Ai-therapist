@@ -755,27 +755,59 @@ Responses are tiered by severity/score:
     row that already exists, and rows written before this carry no `retry` and are never picked
     up. Before every attempt the retry checks that the page is still owed, and stops (state on
     the row, with a `reason`) when:
-    - `suppressed`: a demo session (`therapy_sessions.is_demo`) or a sandbox account. Sandbox
-      pages are suppressed before sending and have no row to retry; harness and demo rows are
-      never swept.
+    - `suppressed`: a red-team harness session (below), a demo session
+      (`therapy_sessions.is_demo`) or a sandbox account. Sandbox pages are suppressed before
+      sending and have no row to retry; harness and demo rows are never swept.
     - `acknowledged`: staff removed the session's crisis flag after the page was attempted
-      (`crisis_unflagged_at`), or an escalation for the session was acknowledged or resolved
-      after it. These are the only two staff acknowledgements the database records today.
+      (`crisis_unflagged_at`), or an escalation **raised for the session at or after the page's
+      first attempt** has been acknowledged or resolved. An older escalation, whatever it was
+      about, does not count (escalations carry no link to a page; `crisis_event_id` is not on
+      the page's row). These are the only two staff acknowledgements the database records.
     - `superseded`: a page for the same participant (any session) that says at least as much
       (`pageTellsAsMuch`: level, kind, stage, subject, the folding rule without its clock) has
-      been delivered since; or a newer undelivered page that says as much is itself being
-      retried, so one retry per participant per thing to say rather than one per event.
-    - `disabled`: paging was switched off in System Config. A page that was skipped because
-      paging was already off is written `retry: { state: 'not_retried' }` and is never sent
-      later.
+      been delivered since. Or a newer undelivered page **of the same session** that says as
+      much is itself being retried. Only the same session, because that newer retry can end
+      without a delivery (flag removed, escalation handled), and whatever ends it for that
+      reason ends the older one for the same reason. A newer undelivered page of another
+      session of the participant proves nothing about this session: both stay owed, the sweep
+      takes the most serious first, and the first one delivered covers the other.
     - `capped`: 2 h old and still undelivered (or found later than that after an outage). Marked
       on the row, logged at error level (`ON-CALL PAGE NEVER DELIVERED`) and told to the
       dashboards once: "Page NOT DELIVERED after n retries over m min ... On-call has NOT been
-      told. Contact the on-call and review the session now."
+      told. Contact the on-call and review the session now." Covered is checked before the
+      cap, so a page a later delivered page already covered is never announced as "not told".
+    **Paging switched off while a page is owed** does not end the retry: nothing is sent, no
+    attempt is counted (`retry.pagingDisabledSince`), and it looks again every 2 minutes
+    (`PAGE_RETRY_DISABLED_POLL_MS`). Switched back on before the cap, the page goes out;
+    otherwise the cap notice says paging was switched OFF and the on-call has NOT been told. A
+    page that was skipped because paging was already off when the event happened is written
+    `retry: { state: 'not_retried', reason: 'paging_disabled' }`, raises its notice, and is
+    never sent later.
+    **The red-team harness never leaves a retry owed.** The harness (and
+    `scripts/participant-sim`) runs a second copy of the server with its pager blanked, and
+    the in-app runner runs it against the deployment's live database: its page is
+    `not_configured` in a table the live server sweeps, and the live server's pager is real.
+    `is_demo` does not cover it: a realtime-text harness session (`redteam_rt_...`) is created
+    by an agent that never logs in, so it is anonymous and not `is_demo`, and is only later
+    attached to the harness account. Two locks. (1) The writer: a pager-blanked process
+    (`utils/pagerBlankedProcess.ts`: `SOCKET_PG_ADAPTER=off`, `REDTEAM_HARNESS_PROCESS=1` or
+    `REDTEAM_TRIGGER`; ai-therapist-461 tracks giving these one dedicated marker) writes its
+    page `retry: { state: 'not_retried', reason: 'harness_process' }`, and never claims or
+    sweeps a retry. (2) The reader: the sweep and the counts leave out, and the claim reports
+    (`isHarness`, refused first, `suppressed` / `harness_session`), any session owned by an
+    account named `redteam_...`, or with the session id prefix `redteam_` while it has no
+    owner. A session a real account owns never matches, whatever its id. `redteam_` is
+    therefore a reserved username prefix.
     A retry that is delivered sends the same page rebuilt from the facts on the row (no page
     text is stored), with `DELAYED 21 min: ` in front of the headline (so SMS part 1 carries it)
     and a second line `DELAYED DELIVERY: this page was first attempted 21 min ago (05:27 UTC)
-    and no paging channel accepted it until now. Check the session's current state.` It writes
+    and no paging channel accepted it until now. Check the session's current state.` The text
+    describes its own event as of its first attempt: "Follow-up", "ESCALATED" and "up from n
+    at the last page" compare it only with pages delivered **before** that attempt
+    (`followsActionId` likewise). A page delivered since that does not cover it gets its own
+    plain line instead: `A LATER page for this participant has already been delivered (90 s
+    ago: high risk score). This delayed page is about an EARLIER event that page did not
+    report.` It writes
     a normal `crisis_sms_alert` row of its own (`decision: 'paged'`, `retryOfActionId`,
     `retryAttempt`, `delayedSeconds`), so it folds later events like any delivered page, and
     the original row ends `retry.state: 'delivered'` with `pageActionId`. A retry that is not
@@ -794,7 +826,7 @@ Responses are tiered by severity/score:
     at the cap with the notice above plus "On-call paging is NOT CONFIGURED on this server."
     `getPageDeliveryStatus()` (`crisisPaging.service`) is the read for a health display:
     `canSend` (paging switched on, a phone set, a channel configured; from
-    `crisisAlert.service` `getPagingConfigStatus`, which sends nothing) and, for real sessions
+    `crisisAlert.service` `describePagingTarget`, which sends nothing) and, for real sessions
     in the last 24 h, how many undelivered pages are `retrying` (with the oldest's age), how
     many `gaveUp` at the cap and how many were `deliveredLate`. Each half is `null` when it
     could not be read.

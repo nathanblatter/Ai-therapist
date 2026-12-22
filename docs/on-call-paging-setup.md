@@ -39,9 +39,15 @@ phone (System Config → `crisis_alert.phone`, else `CRISIS_ALERT_PHONE`).
   raises one Live Monitoring notice: "ON-CALL PAGING IS NOT CONFIGURED on this server ...
   nobody was texted. Contact the on-call yourself." It is retried quietly on the schedule
   above, so a page still owed goes out (late, and saying so) once paging is set up.
-- **One kill switch.** `crisis_alert.enabled = false` turns both channels off. Pages skipped
-  while it is off are not retried and are never sent later; each still raises a Live
-  Monitoring notice saying paging is switched off.
+- **One kill switch.** `crisis_alert.enabled = false` turns both channels off. A page for an
+  event that happens while it is off is not retried and is never sent later; it still raises a
+  Live Monitoring notice saying paging is switched off. A page that was already owed when
+  paging was switched off stays owed: nothing is sent while it is off, it goes out (marked
+  `DELAYED`) if paging is switched back on within its 2 hours, and otherwise ends with the
+  "On-call has NOT been told" notice.
+- **The harness never leaves a page owed.** A pager-blanked process writes its pages as not
+  retried, and the retry refuses harness sessions (`redteam_...` accounts and ownerless
+  `redteam_...` session ids), so a live server sharing the database never texts about one.
 - **The harness never pages.** `src/redteam/cli.ts`, `replay.ts`, `goldens/cli.ts` and
   `scripts/participant-sim` force all four paging variables to empty; CI carries none of them.
 

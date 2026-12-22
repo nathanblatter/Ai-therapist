@@ -74,6 +74,7 @@ import {
 } from '../db/paging.queries.js';
 import { field, page, renderPage, type PageField, type PageMessage } from '../utils/pageMessage.js';
 import { knownSessionParticipant } from '../utils/sessionAccounts.js';
+import { isPagerBlankedHarnessProcess } from '../utils/pagerBlankedProcess.js';
 import {
   readScreeningEvidenceKinds,
   readScreeningFloor,
@@ -209,6 +210,10 @@ export const PAGE_RETRY_SLOW_INTERVAL_MS = 10 * 60 * 1000;
  * At most 14 retries per page.
  */
 export const PAGE_RETRY_CAP_MS = INCIDENT_LOOKBACK_MS;
+
+/** While paging is switched off in System Config a page that is owed is not
+ *  sent and no attempt is counted; this is how often it looks again. */
+export const PAGE_RETRY_DISABLED_POLL_MS = 2 * 60 * 1000;
 
 /** A claimed retry that has not reported back after this long is taken to
  *  have died with its process (two 2 s lookups and a 5 s send at worst). */
@@ -364,6 +369,9 @@ interface RetryOf {
   firstAt: number;
   /** Which retry this is (1 for the first). */
   attempt: number;
+  /** The newest page delivered to this participant AFTER the retried one was
+   *  first attempted, when it does not make this one redundant. */
+  laterPage: PriorPage | null;
 }
 
 /** What `send` did, with what each channel said. */
@@ -1333,7 +1341,7 @@ async function send(
     message = composeMinimalPage(sessionId, kind);
   }
   // A retry says that it is late, and by how much.
-  if (retryOf) message = withDelayNotice(message, retryOf.firstAt, now);
+  if (retryOf) message = withDelayNotice(message, retryOf.firstAt, now, retryOf.laterPage);
 
   // Claim before sending, in the same tick as the decision above.
   let resolveDelivery: (ok: boolean) => void = () => undefined;
@@ -1404,12 +1412,16 @@ async function send(
   // a page no channel accepted"). The page of a silence check is already owed
   // by the check itself (runStoredSilenceCheck), and a page an admin has
   // switched off is not sent later behind their back.
+  // Nor is a page written by a pager-blanked harness process: its row may sit
+  // in a database a live server shares, and that server's pager is real.
   const retryState: Record<string, unknown> | null =
     ok || retryOf || request.facts['trigger'] === 'participant_silent_after_cut'
       ? null
-      : skipped === 'disabled'
-        ? { state: 'not_retried', reason: 'paging_disabled' }
-        : { state: 'pending', attempts: 0 };
+      : isPagerBlankedHarnessProcess()
+        ? { state: 'not_retried', reason: 'harness_process' }
+        : skipped === 'disabled'
+          ? { state: 'not_retried', reason: 'paging_disabled' }
+          : { state: 'pending', attempts: 0 };
   const late = retryOf ? howLate(now, retryOf.firstAt) : '';
 
   // The row is written whether or not the SMS was delivered (as before this
@@ -1529,7 +1541,13 @@ function howLate(now: number, at: number): string {
  * and by how much. The headline carries it (so SMS part 1 does), and a line
  * under the headline gives the time of the first attempt.
  */
-export function withDelayNotice(message: PageMessage, firstAt: number, now: number): PageMessage {
+export function withDelayNotice(
+  message: PageMessage,
+  firstAt: number,
+  now: number,
+  /** A page delivered since the first attempt that does not cover this one. */
+  laterPage: Pick<PriorPage, 'at' | 'kinds'> | null = null,
+): PageMessage {
   const late = howLate(now, firstAt);
   const firstUtc = new Date(firstAt).toISOString().substring(11, 16);
   const notice = field(
@@ -1537,8 +1555,21 @@ export function withDelayNotice(message: PageMessage, firstAt: number, now: numb
     `DELAYED DELIVERY: this page was first attempted ${late} ago (${firstUtc} UTC) and no paging channel ` +
       "accepted it until now. Check the session's current state.",
   );
+  // The rest of the text is this event as it stood at its first attempt, and
+  // compares it only with pages from before then. A page that reached the
+  // on-call since is named here, with no "escalated" or "follow-up" wording.
+  const later = laterPage
+    ? field(
+        'detail',
+        `A LATER page for this participant has already been delivered (${ago(now, laterPage.at)}: ` +
+          `${laterPage.kinds.map((k) => KIND_LABEL[k]).join(' + ')}). This delayed page is about an EARLIER event ` +
+          'that page did not report.',
+      )
+    : null;
   const at = message.fields.findIndex((f) => f.role === 'headline');
-  if (at < 0) return page(field('headline', `DELAYED ${late}: AI-Therapist page`), notice, ...message.fields);
+  if (at < 0) {
+    return page(field('headline', `DELAYED ${late}: AI-Therapist page`), notice, later, ...message.fields);
+  }
   const fields = [...message.fields];
   const headline = fields[at];
   fields[at] = field(
@@ -1546,7 +1577,7 @@ export function withDelayNotice(message: PageMessage, firstAt: number, now: numb
     `DELAYED ${late}: ${headline.text}`,
     headline.short ? `DELAYED ${late}: ${headline.short}` : undefined,
   );
-  fields.splice(at + 1, 0, notice);
+  fields.splice(at + 1, 0, ...(later ? [notice, later] : [notice]));
   return page(...fields);
 }
 
@@ -1973,15 +2004,27 @@ export async function sweepSilenceChecks(): Promise<{ ran: number; armed: number
 //
 // Before each attempt the retry asks whether the page is still owed. It stops,
 // and says why on the row, when:
-//   - the session is a demo or sandbox one ('suppressed');
+//   - the session is a harness, demo or sandbox one ('suppressed');
 //   - staff have dealt with the session since: its crisis flag was removed,
-//     or an escalation for it was acknowledged or resolved ('acknowledged');
+//     or an escalation raised for it since the page was acknowledged or
+//     resolved ('acknowledged');
 //   - a page for the same participant that says at least as much has been
-//     delivered since, or a newer undelivered one is itself being retried
-//     ('superseded');
-//   - paging has been switched off in System Config ('disabled');
+//     delivered since, or a newer undelivered page of the same session is
+//     itself being retried ('superseded');
 //   - the page is older than PAGE_RETRY_CAP_MS ('capped': the one case that is
 //     told to the dashboards, because the on-call was never told).
+// While paging is switched off in System Config a page that is owed is not
+// sent and no attempt is counted: it waits, goes out if paging is switched
+// back on, and reaches the cap like any other if it is not.
+//
+// A HARNESS PROCESS NEVER LEAVES A RETRY OWED. The red-team harness runs a
+// second copy of this server with its pager blanked, often against a database
+// a live server shares (stage). Its page is 'not_configured' there, and a
+// retry left owed on that row would be claimed and SENT by the live server,
+// whose pager is real. Two locks: a pager-blanked process writes its page as
+// not owed ('not_retried', reason 'harness_process': send), and never claims
+// or sweeps; and the claim reports a harness session, which is refused before
+// anything else (reason 'harness_session'), whether or not it is is_demo.
 // A retry that is delivered writes a normal 'crisis_sms_alert' row of its own
 // (decision 'paged', retryOfActionId, delayedSeconds), so it folds later
 // events like any delivered page. A retry that is not delivered writes no
@@ -2109,6 +2152,9 @@ export type PageRetryRun =
  * Never throws.
  */
 export async function runStoredPageRetry(actionId: number): Promise<PageRetryRun> {
+  // A harness process has no pager and shares its database: it neither
+  // claims nor sends. (It does not start the sweep either, index.ts.)
+  if (isPagerBlankedHarnessProcess()) return 'not_claimed';
   let claim: ClaimedPageRetry | null;
   try {
     claim = await withTimeout(
@@ -2139,16 +2185,10 @@ async function performPageRetry(actionId: number, claim: ClaimedPageRetry): Prom
   const { sessionId } = claim;
   const short = sessionId.substring(0, 12);
   const stop = async (
-    state: 'suppressed' | 'acknowledged' | 'superseded' | 'disabled',
+    state: 'suppressed' | 'acknowledged' | 'superseded',
     result: Record<string, unknown>,
-    logEntry: Record<string, unknown> | null = null,
   ): Promise<PageRetryRun> => {
-    await finishPageRetry(
-      actionId,
-      state,
-      { ...result, attempts: logEntry ? claim.attempts + 1 : claim.attempts },
-      logEntry,
-    );
+    await finishPageRetry(actionId, state, { ...result, attempts: claim.attempts });
     log.warn(
       `[paging] undelivered page ${actionId} for ${short}... is no longer retried: ${state}` +
         (typeof result['reason'] === 'string' ? ` (${result['reason']})` : ''),
@@ -2156,8 +2196,12 @@ async function performPageRetry(actionId: number, claim: ClaimedPageRetry): Prom
     return 'stopped';
   };
 
-  // Never a demo or sandbox session. (A sandbox session's page is suppressed
-  // before it is sent, so it has no row to retry; this is the second lock.)
+  // Never a harness, demo or sandbox session. The harness comes first and is
+  // the second lock on it: a pager-blanked harness process writes its pages
+  // as not owed (send), and this refuses any that slipped through, including
+  // the ones is_demo misses (db/paging.queries harnessSessionSql). A sandbox
+  // session's page is suppressed before it is sent, so it has no row to retry.
+  if (claim.isHarness) return stop('suppressed', { reason: 'harness_session' });
   if (claim.isDemo) return stop('suppressed', { reason: 'demo_session' });
   if (await isSandboxSession(sessionId)) return stop('suppressed', { reason: 'sandbox' });
 
@@ -2166,28 +2210,44 @@ async function performPageRetry(actionId: number, claim: ClaimedPageRetry): Prom
   if (claim.escalationHandledSince) return stop('acknowledged', { reason: 'escalation_acknowledged_or_resolved' });
 
   const request = requestFromStoredPage(sessionId, claim.paging);
-  if (claim.ageMs > PAGE_RETRY_CAP_MS) return giveUp(actionId, claim, request, null, null);
 
   // Every paging decision for this participant since a fold window before
-  // the page: what has been delivered since, and what else is still owed.
+  // the page: what was delivered before it (what its text may refer to), what
+  // has been delivered since, and what else is still owed.
   const firstAt = Date.now() - claim.ageMs;
   const history = await readPagingHistory(sessionId, new Date(firstAt - PAGE_FOLD_WINDOW_MS));
   const key = participantKey(sessionId, history.userId);
   const others = history.rows.filter((row) => row.action_id !== actionId);
+  const isLater = (row: PagingRecordRow): boolean => row.action_id > actionId;
   const stored = others.map(priorPageFromRow).filter((p): p is PriorPage => p !== null);
-  // A newer page that is itself undelivered and being retried carries this
-  // one: one retry per participant per thing to say, not one per event.
+  // A newer page of the SAME SESSION that is itself undelivered and being
+  // retried carries this one: one retry per session per thing to say, not one
+  // per event. Only the same session, because that newer retry can end
+  // without a delivery (its session's flag removed, an escalation handled),
+  // and whatever ends it for that reason ends this one for the same reason.
+  // A newer undelivered page of ANOTHER session of the participant proves
+  // nothing about this session, so both stay owed; the first to be delivered
+  // then covers the other as a delivered page.
   const newerOwed = others.find((row) => {
-    if (row.action_id < actionId || !retryStillOwed(row)) return false;
+    if (!isLater(row) || row.session_id !== sessionId || !retryStillOwed(row)) return false;
     const newer = storedPage(row);
     return newer !== null && pageTellsAsMuch(newer, request);
   });
+  // The page as it was when it was first attempted: what it follows, and the
+  // unpaged cut it may mention, are read from before that moment only. A page
+  // delivered SINCE is not "the last page" to this one's text (it would read
+  // "ESCALATED, up from ..." about an event that came first).
+  const earlierRows = history.rows.filter((row) => row.action_id < actionId);
+  const earlierDelivered = earlierRows.map(priorPageFromRow).filter((p): p is PriorPage => p !== null);
 
   let result: SendResult;
   for (;;) {
     const now = Date.now();
     const inFlightOrSent = ledgerEntriesFor(key, sessionId, now);
-    const delivered: PriorPage[] = [...stored, ...inFlightOrSent.filter((e) => e.settled && e.delivered)];
+    const sentHere = inFlightOrSent.filter((e) => e.settled && e.delivered);
+    const delivered: PriorPage[] = [...stored, ...sentHere];
+    // Covered before capped: a page the on-call has had since is not
+    // announced as "never told".
     const cover = delivered.filter((p) => pageTellsAsMuch(p, request)).sort((a, b) => b.at - a.at)[0];
     if (cover) {
       const byActionId = cover.actionId ?? (await (cover as Partial<LedgerEntry>).recorded?.catch(() => null)) ?? null;
@@ -2195,23 +2255,51 @@ async function performPageRetry(actionId: number, claim: ClaimedPageRetry): Prom
     }
     if (newerOwed) {
       return stop('superseded', {
-        reason: 'covered_by_newer_undelivered_page',
+        reason: 'covered_by_newer_undelivered_page_of_session',
         byActionId: newerOwed.action_id,
         bySessionId: newerOwed.session_id,
       });
     }
+    if (claim.ageMs > PAGE_RETRY_CAP_MS) return giveUp(actionId, claim, request, null, null);
     const pending = inFlightOrSent.find((e) => !e.settled && pageTellsAsMuch(e, request));
     if (pending) {
       // A page that would make this one redundant is being sent right now.
       await pending.delivery.catch(() => false);
       continue;
     }
-    result = await send(request, key, delivered, history.rows, now, history.failed, {
+    // Delivered since, and not covering this one (it said less, or about
+    // someone else): the text says so in plain words.
+    const laterPage =
+      [
+        ...stored.filter((p) => p.actionId !== null && p.actionId > actionId),
+        ...sentHere.filter((p) => p.at > firstAt),
+      ].sort((a, b) => b.at - a.at)[0] ?? null;
+    result = await send(request, key, earlierDelivered, earlierRows, now, history.failed, {
       actionId,
       firstAt,
       attempt: claim.attempts + 1,
+      laterPage,
     });
     break;
+  }
+
+  // Paging is switched off in System Config: nothing was attempted. The page
+  // stays owed and no attempt is counted, so it goes out if paging is switched
+  // back on before the cap, and the cap says the on-call was never told.
+  if (result.outcome !== 'paged' && result.channelsSkipped === 'disabled') {
+    const retry = asRecord(claim.paging['retry']);
+    const since = typeof retry?.['pagingDisabledSince'] === 'string' ? retry['pagingDisabledSince'] : null;
+    await releasePageRetry(actionId, claim.attempts, PAGE_RETRY_DISABLED_POLL_MS / 1000, null, {
+      pagingDisabledSince: since ?? new Date().toISOString(),
+    });
+    armPageRetry(actionId, PAGE_RETRY_DISABLED_POLL_MS);
+    if (!since) {
+      log.error(
+        `[paging] page ${actionId} for ${short}... is owed and on-call paging is switched OFF in System Config; ` +
+          `not sent, checked again every ${PAGE_RETRY_DISABLED_POLL_MS / 1000} s until the cap`,
+      );
+    }
+    return 'rescheduled';
   }
 
   const attempt = claim.attempts + 1;
@@ -2237,11 +2325,10 @@ async function performPageRetry(actionId: number, claim: ClaimedPageRetry): Prom
     );
     return 'delivered';
   }
-  if (result.channelsSkipped === 'disabled') return stop('disabled', { reason: 'paging_disabled' }, logEntry);
 
   const delayMs = pageRetryDelayMs(attempt);
   if (claim.ageMs + delayMs > PAGE_RETRY_CAP_MS) return giveUp(actionId, claim, request, logEntry, result);
-  await releasePageRetry(actionId, attempt, delayMs / 1000, logEntry);
+  await releasePageRetry(actionId, attempt, delayMs / 1000, logEntry, { pagingDisabledSince: null });
   armPageRetry(actionId, delayMs);
   log.error(
     `[paging] ON-CALL PAGE NOT DELIVERED on retry ${attempt} of page ${actionId} (${short}...` +
@@ -2267,25 +2354,32 @@ async function giveUp(
   const capMinutes = PAGE_RETRY_CAP_MS / 60_000;
   // Why the last attempt sent nothing: this one's, else the last logged
   // one's, else the first send's.
-  const retryLog = asRecord(claim.paging['retry'])?.['log'];
+  const retry = asRecord(claim.paging['retry']);
+  const retryLog = retry?.['log'];
   const lastLogged = Array.isArray(retryLog) ? asRecord(retryLog[retryLog.length - 1]) : null;
   const notConfigured =
     (last ? last.channelsSkipped : (lastLogged ?? claim.paging)[lastLogged ? 'skipped' : 'channelsSkipped']) ===
     'not_configured';
+  const switchedOff = typeof retry?.['pagingDisabledSince'] === 'string';
+  const retried = `${attempts} ${attempts === 1 ? 'retry' : 'retries'}`;
   const summary =
-    (attempts === 0
-      ? `Page NOT DELIVERED and not retried in time: ${request.summary} No paging channel accepted it ${minutes} ` +
-        `min ago, and it was not retried within ${capMinutes} min (the server was down or restarting).`
-      : `Page NOT DELIVERED after ${attempts} ${attempts === 1 ? 'retry' : 'retries'} over ${minutes} min: ` +
-        `${request.summary} No paging channel accepted it, and it is not retried further.`) +
-    (notConfigured ? ' On-call paging is NOT CONFIGURED on this server.' : '') +
+    (switchedOff
+      ? `Page NOT DELIVERED: ${request.summary} No paging channel accepted it ${minutes} min ago, and on-call ` +
+        `paging was then switched OFF in System Config and not switched back on within ${capMinutes} min ` +
+        `(${retried} before that). It is not retried further.`
+      : attempts === 0
+        ? `Page NOT DELIVERED and not retried in time: ${request.summary} No paging channel accepted it ${minutes} ` +
+          `min ago, and it was not retried within ${capMinutes} min (the server was down or restarting).`
+        : `Page NOT DELIVERED after ${retried} over ${minutes} min: ` +
+          `${request.summary} No paging channel accepted it, and it is not retried further.`) +
+    (notConfigured && !switchedOff ? ' On-call paging is NOT CONFIGURED on this server.' : '') +
     ' On-call has NOT been told. Contact the on-call and review the session now.';
   const marked = await finishPageRetry(
     actionId,
     'capped',
     {
       attempts,
-      reason: attempts === 0 ? 'older_than_cap' : 'undelivered_until_cap',
+      reason: switchedOff ? 'paging_disabled_until_cap' : attempts === 0 ? 'older_than_cap' : 'undelivered_until_cap',
       ageSeconds: Math.round(claim.ageMs / 1000),
       summary,
     },
@@ -2312,6 +2406,7 @@ async function giveUp(
  */
 export async function sweepPageRetries(): Promise<{ ran: number; armed: number }> {
   const done = { ran: 0, armed: 0 };
+  if (isPagerBlankedHarnessProcess()) return done;
   let rows: Awaited<ReturnType<typeof getOpenPageRetries>>;
   try {
     rows = await getOpenPageRetries(
@@ -2385,10 +2480,10 @@ export async function getPageDeliveryStatus(): Promise<PageDeliveryStatus> {
   await Promise.all([
     (async () => {
       try {
-        const { getPagingConfigStatus } = await import('./crisisAlert.service.js');
-        const config = await getPagingConfigStatus();
+        const { describePagingTarget } = await import('./crisisAlert.service.js');
+        const config = await describePagingTarget();
         status.config = { enabled: config.enabled, hasPhone: config.hasPhone, channels: { ...config.channels } };
-        status.canSend = config.canSend;
+        status.canSend = config.enabled && config.hasPhone && Object.values(config.channels).some(Boolean);
       } catch (err) {
         log.error({ err }, '[paging] could not read the paging configuration');
       }

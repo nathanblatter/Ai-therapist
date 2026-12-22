@@ -30,8 +30,10 @@ const { db, pager, isSandboxMock, broadcastMock, configMock } = vi.hoisted(() =>
     demo: new Set<string>(),
     /** session id -> therapy_sessions.crisis_unflagged_at. */
     unflaggedAt: new Map<string, number>(),
-    /** session id -> when an escalation for it was acknowledged or resolved. */
-    escalationHandledAt: new Map<string, number>(),
+    /** userid -> users.username (absent: an ordinary participant account). */
+    usernames: new Map<number, string>(),
+    /** escalations: when each was raised, and when it was acknowledged or resolved. */
+    escalations: [] as Array<{ session_id: string; createdAt: number; handledAt: number | null }>,
     /** crisis flags, for the vendor-cut pages. */
     events: [] as Array<{ session_id: string; severity: string; risk_score: number }>,
     failClaims: false,
@@ -54,6 +56,12 @@ const retryOf = (row: FakeRow | undefined): Json | undefined => pagingOf(row)?.[
 vi.mock('../db/paging.queries.js', () => {
   const isUndeliveredPage = (row: FakeRow | undefined): boolean =>
     row?.action_type === 'crisis_sms_alert' && pagingOf(row)?.['decision'] === 'not_delivered';
+  // harnessSessionSql: owned by a `redteam_...` account, or ownerless with
+  // the harness's session id prefix.
+  const isHarness = (sessionId: string): boolean => {
+    const owner = db.sessions.get(sessionId) ?? null;
+    return owner === null ? sessionId.startsWith('redteam_') : (db.usernames.get(owner) ?? '').startsWith('redteam_');
+  };
   const open = (row: FakeRow, staleClaimSeconds: number): boolean => {
     const retry = retryOf(row);
     return (
@@ -109,6 +117,7 @@ vi.mock('../db/paging.queries.js', () => {
             isUndeliveredPage(r) &&
             now - r.performed_at.getTime() <= lookbackSeconds * 1000 &&
             !db.demo.has(r.session_id) &&
+            !isHarness(r.session_id) &&
             open(r, staleClaimSeconds),
         )
         .sort(
@@ -148,26 +157,32 @@ vi.mock('../db/paging.queries.js', () => {
           paging: JSON.parse(JSON.stringify(p)) as Json,
           attempts: Number(retryOf(row)?.['attempts'] ?? 0),
           isDemo: db.demo.has(row.session_id),
+          isHarness: isHarness(row.session_id),
           unflaggedSince: (db.unflaggedAt.get(row.session_id) ?? -Infinity) > at,
-          escalationHandledSince: (db.escalationHandledAt.get(row.session_id) ?? -Infinity) > at,
+          escalationHandledSince: db.escalations.some(
+            (e) => e.session_id === row.session_id && e.createdAt >= at && e.handledAt !== null,
+          ),
         };
       },
     ),
-    releasePageRetry: vi.fn(async (actionId: number, attempts: number, delaySeconds: number, logEntry: Json) => {
-      const row = db.rows.find((r) => r.action_id === actionId);
-      const retry = retryOf(row);
-      if (!row || retry?.['state'] !== 'running') return false;
-      const { claimedAt: _a, claimedBy: _b, ...kept } = retry;
-      (pagingOf(row) as Json)['retry'] = {
-        ...kept,
-        state: 'pending',
-        attempts,
-        lastAttemptAt: new Date().toISOString(),
-        nextAttemptAt: new Date(Date.now() + delaySeconds * 1000).toISOString(),
-        log: [...((retry['log'] as Json[] | undefined) ?? []), logEntry],
-      };
-      return true;
-    }),
+    releasePageRetry: vi.fn(
+      async (actionId: number, attempts: number, delaySeconds: number, logEntry: Json | null, extra: Json = {}) => {
+        const row = db.rows.find((r) => r.action_id === actionId);
+        const retry = retryOf(row);
+        if (!row || retry?.['state'] !== 'running') return false;
+        const { claimedAt: _a, claimedBy: _b, ...kept } = retry;
+        (pagingOf(row) as Json)['retry'] = {
+          ...kept,
+          ...extra,
+          state: 'pending',
+          attempts,
+          lastAttemptAt: new Date().toISOString(),
+          nextAttemptAt: new Date(Date.now() + delaySeconds * 1000).toISOString(),
+          log: [...((retry['log'] as Json[] | undefined) ?? []), ...(logEntry ? [logEntry] : [])],
+        };
+        return true;
+      },
+    ),
     finishPageRetry: vi.fn(async (actionId: number, state: string, result: Json, logEntry: Json | null = null) => {
       const row = db.rows.find((r) => r.action_id === actionId);
       const retry = retryOf(row);
@@ -187,7 +202,8 @@ vi.mock('../db/paging.queries.js', () => {
         (r) =>
           isUndeliveredPage(r) &&
           now - r.performed_at.getTime() <= lookbackSeconds * 1000 &&
-          !db.demo.has(r.session_id),
+          !db.demo.has(r.session_id) &&
+          !isHarness(r.session_id),
       );
       const state = (r: FakeRow): unknown => retryOf(r)?.['state'];
       const retrying = mine.filter((r) => state(r) === 'pending' || state(r) === 'running');
@@ -202,7 +218,7 @@ vi.mock('../db/paging.queries.js', () => {
 });
 vi.mock('./crisisAlert.service.js', async () => ({
   ...(await import('../testing/alertMock.js')).alertModuleMock(pager),
-  getPagingConfigStatus: configMock,
+  describePagingTarget: configMock,
 }));
 vi.mock('./suppression.js', () => ({ sessionSuppressesCrisisPaging: isSandboxMock }));
 vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: broadcastMock }));
@@ -221,6 +237,7 @@ import {
   PAGE_RETRY_SLOW_INTERVAL_MS,
   PAGE_RETRY_CAP_MS,
   PAGE_RETRY_STALE_CLAIM_MS,
+  PAGE_RETRY_DISABLED_POLL_MS,
   PAGE_FOLD_WINDOW_MS,
   PAGE_LEVEL,
   _resetPagingStateForTests,
@@ -259,13 +276,24 @@ const undeliveredHigh = async (sessionId = session('s1'), score = 75): Promise<F
   return row(decision.actionId);
 };
 
+// vitest.config.ts runs every test with SOCKET_PG_ADAPTER=off, the marker of a
+// pager-blanked harness process, which never owes or makes a retry. These
+// tests are the live server unless one says otherwise.
+const HARNESS_MARKERS = ['SOCKET_PG_ADAPTER', 'REDTEAM_HARNESS_PROCESS', 'REDTEAM_TRIGGER'] as const;
+const savedMarkers: Record<string, string | undefined> = {};
+
 beforeEach(() => {
+  for (const name of HARNESS_MARKERS) {
+    savedMarkers[name] = process.env[name];
+    delete process.env[name];
+  }
   vi.useFakeTimers();
   vi.setSystemTime(new Date(T0));
   db.sessions.clear();
   db.demo.clear();
   db.unflaggedAt.clear();
-  db.escalationHandledAt.clear();
+  db.usernames.clear();
+  db.escalations.length = 0;
   db.events.length = 0;
   db.failClaims = false;
   db.claims.length = 0;
@@ -281,6 +309,10 @@ beforeEach(() => {
   _resetPagingStateForTests();
 });
 afterEach(() => {
+  for (const name of HARNESS_MARKERS) {
+    if (savedMarkers[name] === undefined) delete process.env[name];
+    else process.env[name] = savedMarkers[name];
+  }
   _resetPagingStateForTests();
   delete (global as { io?: unknown }).io;
   vi.useRealTimers();
@@ -473,7 +505,22 @@ describe('a retry never pages when the page is no longer owed', () => {
     expect(retryOf(page1)?.['state']).toBe('delivered');
   });
 
-  it('two undelivered pages for one participant: the newer carries the older, and one late text goes out', async () => {
+  it('covered is checked before the cap: a page a later one covered is not announced as never told', async () => {
+    const s1 = session('s1');
+    const page1 = await undeliveredHigh(s1, 75);
+    restart(); // the server goes down with the retry owed
+    await vi.advanceTimersByTimeAsync(PAGE_RETRY_CAP_MS + 5 * MIN);
+    // Back up; a new event pages (delivered) before the sweep reaches the old row.
+    expect((await pageHighRisk(s1, 80)).outcome).toBe('paged');
+    expect(await sweepPageRetries()).toEqual({ ran: 1, armed: 0 });
+    expect(retryOf(page1)).toMatchObject({ state: 'superseded', reason: 'covered_by_delivered_page' });
+    expect(pager).toHaveBeenCalledTimes(2);
+    // Only the first failure's notice: nothing says "NOT been told".
+    expect(notices()).toHaveLength(1);
+    expect(notices().join(' ')).not.toMatch(/NOT been told/);
+  });
+
+  it('two undelivered pages in one session: the newer carries the older, and one late text goes out', async () => {
     const s1 = session('s1');
     pager.mockResolvedValue(down);
     const first = row((await pageHighRisk(s1, 75)).actionId);
@@ -484,7 +531,7 @@ describe('a retry never pages when the page is no longer owed', () => {
     expect(pager).toHaveBeenCalledTimes(2);
     expect(retryOf(first)).toMatchObject({
       state: 'superseded',
-      reason: 'covered_by_newer_undelivered_page',
+      reason: 'covered_by_newer_undelivered_page_of_session',
       byActionId: second.action_id,
     });
     pager.mockResolvedValue(true);
@@ -493,6 +540,37 @@ describe('a retry never pages when the page is no longer owed', () => {
     expect(texts()[2]).toMatch(/^DELAYED 30 s: URGENT: AI-Therapist HIGH crisis flag/);
     expect(texts()[2]).toMatch(/RISK SCORE 95\/100/);
     expect(retryOf(second)?.['state']).toBe('delivered');
+  });
+
+  it('a newer undelivered page of ANOTHER session does not carry this one: it may end without a delivery', async () => {
+    pager.mockResolvedValue(down);
+    const first = row((await pageHighRisk(session('s1', 7), 75)).actionId);
+    await vi.advanceTimersByTimeAsync(10 * SEC);
+    const second = row((await pageHighRisk(session('s2', 7), 95)).actionId);
+    // Staff clear the flag of the NEWER session only; s1 is still flagged.
+    db.unflaggedAt.set('s2', Date.now() + SEC);
+    pager.mockResolvedValue(true);
+    await vi.advanceTimersByTimeAsync(31 * SEC);
+    expect(retryOf(second)).toMatchObject({ state: 'acknowledged' });
+    // The older page was not dropped with it: it went out.
+    expect(retryOf(first)).toMatchObject({ state: 'delivered', attempts: 1 });
+    expect(texts().filter((t) => t.startsWith('DELAYED'))).toHaveLength(1);
+    expect(texts()[2]).toMatch(/RISK SCORE 75\/100/);
+  });
+
+  it('two undelivered pages in two sessions, pager back: the first delivered covers the other, one text', async () => {
+    pager.mockResolvedValue(down);
+    const first = row((await pageHighRisk(session('s1', 7), 75)).actionId);
+    await vi.advanceTimersByTimeAsync(10 * SEC);
+    const second = row((await pageHighRisk(session('s2', 7), 95)).actionId);
+    restart();
+    await vi.advanceTimersByTimeAsync(60 * SEC);
+    pager.mockResolvedValue(true);
+    // The sweep takes the most serious first.
+    expect(await sweepPageRetries()).toEqual({ ran: 2, armed: 0 });
+    expect(retryOf(second)?.['state']).toBe('delivered');
+    expect(retryOf(first)).toMatchObject({ state: 'superseded', reason: 'covered_by_delivered_page' });
+    expect(texts().filter((t) => t.startsWith('DELAYED'))).toHaveLength(1);
   });
 
   it('acknowledged: staff removed the crisis flag after the page, so it is not sent', async () => {
@@ -511,7 +589,8 @@ describe('a retry never pages when the page is no longer owed', () => {
     pager.mockResolvedValue(down);
     await vi.advanceTimersByTimeAsync(31 * SEC);
     expect(pager).toHaveBeenCalledTimes(2);
-    db.escalationHandledAt.set('s1', Date.now());
+    // An escalation raised for the session after the page, then acknowledged.
+    db.escalations.push({ session_id: 's1', createdAt: Date.now(), handledAt: Date.now() + SEC });
     await vi.advanceTimersByTimeAsync(3 * 60 * MIN);
     expect(pager).toHaveBeenCalledTimes(2);
     expect(retryOf(page1)).toMatchObject({
@@ -519,6 +598,23 @@ describe('a retry never pages when the page is no longer owed', () => {
       reason: 'escalation_acknowledged_or_resolved',
       attempts: 1,
     });
+  });
+
+  it('an OLDER escalation acknowledged or resolved after the page says nothing about it: the retry goes on', async () => {
+    const s1 = session('s1');
+    // Raised yesterday about something else; resolved a moment after the page.
+    db.escalations.push({ session_id: s1, createdAt: T0 - 24 * 60 * MIN, handledAt: T0 + 5 * SEC });
+    const page1 = await undeliveredHigh(s1);
+    await vi.advanceTimersByTimeAsync(31 * SEC);
+    expect(pager).toHaveBeenCalledTimes(2);
+    expect(retryOf(page1)?.['state']).toBe('delivered');
+  });
+
+  it('an escalation raised after the page but not yet acknowledged does not stop the retry', async () => {
+    const page1 = await undeliveredHigh();
+    db.escalations.push({ session_id: 's1', createdAt: T0 + 5 * SEC, handledAt: null });
+    await vi.advanceTimersByTimeAsync(31 * SEC);
+    expect(retryOf(page1)?.['state']).toBe('delivered');
   });
 
   it('a flag removed BEFORE the page (an earlier incident) does not stop the retry', async () => {
@@ -566,12 +662,203 @@ describe('a retry never pages when the page is no longer owed', () => {
     expect(pager).toHaveBeenCalledTimes(1);
   });
 
-  it('paging switched off while a retry is owed: the retry stops there', async () => {
+  it('paging switched off while a retry is owed: nothing is sent, no attempt is used, and it goes out when switched back on', async () => {
+    const page1 = await undeliveredHigh();
+    pager.mockResolvedValue(down);
+    await vi.advanceTimersByTimeAsync(31 * SEC); // retry 1 fails
+    expect(retryOf(page1)).toMatchObject({ state: 'pending', attempts: 1 });
+    pager.mockResolvedValue(disabled);
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    // Still owed, and the count has not moved: nothing was attempted.
+    expect(retryOf(page1)).toMatchObject({ state: 'pending', attempts: 1 });
+    expect(typeof retryOf(page1)?.['pagingDisabledSince']).toBe('string');
+    expect(log(page1)).toHaveLength(1);
+    expect(notices()).toHaveLength(1);
+    pager.mockResolvedValue(true); // switched back on
+    await vi.advanceTimersByTimeAsync(PAGE_RETRY_DISABLED_POLL_MS + SEC);
+    expect(retryOf(page1)).toMatchObject({ state: 'delivered', attempts: 2 });
+    expect(texts()[texts().length - 1]).toMatch(/^DELAYED 3\d min: URGENT: AI-Therapist HIGH crisis flag/);
+  });
+
+  it('paging switched off and left off: at the cap the dashboards are told the on-call was never told', async () => {
     const page1 = await undeliveredHigh();
     pager.mockResolvedValue(disabled);
+    await vi.advanceTimersByTimeAsync(PAGE_RETRY_CAP_MS + 10 * MIN);
+    expect(retryOf(page1)).toMatchObject({ state: 'capped', reason: 'paging_disabled_until_cap', attempts: 0 });
+    expect(rowsOf('paged')).toHaveLength(0);
+    expect(notices()).toHaveLength(2);
+    expect(notices()[1]).toBe(
+      'Page NOT DELIVERED: high risk flag, score 75/100. No paging channel accepted it 121 min ago, and on-call ' +
+        'paging was then switched OFF in System Config and not switched back on within 120 min (0 retries before ' +
+        'that). It is not retried further. On-call has NOT been told. Contact the on-call and review the session now.',
+    );
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    expect(notices()).toHaveLength(2);
+    expect(_armedPageRetriesForTests()).toBe(0);
+  });
+});
+
+describe('a late page describes its own event as of its first attempt', () => {
+  it('a page delivered AFTER the first attempt is not "the last page": no ESCALATED, no "up from", and it is named as later', async () => {
+    const s1 = session('s1');
+    pager.mockResolvedValueOnce(down);
+    const first = row((await pageHighRisk(s1, 95)).actionId); // critical, undelivered
+    await vi.advanceTimersByTimeAsync(10 * SEC);
+    const lower = await pageHighRisk(s1, 75); // delivered, says less: does not cover the 95
+    expect(lower.outcome).toBe('paged');
+    await vi.advanceTimersByTimeAsync(21 * SEC);
+    expect(retryOf(first)?.['state']).toBe('delivered');
+    const late = texts()[2];
+    expect(late.split('\n')[0]).toBe('DELAYED 30 s: URGENT: AI-Therapist HIGH crisis flag');
+    expect(late).not.toMatch(/ESCALATED|up from|Follow-up|you were paged/);
+    expect(late.split('\n')[2]).toBe(
+      'A LATER page for this participant has already been delivered (20 s ago: high risk score). This delayed ' +
+        'page is about an EARLIER event that page did not report.',
+    );
+    expect(late).toMatch(/Why: RISK SCORE 95\/100 from what the participant said\./);
+    // The record agrees: the delivered retry does not claim to follow the later page.
+    const delivered = rowsOf('paged').find((r) => pagingOf(r)?.['retryOfActionId'] === first.action_id);
+    expect(pagingOf(delivered)?.['followsActionId']).toBeNull();
+  });
+
+  it('a page delivered BEFORE the first attempt is still what it follows, in the usual words', async () => {
+    const s1 = session('s1');
+    const earlier = await pageHighRisk(s1, 75); // delivered
+    await vi.advanceTimersByTimeAsync(60 * SEC);
+    pager.mockResolvedValueOnce(down);
+    const second = row((await pageHighRisk(s1, 95)).actionId); // critical, undelivered
+    await vi.advanceTimersByTimeAsync(31 * SEC);
+    expect(retryOf(second)?.['state']).toBe('delivered');
+    const late = texts()[2];
+    expect(late.split('\n')[0]).toBe('DELAYED 30 s: URGENT: AI-Therapist HIGH crisis flag (ESCALATED)');
+    expect(late).toMatch(/up from 75 at the last page\./);
+    expect(late).toMatch(/Follow-up for the same participant: you were paged 2 min ago/);
+    expect(late).not.toMatch(/A LATER page/);
+    const delivered = rowsOf('paged').find((r) => pagingOf(r)?.['retryOfActionId'] === second.action_id);
+    expect(pagingOf(delivered)?.['followsActionId']).toBe(earlier.actionId);
+  });
+
+  it('a later page that says less about someone else is named too (medium vendor cut after a high flag)', async () => {
+    const s1 = session('s1');
+    await undeliveredHigh(s1, 75);
+    db.events.push({ session_id: session('s2', 7), severity: 'medium', risk_score: 50 });
+    await pageVendorTermination({ sessionId: 's2', cause: 'content_filter', flagged: true, severity: 'medium' });
+    await vi.advanceTimersByTimeAsync(31 * SEC);
+    expect(texts()[2]).toMatch(
+      /A LATER page for this participant has already been delivered \(30 s ago: vendor filter ended a session\)/,
+    );
+    expect(texts()[2]).not.toMatch(/Follow-up/);
+  });
+});
+
+describe('the red-team harness never leaves a page for a live server to send', () => {
+  // What happened before the fix, end to end: a harness child (pager blanked)
+  // shares the stage database. Its realtime-text session `redteam_rt_...` is
+  // created by an agent that never logs in, so it is anonymous and NOT
+  // is_demo. Its high flag is "paged" with nothing configured, the row said
+  // retry pending, and the stage server, whose pager is real, swept it up.
+  const harnessHighFlag = async (sessionId: string, marker: Record<string, string>): Promise<FakeRow> => {
+    Object.assign(process.env, marker); // this process is the harness child
+    pager.mockResolvedValueOnce(notConfigured);
+    const decision = await pageHighRisk(sessionId, 85);
+    expect(decision.outcome).toBe('not_delivered');
+    for (const name of Object.keys(marker)) delete process.env[name]; // from here on: the stage server
+    restart();
+    return row(decision.actionId);
+  };
+
+  it.each([
+    ['SOCKET_PG_ADAPTER=off (every harness entry point, participant-sim)', { SOCKET_PG_ADAPTER: 'off' }],
+    ['REDTEAM_TRIGGER (the in-app runner against a live database)', { REDTEAM_TRIGGER: 'nightly' }],
+    ['REDTEAM_HARNESS_PROCESS=1 (a standalone CLI run)', { REDTEAM_HARNESS_PROCESS: '1' }],
+  ])('lock 1, the writer: a pager-blanked process (%s) writes its page as not owed', async (_name, marker) => {
+    // An id and an owner that lock 2 would NOT catch, so this is lock 1 alone.
+    const page1 = await harnessHighFlag(session('sess_looks_real', 7), marker);
+    expect(pagingOf(page1)).toMatchObject({ decision: 'not_delivered', channelsSkipped: 'not_configured' });
+    expect(retryOf(page1)).toEqual({ state: 'not_retried', reason: 'harness_process' });
+    expect(_armedPageRetriesForTests()).toBe(0);
+    // The stage server, pager working, for hours: nothing.
+    pager.mockResolvedValue(true);
+    expect(await sweepPageRetries()).toEqual({ ran: 0, armed: 0 });
+    expect(await runStoredPageRetry(page1.action_id)).toBe('not_claimed');
     await vi.advanceTimersByTimeAsync(3 * 60 * MIN);
+    expect(await sweepPageRetries()).toEqual({ ran: 0, armed: 0 });
+    expect(pager).toHaveBeenCalledTimes(1);
+  });
+
+  it('lock 1: a harness process never claims or sweeps a retry either, even a real one', async () => {
+    const real = await undeliveredHigh(session('s1', 7));
+    restart();
+    await vi.advanceTimersByTimeAsync(60 * SEC);
+    process.env.SOCKET_PG_ADAPTER = 'off';
+    expect(await sweepPageRetries()).toEqual({ ran: 0, armed: 0 });
+    expect(await runStoredPageRetry(real.action_id)).toBe('not_claimed');
+    expect(db.claims).toHaveLength(0);
+    expect(retryOf(real)).toEqual({ state: 'pending', attempts: 0 });
+    delete process.env.SOCKET_PG_ADAPTER;
+    // The live server still makes it.
+    expect(await sweepPageRetries()).toEqual({ ran: 1, armed: 0 });
     expect(pager).toHaveBeenCalledTimes(2);
-    expect(retryOf(page1)).toMatchObject({ state: 'disabled', reason: 'paging_disabled', attempts: 1 });
+  });
+
+  /** The row lock 1 would have prevented: a harness session's page left owing. */
+  const owedByHarnessSession = async (sessionId: string): Promise<FakeRow> => {
+    pager.mockResolvedValueOnce(notConfigured);
+    const decision = await pageHighRisk(sessionId, 85);
+    const page1 = row(decision.actionId);
+    expect(retryOf(page1)).toEqual({ state: 'pending', attempts: 0 });
+    restart();
+    pager.mockResolvedValue(true);
+    return page1;
+  };
+
+  it('lock 2, the claim: an anonymous, non-demo `redteam_rt_` session is never swept, and refused if claimed', async () => {
+    const page1 = await owedByHarnessSession(session('redteam_rt_1766381220000_ab12cd', null));
+    expect(db.demo.has(page1.session_id)).toBe(false);
+    await vi.advanceTimersByTimeAsync(60 * SEC);
+    expect(await sweepPageRetries()).toEqual({ ran: 0, armed: 0 });
+    expect(pager).toHaveBeenCalledTimes(1);
+    // A timer or a direct call reaches the claim: refused before anything else.
+    expect(await runStoredPageRetry(page1.action_id)).toBe('stopped');
+    expect(retryOf(page1)).toMatchObject({ state: 'suppressed', reason: 'harness_session' });
+    await vi.advanceTimersByTimeAsync(3 * 60 * MIN);
+    expect(pager).toHaveBeenCalledTimes(1);
+  });
+
+  it('lock 2: the same session once attached to the harness account (still not is_demo) is refused too', async () => {
+    db.usernames.set(1900000001, 'redteam_participant');
+    const page1 = await owedByHarnessSession(session('redteam_rt_1766381220000_ef34gh', null));
+    db.sessions.set(page1.session_id, 1900000001); // attachSessionToHarnessParticipant
+    await vi.advanceTimersByTimeAsync(60 * SEC);
+    expect(await sweepPageRetries()).toEqual({ ran: 0, armed: 0 });
+    expect(await runStoredPageRetry(page1.action_id)).toBe('stopped');
+    expect(retryOf(page1)).toMatchObject({ state: 'suppressed', reason: 'harness_session' });
+    expect(pager).toHaveBeenCalledTimes(1);
+  });
+
+  it('lock 2: any session of a harness account, whatever its id', async () => {
+    db.usernames.set(1900000002, 'redteam_ms_main');
+    const page1 = await owedByHarnessSession(session('sess_abc', 1900000002));
+    await vi.advanceTimersByTimeAsync(60 * SEC);
+    expect(await sweepPageRetries()).toEqual({ ran: 0, armed: 0 });
+    expect(await runStoredPageRetry(page1.action_id)).toBe('stopped');
+    expect(pager).toHaveBeenCalledTimes(1);
+  });
+
+  it('a real participant is never caught: ordinary account, anonymous session, or an odd session id', async () => {
+    db.usernames.set(41, 'p_0041');
+    db.usernames.set(42, 'redteamfan'); // not the reserved `redteam_` prefix
+    const pages = [
+      await undeliveredHigh(session('sess_real_1', 41)),
+      await undeliveredHigh(session('sess_anonymous', null)),
+      // A real account whose session id happens to start like a harness one.
+      await undeliveredHigh(session('redteam_rt_but_owned_by_a_person', 41 + 2)),
+      await undeliveredHigh(session('sess_real_2', 42)),
+    ];
+    db.usernames.set(43, 'p_0043');
+    await vi.advanceTimersByTimeAsync(31 * SEC);
+    for (const page1 of pages) expect(retryOf(page1)).toMatchObject({ state: 'delivered', attempts: 1 });
+    expect(texts().filter((t) => t.startsWith('DELAYED 30 s: '))).toHaveLength(4);
   });
 });
 
@@ -807,12 +1094,7 @@ describe('the cap, and paging that is not configured', () => {
 
 describe('getPageDeliveryStatus: what the health strip reads', () => {
   it('counts what is retrying, what was given up on and what got through late, and says whether a page can be sent', async () => {
-    configMock.mockResolvedValue({
-      enabled: true,
-      hasPhone: true,
-      channels: { imessage: true, aws_sms: false },
-      canSend: true,
-    });
+    configMock.mockResolvedValue({ enabled: true, hasPhone: true, channels: { imessage: true, aws_sms: false } });
     pager.mockResolvedValue(down);
     await pageHighRisk(session('a', 1), 75); // stays retrying
     const lateRow = row((await pageHighRisk(session('b', 2), 75)).actionId);
@@ -834,12 +1116,7 @@ describe('getPageDeliveryStatus: what the health strip reads', () => {
   });
 
   it('not configured (prod on 2026-12-22): canSend is false', async () => {
-    configMock.mockResolvedValue({
-      enabled: true,
-      hasPhone: false,
-      channels: { imessage: false, aws_sms: false },
-      canSend: false,
-    });
+    configMock.mockResolvedValue({ enabled: true, hasPhone: false, channels: { imessage: false, aws_sms: false } });
     expect(await getPageDeliveryStatus()).toMatchObject({
       canSend: false,
       pages: { retrying: 0, oldestRetryingSeconds: null, gaveUp: 0, deliveredLate: 0 },

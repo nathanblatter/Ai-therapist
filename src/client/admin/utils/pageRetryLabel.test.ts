@@ -37,7 +37,14 @@ describe('pageRetryLabel', () => {
     expect(pageRetryLabel({ state: 'superseded' })?.text).toBe('Retry stopped: a newer page covers it.');
     expect(pageRetryLabel({ state: 'acknowledged' })?.text).toBe('Retry stopped: staff dealt with the session.');
     expect(pageRetryLabel({ state: 'suppressed' })?.text).toBe('Not retried: demo or sandbox session.');
-    expect(pageRetryLabel({ state: 'not_retried' })?.text).toBe('Not retried: on-call paging is switched off.');
-    expect(pageRetryLabel({ state: 'disabled' })?.text).toBe('Not retried: on-call paging is switched off.');
+    expect(pageRetryLabel({ state: 'suppressed', reason: 'harness_session' })?.text).toBe(
+      'Not retried: red-team harness session.',
+    );
+    expect(pageRetryLabel({ state: 'not_retried', reason: 'paging_disabled' })?.text).toBe(
+      'Not retried: on-call paging was switched off.',
+    );
+    expect(pageRetryLabel({ state: 'not_retried', reason: 'harness_process' })?.text).toBe(
+      'Not retried: written by the red-team harness.',
+    );
   });
 });

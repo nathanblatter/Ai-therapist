@@ -660,6 +660,7 @@ describe.skipIf(!LIVE)('paging SQL against a scratch Postgres', () => {
         sessionId: s,
         attempts: 0,
         isDemo: false,
+        isHarness: false,
         unflaggedSince: false,
         escalationHandledSince: false,
       });
@@ -753,18 +754,89 @@ describe.skipIf(!LIVE)('paging SQL against a scratch Postgres', () => {
         escalationHandledSince: false,
       });
 
+      const org = await q('SELECT organization_id FROM users WHERE userid = $1', [userId]);
+      const escalate = (sessionId: string, createdAgo: string, handled: 'acknowledged_at' | 'resolved_at' | null) =>
+        q(
+          `INSERT INTO escalations (org_id, client_id, raised_by_role, reason, urgency, session_id, status,
+                                    created_at${handled ? `, ${handled}` : ''})
+           VALUES ($1, $2, 'therapist', 'x', 'urgent', $3, $4, now() - $5::interval${handled ? ', now()' : ''})`,
+          [
+            org.rows[0].organization_id,
+            userId,
+            sessionId,
+            handled === 'resolved_at' ? 'resolved' : handled ? 'acknowledged' : 'open',
+            createdAgo,
+          ],
+        );
+
+      // Raised after the page and acknowledged: staff have it.
       const escalated = await makeSession('rt_ack_2', userId, 60 * 60_000);
       const escalatedRow = await undelivered(escalated, 40_000, { state: 'pending', attempts: 0 });
-      const org = await q('SELECT organization_id FROM users WHERE userid = $1', [userId]);
-      await q(
-        `INSERT INTO escalations (org_id, client_id, raised_by_role, reason, urgency, session_id, status, acknowledged_at)
-         VALUES ($1, $2, 'therapist', 'x', 'urgent', $3, 'acknowledged', now())`,
-        [org.rows[0].organization_id, userId, escalated],
-      );
+      await escalate(escalated, '10 seconds', 'acknowledged_at');
       expect(await claimPageRetry(escalatedRow, 'a', 60, 30)).toMatchObject({
         unflaggedSince: false,
         escalationHandledSince: true,
       });
+
+      // Raised yesterday about something else, resolved just now: says nothing about this page.
+      const older = await makeSession('rt_ack_3', userId, 60 * 60_000);
+      const olderRow = await undelivered(older, 40_000, { state: 'pending', attempts: 0 });
+      await escalate(older, '1 day', 'resolved_at');
+      expect(await claimPageRetry(olderRow, 'a', 60, 30)).toMatchObject({ escalationHandledSince: false });
+
+      // Raised after the page, nobody has acknowledged it yet.
+      const open = await makeSession('rt_ack_4', userId, 60 * 60_000);
+      const openRow = await undelivered(open, 40_000, { state: 'pending', attempts: 0 });
+      await escalate(open, '10 seconds', null);
+      expect(await claimPageRetry(openRow, 'a', 60, 30)).toMatchObject({ escalationHandledSince: false });
+    });
+
+    it('harness sessions that are NOT is_demo are never swept or counted, and the claim says so', async () => {
+      // A realtime-text harness session: created by an agent that never logs
+      // in (anonymous, is_demo false), attached to the harness account later.
+      const anonymous = `redteam_rt_${tag}_anon`;
+      const attached = `redteam_rt_${tag}_attached`;
+      const harnessUser = (
+        await q(
+          `INSERT INTO users (username, password, role, organization_id)
+           SELECT $1, 'x', 'participant', organization_id FROM users WHERE userid = $2 RETURNING userid`,
+          [`redteam_${tag}`, userId],
+        )
+      ).rows[0].userid as number;
+      try {
+        for (const id of [anonymous, attached]) {
+          await q(`INSERT INTO therapy_sessions (session_id, user_id, is_demo) VALUES ($1, NULL, FALSE)`, [id]);
+        }
+        await q(`UPDATE therapy_sessions SET user_id = $2 WHERE session_id = $1`, [attached, harnessUser]);
+        // A real account's session, with an id that merely looks like a harness one.
+        const realButOddId = `redteam_rt_${tag}_real`;
+        await q(`INSERT INTO therapy_sessions (session_id, user_id, is_demo) VALUES ($1, $2, FALSE)`, [
+          realButOddId,
+          userId,
+        ]);
+        const real = await makeSession('rt_real', userId, 10 * 60_000);
+
+        const before = await getPageRetryCounts(24 * 3600);
+        const anonRow = await undelivered(anonymous, 40_000, { state: 'pending', attempts: 0 });
+        const attachedRow = await undelivered(attached, 40_000, { state: 'pending', attempts: 0 });
+        const oddRow = await undelivered(realButOddId, 40_000, { state: 'pending', attempts: 0 });
+        const realRow = await undelivered(real, 40_000, { state: 'pending', attempts: 0 });
+
+        const ids = (await getOpenPageRetries(24 * 3600, 60, 30)).map((r) => r.action_id);
+        expect(ids).not.toContain(anonRow);
+        expect(ids).not.toContain(attachedRow);
+        expect(ids).toContain(oddRow);
+        expect(ids).toContain(realRow);
+        expect((await getPageRetryCounts(24 * 3600)).retrying - before.retrying).toBe(2);
+
+        expect(await claimPageRetry(anonRow, 'x', 60, 30)).toMatchObject({ isHarness: true, isDemo: false });
+        expect(await claimPageRetry(attachedRow, 'x', 60, 30)).toMatchObject({ isHarness: true, isDemo: false });
+        expect(await claimPageRetry(oddRow, 'x', 60, 30)).toMatchObject({ isHarness: false });
+        expect(await claimPageRetry(realRow, 'x', 60, 30)).toMatchObject({ isHarness: false });
+      } finally {
+        await q(`DELETE FROM therapy_sessions WHERE session_id LIKE $1`, [`redteam_rt_${tag}_%`]);
+        await q(`DELETE FROM users WHERE userid = $1`, [harnessUser]);
+      }
     });
 
     it('rows the sweep must not take: no retry state, not_retried, delivered pages, demo sessions, old rows', async () => {
@@ -823,61 +895,132 @@ describe.skipIf(!LIVE)('paging SQL against a scratch Postgres', () => {
 
   // The whole path with the real queries under it: only the pager is a mock.
   describe('crisisPaging.service on real rows', () => {
-    it('an undelivered page, a restart, then the sweep: the retry is made from the row and recorded', async () => {
-      const paging = await import('../services/crisisPaging.service.js');
-      const s = await makeSession('svc_retry', thirdUserId, 10 * 60_000);
-      sendCrisisAlertMock.mockClear();
-      sendCrisisAlertMock.mockResolvedValueOnce(false);
-      const first = await paging.pageHighRisk(s, 88);
-      expect(first.outcome).toBe('not_delivered');
-      const original = first.actionId as number;
-      const owed = async (): Promise<Record<string, unknown>> =>
-        (
-          await q(`SELECT action_details #> '{paging,retry}' AS r FROM intervention_actions WHERE action_id = $1`, [
-            original,
-          ])
-        ).rows[0].r as Record<string, unknown>;
-      expect(await owed()).toEqual({ state: 'pending', attempts: 0 });
-
-      // A restart, and the server is back 50 s after the page.
-      paging._resetPagingStateForTests();
-      await q(`UPDATE intervention_actions SET performed_at = now() - interval '50 seconds' WHERE action_id = $1`, [
-        original,
-      ]);
-      // The rows the tests above left owing are not this test's business.
-      await q(
+    // vitest.config.ts marks every test process as a pager-blanked harness
+    // process (SOCKET_PG_ADAPTER=off), which never owes or makes a retry.
+    const asLiveServer = async (work: () => Promise<void>): Promise<void> => {
+      const saved = process.env.SOCKET_PG_ADAPTER;
+      delete process.env.SOCKET_PG_ADAPTER;
+      try {
+        await work();
+      } finally {
+        if (saved !== undefined) process.env.SOCKET_PG_ADAPTER = saved;
+      }
+    };
+    /** Every other row still owing a retry is not the test's business. */
+    const settleOtherRetries = (keep: string) =>
+      q(
         `UPDATE intervention_actions
             SET action_details = jsonb_set(action_details, '{paging,retry,state}', '"superseded"')
-          WHERE session_id LIKE $1 AND session_id <> $2 AND action_details #> '{paging,retry}' IS NOT NULL`,
-        [`${tag}_%`, s],
-      );
-      const [a, b] = await Promise.all([paging.sweepPageRetries(), paging.sweepPageRetries()]);
-      expect(a.ran + b.ran).toBe(1);
-      expect(sendCrisisAlertMock).toHaveBeenCalledTimes(2);
-      expect(String(sendCrisisAlertMock.mock.calls[1][0])).toMatch(
-        /^DELAYED 50 s: URGENT: AI-Therapist HIGH crisis flag/,
+          WHERE session_id <> $1 AND action_details #>> '{paging,retry,state}' IN ('pending', 'running')`,
+        [keep],
       );
 
-      const done = await owed();
-      expect(done).toMatchObject({ state: 'delivered', attempts: 1 });
-      const { rows } = await q(
-        `SELECT action_id, action_details FROM intervention_actions
+    // ai-therapist-499, the blocker found in review: the harness child shares
+    // the stage database with a server whose pager is real.
+    it('a harness child writes its page as not owed, and a row that slipped through is refused by the live server', async () => {
+      const paging = await import('../services/crisisPaging.service.js');
+      const s = `redteam_rt_${tag}_e2e`;
+      await q(`INSERT INTO therapy_sessions (session_id, user_id, is_demo) VALUES ($1, NULL, FALSE)`, [s]);
+      try {
+        sendCrisisAlertMock.mockClear();
+        // 1. The harness child: its pager is blanked, so nothing is configured.
+        process.env.SOCKET_PG_ADAPTER = 'off';
+        sendCrisisAlertMock.mockResolvedValueOnce({
+          delivered: false,
+          skipped: 'not_configured',
+          channels: [],
+        } as never);
+        const first = await paging.pageHighRisk(s, 88);
+        expect(first.outcome).toBe('not_delivered');
+        const owed = async (): Promise<Record<string, unknown>> =>
+          (
+            await q(`SELECT action_details #> '{paging,retry}' AS r FROM intervention_actions WHERE action_id = $1`, [
+              first.actionId,
+            ])
+          ).rows[0].r as Record<string, unknown>;
+        expect(await owed()).toEqual({ state: 'not_retried', reason: 'harness_process' });
+
+        // 2. The stage server (real pager; here a mock that would accept), later.
+        await q(`UPDATE intervention_actions SET performed_at = now() - interval '5 minutes' WHERE action_id = $1`, [
+          first.actionId,
+        ]);
+        await asLiveServer(async () => {
+          paging._resetPagingStateForTests();
+          await settleOtherRetries(s);
+          expect(await paging.sweepPageRetries()).toEqual({ ran: 0, armed: 0 });
+          expect(await paging.runStoredPageRetry(first.actionId as number)).toBe('not_claimed');
+
+          // 3. The row as it was written BEFORE the fix (retry pending): the
+          //    second lock. Not swept; refused when claimed.
+          await q(
+            `UPDATE intervention_actions
+                SET action_details = jsonb_set(action_details, '{paging,retry}', '{"state":"pending","attempts":0}')
+              WHERE action_id = $1`,
+            [first.actionId],
+          );
+          expect(await paging.sweepPageRetries()).toEqual({ ran: 0, armed: 0 });
+          expect(await paging.runStoredPageRetry(first.actionId as number)).toBe('stopped');
+          expect(await owed()).toMatchObject({ state: 'suppressed', reason: 'harness_session' });
+        });
+        // The only call was the harness child's own, blanked one.
+        expect(sendCrisisAlertMock).toHaveBeenCalledTimes(1);
+      } finally {
+        process.env.SOCKET_PG_ADAPTER = 'off';
+        await q(`DELETE FROM therapy_sessions WHERE session_id = $1`, [s]);
+      }
+    });
+
+    it('an undelivered page, a restart, then the sweep: the retry is made from the row and recorded', async () => {
+      await asLiveServer(async () => {
+        const paging = await import('../services/crisisPaging.service.js');
+        const s = await makeSession('svc_retry', thirdUserId, 10 * 60_000);
+        sendCrisisAlertMock.mockClear();
+        sendCrisisAlertMock.mockResolvedValueOnce(false);
+        const first = await paging.pageHighRisk(s, 88);
+        expect(first.outcome).toBe('not_delivered');
+        const original = first.actionId as number;
+        const owed = async (): Promise<Record<string, unknown>> =>
+          (
+            await q(`SELECT action_details #> '{paging,retry}' AS r FROM intervention_actions WHERE action_id = $1`, [
+              original,
+            ])
+          ).rows[0].r as Record<string, unknown>;
+        expect(await owed()).toEqual({ state: 'pending', attempts: 0 });
+
+        // A restart, and the server is back 50 s after the page.
+        paging._resetPagingStateForTests();
+        await q(`UPDATE intervention_actions SET performed_at = now() - interval '50 seconds' WHERE action_id = $1`, [
+          original,
+        ]);
+        await settleOtherRetries(s);
+        const [a, b] = await Promise.all([paging.sweepPageRetries(), paging.sweepPageRetries()]);
+        expect(a.ran + b.ran).toBe(1);
+        expect(sendCrisisAlertMock).toHaveBeenCalledTimes(2);
+        expect(String(sendCrisisAlertMock.mock.calls[1][0])).toMatch(
+          /^DELAYED 50 s: URGENT: AI-Therapist HIGH crisis flag/,
+        );
+
+        const done = await owed();
+        expect(done).toMatchObject({ state: 'delivered', attempts: 1 });
+        const { rows } = await q(
+          `SELECT action_id, action_details FROM intervention_actions
           WHERE session_id = $1 AND action_details #>> '{paging,decision}' = 'paged'`,
-        [s],
-      );
-      expect(rows).toHaveLength(1);
-      expect(Number(rows[0].action_id)).toBe(done['pageActionId']);
-      expect(rows[0].action_details.paging).toMatchObject({
-        delivered: true,
-        kind: 'risk',
-        riskScore: 88,
-        retryOfActionId: original,
-        retryAttempt: 1,
+          [s],
+        );
+        expect(rows).toHaveLength(1);
+        expect(Number(rows[0].action_id)).toBe(done['pageActionId']);
+        expect(rows[0].action_details.paging).toMatchObject({
+          delivered: true,
+          kind: 'risk',
+          riskScore: 88,
+          retryOfActionId: original,
+          retryAttempt: 1,
+        });
+        // The delivered retry folds a repeat, like any page.
+        expect((await paging.pageHighRisk(s, 88)).outcome).toBe('folded');
+        expect(await paging.sweepPageRetries()).toEqual({ ran: 0, armed: 0 });
+        paging._resetPagingStateForTests();
       });
-      // The delivered retry folds a repeat, like any page.
-      expect((await paging.pageHighRisk(s, 88)).outcome).toBe('folded');
-      expect(await paging.sweepPageRetries()).toEqual({ ran: 0, armed: 0 });
-      paging._resetPagingStateForTests();
     });
 
     it('a no-risk cut, a restart, then the startup sweep: the check runs from the row and is recorded', async () => {

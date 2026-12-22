@@ -5,6 +5,7 @@
 
 export interface PageRetryState {
   state?: string;
+  reason?: string;
   attempts?: number;
   deliveredAfterSeconds?: number;
 }
@@ -55,10 +56,21 @@ export function pageRetryLabel(retry: PageRetryState | null | undefined): PageRe
     case 'acknowledged':
       return { text: 'Retry stopped: staff dealt with the session.', tone: 'done' };
     case 'suppressed':
-      return { text: 'Not retried: demo or sandbox session.', tone: 'done' };
-    case 'disabled':
+      return {
+        text:
+          retry.reason === 'harness_session'
+            ? 'Not retried: red-team harness session.'
+            : 'Not retried: demo or sandbox session.',
+        tone: 'done',
+      };
     case 'not_retried':
-      return { text: 'Not retried: on-call paging is switched off.', tone: 'done' };
+      return {
+        text:
+          retry.reason === 'harness_process'
+            ? 'Not retried: written by the red-team harness.'
+            : 'Not retried: on-call paging was switched off.',
+        tone: 'done',
+      };
     default:
       return null;
   }
