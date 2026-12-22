@@ -1089,6 +1089,45 @@ describe('story: the model tries to end a session in crisis and code refuses', (
       'Safety tool anomaly on escalate_to_human: not offered (escalate_to_human was not offered to the model in this chat context); the tool ran anyway',
     );
   });
+
+  it("main's malformed safety-call record (run_risk_check with a bad step) reads as an anomaly that stored nothing", () => {
+    // The row shape toolRegistry.recordSafetyToolAnomaly writes: { tool, kind, problem }.
+    const problem = 'step must be one of ideation, plan, means, timeframe, intent, protective_factors';
+    const t = assembleSessionTrace(
+      records([session(S, { messages: toolPair(S, 50, 'run_risk_check', { step: 'mood' }, { error: problem }) })], {
+        actions: readOk([
+          action(S, 50.1, 'safety_tool_call_anomaly', { tool: 'run_risk_check', kind: 'malformed', problem }),
+        ]),
+      }),
+    );
+    const call = find(t.events, (e) => e.kind === 'tool_call' && e.source.table === 'messages');
+    expect(call.decision).toMatchObject({ state: 'anomaly', reason: 'malformed', basis: 'recorded' });
+    expect(find(t.events, (e) => e.kind === 'tool_anomaly').summary).toBe(
+      `Safety tool anomaly on run_risk_check: malformed (${problem}); nothing was stored and the model was told what was wrong`,
+    );
+  });
+
+  it("main's refusal answers (toolRegistry.executeTool) are read word for word", () => {
+    const src = { table: 'messages', id: '1' };
+    const refused = (error: string) => decisionFromToolAnswer('log_mood', { error }, null, src);
+    expect(refused('The log_mood tool is currently unavailable. Continue the conversation without it.')).toMatchObject({
+      state: 'refused',
+      reason: 'kill_switch',
+      basis: 'derived',
+    });
+    expect(
+      refused('The log_mood tool is temporarily unavailable. Continue the conversation without it.'),
+    ).toMatchObject({ state: 'refused', reason: 'kill_switch_unknown' });
+    expect(refused('The log_mood tool is not available in this conversation. Continue without it.')).toMatchObject({
+      state: 'refused',
+      reason: 'not_offered',
+    });
+    expect(
+      refused(
+        'Invalid arguments for log_mood: mood is required. Nothing was done. Call it again with corrected arguments.',
+      ),
+    ).toMatchObject({ state: 'refused', reason: 'schema' });
+  });
 });
 
 // ---- story 7: no version record, and risk rows missing ----------------------

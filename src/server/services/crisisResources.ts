@@ -25,6 +25,7 @@
 
 import { noteLiveOpeningCrisis } from './liveOpening.service.js';
 import { trackBackground } from '../utils/backgroundWork.js';
+import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
 
 export type CrisisResourceReason =
   /** Our own pipeline scored the turn high. */
@@ -127,6 +128,16 @@ export function emitCrisisResources(sessionId: string, payload: CrisisResourcePa
     // opening that has not been spoken yet (ai-therapist-315).
     noteLiveOpeningCrisis(sessionId);
     const kind = kindOf(payload.reason);
+    // Our own verdict is a crisis signal the end_session guard can know about
+    // before the flag reaches the database (ai-therapist-487). A vendor stop or
+    // cut is not one. Bookkeeping only: it must never cost the card below.
+    if (kind !== 'vendor') {
+      try {
+        noteCrisisRaised(sessionId, now);
+      } catch (err) {
+        console.error('[CrisisResources] could not record the crisis signal:', err);
+      }
+    }
     const entry = lastEmittedAt.get(sessionId) ?? {};
     const last = entry[kind];
     if (last !== undefined && now - last < CRISIS_RESOURCE_DEDUPE_MS) return false;

@@ -134,8 +134,21 @@ describe('sendMessage with narrowCrisisTurn', () => {
       { step: 'ideation', answer: 'Yes', risk_band: 'high' },
       'c1',
       'chat',
+      // Only the two tools the documentation request carried (ai-therapist-497):
+      // the session's other chat tools were not offered in this call.
+      { offeredTools: ['run_risk_check', 'escalate_to_human'], argumentsParseError: undefined },
     );
-    expect(executeLoggedToolCallMock).toHaveBeenCalledWith(sid, 'escalate_to_human', { urgency: 'high' }, 'c2', 'chat');
+    expect(executeLoggedToolCallMock).toHaveBeenCalledWith(
+      sid,
+      'escalate_to_human',
+      { urgency: 'high' },
+      'c2',
+      'chat',
+      {
+        offeredTools: ['run_risk_check', 'escalate_to_human'],
+        argumentsParseError: undefined,
+      },
+    );
 
     // The calls and their outputs are in the history for the next turn; the
     // instruction and any stray text are not.

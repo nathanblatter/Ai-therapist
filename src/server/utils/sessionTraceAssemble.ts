@@ -1638,7 +1638,13 @@ function actionDrafts(row: Row, sid: string, ctx: ActionContext): void {
           ? `Code REFUSED the model's end_session: the session is in crisis${details.participantRequested === true ? ' (the model said the participant asked to end)' : ''}`
           : type === 'model_end_participant_requested'
             ? "Code allowed the model's end_session during a crisis: the model said the participant asked to end"
-            : `Safety tool anomaly on ${tool}: ${str(details.kind)?.replace(/_/g, ' ') ?? 'kind not recorded'}${str(details.problem) ? ` (${String(details.problem)})` : ''}; the tool ran anyway`,
+            : `Safety tool anomaly on ${tool}: ${str(details.kind)?.replace(/_/g, ' ') ?? 'kind not recorded'}${str(details.problem) ? ` (${String(details.problem)})` : ''}; ${
+                // toolRegistry: a safety tool that was not offered runs anyway; a
+                // malformed run_risk_check is answered with the problem and stores no step.
+                details.kind === 'malformed'
+                  ? 'nothing was stored and the model was told what was wrong'
+                  : 'the tool ran anyway'
+              }`,
       detail,
     });
     return;

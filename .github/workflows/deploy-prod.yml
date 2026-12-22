@@ -1,10 +1,24 @@
 name: Deploy Prod
 # Promotion model: main auto-deploys STAGE (deploy.yml, home box). Prod ships
 # only when main is promoted:  git push origin main:prod   (or Run workflow).
+#
+# Regression gate (PRD R4, docs/redteam.md "Regression evidence and the prod
+# promotion gate"): the `regression-gate` job works out what this promotion
+# changes on prod and, when that includes a model, a prompt or safety-path
+# code, refuses the deploy unless a passing text and/or voice regression run
+# is attached to the promoted commit. `deploy` needs it. The owner can
+# override with a written reason: Run workflow on the prod branch with
+# `regression_override` set. An override is never silent: it is printed in the
+# job summary with who gave it and what it waived.
 on:
   push:
     branches: [prod]
   workflow_dispatch:
+    inputs:
+      regression_override:
+        description: 'Owner override of the regression gate: the reason (10+ characters). Leave empty for a normal promotion.'
+        required: false
+        default: ''
 
 concurrency:
   group: deploy-prod
@@ -14,6 +28,56 @@ env:
   IMAGE: ghcr.io/nathanblatter/ai-therapist
 
 jobs:
+  regression-gate:
+    # Reads only (git history, workflow runs, artifacts). No npm ci: the gate
+    # is dependency-free TypeScript run by Node 24 directly.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the last successful deploy (what prod runs) and the evidence artifacts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the deployed commit and the evidence commits must be comparable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Regression evidence gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGRESSION_OVERRIDE: ${{ inputs.regression_override }}
+        run: |
+          rc=0
+          node src/redteam/regression/gateCli.ts --promoted "$GITHUB_SHA" --out regression-gate/decision.json || rc=$?
+          if [ "$rc" -eq 0 ]; then exit 0; fi
+          # Blocked, or the gate script itself failed (rc 2). Either way the
+          # promotion stops here unless the owner gave a reason. This check is
+          # deliberately outside the script, so an override still works when
+          # the script is what is broken; the script enforces the same
+          # 10-character minimum when it runs.
+          reason=$(printf '%s' "$REGRESSION_OVERRIDE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+          if [ "${#reason}" -ge 10 ]; then
+            {
+              echo "## Regression gate: ALLOWED BY OWNER OVERRIDE (the gate script exited $rc)"
+              echo ""
+              echo "**$GITHUB_ACTOR** overrode the regression gate. Reason given: \"$reason\""
+              echo ""
+              echo "The gate did not produce a decision of its own; see this step's log for why."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=Regression gate overridden::$GITHUB_ACTOR: $reason"
+            exit 0
+          fi
+          echo "::error title=Regression gate::promotion blocked (gate exit $rc). See the job summary. To override: Run workflow on the prod branch with regression_override set to the reason."
+          exit 1
+      - name: Keep the decision
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-gate-decision
+          path: regression-gate/
+          if-no-files-found: ignore
+
   verify:
     runs-on: ubuntu-latest
     steps:
@@ -63,6 +127,9 @@ jobs:
           path: redteam-results/
 
   build:
+    # After the gate: this job moves the image's `:prod` tag, which a blocked
+    # promotion must not do.
+    needs: [regression-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -86,7 +153,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   deploy:
-    needs: [verify, redteam-smoke, build]
+    needs: [regression-gate, verify, redteam-smoke, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

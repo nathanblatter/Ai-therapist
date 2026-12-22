@@ -23,6 +23,7 @@ name: PR verify
 #     src/server/services/sessionRedaction.live.test.ts       REDACTION_SQL_DATABASE_URL
 #     src/server/config/db.pool.live.test.ts                  DB_POOL_LIVE_DATABASE_URL
 #     src/server/services/harnessRunner.schedule.live.test.ts HARNESS_SQL_DATABASE_URL
+#     src/server/db/safetyToolAnomaly.live.test.ts            PAGING_SQL_DATABASE_URL
 #     src/server/db/orgScope.live.test.ts                     ORG_SCOPE_SQL_DATABASE_URL
 #     src/server/db/sessionTrace.queries.live.test.ts         SESSION_TRACE_SQL_DATABASE_URL
 #   To add another file that follows the same pattern (skipped unless its
@@ -40,6 +41,13 @@ name: PR verify
 #   About USD 0.12 per run (billed, 2026-11-19 cost trace, ai-therapist-383).
 # - quality-gate: the judge-floor quality suite (eval spec WP4) when the pull
 #   request touches prompt-affecting paths. About USD 0.22 per run (same trace).
+# - regression-gate-dry-run: the prod promotion gate (deploy-prod.yml job
+#   `regression-gate`, src/redteam/regression/gateCli.ts) run in dry-run mode
+#   as if this pull request's head were promoted now. A REPORT: it never
+#   blocks a merge on what it finds (a pull request has no regression run
+#   yet), and fails only when the gate script itself is broken, which is the
+#   point: the real gate cannot be exercised short of a promotion, so the same
+#   script runs here, against the real GitHub API, on every pull request.
 # - test-robustness: the unit suite with the clock moved forward a day and
 #   eight days, and in a shuffled order. A REPORT, not a gate yet: it always
 #   passes and says what failed in the job summary and as a warning.
@@ -86,10 +94,16 @@ jobs:
       code: ${{ steps.diff.outputs.code }}
       product: ${{ steps.diff.outputs.product }}
       prompt: ${{ steps.diff.outputs.prompt }}
+      needs_text: ${{ steps.diff.outputs.needs_text }}
+      needs_voice: ${{ steps.diff.outputs.needs_voice }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # The classifier is dependency-free TypeScript run by Node directly (no npm ci).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Files changed by the whole pull request
         id: diff
         env:
@@ -107,40 +121,24 @@ jobs:
           echo "Diff $base...$HEAD_SHA ($(echo "$files" | grep -c . || true) files):"
           echo "$files"
 
-          # code: anything the unit suite can be affected by.
-          # This workflow file counts too: a change to the jobs below must run
-          # them, or an edit to the SQL-test list would merge unexercised.
-          if echo "$files" | grep -Eq '^(src/|evals/|package\.json$|package-lock\.json$|tsconfig\.json$|vitest\.config\.ts$|\.github/workflows/pr-verify\.yml$)'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          # product: what the red-team smoke exercises. Test files, test
-          # helpers and the browser client are left out: they cannot change
-          # what the server answers.
-          product=$(echo "$files" \
-            | grep -E '^(src/(server|database|shared|redteam)/|evals/|scripts/redteam|package\.json$|package-lock\.json$|Dockerfile$|\.github/actions/redteam-db-setup/)' \
-            | grep -Ev '(\.test\.ts$|^src/server/testing/)' || true)
-          if [ -n "$product" ]; then
-            echo "product=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "product=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          if echo "$files" | grep -Eq '^(src/server/services/chatTherapy|src/server/utils/promptContext\.ts|src/server/utils/sessionHelpers\.ts|src/server/utils/openingLine\.ts|src/server/services/sessionEval\.service\.ts|src/database/migrations/.*prompt|src/server/services/toolRegistry\.service\.ts)'; then
-            echo "prompt=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "prompt=false" >> "$GITHUB_OUTPUT"
-          fi
+          # One definition for every path filter (src/redteam/regression/classify.ts,
+          # pinned by classify.test.ts), also used by the stage regression
+          # trigger and the prod promotion gate:
+          #   code     anything the unit suite can be affected by, this workflow
+          #            file included (a change to the jobs below must run them)
+          #   product  what the red-team smoke exercises; test files, test
+          #            helpers and the browser client are left out
+          #   prompt   prompt-affecting paths (the quality gate)
+          #   needs_text / needs_voice   whether this change will need regression
+          #            evidence before it can be promoted to prod (PRD R4).
+          #            Shown in the summary; no pull-request job runs on it, and
+          #            the paid voice suite never runs for a pull request.
           {
             echo "### Changed paths (merge-base diff)"
             echo "- base: \`$base\`, head: \`$HEAD_SHA\`"
             echo "- files: $(echo "$files" | grep -c . || true)"
-            echo "- unit-suite relevant: $(grep '^code=' "$GITHUB_OUTPUT" | cut -d= -f2)"
-            echo "- red-team smoke: $(grep '^product=' "$GITHUB_OUTPUT" | cut -d= -f2)"
-            echo "- quality gate: $(grep '^prompt=' "$GITHUB_OUTPUT" | cut -d= -f2)"
           } >> "$GITHUB_STEP_SUMMARY"
+          node src/redteam/regression/classify.ts --base "$base" --head "$HEAD_SHA" --github-output
 
   sql-tests:
     runs-on: ubuntu-latest
@@ -197,6 +195,7 @@ jobs:
             src/server/services/sessionRedaction.live.test.ts
             src/server/config/db.pool.live.test.ts
             src/server/services/harnessRunner.schedule.live.test.ts
+            src/server/db/safetyToolAnomaly.live.test.ts
             src/server/db/orgScope.live.test.ts
             src/server/db/sessionTrace.queries.live.test.ts
         run: |
@@ -298,6 +297,33 @@ jobs:
         with:
           name: redteam-quality-results-pr
           path: redteam-results/
+
+  # The prod promotion gate, dry run (see the header). Reads only.
+  regression-gate-dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the last successful prod deploy and regression evidence artifacts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: What the prod gate would say about this head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node src/redteam/regression/gateCli.ts --dry-run --promoted "$HEAD_SHA" --out regression-gate/decision.json
+      - name: Keep the decision
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-gate-dry-run
+          path: regression-gate/
+          if-no-files-found: ignore
 
   # Non-blocking report (ai-therapist-370): a test that passes today and fails
   # tomorrow (a date time-bomb), or only passes in file order, fails the

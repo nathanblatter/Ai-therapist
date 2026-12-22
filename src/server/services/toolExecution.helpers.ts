@@ -39,6 +39,14 @@ export async function executeLoggedToolCall(
   args: Record<string, unknown>,
   callId: string,
   channel: 'chat' | 'realtime' = 'chat',
+  /**
+   * `offeredTools`: the tool names the model request that produced this call
+   * actually carried (ai-therapist-497). The registry runs nothing else; left
+   * out, nothing was offered. `argumentsParseError`: the call's arguments were
+   * not valid JSON (pass `args` as {}); the registry answers with a tool error
+   * instead of running the tool on empty arguments, except for a safety tool.
+   */
+  call: { offeredTools?: ReadonlySet<string> | readonly string[]; argumentsParseError?: string } = {},
 ): Promise<ExecutedToolCall> {
   // Log the call to the transcript (same shape as sidebandManager).
   await insertMessagesBatch([
@@ -71,7 +79,12 @@ export async function executeLoggedToolCall(
 
   try {
     const { toolRegistry } = await import('./toolRegistry.service.js');
-    const result = await toolRegistry.executeTool(toolName, args, { sessionId, channel });
+    const result = await toolRegistry.executeTool(toolName, args, {
+      sessionId,
+      channel,
+      offeredTools: call.offeredTools,
+      ...(call.argumentsParseError !== undefined ? { argumentsParseError: call.argumentsParseError } : {}),
+    });
 
     // Invocation analytics (ai-therapist-32), stamped with the session's
     // current risk score inside the query — same as the sideband path.
