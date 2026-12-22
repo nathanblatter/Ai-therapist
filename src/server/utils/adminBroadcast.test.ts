@@ -109,6 +109,7 @@ describe('isSafetyCriticalEvent', () => {
     'sideband:error',
     'sideband:disconnected',
     'session:eligibility-violation',
+    'session:safety-tool-anomaly',
   ])('%s is safety-critical', (event) => {
     expect(isSafetyCriticalEvent(event)).toBe(true);
   });
