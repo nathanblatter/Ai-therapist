@@ -28,6 +28,7 @@ import cognitoAuthRoutes from './routes/public/cognitoAuth.routes.js';
 import magicLinkRoutes from './routes/public/magicLink.routes.js';
 import demoRoutes from './routes/demo.routes.js';
 import { canAdminAccessSessionLive } from './middleware/caseload.js';
+import { joinStaffRooms, type StaffRoomState } from './utils/staffSocketRooms.js';
 import { orgIdFor } from './middleware/org.js';
 import { getCaseloadClientIds } from './db/index.js';
 import mfaRoutes from './routes/public/mfa.routes.js';
@@ -414,7 +415,7 @@ import('./services/sidebandManager.service.js')
   .then(async ({ sidebandManager }) => {
     const { grokVoiceManager } = await import('./services/grokVoiceManager.service.js');
     const { attachGrokVoiceUpgrade } = await import('./utils/grokVoiceUpgrade.js');
-    const { canAccessSession } = await import('./utils/sessionOwnership.js');
+    const { mayAccessSession } = await import('./utils/sessionOwnership.js');
     sidebandManager.registerDelegate(grokVoiceManager);
     attachGrokVoiceUpgrade(httpServer, {
       sessionMiddleware,
@@ -423,7 +424,7 @@ import('./services/sidebandManager.service.js')
         // was lost fall back to the user_id check — same rule as the routes.
         if ((req.session?.ownedSessions ?? []).includes(sessionId)) return true;
         const info = await getSessionAccessInfo(sessionId);
-        return !!info && info.status === 'active' && canAccessSession(req, info, sessionId);
+        return !!info && info.status === 'active' && (await mayAccessSession(req, info, sessionId));
       },
       onClient: (sessionId, ws) => grokVoiceManager.attachClient(sessionId, ws),
     });
@@ -434,6 +435,8 @@ import('./services/sidebandManager.service.js')
 io.on('connection', (socket: AuthSocket) => {
   const isAdmin =
     socket.userRole === 'therapist' || socket.userRole === 'researcher' || socket.userRole === 'caseworker';
+  // Set once joinStaffRooms has placed a staff socket (admin:left below).
+  let staffRooms: StaffRoomState | null = null;
 
   // Every authenticated socket (any role, incl. participants) joins its
   // user:<id> room. The room carries ONLY messaging:* events (spec C7) —
@@ -447,31 +450,16 @@ io.on('connection', (socket: AuthSocket) => {
   if (isAdmin) {
     socketLog.info(`Admin connected: ${socket.username} (${socket.id})`);
 
-    // Caseload RBAC (docs/caseload-rbac.md): 'admin-broadcast' is
-    // researchers-only. Therapists join their own therapist:<id> room and
-    // caseworkers their caseworker:<id> room (summary-tier events only);
-    // both receive participant-linked events only via broadcastAdminEvent,
-    // which fans out per-caseload.
-    if (socket.userRole === 'therapist') {
-      // Fail closed: a therapist socket never joins admin-broadcast.
-      if (typeof socket.userId === 'number') {
-        socket.join(`therapist:${socket.userId}`);
-      }
-    } else if (socket.userRole === 'caseworker') {
-      // Fail closed: a caseworker socket never joins admin-broadcast and
-      // never joins full-tier therapist rooms.
-      if (typeof socket.userId === 'number') {
-        socket.join(`caseworker:${socket.userId}`);
-      }
-    } else {
-      socket.join('admin-broadcast');
-    }
-
-    // Notify other admins. Carries no participant data; researchers-only is
-    // acceptable (therapists don't need presence pings).
-    socket.to('admin-broadcast').emit('admin:joined', {
-      username: socket.username,
-      role: socket.userRole,
+    // Rooms (docs/caseload-rbac.md, utils/staffSocketRooms.ts): a therapist
+    // joins therapist:<id>, a caseworker caseworker:<id>, and a researcher
+    // the researcher room of their OWN organization only ('admin-broadcast'
+    // is the irb-study organization's). All of them receive participant-linked
+    // events only via broadcastAdminEvent, which routes by the participant's
+    // organization and caseload.
+    void joinStaffRooms(socket, {
+      resolveOrgId: () => orgIdFor(socket.request as unknown as Request),
+    }).then((state) => {
+      staffRooms = state;
     });
   } else {
     socketLog.info(`Participant connected (${socket.id})`);
@@ -699,8 +687,8 @@ io.on('connection', (socket: AuthSocket) => {
   // Disconnect handler
   socket.on('disconnect', (reason) => {
     socketLog.info(`User disconnected: ${reason}`);
-    if (isAdmin) {
-      socket.to('admin-broadcast').emit('admin:left', { username: socket.username });
+    if (isAdmin && staffRooms?.presenceRoom) {
+      socket.to(staffRooms.presenceRoom).emit('admin:left', { username: socket.username });
     }
   });
 });

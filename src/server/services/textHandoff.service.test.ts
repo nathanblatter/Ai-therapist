@@ -682,6 +682,17 @@ describe('resolveIncidentChain (one lookup: db/paging.queries getIncidentChainSe
     expect(chain.map((r) => r.session_id)).toEqual(['chat_B', 'live_C']);
   });
 
+  it('awaits an asynchronous access check: a pending promise is never read as "allowed" (ai-therapist-498)', async () => {
+    arrange({
+      rows: { live_A: row('live_A', { user_id: 99 }), chat_B: row('chat_B'), live_C: row('live_C') },
+      chains: { live_C: ['live_C', 'chat_B', 'live_A'] },
+    });
+    const chain = await resolveIncidentChain('live_C', async (r) => r.user_id === USER);
+    expect(chain.map((r) => r.session_id)).toEqual(['chat_B', 'live_C']);
+    // Denied outright: nothing is carried, not even the cut session.
+    expect(await resolveIncidentChain('live_C', async () => false)).toEqual([]);
+  });
+
   it('is bounded at HANDOFF_MAX_CHAIN sessions, newest kept', async () => {
     const ids = Array.from({ length: 12 }, (_, i) => `s_${12 - i}`); // s_12 (cut) ... s_1
     arrange({ rows: Object.fromEntries(ids.map((id) => [id, row(id)])), chains: { s_12: ids } });
@@ -915,6 +926,8 @@ describe('return to voice', () => {
     q.getHandoffSessionRow.mockResolvedValue(row('chat_old'));
     expect(await verifyVoiceReturn('chat_old', mine)).toBe(true);
     expect(await verifyVoiceReturn('chat_old', () => false)).toBe(false);
+    expect(await verifyVoiceReturn('chat_old', async () => false)).toBe(false);
+    expect(await verifyVoiceReturn('chat_old', async () => true)).toBe(true);
     q.getHandoffSessionRow.mockResolvedValue(row('live_X'));
     expect(await verifyVoiceReturn('live_X', mine)).toBe(false);
     q.getHandoffSessionRow.mockResolvedValue(null);

@@ -14,7 +14,7 @@ const dbMocks = vi.hoisted(() => ({
   getSessionMessageCount: vi.fn(),
 }));
 const pipelineMocks = vi.hoisted(() => ({ runCrisisPipeline: vi.fn() }));
-const ownershipMocks = vi.hoisted(() => ({ canAccessSession: vi.fn(), recordSessionOwnership: vi.fn() }));
+const ownershipMocks = vi.hoisted(() => ({ mayAccessSession: vi.fn(), recordSessionOwnership: vi.fn() }));
 
 vi.mock('../../db/index.js', () => dbMocks);
 vi.mock('../../utils/sessionHelpers.js', () => ({ getSystemPrompt: vi.fn(async () => 'prompt') }));
@@ -53,7 +53,7 @@ beforeEach(() => {
   dbMocks.getSession.mockResolvedValue({ session_id: 'rt_1', user_id: 7 });
   dbMocks.insertMessagesBatch.mockResolvedValue([]);
   dbMocks.getSessionMessageCount.mockResolvedValue(0);
-  ownershipMocks.canAccessSession.mockReturnValue(true);
+  ownershipMocks.mayAccessSession.mockResolvedValue(true);
   pipelineMocks.runCrisisPipeline.mockResolvedValue({ steeringGuidance: null });
   (globalThis as { io?: unknown }).io = { to: () => ({ emit: () => undefined }) };
 });
@@ -111,7 +111,7 @@ describe('POST /logs/batch keeps the turns in memory', () => {
   });
 
   it('a batch refused for a foreign session keeps nothing', async () => {
-    ownershipMocks.canAccessSession.mockReturnValue(false);
+    ownershipMocks.mayAccessSession.mockResolvedValue(false);
     const res = await request(makeApp())
       .post('/logs/batch')
       .send({ records: [record('user', 'hello', 0)] });

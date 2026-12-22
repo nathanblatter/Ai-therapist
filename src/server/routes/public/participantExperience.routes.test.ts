@@ -11,7 +11,9 @@ const m = vi.hoisted(() => ({
   getOpeningContractStatus: vi.fn(),
   getSessionEndingView: vi.fn(),
   recordEndScreen: vi.fn(),
+  orgIdFor: vi.fn(),
 }));
+vi.mock('../../middleware/org.js', () => ({ orgIdFor: m.orgIdFor }));
 vi.mock('../../db/index.js', () => ({ getSessionAccessInfo: m.getSessionAccessInfo }));
 vi.mock('../../services/participantExperience.service.js', () => ({
   getParticipantExperienceFlags: m.getParticipantExperienceFlags,
@@ -194,5 +196,58 @@ describe('POST /api/sessions/:sessionId/ending/screen', () => {
     const res = await request(makeApp()).post(`/api/sessions/${SESSION_ID}/ending/screen`).expect(200);
     expect(res.body).toEqual({ recorded: false });
     expect(m.recordEndScreen).toHaveBeenCalledWith(SESSION_ID, undefined);
+  });
+});
+
+describe('staff on the session-ending endpoints: the organization rule, not "any staff"', () => {
+  const researcher = { userId: 9, userRole: 'researcher', ownedSessions: [] };
+
+  beforeEach(() => {
+    m.getSessionAccessInfo.mockResolvedValue({
+      status: 'ended',
+      user_id: 42,
+      session_type: 'realtime',
+      owner_organization_id: 5,
+    });
+    m.getSessionEndingView.mockResolvedValue({ sessionId: SESSION_ID });
+  });
+
+  it('a researcher of the participant\u2019s organization may read it', async () => {
+    m.orgIdFor.mockResolvedValue(5);
+    await request(makeApp(researcher)).get(`/api/sessions/${SESSION_ID}/ending`).expect(200);
+  });
+
+  it('a researcher of another organization may not read it or write to it', async () => {
+    m.orgIdFor.mockResolvedValue(1);
+    await request(makeApp(researcher)).get(`/api/sessions/${SESSION_ID}/ending`).expect(403);
+    await request(makeApp(researcher))
+      .post(`/api/sessions/${SESSION_ID}/ending/screen`)
+      .send({ screen: 'legacy' })
+      .expect(403);
+    expect(m.getSessionEndingView).not.toHaveBeenCalled();
+    expect(m.recordEndScreen).not.toHaveBeenCalled();
+  });
+
+  it('the end-screen write is owner only: refused even to a researcher of the participant\u2019s organization', async () => {
+    m.orgIdFor.mockResolvedValue(5);
+    await request(makeApp(researcher))
+      .post(`/api/sessions/${SESSION_ID}/ending/screen`)
+      .send({ screen: 'legacy' })
+      .expect(403);
+    expect(m.recordEndScreen).not.toHaveBeenCalled();
+  });
+
+  it('the end-screen write is accepted from the logged-in participant the session belongs to', async () => {
+    await request(makeApp({ userId: 42, userRole: 'participant', ownedSessions: [] }))
+      .post(`/api/sessions/${SESSION_ID}/ending/screen`)
+      .send({ screen: 'legacy' })
+      .expect(200);
+    expect(m.recordEndScreen).toHaveBeenCalledWith(SESSION_ID, 'legacy');
+  });
+
+  it('an organization lookup that fails denies', async () => {
+    m.orgIdFor.mockRejectedValue(new Error('pool exhausted'));
+    await request(makeApp(researcher)).get(`/api/sessions/${SESSION_ID}/ending`).expect(403);
+    expect(m.getSessionEndingView).not.toHaveBeenCalled();
   });
 });

@@ -41,7 +41,10 @@ vi.mock('../../utils/sessionHelpers.js', () => ({
   resolveLeadConversation: async () => false,
   getLanguageName: async () => 'English',
 }));
-vi.mock('../../utils/sessionOwnership.js', () => ({ recordSessionOwnership: vi.fn(), canAccessSession: () => true }));
+vi.mock('../../utils/sessionOwnership.js', () => ({
+  recordSessionOwnership: vi.fn(),
+  mayAccessSession: async () => true,
+}));
 vi.mock('../../utils/promptContext.js', async (importOriginal) => {
   // The REAL check-in screen and block assembly (ai-therapist-489): the tests
   // at the end of this file read the prompt the route built.

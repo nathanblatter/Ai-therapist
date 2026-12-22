@@ -210,9 +210,12 @@ function asHandoffSeverity(value: string | null | undefined): HandoffSeverity {
 // The incident
 // ---------------------------------------------------------------------------
 
-/** Predicate: may the requester read this session? (canAccessSession, bound to
- *  the request by the route.) */
-export type SessionAccessCheck = (row: { user_id: number | string | null }, sessionId: string) => boolean;
+/** Predicate: may the requester read this session? (mayAccessSession, bound to
+ *  the request by the route.) May be asynchronous: always await the answer. */
+export type SessionAccessCheck = (
+  row: { user_id: number | string | null },
+  sessionId: string,
+) => boolean | Promise<boolean>;
 
 /**
  * This call's chain, oldest first: the session itself and the sessions it
@@ -240,7 +243,7 @@ export async function resolveIncidentChain(
   const chain: HandoffSessionRow[] = [];
   for (const id of ids.slice(0, HANDOFF_MAX_CHAIN)) {
     const row = await getHandoffSessionRow(id);
-    if (!row || !canAccess(row, id)) break;
+    if (!row || !(await canAccess(row, id))) break;
     chain.unshift(row);
   }
   return chain;
@@ -518,7 +521,7 @@ async function recordClientHandoffFallbackOnce(input: ClientFallbackInput): Prom
   try {
     if (!SESSION_ID_SHAPE.test(continuedFrom)) return null;
     if (chatRow.session_type !== 'chat' || chatRow.status === 'ended') return null;
-    if (!input.canAccess(chatRow, chatSessionId) || continuedFrom === chatSessionId) return null;
+    if (!(await input.canAccess(chatRow, chatSessionId)) || continuedFrom === chatSessionId) return null;
     if (handoffStates.has(chatSessionId)) return null;
     if (await getHandoffRecord(chatSessionId)) return null;
     // Never an ORDINARY chat. A chat started as a hand-off continuation gets no
@@ -741,7 +744,7 @@ export async function resolveVoiceReturn(chatSessionId: string): Promise<boolean
 export async function verifyVoiceReturn(chatSessionId: string, canAccess: SessionAccessCheck): Promise<boolean> {
   try {
     const row = await getHandoffSessionRow(chatSessionId);
-    if (!row || row.session_type !== 'chat' || !canAccess(row, chatSessionId)) return false;
+    if (!row || row.session_type !== 'chat' || !(await canAccess(row, chatSessionId))) return false;
     return (await resolveVoiceReturn(chatSessionId)) === true;
   } catch (err) {
     log.error({ err }, `[handoff] could not verify voice return for ${chatSessionId.substring(0, 16)}...`);

@@ -35,7 +35,6 @@ const mocks = vi.hoisted(() => ({
   getUserById: vi.fn(),
   getCareTeam: vi.fn(),
   getIrbStudyOrgId: vi.fn(),
-  getResearcherIds: vi.fn(),
   getOrgResearcherIds: vi.fn(),
   getSessionAccessInfo: vi.fn(),
   getOrgTherapistIds: vi.fn(),
@@ -52,7 +51,6 @@ vi.mock('../db/index.js', () => ({
   getUserById: mocks.getUserById,
   getCareTeam: mocks.getCareTeam,
   getIrbStudyOrgId: mocks.getIrbStudyOrgId,
-  getResearcherIds: mocks.getResearcherIds,
   getOrgResearcherIds: mocks.getOrgResearcherIds,
   getSessionAccessInfo: mocks.getSessionAccessInfo,
   getOrgTherapistIds: mocks.getOrgTherapistIds,
@@ -155,7 +153,6 @@ beforeEach(() => {
     { member_id: 8, username: 'cw1', member_role: 'caseworker', assigned_at: 'x' },
   ]);
   mocks.getIrbStudyOrgId.mockResolvedValue(1);
-  mocks.getResearcherIds.mockResolvedValue([99]);
   mocks.getOrgResearcherIds.mockResolvedValue([90, 91]);
   mocks.getOrgTherapistIds.mockResolvedValue([]);
   mocks.notifyWorkItem.mockResolvedValue(undefined);
@@ -198,7 +195,6 @@ describe('runScreenerTrendSweep', () => {
       { userId: 7, role: 'therapist' },
       { userId: 8, role: 'caseworker' },
     ]);
-    expect(mocks.getResearcherIds).not.toHaveBeenCalled();
     expect(mocks.getOrgResearcherIds).not.toHaveBeenCalled();
     expect(mocks.getOrgTherapistIds).not.toHaveBeenCalled();
   });
@@ -213,7 +209,6 @@ describe('runScreenerTrendSweep', () => {
     expect(live()[0]).toMatchObject({ org_id: 5, client_id: 42, assignee_id: null });
     expect(mocks.getOrgResearcherIds).toHaveBeenCalledWith(5);
     // Org-scoped lookup, never the org-unscoped one used for withdrawals.
-    expect(mocks.getResearcherIds).not.toHaveBeenCalled();
     expect(mocks.notifyWorkItem).toHaveBeenCalledWith(expect.anything(), [
       { userId: 90, role: 'researcher' },
       { userId: 91, role: 'researcher' },

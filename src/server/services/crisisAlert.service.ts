@@ -13,6 +13,7 @@
 // A missing/absent config row (e.g. pre-migration-033 environments) falls back
 // to the legacy CRISIS_ALERT_PHONE env var, enabled by default.
 import { createLogger } from '../utils/logger.js';
+import { broadcastSystemAlert } from '../utils/researcherRooms.js';
 import { splitForSms, splitPageForSms, toE164 } from '../utils/smsText.js';
 import { field, page, pageText, renderPage, type PageMessage } from '../utils/pageMessage.js';
 
@@ -340,7 +341,10 @@ function reportChannelFailures(delivery: AlertDelivery): void {
   }
   try {
     if (global.io) {
-      global.io.to('admin-broadcast').emit('system:on-call-paging-failed', {
+      // Every researcher socket, including one whose organization has not
+      // resolved: a page that was not delivered carries no participant data
+      // and must not depend on room placement (ai-therapist-498).
+      broadcastSystemAlert(global.io, 'system:on-call-paging-failed', {
         component: 'on_call_paging',
         delivered: delivery.delivered,
         channels: delivery.channels.map((c) => ({ channel: c.channel, ok: c.ok, error: c.error })),
