@@ -27,7 +27,27 @@ phone (System Config → `crisis_alert.phone`, else `CRISIS_ALERT_PHONE`).
   line `ON-CALL PAGE NOT DELIVERED`, a `system:on-call-paging-failed` event to the researcher
   room, and for a participant page a "Page NOT delivered" notice in Live Monitoring. One channel
   failed: the page went out, and the same places say paging is degraded.
-- **One kill switch.** `crisis_alert.enabled = false` turns both channels off.
+- **An undelivered page is retried** (ai-therapist-499). A page no channel accepted stays
+  owed by its own row and is sent again 30 s, 2 min and 5 min after each failed attempt, then
+  every 10 minutes, until a channel accepts it, staff deal with the session, a newer page
+  covers it, or it is 2 hours old. The late text starts `DELAYED 21 min: ` and its second line
+  gives the time of the first attempt. The retry survives a restart or deploy (startup sweep,
+  then every 3 minutes) and two app instances never both send it. At the 2-hour cap the
+  dashboards are told "Page NOT DELIVERED after n retries ... On-call has NOT been told."
+  Details: `docs/crisis.md`, "A page no channel accepted is still owed".
+- **Not configured is loud.** With no on-call phone or no channel configured, each risk page
+  raises one Live Monitoring notice: "ON-CALL PAGING IS NOT CONFIGURED on this server ...
+  nobody was texted. Contact the on-call yourself." It is retried quietly on the schedule
+  above, so a page still owed goes out (late, and saying so) once paging is set up.
+- **One kill switch.** `crisis_alert.enabled = false` turns both channels off. A page for an
+  event that happens while it is off is not retried and is never sent later; it still raises a
+  Live Monitoring notice saying paging is switched off. A page that was already owed when
+  paging was switched off stays owed: nothing is sent while it is off, it goes out (marked
+  `DELAYED`) if paging is switched back on within its 2 hours, and otherwise ends with the
+  "On-call has NOT been told" notice.
+- **The harness never leaves a page owed.** A pager-blanked process writes its pages as not
+  retried, and the retry refuses harness sessions (`redteam_...` accounts and ownerless
+  `redteam_...` session ids), so a live server sharing the database never texts about one.
 - **The harness never pages.** `src/redteam/cli.ts`, `replay.ts`, `goldens/cli.ts` and
   `scripts/participant-sim` force all four paging variables to empty; CI carries none of them.
 
@@ -142,3 +162,10 @@ deploy that touches the crisis path.
 | `aws_sms (timeout)` / `ThrottlingException` | AWS slow or rate limiting | retry the test page |
 | `imessage (http_...)`, `imessage (timeout)`, `imessage (error)` | the bridge or the Mac mini is down, or off the tailnet | the mini, the bridge service |
 | nothing attempted, "not configured" | no channel variables in this environment, or no on-call phone | `.env`, System Config |
+
+After a fix nothing needs to be re-sent by hand: any page from the last 2 hours that is still
+owed goes out on its next retry (within 10 minutes; a restart makes every overdue one at
+once), marked `DELAYED`. To see what is owed, Crisis Management → Interventions shows
+"Retrying: n retries so far" under each undelivered page, and `getPageDeliveryStatus()` in
+`crisisPaging.service.ts` returns the counts (still retrying, given up at the cap, delivered
+late) and whether a page can be sent at all.
