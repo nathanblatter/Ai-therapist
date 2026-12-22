@@ -512,6 +512,28 @@ describe('the page is claimed and its sender has not answered', () => {
     expect(pages()[0]).toBe(2);
   });
 
+  it.each(['dies before it sends', 'is refused by every channel'])(
+    'two gaps, two instances: what A delivered in the first is never written on the claim of B in the second (B %s)',
+    async (fate) => {
+      const a = await instance();
+      await a.trigger();
+      expect(pages()[0]).toBe(1);
+      await run(2_000);
+      // Monitoring was back on B (A was not told), and is lost again. B claims
+      // the page of the second gap.
+      beat();
+      await run(1_000);
+      Object.assign(h.row, { incidentAt: Date.now(), pagedAt: Date.now(), delivered: null });
+      await a.trigger('attach rejected with HTTP 404');
+      expect(h.row.delivered).toBeNull();
+      expect(pages()[0]).toBe(1);
+      if (fate !== 'dies before it sends') h.row.delivered = false;
+      await run(40_000);
+      expect(pages()[0]).toBe(2);
+      expect(h.row.delivered).toBe(true);
+    },
+  );
+
   it('no row, and a sideband opened elsewhere since the page: that was another gap, this one is paged', async () => {
     h.store.available = false;
     const a = await instance();

@@ -115,7 +115,7 @@ import { noteSidebandGapSessions, noteSidebandGapUnreadable } from './vendorHeal
 import {
   forgetEarlierUnmonitoredEnd,
   forgetUnmonitoredEnd,
-  hasFailedEnding,
+  gapWatchEndingFailed,
   noteMonitoringBackHere,
   retryEndingHere,
   settleUnmonitoredEnd,
@@ -239,7 +239,15 @@ async function restartGraceHolds(gapMs: number): Promise<boolean> {
  */
 async function endDeclaredGap(
   sideband: Sideband,
-  input: { sessionId: string; reason: string; what: string; gapMs: number; basis: string | null },
+  input: {
+    sessionId: string;
+    reason: string;
+    what: string;
+    gapMs: number;
+    basis: string | null;
+    /** The gap watch's own ending of this gap failed before (a re-queued gap). */
+    retry: boolean;
+  },
 ): Promise<boolean> {
   const { sessionId } = input;
   let outcome: unknown;
@@ -249,7 +257,7 @@ async function endDeclaredGap(
   const end = (retry: boolean): Promise<UnmonitoredEndOutcome> =>
     sideband.endUnmonitoredSession(sessionId, input.reason, { retry });
   try {
-    outcome = await end(hasFailedEnding(sessionId));
+    outcome = await end(input.retry);
   } catch (err) {
     // Written never to throw; an outcome that is not known is not "ended".
     log.error({ err }, `[gap-watch] ending ${sessionId.substring(0, 12)}... as unmonitored threw`);
@@ -290,12 +298,25 @@ async function endDeclaredGap(
   return false;
 }
 
-/** Did a server instance start within this gap? Not known: false. */
+/** Longest the page waits to learn whether a restart was the cause. */
+const RESTART_CAUSE_TIMEOUT_MS = 2_000;
+
+/** Did a server instance start within this gap? Not known (also: no answer in
+ *  time, the page is waiting for it): false. Never throws. */
 async function restartedWithin(gapMs: number): Promise<boolean> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    return (await instanceBootedWithin(Math.ceil(gapMs / 1000))) === true;
+    return await Promise.race([
+      instanceBootedWithin(Math.ceil(gapMs / 1000)).then((booted) => booted === true),
+      new Promise<boolean>((resolve) => {
+        timeout = setTimeout(() => resolve(false), RESTART_CAUSE_TIMEOUT_MS);
+        timeout.unref?.();
+      }),
+    ]);
   } catch {
     return false;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -337,6 +358,7 @@ async function enforceWaitingGaps(sideband: Sideband): Promise<number> {
           'Nothing said in the gap is transcribed or scored, and the model cannot be steered.',
         gapMs: pending.gap_ms,
         basis: null,
+        retry: gapWatchEndingFailed(sessionId, pending.gap_ms),
       });
       if (settled) ended += 1;
     }
@@ -437,6 +459,7 @@ export async function declareUnmonitored(candidate: GapCandidate, sideband: Side
       what,
       gapMs: claimed.gapMs,
       basis,
+      retry: false,
     });
     return true;
   } catch (err) {
@@ -686,6 +709,9 @@ export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promi
     // 3. Gaps.
     const judge = opts.judge ?? Date.now() - startedAt >= GAP_JUDGE_AFTER_START_MS;
     if (judge) {
+      // First: an on-call page may be waiting on it, and what follows can be
+      // many slow writes.
+      out.enforced = await enforceWaitingGaps(sidebandManager);
       const candidates = await getGapCandidates(SIDEBAND_UNMONITORED_AFTER_MS / 1000);
       if (candidates === null) storeRead = false;
       for (const candidate of candidates ?? []) {
@@ -699,7 +725,6 @@ export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promi
       for (const candidate of calm ?? []) {
         if (await recordCalmGap(candidate, sidebandManager)) out.recorded += 1;
       }
-      out.enforced = await enforceWaitingGaps(sidebandManager);
     }
 
     // 4. The health strip. An unreadable store is never read as "none", and

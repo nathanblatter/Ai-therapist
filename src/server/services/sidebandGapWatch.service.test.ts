@@ -21,6 +21,9 @@ const m = vi.hoisted(() => ({
   markCallStateUnknown: vi.fn(),
   insertStateUnknownEvent: vi.fn(),
   end: {
+    claimEndPage: vi.fn(),
+    reclaimEndPage: vi.fn(),
+    recordEndPage: vi.fn(),
     readEndState: vi.fn(),
     recordEndFailure: vi.fn(),
     claimEndCorrection: vi.fn(),
@@ -120,6 +123,8 @@ import { _forceHarnessStateSwitchForTests, SIDEBAND_GAP_ENFORCEMENT_CONFIG_KEY }
 import { vendorHealthSnapshot, noteVendorSuccess, _resetVendorHealthForTests } from './vendorHealth.service.js';
 import type { GapCandidate } from '../db/harnessState.queries.js';
 import {
+  handleSidebandEnding,
+  pageUnmonitoredOnce,
   _resetUnmonitoredEndingsForTests,
   unmonitoredEndBackoffMs,
   UNMONITORED_END_RETRY_BASE_MS,
@@ -396,6 +401,145 @@ describe('switch ON: the session is treated as unmonitored', () => {
     m.sideband.endUnmonitoredSession.mockResolvedValue({ result: 'ended', page: 'delivered' });
     await runSidebandGapWatch({ judge: true });
     expect(m.sideband.endUnmonitoredSession.mock.calls[0][1]).toContain(words);
+  });
+
+  // Review 3 of PR 197: the sideband's own ending is another trigger. Its
+  // refused page is sent again by the gap watch, as before there was a record.
+  describe.each([
+    ['migration 159 applied', true],
+    ['migration 159 not applied', false],
+  ])('the page after the sideband already tried and failed to end it (%s)', (_name, applied) => {
+    const page = { delivered: null as boolean | null };
+    const attempt = async (opts?: { retry?: boolean }) => ({
+      result: 'failed' as const,
+      page: await pageUnmonitoredOnce('sess_gap_1', 'was ended automatically', opts),
+      failure: 'end_failed' as const,
+    });
+    const sidebandFails = async () =>
+      handleSidebandEnding(
+        { sessionId: 'sess_gap_1', reason: 'attach rejected with HTTP 404', outcome: await attempt() },
+        () => attempt({ retry: true }),
+      );
+    const firstPages = () => m.sendCrisisAlert.mock.calls.filter((c) => /ended automatically/.test(c[0])).length;
+    let lostAt = 0;
+    /** The gap waits in the queue, and grows with the clock. */
+    const queued = () =>
+      m.getEnforcementPending.mockImplementation(async () => [
+        { session_id: 'sess_gap_1', gap_ms: Date.now() - lostAt },
+      ]);
+    const pass = () => runSidebandGapWatch({ judge: true });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      page.delivered = null;
+      lostAt = Date.now() - 41_000;
+      m.sideband.endUnmonitoredSession.mockImplementation((_id, _reason, opts) => attempt(opts));
+      m.end.claimEndPage.mockImplementation(async (_id: string, opts: { resendRefused: boolean }) => {
+        if (!applied) return { claim: 'unavailable' };
+        if (page.delivered === true) return { claim: 'delivered' };
+        if (page.delivered === false && !opts.resendRefused) return { claim: 'refused' };
+        return { claim: 'taken', seenAgoMs: 60_000, incident: 'i1' };
+      });
+      m.end.recordEndPage.mockImplementation(async (_id: string, delivered: boolean) => {
+        if (applied) page.delivered = page.delivered === true || delivered;
+        return applied;
+      });
+    });
+    afterEach(() => {
+      _resetUnmonitoredEndingsForTests();
+      vi.useRealTimers();
+    });
+
+    it('refused: the declaration sends it again; the retries of the re-queued gap do not', async () => {
+      m.sendCrisisAlert.mockResolvedValue(false);
+      await sidebandFails();
+      expect(firstPages()).toBe(1);
+      await declareUnmonitored(candidate(), sideband);
+      expect(firstPages()).toBe(2);
+      queued();
+      for (let i = 0; i < 4; i++) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 1);
+        await pass();
+      }
+      const retries = m.sideband.endUnmonitoredSession.mock.calls.map((c) => c[2]?.retry);
+      expect(retries.length).toBeGreaterThan(1);
+      expect(retries).toEqual([false, ...retries.slice(1).map(() => true)]);
+      expect(firstPages()).toBe(2);
+    });
+
+    it('refused: the first enforcement of a gap that waited for the restart grace sends it again, its retry does not', async () => {
+      m.sendCrisisAlert.mockResolvedValue(false);
+      await sidebandFails();
+      m.instanceBootedWithin.mockResolvedValue(true);
+      await declareUnmonitored(candidate(), sideband);
+      expect(m.sideband.endUnmonitoredSession).not.toHaveBeenCalled();
+      m.instanceBootedWithin.mockResolvedValue(false);
+      queued();
+      // The sideband's own retries hold the shared backoff first (7 attempts).
+      for (let i = 0; i < 200 && m.sideband.endUnmonitoredSession.mock.calls.length < 2; i++) {
+        await vi.advanceTimersByTimeAsync(20_000);
+        await pass();
+        if (m.sideband.endUnmonitoredSession.mock.calls.length === 0) expect(firstPages()).toBe(1);
+      }
+      expect(m.sideband.endUnmonitoredSession.mock.calls.map((c) => c[2])).toEqual([{ retry: false }, { retry: true }]);
+      expect(firstPages()).toBe(2);
+    });
+
+    it('delivered: never sent again, by the declaration or a retry', async () => {
+      await sidebandFails();
+      await declareUnmonitored(candidate(), sideband);
+      queued();
+      for (let i = 0; i < 3; i++) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000 + 1);
+        await pass();
+      }
+      expect(firstPages()).toBe(1);
+    });
+  });
+
+  describe('a slow database does not hold back the page of a waiting gap', () => {
+    beforeEach(() => m.getEnforcementPending.mockResolvedValue([{ session_id: 'sess_gap_1', gap_ms: 400_000 }]));
+
+    it.each(['a write of a calm gap', 'the mark of an unknown call state'])(
+      '%s hangs: the waiting gap was ended first',
+      async (what) => {
+        const hang = () => new Promise<never>(() => undefined);
+        if (what === 'a write of a calm gap') {
+          m.getCalmGapCandidates.mockResolvedValue([candidate({ session_id: 'sess_calm', risk_on_record: false })]);
+          m.claimUnmonitored.mockImplementation(hang);
+        } else {
+          startSidebandGapWatch();
+          m.markCallStateUnknown.mockImplementation(hang);
+          noteSidebandStateUnknown('sess_calm');
+        }
+        try {
+          void runSidebandGapWatch({ judge: true });
+          await vi.waitFor(() =>
+            expect(what === 'a write of a calm gap' ? m.claimUnmonitored : m.markCallStateUnknown).toHaveBeenCalled(),
+          );
+          await vi.waitFor(() => expect(m.settleEnforcement.mock.calls).toEqual([['sess_gap_1', true]]));
+        } finally {
+          stopSidebandGapWatch();
+        }
+      },
+    );
+
+    it('whether a restart was the cause cannot be read in 2 s: ended without saying so', async () => {
+      vi.useFakeTimers();
+      try {
+        m.instanceBootedWithin.mockImplementation((s: number) =>
+          s === 400 ? new Promise(() => undefined) : Promise.resolve(false),
+        );
+        const done = runSidebandGapWatch({ judge: true });
+        await vi.advanceTimersByTimeAsync(1_900);
+        expect(m.sideband.endUnmonitoredSession).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(200);
+        expect((await done).enforced).toBe(1);
+        expect(m.sideband.endUnmonitoredSession.mock.calls[0][1]).toContain('(monitoring did not come back)');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   // Review 2 of PR 197, M2.

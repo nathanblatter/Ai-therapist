@@ -1045,11 +1045,13 @@ a session nobody ends does not keep the pill degraded.
   its attempts, whichever is first. An ending that works on the retry 10 s later corrects
   nothing. A claim is not an answer. No answer 30 s after it (the claimant died): it can be
   taken again. Refused by every channel: the next TRIGGER sends it again (a rejected attach,
-  a reconnect that ran out, a restarted process), a retry of the same ending does not. Being
+  a reconnect that ran out, a restarted process, the gap watch's first ending of the gap
+  after the sideband's own failed), a retry of the same ending does not. Being
   sent by another instance right now: this one goes on to end the session, tells staff
   "Another server instance is sending the on-call page", looks every 5 s, and sends the page
   itself when it was refused, never answered, or (after 60 s) cannot be read. Two instances
-  that both die inside those 30 s leave it to the next trigger.
+  that both die inside those 30 s leave it to the next trigger. Each pass of the gap watch
+  ends the waiting gaps first, before the records of calm gaps.
 
   | One incident | First pages | Corrections |
   |---|---|---|
