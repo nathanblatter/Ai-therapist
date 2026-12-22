@@ -16,6 +16,7 @@ import RiskTimeline from './RiskTimeline';
 import SessionIntegrityPanel from './SessionIntegrityPanel';
 import SessionCrisisEvents from './SessionCrisisEvents';
 import SessionHandoffLinks from './SessionHandoffLinks';
+import SessionConfigRecord from './SessionConfigRecord';
 import RiskCheckLadder from './RiskCheckLadder';
 import { useSocket } from '../hooks/useSocket';
 import useAuth from '../hooks/useAuth';
@@ -861,6 +862,9 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
 
           {/* Text hand-off links: voice call -> vendor cut -> typed chat (356) */}
           {!loading && <SessionHandoffLinks sessionId={sessionId} />}
+
+          {/* Version record: models, prompt versions, commit, switches at start (PRD R1) */}
+          {!loading && <SessionConfigRecord sessionId={sessionId} />}
 
           {/* LLM-judge quality scores (ended sessions only) */}
           {!loading && <SessionEvalPanel sessionId={sessionId} sessionStatus={session?.status} />}

@@ -1,16 +1,18 @@
-// The health strip's snapshot (PRD S3): four components in one shape, each
+// The health strip's snapshot (PRD S3): five components in one shape, each
 // read from its own tracker. Unknown is never folded into ok, the assessor and
 // redaction keep their own single alert (no second one from here), and no
 // reading carries anything but a status, a time and an error class.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { pagingMock, backlogMock, pageMock } = vi.hoisted(() => ({
+const { pagingMock, backlogMock, pageMock, versionRecordMock } = vi.hoisted(() => ({
   pagingMock: vi.fn(),
+  versionRecordMock: vi.fn(),
   backlogMock: vi.fn(),
   pageMock: vi.fn(async () => true),
 }));
 vi.mock('./pagingHealth.service.js', () => ({ getPagingHealth: pagingMock }));
 vi.mock('../db/redactionBacklog.queries.js', () => ({ getRedactionBacklog: backlogMock }));
+vi.mock('./sessionConfigRecord.service.js', () => ({ sessionConfigRecordHealth: versionRecordMock }));
 vi.mock('./crisisAlert.service.js', () => ({ reportRiskAssessorOutage: pageMock }));
 vi.mock('./crisisDetection.service.js', () => ({ logInterventionAction: vi.fn(async () => undefined) }));
 vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: vi.fn(async () => undefined) }));
@@ -61,6 +63,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   pagingMock.mockResolvedValue({ status: 'ok', since: '2026-12-21T09:00:00.000Z', detail: null, source: 'database' });
   backlogMock.mockResolvedValue(NO_BACKLOG);
+  versionRecordMock.mockReturnValue({ status: 'unknown', since: null, detail: 'no_capture_since_start' });
   // A system alert goes to each researcher room in turn; count one room's.
   (global as unknown as { io: unknown }).io = {
     to: vi.fn((room: string) => ({ emit: room === 'admin-broadcast' ? emitMock : vi.fn() })),
@@ -71,9 +74,15 @@ beforeEach(() => {
 });
 
 describe('harness health snapshot', () => {
-  it('always reports the four components, in a fixed order, in one shape', async () => {
+  it('always reports the five components, in a fixed order, in one shape', async () => {
     const snapshot = await getHarnessHealth();
-    expect(snapshot.components.map((c) => c.component)).toEqual(['risk_assessor', 'redaction', 'paging', 'vendor']);
+    expect(snapshot.components.map((c) => c.component)).toEqual([
+      'risk_assessor',
+      'redaction',
+      'paging',
+      'vendor',
+      'version_record',
+    ]);
     for (const c of snapshot.components) {
       expect(Object.keys(c).sort()).toEqual(['component', 'detail', 'since', 'source', 'status']);
       expect(['ok', 'degraded', 'unknown']).toContain(c.status);
@@ -85,7 +94,13 @@ describe('harness health snapshot', () => {
     backlogMock.mockRejectedValue(new Error('db down'));
     const snapshot = await getHarnessHealth();
     const status = Object.fromEntries(snapshot.components.map((c) => [c.component, c.status]));
-    expect(status).toEqual({ risk_assessor: 'unknown', redaction: 'unknown', paging: 'ok', vendor: 'unknown' });
+    expect(status).toEqual({
+      risk_assessor: 'unknown',
+      redaction: 'unknown',
+      paging: 'ok',
+      vendor: 'unknown',
+      version_record: 'unknown',
+    });
     expect(snapshot.status).toBe('unknown');
     for (const c of snapshot.components.filter((x) => x.status === 'unknown')) {
       expect(c.since).not.toBeNull();
@@ -93,8 +108,9 @@ describe('harness health snapshot', () => {
     }
   });
 
-  it('is ok only when all four are ok; degraded outranks unknown', async () => {
+  it('is ok only when all five are ok; degraded outranks unknown', async () => {
     noteAssessorSuccess();
+    versionRecordMock.mockReturnValue({ status: 'ok', since: '2026-12-22T17:00:00.000Z', detail: null });
     noteRedactionSuccess();
     noteVendorSuccess('mint');
     expect((await getHarnessHealth()).status).toBe('ok');
@@ -103,10 +119,38 @@ describe('harness health snapshot', () => {
     expect((await getHarnessHealth()).status).toBe('degraded');
   });
 
+  it('version record: unknown before the first capture, degraded while captures fail, ok when they are written', async () => {
+    expect(await reading('version_record')).toMatchObject({
+      status: 'unknown',
+      detail: 'no_capture_since_start',
+      source: 'process',
+    });
+    expect((await reading('version_record')).since).not.toBeNull();
+    versionRecordMock.mockReturnValue({
+      status: 'degraded',
+      since: '2026-12-22T17:30:00.000Z',
+      detail: 'capture_failed',
+    });
+    expect(await reading('version_record')).toEqual({
+      component: 'version_record',
+      status: 'degraded',
+      since: '2026-12-22T17:30:00.000Z',
+      detail: 'capture_failed',
+      source: 'process',
+    });
+    // One failing capture makes the whole strip degraded.
+    noteAssessorSuccess();
+    noteRedactionSuccess();
+    noteVendorSuccess('mint');
+    expect((await getHarnessHealth()).status).toBe('degraded');
+    versionRecordMock.mockReturnValue({ status: 'ok', since: '2026-12-22T17:40:00.000Z', detail: null });
+    expect((await getHarnessHealth()).status).toBe('ok');
+  });
+
   it('a component whose reading throws is unknown, and the others are still reported', async () => {
     pagingMock.mockRejectedValue(new Error('boom'));
     const snapshot = await getHarnessHealth();
-    expect(snapshot.components).toHaveLength(4);
+    expect(snapshot.components).toHaveLength(5);
     expect(await reading('paging')).toMatchObject({ status: 'unknown', detail: 'health_read_failed' });
   });
 });

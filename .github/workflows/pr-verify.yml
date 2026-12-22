@@ -19,6 +19,7 @@ name: PR verify
 #     src/server/db/pagingHealth.live.test.ts                 PAGING_SQL_DATABASE_URL
 #     src/server/db/leakCheck.queries.live.test.ts            LEAKCHECK_SQL_DATABASE_URL
 #     src/server/db/sessionIntegrity.live.test.ts             INTEGRITY_SQL_DATABASE_URL
+#     src/server/db/sessionConfigRecords.queries.live.test.ts SESSION_CONFIG_SQL_DATABASE_URL
 #     src/server/services/sessionRedaction.live.test.ts       REDACTION_SQL_DATABASE_URL
 #     src/server/config/db.pool.live.test.ts                  DB_POOL_LIVE_DATABASE_URL
 #     src/server/services/harnessRunner.schedule.live.test.ts HARNESS_SQL_DATABASE_URL
@@ -172,6 +173,7 @@ jobs:
           PAGING_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           LEAKCHECK_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           INTEGRITY_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          SESSION_CONFIG_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           REDACTION_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           HARNESS_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           ORG_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
@@ -186,6 +188,7 @@ jobs:
             src/server/db/pagingHealth.live.test.ts
             src/server/db/leakCheck.queries.live.test.ts
             src/server/db/sessionIntegrity.live.test.ts
+            src/server/db/sessionConfigRecords.queries.live.test.ts
             src/server/services/sessionRedaction.live.test.ts
             src/server/config/db.pool.live.test.ts
             src/server/services/harnessRunner.schedule.live.test.ts

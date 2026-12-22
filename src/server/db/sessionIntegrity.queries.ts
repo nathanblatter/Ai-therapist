@@ -17,6 +17,7 @@
 import { pool } from '../config/db.js';
 import {
   INTEGRITY_FLAGS,
+  isOptionalIntegrityFlag,
   type IntegrityEventKind,
   type IntegrityFilter,
   type SessionIntegrityFlags,
@@ -136,9 +137,21 @@ export async function getSessionIntegrityEvents(sessionId: string): Promise<Inte
 const FLAG_COLUMNS = [...INTEGRITY_FLAGS, 'any_flag'] as const;
 const COUNT_COLUMNS = ['n_unscored_turns', 'n_degraded_turns', 'n_redaction_failed_messages'] as const;
 
+/**
+ * A view column in a select list. A column another migration appends
+ * (OPTIONAL_INTEGRITY_FLAGS) is read through to_jsonb, which gives NULL on a
+ * database whose view does not have it yet instead of failing the whole read.
+ */
+export function integrityColumnSql(column: string, alias: string): string {
+  return isOptionalIntegrityFlag(column) ? `(to_jsonb(${alias})->>'${column}')::boolean` : `${alias}.${column}`;
+}
+
 function toFlags(row: Record<string, unknown>): SessionIntegrityFlags {
-  const flags = {} as Record<string, boolean | number>;
-  for (const column of FLAG_COLUMNS) flags[column] = row[column] === true;
+  const flags = {} as Record<string, boolean | number | null>;
+  for (const column of FLAG_COLUMNS) {
+    // An optional column that is not on this database: not recorded, never false.
+    flags[column] = isOptionalIntegrityFlag(column) && typeof row[column] !== 'boolean' ? null : row[column] === true;
+  }
   for (const column of COUNT_COLUMNS) flags[column] = Number(row[column] ?? 0);
   return flags as unknown as SessionIntegrityFlags;
 }
@@ -154,9 +167,11 @@ export async function getSessionIntegrityFlags(
   if (sessionIds.length === 0) return flags;
   try {
     const { rows } = await pool.query<Record<string, unknown>>(
-      `SELECT session_id, ${[...FLAG_COLUMNS, ...COUNT_COLUMNS].join(', ')}
-         FROM session_integrity_flags
-        WHERE session_id = ANY($1::text[])`,
+      `SELECT sif.session_id, ${[...FLAG_COLUMNS, ...COUNT_COLUMNS]
+        .map((column) => `${integrityColumnSql(column, 'sif')} AS ${column}`)
+        .join(', ')}
+         FROM session_integrity_flags sif
+        WHERE sif.session_id = ANY($1::text[])`,
       [sessionIds],
     );
     for (const row of rows) flags.set(String(row.session_id), toFlags(row));
@@ -172,8 +187,9 @@ export async function getSessionIntegrityFlags(
  * A WHERE fragment for the session list: sessions whose flags match `filter`.
  * `sessionIdSql` is the session-id expression of the outer query (for example
  * `ts.session_id`). The column name comes from a closed list, never from the
- * request. A database without the view makes the query fail with 42P01; the
- * caller reports that the filter is unavailable instead of ignoring it.
+ * request. A database without the view makes the query fail with 42P01 (and
+ * one whose view lacks an optional flag's column, with 42703); the caller
+ * reports that the filter is unavailable instead of ignoring it.
  */
 export function integrityFilterSql(filter: IntegrityFilter, sessionIdSql: string): string {
   const condition = filter === 'clean' ? 'NOT sif.any_flag' : filter === 'any' ? 'sif.any_flag' : `sif.${filter}`;
@@ -184,7 +200,9 @@ export function integrityFilterSql(filter: IntegrityFilter, sessionIdSql: string
 export class IntegrityFilterUnavailableError extends Error {
   readonly code = 'integrity_not_recorded' as const;
   constructor() {
-    super('Integrity flags are not recorded on this database yet (migration 141 is not applied).');
+    super(
+      'This integrity flag is not recorded on this database yet (migration 141 is not applied, or the flag comes from a migration that is not).',
+    );
   }
 }
 

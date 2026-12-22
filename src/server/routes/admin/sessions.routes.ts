@@ -39,6 +39,12 @@ import {
 } from '../../services/recordingSidecar.js';
 
 import { parseIntegrityFilter } from '../../../shared/sessionIntegrity.js';
+import {
+  getPromptVersion,
+  getSessionConfigKeys,
+  getSessionConfigRecord,
+} from '../../db/sessionConfigRecords.queries.js';
+import { registrySwitchDescriptions, registrySwitchIds } from '../../utils/sessionConfigRecord.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('adminSessionsRoutes');
@@ -190,6 +196,7 @@ export default function adminSessionsRoutes(): Router {
       crisisFlagged,
       crisisSeverity,
       integrity,
+      configHash,
     } = req.query;
 
     try {
@@ -215,6 +222,8 @@ export default function adminSessionsRoutes(): Router {
         // Integrity flags (harness PRD R2): clean | any | one flag. An
         // unrecognised value is ignored, like the other list filters.
         integrity: parseIntegrityFilter(integrity),
+        // Version-record group key (PRD R1). A malformed value matches nothing.
+        configHash: configHash ? String(configHash).trim().toLowerCase() : null,
       };
 
       const scope = await careTeamScopeId(req);
@@ -234,9 +243,21 @@ export default function adminSessionsRoutes(): Router {
       } catch (err) {
         log.error({ err }, 'Failed to read session integrity flags; the list is returned without them');
       }
+      // Each row carries its version-record group key (PRD R1): config_hash,
+      // and config_record_status ('recorded' | 'failed' | 'not_recorded'). A
+      // session with no record has a null hash, never a guessed one. If the
+      // lookup itself fails the list is still served, with the status left
+      // out (unknown), not reported as 'not_recorded'.
+      let keys: Awaited<ReturnType<typeof getSessionConfigKeys>> | null = null;
+      try {
+        keys = await getSessionConfigKeys(sessions.map((s) => String(s.session_id)));
+      } catch (err) {
+        log.error({ err }, 'Failed to read session config records for the session list');
+      }
       res.json({
         sessions: sessions.map((s) => ({
           ...s,
+          ...(keys ? keys.get(String(s.session_id)) : {}),
           integrity: flags ? (flags.get(String(s.session_id)) ?? null) : null,
         })),
         integrityRecorded: flags !== null,
@@ -294,6 +315,64 @@ export default function adminSessionsRoutes(): Router {
       }
     },
   );
+
+  // GET /admin/api/sessions/:sessionId/config-record - the version record
+  // (PRD R1, session_config_records): models, prompt versions, app commit and
+  // every safety switch the session started under. Configuration only: no
+  // participant content. `state` is 'recorded', 'failed' (the capture failed
+  // at session start) or 'not_recorded' (no row, or migration 140 is not
+  // applied); the last two carry no values, and the UI shows "not recorded".
+  router.get(
+    '/admin/api/sessions/:sessionId/config-record',
+    requireFullContent,
+    requireSessionClientAccess(),
+    async (req, res) => {
+      try {
+        const read = await getSessionConfigRecord(req.params.sessionId);
+        const registry = { switches: registrySwitchIds(), descriptions: registrySwitchDescriptions() };
+        if (read.state === 'not_recorded') {
+          return res.json({ state: read.state, reason: read.reason, registry });
+        }
+        if (read.state === 'failed') {
+          return res.json({
+            state: read.state,
+            reason: 'write_failed',
+            error: read.row.error,
+            recordedAt: read.row.recorded_at,
+            registry,
+          });
+        }
+        res.json({ state: read.state, record: read.row, registry });
+      } catch (err) {
+        log.error({ err }, 'Failed to fetch the session config record');
+        res.status(500).json({ error: 'Failed to fetch the session config record' });
+      }
+    },
+  );
+
+  // GET /admin/api/prompt-versions/:hash - the exact wording behind a prompt
+  // hash named by a version record (prompt_versions, content-addressed).
+  // Configuration text only; 404 for a hash never stored.
+  router.get('/admin/api/prompt-versions/:hash', requireRole('therapist', 'researcher'), async (req, res) => {
+    const hash = String(req.params.hash).toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(hash)) return res.status(400).json({ error: 'Invalid prompt hash' });
+    try {
+      const row = await getPromptVersion(hash);
+      if (!row) return res.status(404).json({ error: 'Prompt version not found' });
+      res.json({
+        hash: row.prompt_hash,
+        kind: row.kind,
+        label: row.label,
+        content: row.content,
+        charCount: row.char_count,
+        firstSeenAt: row.first_seen_at,
+        firstSeenCommit: row.first_seen_commit,
+      });
+    } catch (err) {
+      log.error({ err }, 'Failed to fetch a prompt version');
+      res.status(500).json({ error: 'Failed to fetch the prompt version' });
+    }
+  });
 
   // GET /admin/api/sessions/:sessionId/integrity - what could not be
   // established about this session (harness PRD S2 / R2): its derived

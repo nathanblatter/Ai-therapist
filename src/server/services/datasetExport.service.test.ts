@@ -24,6 +24,10 @@ vi.mock('../db/datasetExport.queries.js', () => ({
   getAllianceRatingsExport: vi.fn(async () => mockRows.alliance ?? []),
   getSessionFeaturesExport: vi.fn(async () => mockRows.session_features ?? []),
 }));
+vi.mock('../db/sessionConfigRecords.queries.js', () => ({
+  getSessionConfigExportRows: vi.fn(async () => ({ available: true, rows: mockRows.session_config ?? [] })),
+  getPromptVersionsExportRows: vi.fn(async () => mockRows.prompt_versions ?? []),
+}));
 vi.mock('../db/qualtricsResponses.queries.js', () => ({
   getSurveyResponsesExport: vi.fn(async () => mockRows.surveys ?? []),
   getSurveyAnswersForExport: vi.fn(async () => mockRows.surveys_scored ?? []),
@@ -101,7 +105,7 @@ describe('codebook / CSV registry (drift guard)', () => {
 });
 
 describe('buildDataset', () => {
-  it('assigns pseudonyms before selecting rows and includes all 15 default CSVs + codebook', async () => {
+  it('assigns pseudonyms before selecting rows and includes all 17 default CSVs + codebook', async () => {
     const result = await buildDataset('2026-08-31T23:59:59Z', { generatedAt: 'fixed' });
     expect(ensurePseudonyms).toHaveBeenCalledWith('2026-08-31T23:59:59Z');
     const names = result.main.map((f) => f.name).sort();
@@ -116,8 +120,10 @@ describe('buildDataset', () => {
       'human_ratings.csv',
       'moods.csv',
       'participants.csv',
+      'prompt_versions.csv',
       'screeners.csv',
       'semantic_metrics.csv',
+      'session_config.csv',
       'session_features.csv',
       'sessions.csv',
       'surveys.csv',

@@ -43,6 +43,7 @@ import {
   buildLeadConversationBlock,
 } from '../../utils/promptContext.js';
 import { generateSessionNameAsync } from '../../services/sessionName.service.js';
+import { recordSessionConfigInBackground } from '../../services/sessionConfigRecord.service.js';
 import { mayAccessSession, recordSessionOwnership } from '../../utils/sessionOwnership.js';
 import { rememberSessionAccount, rememberSessionParticipant } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart, rememberTurn } from '../../utils/recentTurns.js';
@@ -307,11 +308,14 @@ export default function chatRoutes(): Router {
         // Lead-conversation steering (features.lead_conversation_enabled,
         // default off). Same block and position as the voice routes.
         const leadConversation = await resolveLeadConversation();
-        const systemPrompt =
+        // Everything before the participant's own context, kept apart so the
+        // version record can store its wording (PRD R1): no memory, no check-in.
+        const configuredPrompt =
           (await getSystemPrompt(userLanguage, 'chat', proactiveOffering)) +
           psychoeducationGuidance +
-          buildLeadConversationBlock(leadConversation) +
-          assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
+          buildLeadConversationBlock(leadConversation);
+        const systemPrompt =
+          configuredPrompt + assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
 
         // system_config.chat_model, resolved once here and held for the whole
         // session; stamped into session_configurations.ai_model below so the
@@ -348,6 +352,17 @@ export default function chatRoutes(): Router {
           language: userLanguage,
           proactive_offering: proactiveOffering,
           psychoeducation_cue: psychoeducationCue,
+        });
+
+        // Version record (PRD R1): models, prompt versions, app commit and
+        // every safety switch this session starts under. Not awaited and
+        // never fails the start; a failure is recorded as "not recorded".
+        recordSessionConfigInBackground({
+          sessionId,
+          channel: 'chat',
+          variant: isContinuation ? 'handoff_continuation' : 'standard',
+          chatModel,
+          sessionPrompt: configuredPrompt,
         });
 
         if (checkin) {

@@ -60,6 +60,15 @@ any study analysis.
     is sent to the **delegated backend** under GPT-Live, not to the voice model.
   - `NULL` on any of these can also mean unknown (row predates migration 033, or
     the session row was lazily created by `/logs/batch`).
+- **Per session, the whole configuration** (`session_config_records`,
+  migration 140; `docs/db.md`, "Per-session version record"): the chat, voice,
+  delegated-backend, assessor and redaction model ids the session started
+  under, together with its prompt versions, the app commit and every safety
+  switch, and one `config_hash` over them. This is the table to group by: a
+  model change is a new `config_hash`, so the boundary does not depend on
+  anyone logging a date. Sessions from before migration 140 have no row
+  ("not recorded"); for those the `session_configurations` stamps above are
+  all there is.
 - **Cross-check for the backend model:** `session_llm_usage.model` where
   `purpose = 'live_delegation'` records the model string OpenAI reported on
   each delegated response, which is what actually ran (the stamp records what
@@ -150,6 +159,18 @@ SELECT model, COUNT(DISTINCT session_id)
   FROM session_llm_usage
  WHERE purpose = 'live_delegation'
  GROUP BY model;
+```
+
+For sessions started after migration 140, group by the version record
+instead; it also separates changes of prompt wording, assessor model and
+safety switches, which the queries above cannot see:
+
+```sql
+SELECT r.config_hash, r.voice_model, r.voice_backend_model, r.chat_model, r.assessor_model,
+       MIN(ts.created_at) AS first_session, COUNT(*) AS sessions
+  FROM session_config_records r JOIN therapy_sessions ts USING (session_id)
+ WHERE r.status = 'recorded'
+ GROUP BY 1, 2, 3, 4, 5 ORDER BY first_session;
 ```
 
 The eval harness (see `docs/eval-system.md`) stores its own judge model +
