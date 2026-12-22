@@ -3,6 +3,7 @@
 // heavy aggregation SQL lives in db/analytics.queries.ts.
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
+import { staffReadScope } from '../../middleware/caseload.js';
 import { getDashboardAnalytics } from '../../db/index.js';
 
 import { createLogger } from '../../utils/logger.js';
@@ -23,16 +24,22 @@ export default function analyticsRoutes(): Router {
     const { startDate, endDate, voices, languages, sessionTypes, statuses, endedBy, crisisFlagged } = req.query;
 
     try {
-      const data = await getDashboardAnalytics({
-        startDate: startDate ? String(startDate) : null,
-        endDate: endDate ? String(endDate) : null,
-        voices: parseList(voices),
-        languages: parseList(languages),
-        sessionTypes: parseList(sessionTypes),
-        statuses: parseList(statuses),
-        endedBy: parseList(endedBy),
-        crisisFlagged: crisisFlagged === 'true' ? true : crisisFlagged === 'false' ? false : null,
-      });
+      // The dashboard counts, and its per-participant session counts, cover
+      // only sessions the caller may read: their organisation's (researcher)
+      // or their caseload's (therapist). Applied in the query.
+      const data = await getDashboardAnalytics(
+        {
+          startDate: startDate ? String(startDate) : null,
+          endDate: endDate ? String(endDate) : null,
+          voices: parseList(voices),
+          languages: parseList(languages),
+          sessionTypes: parseList(sessionTypes),
+          statuses: parseList(statuses),
+          endedBy: parseList(endedBy),
+          crisisFlagged: crisisFlagged === 'true' ? true : crisisFlagged === 'false' ? false : null,
+        },
+        await staffReadScope(req),
+      );
 
       res.json({
         metrics: data.metrics || {},

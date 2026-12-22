@@ -585,12 +585,12 @@ function report(r: GuardReport): void {
     staffAlertAllowed(r.sessionId)
       .then((allowed) => {
         if (!allowed || !global.io) return undefined;
-        return broadcastAdminEventForSession(
-          global.io,
-          r.shadow ? OUTPUT_GUARD_SHADOW_EVENT : OUTPUT_GUARD_EVENT,
-          payload,
-          r.sessionId,
-        );
+        // The names are written out (they are OUTPUT_GUARD_SHADOW_EVENT and
+        // OUTPUT_GUARD_EVENT; a test holds them equal): the staff event
+        // classification test reads event names from the source.
+        return r.shadow
+          ? broadcastAdminEventForSession(global.io, 'session:output-guard-shadow', payload, r.sessionId)
+          : broadcastAdminEventForSession(global.io, 'session:crisis-output-guard', payload, r.sessionId);
       })
       .catch((err: unknown) => log.error({ err }, '[output-guard] failed to broadcast the event')),
   );

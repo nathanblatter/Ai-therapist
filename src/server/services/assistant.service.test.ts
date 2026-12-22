@@ -377,6 +377,27 @@ describe('runAssistantTurn', () => {
     expect(JSON.parse(toolOutput.output)).toEqual([]);
   });
 
+  // Harness audit row 12 (b): the three bulk reads that took the caller's
+  // organization as given, and would have read every organization on null.
+  it.each(['session_stats', 'crisis_events', 'escalations'])(
+    '%s fails closed for a researcher with no organization: nothing is read, zero rows',
+    async (tool) => {
+      const { client, create } = fakeClient([
+        { output: [{ type: 'function_call', name: tool, call_id: 'c1', arguments: '{}' }] },
+        { output_text: 'Nothing.' },
+      ]);
+      setAssistantClientForTest(client as never);
+      const result = await runAssistantTurn({ ...CTX_RESEARCHER, orgId: null }, [{ role: 'user', content: 'x' }]);
+      expect(dbMocks.listSessions).not.toHaveBeenCalled();
+      expect(dbMocks.getAllCrisisData).not.toHaveBeenCalled();
+      expect(dbMocks.listEscalations).not.toHaveBeenCalled();
+      expect(result.toolCalls).toEqual([{ name: tool, rowCount: 0 }]);
+      const second = create.mock.calls[1][0] as { input: Array<Record<string, unknown>> };
+      const output = second.input.find((i) => i.type === 'function_call_output') as { output: string };
+      expect(output.output).toContain('This lookup failed');
+    },
+  );
+
   it('records the audit row with tools and usage', async () => {
     dbMocks.listWorkItemsForOrg.mockResolvedValue([]);
     const { client } = fakeClient([

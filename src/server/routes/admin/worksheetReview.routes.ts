@@ -24,6 +24,7 @@ import {
 import { embedText } from '../../services/embeddings.service.js';
 import { buildWorksheetTemplate, findParticipantContent } from '../../utils/worksheetTemplate.js';
 import { parsePagination } from '../../utils/pagination.js';
+import { staffReadScope } from '../../middleware/caseload.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('worksheetReviewRoutes');
@@ -50,7 +51,9 @@ export default function worksheetReviewRoutes(): Router {
   router.get('/admin/api/worksheets/review', researcher, async (req, res) => {
     const { limit, offset } = parsePagination(req.query, { defaultLimit: 50, maxLimit: 200 });
     try {
-      const { rows, total } = await listWorksheetInstancesForReview({ limit, offset });
+      // Only worksheets of sessions the reviewer may read (their organisation):
+      // applied in the query (db/staffScope.ts).
+      const { rows, total } = await listWorksheetInstancesForReview({ limit, offset }, await staffReadScope(req));
       res.json({ instances: rows, total });
     } catch (error) {
       log.error({ err: error }, 'queue failed');
@@ -62,7 +65,7 @@ export default function worksheetReviewRoutes(): Router {
     const id = parseId(req.params.id);
     if (id === null) return res.status(400).json({ error: 'invalid id' });
     try {
-      const instance = await getWorksheetInstanceForReview(id);
+      const instance = await getWorksheetInstanceForReview(id, await staffReadScope(req));
       if (!instance) return res.status(404).json({ error: 'worksheet instance not found' });
       // Participant answers are about to be shown: audit the read (091).
       void logDataAccess({
@@ -98,7 +101,7 @@ export default function worksheetReviewRoutes(): Router {
     }
     const note = optionalText(req.body?.note, MAX_NOTE_CHARS);
     try {
-      const instance = await getWorksheetInstanceForReview(id);
+      const instance = await getWorksheetInstanceForReview(id, await staffReadScope(req));
       if (!instance) return res.status(404).json({ error: 'worksheet instance not found' });
       if (instance.status !== 'completed' || instance.review_status !== 'pending') {
         return res.status(409).json({
@@ -155,6 +158,12 @@ export default function worksheetReviewRoutes(): Router {
     const note = optionalText(req.body?.note, MAX_NOTE_CHARS);
     if (!note) return res.status(400).json({ error: 'note is required when rejecting' });
     try {
+      // The same scope as the read: an instance of another organisation is
+      // "not found" here too, and is not rejected.
+      const visible = await getWorksheetInstanceForReview(id, await staffReadScope(req));
+      if (!visible) {
+        return res.status(409).json({ error: 'worksheet instance not found or no longer pending review' });
+      }
       const ok = await markWorksheetRejected(id, reviewer, note);
       if (!ok) return res.status(409).json({ error: 'worksheet instance not found or no longer pending review' });
       res.json({ success: true, id, review_status: 'rejected' });

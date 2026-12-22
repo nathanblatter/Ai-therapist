@@ -31,12 +31,14 @@ const pageRecordAttempts = () => m.query.mock.calls.filter(([sql, params]) => is
 const unrecordedNotices = () =>
   m.emit.mock.calls.filter(
     ([event, payload]) =>
-      event === 'session:page-decision' && (payload as { outcome?: string })?.outcome === 'unrecorded',
+      event === 'session:page-decision' &&
+      (payload as { outcome?: string })?.outcome === 'unrecorded' &&
+      !(payload as { redaction_withheld?: unknown }).redaction_withheld,
   );
 
-// The notice is one payload, sent to each researcher room in turn (with the
-// fake pool the session's organization cannot be read, so it goes to every
-// researcher: utils/adminBroadcast.ts). Count notices, not room copies.
+// The notice is one payload, sent to each room in turn (the organization's
+// researchers, and the unscoped researcher room, which gets a minimal copy:
+// utils/adminBroadcast.ts). Count notices, not room copies.
 const distinctUnrecordedNotices = () => new Set(unrecordedNotices().map((call) => call[1])).size;
 
 /** Let real I/O (a dynamic import) finish between fake-clock steps. */
@@ -64,6 +66,22 @@ beforeEach(() => {
         throw new Error('timeout exceeded when trying to connect');
       }
       return { rows: [{ action_id: 77 }], rowCount: 1 };
+    }
+    // The staff broadcast's lookups: the session belongs to a participant of
+    // the irb-study organization, so its notices are the full event (with an
+    // organization it cannot read, the broadcast sends a minimal one).
+    const text = String(sql);
+    if (text.includes('owner_organization_id') && text.includes('FROM therapy_sessions')) {
+      return {
+        rows: [{ status: 'active', user_id: 42, session_type: 'voice', owner_organization_id: 1 }],
+        rowCount: 1,
+      };
+    }
+    if (text.includes('SELECT organization_id, is_sandbox FROM users')) {
+      return { rows: [{ organization_id: 1, is_sandbox: false }], rowCount: 1 };
+    }
+    if (text.includes('FROM organizations WHERE slug')) {
+      return { rows: [{ org_id: 1, slug: 'irb-study' }], rowCount: 1 };
     }
     return { rows: [], rowCount: 0 };
   });

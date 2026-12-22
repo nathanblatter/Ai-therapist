@@ -3,6 +3,7 @@
 // with participant-specific wording via the create_custom_worksheet tool.
 // Stored for researcher review and possible promotion into the vetted corpus.
 import { pool } from '../config/db.js';
+import { staffScopeSql, type StaffReadScope } from './staffScope.js';
 
 export type WorksheetSectionType = 'text' | 'textarea' | 'scale';
 
@@ -109,7 +110,13 @@ export interface WorksheetReviewQueueRow {
 
 export async function listWorksheetInstancesForReview(
   page: { limit?: number; offset?: number } = {},
+  scope?: StaffReadScope,
 ): Promise<{ rows: WorksheetReviewQueueRow[]; total: number }> {
+  // The reviewer's organisation (harness audit row 12 b): the queue holds a
+  // participant's answers, so it lists only instances of sessions the caller
+  // may read. Without a scope (no caller of the route does that) the text
+  // and parameters are what they were.
+  const scoped = scope ? staffScopeSql(scope, 'ts.user_id', '$3') : null;
   const limit = Math.min(Math.max(page.limit ?? 50, 1), 200);
   const offset = Math.max(page.offset ?? 0, 0);
   const result = await pool.query<WorksheetReviewQueueRow & { total_count: string | number }>(
@@ -119,10 +126,10 @@ export async function listWorksheetInstancesForReview(
             COUNT(*) OVER() AS total_count
      FROM worksheet_instances w
      LEFT JOIN therapy_sessions ts ON ts.session_id::text = w.session_id
-     WHERE w.status = 'completed' AND w.review_status = 'pending'
+     WHERE w.status = 'completed' AND w.review_status = 'pending'${scoped ? ` AND ${scoped.sql}` : ''}
      ORDER BY w.completed_at DESC NULLS LAST, w.instance_id DESC
      LIMIT $1 OFFSET $2`,
-    [limit, offset],
+    scoped ? [limit, offset, scoped.value] : [limit, offset],
   );
   const total = result.rows.length > 0 ? Number(result.rows[0].total_count) : 0;
   return { rows: result.rows.map(({ total_count: _ignored, ...row }) => row), total };
@@ -143,7 +150,13 @@ export interface WorksheetReviewDetail extends WorksheetInstanceRow {
   template_metadata: Record<string, unknown> | null;
 }
 
-export async function getWorksheetInstanceForReview(instanceId: number): Promise<WorksheetReviewDetail | null> {
+export async function getWorksheetInstanceForReview(
+  instanceId: number,
+  scope?: StaffReadScope,
+): Promise<WorksheetReviewDetail | null> {
+  // With a scope an instance of a session the caller may not read is "not
+  // found", the same answer as an id that does not exist.
+  const scoped = scope ? staffScopeSql(scope, 'ts.user_id', '$2') : null;
   const result = await pool.query<WorksheetReviewDetail>(
     `SELECT w.instance_id, w.session_id, ts.user_id, w.template_chunk_id, w.template_title, w.title, w.intro,
             w.sections, w.responses, w.status, w.promoted, w.created_at, w.completed_at,
@@ -152,8 +165,8 @@ export async function getWorksheetInstanceForReview(instanceId: number): Promise
      FROM worksheet_instances w
      LEFT JOIN therapy_sessions ts ON ts.session_id::text = w.session_id
      LEFT JOIN knowledge_chunks kc ON kc.chunk_id = w.template_chunk_id
-     WHERE w.instance_id = $1`,
-    [instanceId],
+     WHERE w.instance_id = $1${scoped ? ` AND ${scoped.sql}` : ''}`,
+    scoped ? [instanceId, scoped.value] : [instanceId],
   );
   return result.rows[0] ?? null;
 }

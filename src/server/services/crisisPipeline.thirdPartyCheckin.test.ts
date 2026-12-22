@@ -79,6 +79,10 @@ vi.mock('../db/index.js', () => ({
   getSessionCheckin: getSessionCheckinMock,
   isDemoAccountSession: vi.fn(async () => false),
   getSessionAccessInfo: vi.fn(async () => ({ status: 'active', user_id: 42, session_type: 'chat' })),
+  // The participant's organization resolves, so the dashboard alert is the
+  // full event (an unknown organization gets a minimal one: adminBroadcast.ts).
+  getUserOrgScope: vi.fn(async () => ({ organization_id: 1, is_sandbox: false })),
+  getIrbStudyOrgId: vi.fn(async () => 1),
   getTherapistIdsForClient: vi.fn(async () => []),
   getCaseworkerIdsForClient: vi.fn(async () => []),
 }));

@@ -6,6 +6,7 @@ import {
   dismissOutputGuardNotice,
   outputGuardNotice,
 } from './outputGuardNotice';
+import { OUTPUT_GUARD_OUTCOME_LINES, staffFeedOperationalLine } from '../../../shared/staffFeed';
 
 describe('output guard staff notice', () => {
   it('listens for the event the server sends', () => {
@@ -76,5 +77,21 @@ describe('output guard staff notice', () => {
     }
     expect(list).toHaveLength(OUTPUT_GUARD_NOTICE_MAX);
     expect(list[0].sessionId).toBe(`s${OUTPUT_GUARD_NOTICE_MAX + 4}`);
+  });
+
+  it('every outcome has a fixed operational line for a staff member who cannot be sent the full event', () => {
+    for (const outcome of ['withheld', 'responded', 'not_stored', 'unscreened']) {
+      const line = staffFeedOperationalLine(OUTPUT_GUARD_NOTICE_EVENT, { outcome });
+      expect(line).toBe(OUTPUT_GUARD_OUTCOME_LINES[outcome]);
+      expect(line).toMatch(/Review the session\.$/);
+      // The reduced alert builds a notice like the full one does.
+      expect(outputGuardNotice({ sessionId: 's1', outcome, message: line })?.message).toBe(line);
+    }
+    expect(
+      staffFeedOperationalLine(OUTPUT_GUARD_NOTICE_EVENT, { outcome: 'withheld', repeated: true, count: 3 }),
+    ).toMatch(/^REPEATED \(3 replies withheld in this session\)\. Output content guard:/);
+    expect(staffFeedOperationalLine(OUTPUT_GUARD_NOTICE_EVENT, { outcome: 'something new' })).toContain(
+      'outcome not stated',
+    );
   });
 });

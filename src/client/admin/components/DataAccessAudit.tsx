@@ -41,6 +41,7 @@ const ACTIONS = [
   'monitoring_duty_start',
   'monitoring_duty_end',
   'live_monitor_join',
+  'recording_withheld',
 ];
 
 interface Column<Row> {
