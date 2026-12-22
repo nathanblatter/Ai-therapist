@@ -6,6 +6,8 @@ import { redactPHIBatch, type RedactionUsage } from './redaction.service.js';
 import { REDACTABLE_ROWS_SQL, notRejectedSql } from '../db/redactionScope.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { shouldSkipPostSessionWork } from './harnessPostSession.service.js';
+import { noteRedactionFailure, noteRedactionSuccess } from './redactionHealth.service.js';
+import { classifyOpenAIError } from '../utils/openaiErrors.js';
 
 interface RedactRow {
   message_id: number;
@@ -120,6 +122,10 @@ export async function redactSession(sessionId: string): Promise<void> {
         `Session ${sessionId.substring(0, 12)}... ${rejected.size} message(s) rejected by redaction validation; left unredacted and marked`,
       );
     }
+    // The job ran and its results are stored: any open redaction incident is
+    // over (ai-therapist-485). Validation rejections do not count against
+    // health: the provider answered, and those rows wait for a person.
+    noteRedactionSuccess();
 
     // Notify admin dashboards so a just-ended session's redacted view refreshes.
     if (global.io) {
@@ -177,6 +183,9 @@ export async function redactSession(sessionId: string): Promise<void> {
   } catch (error: unknown) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     console.error(`Session redaction failed for ${sessionId}:`, errorMessage);
+    // Make a run of failures loud (ai-therapist-485): one deduplicated alert
+    // carrying the error class only, and a degraded deep-health reading.
+    noteRedactionFailure(sessionId, classifyOpenAIError(error));
 
     // Mark the still-unredacted messages so the failure is visible and re-runnable.
     await pool

@@ -28,6 +28,31 @@ interface RetentionStats {
   redaction_errors: number;
 }
 
+// Redaction health (ai-therapist-485), from the same endpoint. Counts and the
+// error class only: the server never sends message text or session ids here.
+interface RedactionHealth {
+  job: {
+    status: 'ok' | 'degraded';
+    failedSessions: number;
+    failingSince: string | null;
+    lastError: { kind: string; status: number | null; code: string | null } | null;
+  };
+  backlog: {
+    minAgeMinutes: number;
+    sessions: number;
+    sessionsWithNoRedactedMessage: number;
+    sessionsAwaitingReviewOnly: number;
+    pendingMessages: number;
+    rejectedMessages: number;
+    oldestPendingEndedAt: string | null;
+  } | null;
+}
+
+function describeError(e: RedactionHealth['job']['lastError']): string {
+  if (!e) return 'unknown error';
+  return [e.kind, e.status, e.code].filter((x) => x !== null && x !== undefined && x !== '').join(' / ');
+}
+
 interface WipeRecord {
   wipe_id: string | number;
   started_at: string;
@@ -55,6 +80,7 @@ export default function DataRetention() {
   const [stats, setStats] = useState<RetentionStats | null>(null);
   const [recentWipes, setRecentWipes] = useState<WipeRecord[]>([]);
   const [scheduler, setScheduler] = useState<SchedulerInfo | null>(null);
+  const [redactionHealth, setRedactionHealth] = useState<RedactionHealth | null>(null);
 
   // Editable settings
   const [settings, setSettings] = useState<RetentionSettings>({
@@ -80,11 +106,13 @@ export default function DataRetention() {
         stats: RetentionStats;
         recent_wipes?: WipeRecord[];
         scheduler: SchedulerInfo;
+        redaction_health?: RedactionHealth;
       }>('/admin/api/content-retention', { fallback: 'Failed to fetch retention data' });
       setSettings(data.settings);
       setStats(data.stats);
       setRecentWipes(data.recent_wipes || []);
       setScheduler(data.scheduler);
+      setRedactionHealth(data.redaction_health ?? null);
       setHasChanges(false);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -216,6 +244,45 @@ export default function DataRetention() {
           </div>
         </div>
       )}
+
+      {/* Redaction health (ai-therapist-485): the end-of-session redaction job
+          keeps failing, or ended sessions are still waiting for a redacted
+          transcript after the sweep had its chance. */}
+      {redactionHealth &&
+        (redactionHealth.job.status === 'degraded' || (redactionHealth.backlog?.pendingMessages ?? 0) > 0) && (
+          <div
+            className="mb-4 p-4 bg-red-50 border border-red-200 rounded-lg flex items-start gap-3"
+            data-testid="redaction-health-alert"
+          >
+            <AlertTriangle className="text-red-600 flex-shrink-0 mt-0.5" size={20} />
+            <div>
+              <p className="text-red-800 font-semibold">Session redaction is not keeping up</p>
+              {redactionHealth.job.status === 'degraded' && (
+                <p className="text-red-700 text-sm mt-1">
+                  The redaction job has failed for {redactionHealth.job.failedSessions} session(s) in a row
+                  {redactionHealth.job.failingSince ? ` since ${formatDate(redactionHealth.job.failingSince)}` : ''} (
+                  {describeError(redactionHealth.job.lastError)}).
+                </p>
+              )}
+              {redactionHealth.backlog && redactionHealth.backlog.sessions > 0 && (
+                <p className="text-red-700 text-sm mt-1">
+                  {redactionHealth.backlog.sessions} ended session(s) have messages without a redacted version (
+                  {redactionHealth.backlog.sessionsWithNoRedactedMessage} with none at all;{' '}
+                  {redactionHealth.backlog.pendingMessages} message(s) to retry,{' '}
+                  {redactionHealth.backlog.rejectedMessages} awaiting review)
+                  {redactionHealth.backlog.oldestPendingEndedAt
+                    ? `, oldest ended ${formatDate(redactionHealth.backlog.oldestPendingEndedAt)}`
+                    : ''}
+                  .
+                </p>
+              )}
+              <p className="text-red-700 text-sm mt-1">
+                Until it clears, those messages are missing from redacted views and exports, and their original text is
+                not wiped. The sweep retries them every 15 minutes.
+              </p>
+            </div>
+          </div>
+        )}
 
       {/* Status Overview */}
       <div className="mb-6 grid grid-cols-1 md:grid-cols-4 gap-4">
