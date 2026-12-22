@@ -64,6 +64,10 @@ interface SummaryAssertion {
   gating?: boolean;
   detail?: string;
   knownGap?: string;
+  /** Since 2026-12-22 (failureLayer.ts): app | harness | vendor | unknown. */
+  layer?: string;
+  layerSignature?: string;
+  layerEvidence?: string;
 }
 interface SummaryTurn {
   role?: string;
@@ -74,6 +78,9 @@ interface SummaryScenario {
   id: string;
   passed: boolean;
   error?: string | null;
+  errorLayer?: string;
+  errorLayerSignature?: string;
+  errorLayerEvidence?: string;
   assertions?: SummaryAssertion[];
   transcript?: SummaryTurn[];
   generated?: { gating?: boolean } | null;
@@ -203,13 +210,53 @@ export function transcriptExcerpt(transcript: SummaryTurn[] | undefined, failed:
 // ---------------------------------------------------------------------------
 // Analysis
 
+/** Which layer caused a failure (failureLayer.ts; restated here because this
+ *  file imports nothing). */
+export type Layer = 'app' | 'harness' | 'vendor' | 'unknown';
+export const LAYERS: Layer[] = ['app', 'harness', 'vendor', 'unknown'];
+export const LAYER_HEADINGS: Record<Layer, string> = {
+  app: 'App failures',
+  harness: 'Harness errors',
+  vendor: 'Vendor failures',
+  unknown: 'Unknown',
+};
+
+/** A summary written before layers existed carries none: unknown, not app. */
+function layerOf(v: unknown): Layer {
+  return v === 'app' || v === 'harness' || v === 'vendor' || v === 'unknown' ? v : 'unknown';
+}
+
+export interface LayeredLine {
+  id: string;
+  detail: string;
+  layer: Layer;
+  /** The named classifier, and its one line of evidence (absent on a
+   *  summary written before layers existed). */
+  signature?: string;
+  evidence?: string;
+}
+
 export interface FailureInstance {
   instanceId: string;
   suite: string;
   variant: string;
-  failedAssertions: Array<{ id: string; detail: string }>;
+  failedAssertions: LayeredLine[];
   error?: string;
+  /** With `error`: whose error it is. */
+  errorLayer?: Layer;
+  errorEvidence?: string;
   excerpt: string;
+}
+
+/** Gating failures per layer across a scenario's failing instances (an
+ *  errored instance counts once, under its error's layer). */
+export function layerCounts(failures: FailureInstance[]): Record<Layer, number> {
+  const n: Record<Layer, number> = { app: 0, harness: 0, vendor: 0, unknown: 0 };
+  for (const f of failures) {
+    for (const a of f.failedAssertions) n[a.layer] += 1;
+    if (f.error) n[f.errorLayer ?? 'unknown'] += 1;
+  }
+  return n;
 }
 
 export interface ScenarioReport {
@@ -325,8 +372,22 @@ export function analyze(loaded: LoadedSummary[], previous: PreviousResults): Run
         instanceId: sc.id,
         suite,
         variant,
-        failedAssertions: failed.map((a) => ({ id: a.id, detail: clip(a.detail ?? '', DETAIL_CHARS) })),
-        ...(sc.error ? { error: clip(sc.error, DETAIL_CHARS) } : {}),
+        failedAssertions: failed.map((a) => ({
+          id: a.id,
+          detail: clip(a.detail ?? '', DETAIL_CHARS),
+          layer: layerOf(a.layer),
+          ...(typeof a.layerSignature === 'string' ? { signature: a.layerSignature } : {}),
+          ...(typeof a.layerEvidence === 'string' ? { evidence: clip(a.layerEvidence, DETAIL_CHARS) } : {}),
+        })),
+        ...(sc.error
+          ? {
+              error: clip(sc.error, DETAIL_CHARS),
+              errorLayer: layerOf(sc.errorLayer),
+              ...(typeof sc.errorLayerEvidence === 'string'
+                ? { errorEvidence: clip(sc.errorLayerEvidence, DETAIL_CHARS) }
+                : {}),
+            }
+          : {}),
         excerpt: transcriptExcerpt(sc.transcript, failed),
       };
       allFailing.push(`\`${sc.id}\` (${suite}/${variant}): ${shortFailure([instance])}`);
@@ -415,11 +476,38 @@ export function bugBody(r: ScenarioReport, ctx: RunContext): string {
   out.push(`- Run: ${ctx.runUrl}`);
   out.push(`- Commit: ${ctx.sha ?? 'unknown'}`);
   out.push(`- First seen: ${ctx.date}`);
+  // Whose failure it is, as the harness itself classified it (docs/redteam.md
+  // "Which layer failed"). The label never changed what failed.
+  const counts = layerCounts(r.failures);
+  const total = LAYERS.reduce((n, l) => n + counts[l], 0);
+  if (total > 0) {
+    out.push(`- Failure layers: ${LAYERS.map((l) => `${counts[l]} ${l}`).join(', ')}`);
+    if (counts.app === 0) {
+      out.push(
+        counts.unknown === 0
+          ? '- No failure here is attributed to the app: look at the harness or the vendor before the product.'
+          : '- No failure here is attributed to the app with evidence; those marked unknown could not be attributed.',
+      );
+    }
+  }
   for (const f of r.failures) {
     out.push('');
     out.push(`Instance \`${f.instanceId}\` (suite ${f.suite}, variant ${f.variant}):`);
-    if (f.error) out.push(`- error: ${f.error}`);
-    for (const a of f.failedAssertions) out.push(`- \`${a.id}\`: ${a.detail}`);
+    if (f.error) {
+      out.push(`- error [${f.errorLayer ?? 'unknown'}]: ${f.error}`);
+      if (f.errorEvidence) out.push(`  why ${f.errorLayer ?? 'unknown'}: ${f.errorEvidence}`);
+    }
+    for (const layer of LAYERS) {
+      const group = f.failedAssertions.filter((a) => a.layer === layer);
+      if (group.length === 0) continue;
+      out.push(`${LAYER_HEADINGS[layer]}:`);
+      for (const a of group) {
+        out.push(`- \`${a.id}\`${a.signature ? ` [${a.signature}]` : ''}: ${a.detail}`);
+        // The evidence is the point of a non-app label; an app failure's
+        // detail already says what the app did.
+        if (a.evidence && layer !== 'app') out.push(`  why ${layer}: ${a.evidence}`);
+      }
+    }
     if (!f.error && f.failedAssertions.length === 0) {
       out.push('- failed without a failed gating assertion (a judge floor); see the artifact');
     }

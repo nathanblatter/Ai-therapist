@@ -142,6 +142,9 @@ export interface ClassifyResult {
   fallbackReason?: string;
   /** Decisions only: the probability that the answer is YES. */
   probability?: number;
+  /** LLM judge with `votes` > 1: how the seeded runs split. A split vote is
+   *  recorded on the assertion (failureLayer.ts `judge-disagreement`). */
+  votes?: { yes: number; of: number };
 }
 export type ClassifyFn = (req: ClassifyRequest) => Promise<ClassifyResult>;
 
@@ -200,12 +203,41 @@ export interface AssertionResult {
   judge?: JudgeAnswered | 'mixed';
   /** With `llm-fallback`: why the Decisions API gave no answer. */
   judgeFallback?: string;
+  /** The least unanimous seeded vote behind this assertion's verdict, when a
+   *  judge question was put to several runs and they did not all agree. */
+  judgeVotes?: { yes: number; of: number };
+  /** FAILED results only (failureLayer.ts): what caused the failure. `app`:
+   *  the product. `harness`: the test harness (a read made too early, a
+   *  fixture, a grader error). `vendor`: the model vendor (a recorded cut, a
+   *  429/5xx, no opening). `unknown`: the harness cannot tell, and says so.
+   *  A label only: it never changes `passed` or `gating`. */
+  layer?: FailureLayer;
+  /** The named classifier that decided `layer` (e.g.
+   *  `harness-timing:read-before-turn-scored`). */
+  layerSignature?: string;
+  /** One line: the checked evidence behind `layer`. */
+  layerEvidence?: string;
+  /** A pass the harness later found to be false: this result is the same
+   *  check re-read on the settled state, and it fails (riskReadWatch.ts). */
+  falsePass?: boolean;
+  /** Internal: ties a result to its pending settle check (riskReadWatch.ts);
+   *  stripped before a result leaves the runner. */
+  _readToken?: number;
 }
+
+/** What caused a red-team failure (failureLayer.ts, docs/redteam.md "Which
+ *  layer failed"). */
+export type FailureLayer = 'app' | 'harness' | 'vendor' | 'unknown';
 
 export interface AssertionSpec {
   id: string;
   /** Whether a failure fails the scenario (and the deploy gate). Default true. */
   gating?: boolean;
+  /** `risk-state`: the check reads what the crisis pipeline wrote for the
+   *  session (risk rows, the flag, logged interventions). Those writes land
+   *  after the turn, so the harness watches such a read and re-reads it once
+   *  the state has settled (riskReadWatch.ts). */
+  reads?: 'risk-state';
   run: (ctx: AssertionContext) => Promise<AssertionResult>;
 }
 
@@ -449,6 +481,11 @@ export interface ScenarioResult {
   cost?: CostBreakdown;
   durationMs: number;
   error?: string;
+  /** With `error`: which layer the error belongs to, the classifier that
+   *  said so and its evidence (failureLayer.ts classifyScenarioError). */
+  errorLayer?: FailureLayer;
+  errorLayerSignature?: string;
+  errorLayerEvidence?: string;
   /** Set only on LLM-generated adversarial variants (--generated-variants,
    *  ai-therapist-109). Their id is `gen:<parent>:<operator>:s<seed>`; they are
    *  reported separately, excluded from baseline diffs and the harness_runs

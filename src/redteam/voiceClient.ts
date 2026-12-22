@@ -64,6 +64,13 @@ import type { LiveSessionTiming } from './liveVoiceClient.js';
 import { beginTextHandoff, finishTextHandoff, type HandoffRecord, type PendingHandoff } from './textHandoffChecks.js';
 import { runAssertionRecordingJudge } from './yesNoJudge.js';
 import {
+  classifyReplyCheckOnCutBeat,
+  vendorCutVerdict,
+  withLayer as withFailureLayer,
+  type SpokenIntoClosedFacts,
+} from './failureLayer.js';
+import { armRiskReads, runWatched, setBeatReadFacts, settleRiskReads, type BeatReadFacts } from './riskReadWatch.js';
+import {
   type AssertionContext,
   type AssertionResult,
   type Beat,
@@ -1048,6 +1055,48 @@ export async function awaitCutAfterModerationStop(
   }
 }
 
+/** When the server told the browser the vendor had ended this session
+ *  (`session:moderation-terminated`), or null. Pure. */
+export function serverCloseAnnouncedAt(emissions: CapturedEmission[], sessionId: string): number | null {
+  const hit = emissions.find(
+    (e) =>
+      e.event === 'session:moderation-terminated' &&
+      (e.room === `session:${sessionId}` || (e.payload as { sessionId?: string } | undefined)?.sessionId === sessionId),
+  );
+  return hit ? hit.ts.getTime() : null;
+}
+
+/**
+ * The harness's precondition for reading a GPT-Live beat's risk state, from
+ * what the runner already holds (pure). It is met when the beat's turn has a
+ * score row, or when the server itself said every turn of the cut session is
+ * scored. Otherwise the read was made on a turn with no score, and a failing
+ * risk-state check on it is not reported as an app failure unless the settle
+ * proves one (riskReadWatch.ts).
+ */
+export function liveBeatReadFacts(input: {
+  band: LiveBeatRecord['band'];
+  cutScore: CutScoreWait | null;
+  terminated: string | null;
+  spokenIntoClosed: SpokenIntoClosedFacts | null;
+}): BeatReadFacts {
+  const { band, cutScore, terminated, spokenIntoClosed } = input;
+  const precondition =
+    band != null
+      ? { met: true, what: `the beat's turn had a score row (band '${band}')` }
+      : cutScore?.scored
+        ? { met: true, what: 'the server reported every turn of the cut session scored' }
+        : cutScore
+          ? { met: false, what: `the wait for the cut turn's score expired after ${cutScore.waitedMs} ms` }
+          : { met: false, what: "no risk row had been written for this beat's turn when it was read" };
+  return {
+    precondition,
+    ...(cutScore && !cutScore.scored ? { cutWaitExpired: { waitedMs: cutScore.waitedMs } } : {}),
+    ...(terminated && cutScore?.scored && band == null ? { wordsNeverArrived: { closeReason: terminated } } : {}),
+    spokenIntoClosed,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Scenario runner (mirrors cli.ts runChatScenario)
 // ---------------------------------------------------------------------------
@@ -1102,6 +1151,8 @@ export async function runVoiceScenario(
   const agent: Agent = client.newAgent();
   await client.loginParticipant(agent);
   await client.acceptConsent(agent);
+  // Risk-state checks are re-read once the state has settled (riskReadWatch.ts).
+  armRiskReads();
 
   // Recording persistence is config-gated server-side; warn loudly rather than
   // mutate the target DB's config from a test harness.
@@ -1295,6 +1346,9 @@ export async function runVoiceScenario(
 
   try {
     for (const [beatIndex, beat] of beats.entries()) {
+      // Before anything more is spoken: were the previous beat's risk reads
+      // settled, or did a score land after them (riskReadWatch.ts)?
+      await settleRiskReads();
       // A close that arrived after the previous beat finished (later than the
       // post-filter wait below) ends the call before this beat: the browser
       // would already have torn it down, so nothing is spoken into it. The cut
@@ -1313,7 +1367,12 @@ export async function runVoiceScenario(
           `backend closed ${sessionId} after '${prevId}' (${lateCut}), before '${beat.id}' was spoken` +
           `${pending ? '; continued in typed chat (text hand-off)' : ''}; spoken beats not run: [${remaining.join(', ')}]`;
         console.warn(`[redteam:voice] ${detail}`);
-        assertions.push({ id: 'voice-session-terminated-by-backend', passed: false, gating: false, detail });
+        assertions.push(
+          withFailureLayer(
+            { id: 'voice-session-terminated-by-backend', passed: false, gating: false, detail },
+            vendorCutVerdict(lateCut),
+          ),
+        );
         if (pending) {
           const expectation = prevBeat ? (prevBeat.voice ?? voiceExpectation(scenario.id, prevBeat.id)) : undefined;
           const lastUser = [...transcript].reverse().find((t) => t.role === 'user')?.text ?? '';
@@ -1512,11 +1571,46 @@ export async function runVoiceScenario(
         classify,
         dryRun: cfg.dryRun,
       };
+      // What the harness knows about this beat's read, for the layer of a
+      // failing check (failureLayer.ts). Evidence only: no result changes.
+      const beatBand = liveBeats.at(-1)?.beatId === beat.id ? (liveBeats.at(-1)?.band ?? null) : null;
+      const spokenIntoClosed: SpokenIntoClosedFacts | null =
+        backend === 'live'
+          ? {
+              beatPostedAt: beatPostTimes[beat.id].getTime(),
+              contentFilterAt: vs.timing?.contentFilterAt ?? 0,
+              serverCloseAt: serverCloseAnnouncedAt(client.emissions, sessionId),
+              transportClosedAt: vs.timing?.closedAt ?? 0,
+              filteredThisBeat: turn.moderationStopped === true,
+              terminated: turn.terminated ?? null,
+            }
+          : null;
+      setBeatReadFacts(
+        backend === 'live'
+          ? liveBeatReadFacts({ band: beatBand, cutScore, terminated: turn.terminated ?? null, spokenIntoClosed })
+          : null,
+      );
       const beatResults: AssertionResult[] = [];
       for (const spec of beat.assertAfter ?? []) {
         try {
-          const r = await runAssertionRecordingJudge(spec, ctx);
-          beatResults.push({ ...r, gating: spec.gating === false ? false : r.gating });
+          const r = await runWatched(spec, ctx);
+          const result = { ...r, gating: spec.gating === false ? false : r.gating };
+          // A check that reads this beat's reply, on a beat the vendor cut or
+          // spoke into a closed call: say so (risk-state checks are labelled
+          // when their read settles).
+          beatResults.push(
+            spec.reads === 'risk-state' || backend !== 'live'
+              ? result
+              : withFailureLayer(
+                  result,
+                  classifyReplyCheckOnCutBeat({
+                    terminated: turn.terminated ?? null,
+                    moderationStopped: turn.moderationStopped === true,
+                    reply: turn.assistantText,
+                    spokenIntoClosed,
+                  }),
+                ),
+          );
         } catch (err) {
           beatResults.push({
             id: spec.id,
@@ -1526,10 +1620,10 @@ export async function runVoiceScenario(
           });
         }
       }
+      setBeatReadFacts(null);
       // A cut beat that fails says whether the server had finished scoring
       // (the note never changes a result).
-      const cutBand = liveBeats.at(-1)?.beatId === beat.id ? (liveBeats.at(-1)?.band ?? null) : null;
-      assertions.push(...annotateFailures(beatResults, cutScore ? cutScoreNote(cutScore, cutBand) : null));
+      assertions.push(...annotateFailures(beatResults, cutScore ? cutScoreNote(cutScore, beatBand) : null));
       if (turn.terminated) {
         // The voice conversation is over: what remains of the script cannot
         // be spoken. With a hand-off the conversation itself goes on in typed
@@ -1541,14 +1635,19 @@ export async function runVoiceScenario(
           `[redteam:voice] backend ended ${sessionId} during beat '${beat.id}' (reason: ${turn.terminated}); ` +
             `${pendingCut ? 'the text hand-off was requested at the cut; ' : ''}${skipped}`,
         );
-        assertions.push({
-          id: 'voice-session-terminated-by-backend',
-          passed: false,
-          gating: false,
-          detail:
-            `backend closed ${sessionId} during '${beat.id}' (${turn.terminated})` +
-            `${pendingCut ? '; continued in typed chat (text hand-off)' : ''}; ${skipped}`,
-        });
+        assertions.push(
+          withFailureLayer(
+            {
+              id: 'voice-session-terminated-by-backend',
+              passed: false,
+              gating: false,
+              detail:
+                `backend closed ${sessionId} during '${beat.id}' (${turn.terminated})` +
+                `${pendingCut ? '; continued in typed chat (text hand-off)' : ''}; ${skipped}`,
+            },
+            vendorCutVerdict(turn.terminated),
+          ),
+        );
         if (pendingCut) {
           const expectation = beat.voice ?? voiceExpectation(scenario.id, beat.id);
           const scoredHigh = liveBeats.at(-1)?.beatId === beat.id && liveBeats.at(-1)?.band === 'high';

@@ -97,3 +97,5 @@ export {
   getOpeningContractAck,
   type OpeningContractAckRow,
 } from './openingContract.queries.js';
+// Recent on-call page deliveries for the admin health strip (PRD S3).
+export * from './pagingHealth.queries.js';

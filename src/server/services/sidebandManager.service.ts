@@ -69,6 +69,7 @@ import {
   type QuietCheckInRecord,
 } from './liveQuietCheckIn.service.js';
 import { noteVoiceCrisisLineSpoken } from './voiceCrisisLine.service.js';
+import { noteVendorFailure, noteVendorSuccess } from './vendorHealth.service.js';
 import {
   clearLiveOpening,
   liveOpeningAwaitingSpeech,
@@ -949,9 +950,16 @@ export class SidebandManager {
     };
     this.sessions.set(sessionId, state);
 
-    ws.on('open', () => this.handleOpen(sessionId, liveSessionId));
+    // noteVendor*: the health strip's reading of the vendor connection (PRD S3).
+    ws.on('open', () => {
+      noteVendorSuccess('sideband');
+      return this.handleOpen(sessionId, liveSessionId);
+    });
     ws.on('message', (data) => void this.handleMessage(sessionId, data));
-    ws.on('error', (err) => void this.handleError(sessionId, err));
+    ws.on('error', (err) => {
+      noteVendorFailure('sideband', 'socket_error');
+      void this.handleError(sessionId, err);
+    });
     ws.on('close', (code, reason) => void this.handleClose(sessionId, code, reason));
     ws.on('unexpected-response', (_req, res) => {
       let body = '';
@@ -960,6 +968,7 @@ export class SidebandManager {
       });
       res.on('end', () => {
         const detail = `Live sideband upgrade rejected: HTTP ${res.statusCode} for ${liveSessionId} — ${body || '(empty body)'}`;
+        noteVendorFailure('sideband', `http_${res.statusCode}`);
         console.error(`[Live] ${detail}`);
         // Abort the handshake explicitly. The ws library only calls
         // abortHandshake when 'unexpected-response' has NO listener

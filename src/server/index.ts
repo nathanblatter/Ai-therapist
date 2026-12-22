@@ -73,6 +73,7 @@ import engagementEventsRoutes from './routes/public/engagementEvents.routes.js';
 import adminUsageRoutes from './routes/admin/adminUsage.routes.js';
 import telemetryRoutes from './routes/admin/telemetry.routes.js';
 import opsRoutes from './routes/admin/ops.routes.js';
+import adminHealthRoutes from './routes/admin/health.routes.js';
 import consentRoutes from './routes/public/consent.routes.js';
 import participantExperienceRoutes from './routes/public/participantExperience.routes.js';
 import progressRoutes from './routes/public/progress.routes.js';
@@ -800,6 +801,8 @@ app.use(analyticsRoutes());
 
 // Ops telemetry + product funnel -> routes/admin/ops.routes.ts.
 app.use(opsRoutes());
+// Health strip: assessor / redaction / paging / vendor -> routes/admin/health.routes.ts (PRD S3).
+app.use(adminHealthRoutes());
 
 // De-identified admin usage telemetry ingest -> routes/admin/adminUsage.routes.ts.
 app.use(adminUsageRoutes());
@@ -1131,6 +1134,19 @@ if (isEntrypoint) {
     // fetched now and daily. The gate works without it, on the location
     // database alone.
     startPrivateRelayRefresh();
+
+    // Health strip (PRD S3): read on-call paging once at start, so a process
+    // that cannot page (no channel configured, paging switched off, the last
+    // page undelivered) says so in the log and on the dashboards now, not when
+    // the first page is skipped. Read-only; sends nothing. Harness children
+    // skip it: their pager is neutered on purpose.
+    if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+      setTimeout(() => {
+        import('./services/pagingHealth.service.js')
+          .then((m) => m.getPagingHealth())
+          .catch((err) => log.error({ err }, 'Failed to read paging health at start'));
+      }, 10_000).unref();
+    }
 
     // Daily sweep of expired magic-link demo accounts and their data
     startDemoCleanupScheduler();

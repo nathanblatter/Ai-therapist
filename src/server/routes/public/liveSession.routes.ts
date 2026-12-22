@@ -87,6 +87,7 @@ import {
 
 import { createLogger } from '../../utils/logger.js';
 import { classifyOpenAIError, classifyOpenAIResponse } from '../../utils/openaiErrors.js';
+import { noteVendorFailure, noteVendorSuccess } from '../../services/vendorHealth.service.js';
 
 const log = createLogger('liveSessionRoutes');
 
@@ -402,7 +403,9 @@ export default function liveSessionRoutes(): Router {
             signal: AbortSignal.timeout(LIVE_MINT_TIMEOUT_MS),
           });
         } catch (err) {
-          log.error({ err, kind: classifyOpenAIError(err).kind }, 'OpenAI session creation did not complete');
+          const kind = classifyOpenAIError(err).kind;
+          log.error({ err, kind }, 'OpenAI session creation did not complete');
+          noteVendorFailure('mint', kind);
           return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
         }
 
@@ -426,6 +429,9 @@ export default function liveSessionRoutes(): Router {
           // connection". A spend-limit rejection also pages the on-call: it
           // means every OpenAI call is failing, crisis assessor included.
           const failure = classifyOpenAIResponse(response.status, errorText, response.headers);
+          // Health strip (PRD S3): the vendor refused the mint. A blocked
+          // identifier (above) is about one participant and is not counted.
+          noteVendorFailure('mint', failure.kind === 'other' ? `http_${response.status}` : failure.kind);
           if (failure.kind === 'quota') {
             const { reportOpenAIQuotaExhausted } = await import('../../services/crisisAlert.service.js');
             void reportOpenAIQuotaExhausted('voice_session_mint', failure.code);
@@ -441,12 +447,14 @@ export default function liveSessionRoutes(): Router {
         const sdpAnswer: string | undefined = data?.transport?.sdp;
         if (!liveSessionId || !sdpAnswer) {
           log.error({ data }, 'Invalid session response structure');
+          noteVendorFailure('mint', 'invalid_response');
           throw new Error('Invalid response from OpenAI Live API — missing session.id or transport.sdp');
         }
 
         // The Live session id is also our therapy session id, mirroring how the
         // Realtime path uses the client-secret session id. Treated as opaque:
         // the prefix is preserved and never parsed.
+        noteVendorSuccess('mint');
         const sessionId = liveSessionId;
         const username = req.session?.username || null;
 

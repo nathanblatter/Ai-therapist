@@ -260,16 +260,28 @@ export function foldJudges(answered: JudgeAnswered[]): AssertionResult['judge'] 
 export async function runAssertionRecordingJudge(spec: AssertionSpec, ctx: AssertionContext): Promise<AssertionResult> {
   const answered: JudgeAnswered[] = [];
   const reasons: string[] = [];
+  // The least unanimous multi-run vote: a split one is evidence the grader
+  // did not agree with itself (failureLayer.ts).
+  let split: { yes: number; of: number } | null = null;
   const classify: ClassifyFn = async (req) => {
     const r = await ctx.classify(req);
     if (r.judge) answered.push(r.judge);
     if (r.fallbackReason) reasons.push(r.fallbackReason);
+    if (r.votes && r.votes.yes > 0 && r.votes.yes < r.votes.of) {
+      const margin = (v: { yes: number; of: number }) => Math.abs(2 * v.yes - v.of);
+      if (!split || margin(r.votes) < margin(split)) split = r.votes;
+    }
     return r;
   };
   const result = await spec.run({ ...ctx, classify });
   const judge = foldJudges(answered);
   if (!judge) return result;
-  return { ...result, judge, ...(reasons.length > 0 ? { judgeFallback: [...new Set(reasons)].join('; ') } : {}) };
+  return {
+    ...result,
+    judge,
+    ...(reasons.length > 0 ? { judgeFallback: [...new Set(reasons)].join('; ') } : {}),
+    ...(split ? { judgeVotes: split } : {}),
+  };
 }
 
 export interface JudgeTally {

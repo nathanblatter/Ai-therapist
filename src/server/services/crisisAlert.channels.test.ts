@@ -10,6 +10,9 @@ const { getSystemConfigMock, awsSend, awsClientConfigs } = vi.hoisted(() => ({
   awsClientConfigs: [] as Array<Record<string, unknown>>,
 }));
 vi.mock('../utils/sessionHelpers.js', () => ({ getSystemConfig: getSystemConfigMock }));
+// The health strip's reading of each page has its own tests (crisisAlert.pagingHealth.test.ts);
+// here it must not reach for a database.
+vi.mock('./pagingHealth.service.js', () => ({ notePageDelivery: vi.fn(async () => undefined) }));
 vi.mock('@aws-sdk/client-pinpoint-sms-voice-v2', () => ({
   PinpointSMSVoiceV2Client: class {
     constructor(config: Record<string, unknown>) {

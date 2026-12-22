@@ -65,12 +65,17 @@ export interface RedactionHealthSnapshot {
   lastError: RedactionErrorClass | null;
   /** When the last job succeeded in this process (ISO), or null. */
   lastSuccessAt: string | null;
+  /** The success that began the current run of successes (the first since
+   *  start, or the one that closed an incident), ISO; null while degraded or
+   *  before any job has succeeded in this process (health strip, PRD S3). */
+  okSince: string | null;
 }
 
 let consecutiveFailures = 0;
 let firstFailureAt: number | null = null;
 let lastError: RedactionErrorClass | null = null;
 let lastSuccessAt: number | null = null;
+let okSince: number | null = null;
 let incidentReported = false;
 const failedSessions = new Set<string>();
 
@@ -84,6 +89,7 @@ export function _resetRedactionHealthForTests(): void {
   firstFailureAt = null;
   lastError = null;
   lastSuccessAt = null;
+  okSince = null;
   incidentReported = false;
   failedSessions.clear();
 }
@@ -97,6 +103,7 @@ export function redactionHealthSnapshot(): RedactionHealthSnapshot {
     failingSince: firstFailureAt ? new Date(firstFailureAt).toISOString() : null,
     lastError,
     lastSuccessAt: lastSuccessAt ? new Date(lastSuccessAt).toISOString() : null,
+    okSince: !incidentOpen() && okSince ? new Date(okSince).toISOString() : null,
   };
 }
 
@@ -105,6 +112,7 @@ export function redactionHealthSnapshot(): RedactionHealthSnapshot {
 export function noteRedactionSuccess(): void {
   try {
     lastSuccessAt = Date.now();
+    if (okSince === null || incidentOpen()) okSince = lastSuccessAt;
     if (consecutiveFailures === 0) return;
     const wasIncident = incidentReported;
     const failures = consecutiveFailures;

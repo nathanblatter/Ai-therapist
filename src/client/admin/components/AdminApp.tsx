@@ -34,6 +34,7 @@ import {
 } from 'react-feather';
 import AdminHeader from './AdminHeader';
 import SandboxBanner from './SandboxBanner';
+import HealthStrip from './HealthStrip';
 import useAuth from '../hooks/useAuth';
 import {
   configureAdminUsageTelemetry,
@@ -428,6 +429,9 @@ export default function AdminApp() {
         onMfaClick={() => setCurrentView('mfa')}
         onNotificationNavigate={() => setCurrentView('work-queue')}
       />
+      {/* Health strip (PRD S3): on every admin page, for every staff role.
+          Demo accounts have a fixture-backed admin API and no health reading. */}
+      {userRole && userRole !== 'demo' && <HealthStrip />}
       {isSandbox && <SandboxBanner />}
       <DemoSwitcher context="admin" role={userRole} />
 

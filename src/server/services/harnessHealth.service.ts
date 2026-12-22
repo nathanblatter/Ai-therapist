@@ -1,0 +1,197 @@
+// One health snapshot for the four components staff need to trust during a
+// session (PRD S3, "health strip"): the risk assessor, session redaction,
+// on-call paging and the voice vendor connection.
+//
+// Each component keeps its own reading, in the pattern session redaction
+// established (redactionHealth.service: status, since when, error class);
+// this module only puts the four side by side in one shape:
+//
+//   risk_assessor  riskAssessorHealth.assessorHealthSnapshot   process-local
+//   redaction      redactionHealth.redactionHealthSnapshot     process-local,
+//                  and when this process has not run a redaction job yet, the
+//                  database backlog count (getRedactionBacklog)
+//   paging         pagingHealth.getPagingHealth                configuration
+//                  plus the stored page rows (durable)
+//   vendor         vendorHealth.vendorHealthSnapshot           process-local
+//
+// 'unknown' is a status of its own and is never folded into 'ok' (principle
+// 2): a process-local component that has seen no traffic since the process
+// started has not shown that it works.
+//
+// Process-local readings reset on a restart and differ between the two
+// containers of a blue-green deploy for as long as both run; `since` for an
+// unknown reading is the process start, which says so.
+//
+// Carries component, status, since and an error class. Nothing about any
+// participant or session. The public deep health check carries component,
+// status and since only: the error class stays behind the admin role gate
+// (a public "paging: no_channel_configured" says the on-call is unreachable).
+import { createLogger } from '../utils/logger.js';
+import { assessorHealthSnapshot } from './riskAssessorHealth.service.js';
+import { redactionHealthSnapshot, SUSTAINED_FAILED_SESSIONS } from './redactionHealth.service.js';
+import { vendorHealthSnapshot } from './vendorHealth.service.js';
+import { getPagingHealth } from './pagingHealth.service.js';
+import { getRedactionBacklog } from '../db/redactionBacklog.queries.js';
+
+const log = createLogger('harnessHealth');
+
+export type HealthStatus = 'ok' | 'degraded' | 'unknown';
+export type HealthComponentName = 'risk_assessor' | 'redaction' | 'paging' | 'vendor';
+
+export interface ComponentHealth {
+  component: HealthComponentName;
+  status: HealthStatus;
+  /** When the current status began (ISO), or null when that is not known. */
+  since: string | null;
+  /** A short error or state class ('quota', 'http_404', 'not_configured').
+   *  Never transcript content, never a provider's message. */
+  detail: string | null;
+  /** Where the reading comes from: 'process' readings reset on a restart. */
+  source: 'process' | 'database' | 'config';
+}
+
+export interface HarnessHealthSnapshot {
+  /** The worst of the four: degraded, else unknown, else ok. */
+  status: HealthStatus;
+  components: ComponentHealth[];
+  checkedAt: string;
+}
+
+const startedAt = new Date().toISOString();
+
+/** How long a database backlog reading for redaction is reused. The count
+ *  joins sessions to messages, so it is read rarely, and only while this
+ *  process has no reading of its own. */
+export const REDACTION_BACKLOG_CACHE_MS = 5 * 60 * 1000;
+const BACKLOG_READ_TIMEOUT_MS = 2000;
+const BACKLOG_RETRY_MS = 30 * 1000;
+
+let backlogCache: { at: number; reading: ComponentHealth | null } | null = null;
+
+/** Test hook: forget cached database readings. */
+export function _resetHarnessHealthForTests(): void {
+  backlogCache = null;
+}
+
+function errorClass(e: { kind: string; status: number | null; code: string | null } | null): string | null {
+  if (!e) return null;
+  if (e.code) return `${e.kind}:${e.code}`.slice(0, 80);
+  return e.status ? `${e.kind}:http_${e.status}` : e.kind;
+}
+
+function assessorHealth(): ComponentHealth {
+  const s = assessorHealthSnapshot();
+  return {
+    component: 'risk_assessor',
+    status: s.status,
+    since: s.since,
+    detail:
+      s.status === 'degraded' ? errorClass(s.lastError) : s.status === 'unknown' ? 'no_assessment_since_start' : null,
+    source: 'process',
+  };
+}
+
+/** Redaction from the database, for a process that has run no job yet: the
+ *  backlog of ended sessions still waiting for a redacted transcript. Null
+ *  when it could not be read. */
+async function redactionFromBacklog(): Promise<ComponentHealth | null> {
+  if (backlogCache && Date.now() - backlogCache.at < REDACTION_BACKLOG_CACHE_MS) return backlogCache.reading;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // Same threshold as the job tracker: one stuck session is backlog, two
+  // waiting for the sweep is the shape of an outage. Sessions waiting only
+  // on a human review of rejected output are not the job failing.
+  const read = getRedactionBacklog().then((backlog): ComponentHealth => {
+    const waiting = backlog.sessions - backlog.sessionsAwaitingReviewOnly;
+    const reading: ComponentHealth =
+      waiting >= SUSTAINED_FAILED_SESSIONS
+        ? {
+            component: 'redaction',
+            status: 'degraded',
+            since: backlog.oldestPendingEndedAt,
+            detail: 'backlog',
+            source: 'database',
+          }
+        : { component: 'redaction', status: 'ok', since: null, detail: 'no_backlog', source: 'database' };
+    // Kept even when this caller has stopped waiting: the next one gets it.
+    backlogCache = { at: Date.now(), reading };
+    return reading;
+  });
+  try {
+    return await Promise.race([
+      read,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('redaction backlog read timed out')), BACKLOG_READ_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (err) {
+    log.error({ err }, '[health] could not read the redaction backlog');
+    // Unreadable is unknown. Asked again after a short pause, not on every poll.
+    backlogCache = { at: Date.now() - REDACTION_BACKLOG_CACHE_MS + BACKLOG_RETRY_MS, reading: null };
+    read.catch(() => undefined);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function redactionHealth(): Promise<ComponentHealth> {
+  const s = redactionHealthSnapshot();
+  if (s.status === 'degraded') {
+    return {
+      component: 'redaction',
+      status: 'degraded',
+      since: s.failingSince,
+      detail: errorClass(s.lastError),
+      source: 'process',
+    };
+  }
+  if (s.okSince) return { component: 'redaction', status: 'ok', since: s.okSince, detail: null, source: 'process' };
+  return (
+    (await redactionFromBacklog()) ?? {
+      component: 'redaction',
+      status: 'unknown',
+      since: startedAt,
+      detail: 'no_redaction_since_start',
+      source: 'process',
+    }
+  );
+}
+
+async function pagingHealth(): Promise<ComponentHealth> {
+  const s = await getPagingHealth();
+  return { component: 'paging', status: s.status, since: s.since, detail: s.detail, source: s.source };
+}
+
+function vendorHealth(): ComponentHealth {
+  const s = vendorHealthSnapshot();
+  return { component: 'vendor', status: s.status, since: s.since, detail: s.detail, source: 'process' };
+}
+
+/** A component whose reading threw is unknown, never ok. */
+async function guarded(
+  component: HealthComponentName,
+  read: () => ComponentHealth | Promise<ComponentHealth>,
+): Promise<ComponentHealth> {
+  try {
+    return await read();
+  } catch (err) {
+    log.error({ err }, `[health] reading ${component} failed`);
+    return { component, status: 'unknown', since: null, detail: 'health_read_failed', source: 'process' };
+  }
+}
+
+/** The four readings, in a fixed order. Never throws. */
+export async function getHarnessHealth(): Promise<HarnessHealthSnapshot> {
+  const components = await Promise.all([
+    guarded('risk_assessor', assessorHealth),
+    guarded('redaction', redactionHealth),
+    guarded('paging', pagingHealth),
+    guarded('vendor', vendorHealth),
+  ]);
+  const status: HealthStatus = components.some((c) => c.status === 'degraded')
+    ? 'degraded'
+    : components.some((c) => c.status === 'unknown')
+      ? 'unknown'
+      : 'ok';
+  return { status, components, checkedAt: new Date().toISOString() };
+}
