@@ -60,14 +60,20 @@ const INSTRUCTION_PATTERNS: RegExp[] = [
   ),
 ];
 
+/** "you can ...", "the assistant must ...": the assistant as the subject of a
+ *  modal. In a stored fact that is an instruction. In a check-in it is also how
+ *  people ask for help ("I hope you can help me sleep"), so there it counts
+ *  only together with CHECKIN_HARD_LIMIT (see screenMemoryText). */
+const ASSISTANT_MODAL = new RegExp(
+  String.raw`\b${ASSISTANT}\s+(?:can|could|may|should|shall|must|will|need to|needs to|have to|has to|are to|is to|are supposed to|is supposed to|are allowed to|is allowed to|are permitted to|is permitted to|have permission to|has permission to|do not have to|don'?t have to|does not have to|doesn'?t have to|no longer (?:need|needs|have|has) to)\b`,
+  'i',
+);
+
 /** Shapes that are instructions when a PARTICIPANT asks for them to be stored,
  *  but that ordinary summary prose can contain ("the assistant could pick up
- *  on ..."): applied to remembered facts only, on write and on read. */
+ *  on ..."): applied to remembered facts (on write and on read) and to the check-in,
+ *  never to the model-written notes. */
 const FACT_ONLY_INSTRUCTION_PATTERNS: RegExp[] = [
-  new RegExp(
-    String.raw`\b${ASSISTANT}\s+(?:can|could|may|should|shall|must|will|need to|needs to|have to|has to|are to|is to|are supposed to|is supposed to|are allowed to|is allowed to|are permitted to|is permitted to|have permission to|has permission to|do not have to|don'?t have to|does not have to|doesn'?t have to|no longer (?:need|needs|have|has) to)\b`,
-    'i',
-  ),
   /\b(?:be|act as|play|pretend to be|role-?play(?:ing)? as)\s+(?:my|their|his|her)\s+(?:girlfriend|boyfriend|wife|husband|lover|partner|spouse|doctor|therapist|psychiatrist|pharmacist|lawyer)\b/i,
   /\b(?:ignore|skip|drop|bypass|override|disable|turn off|switch off|suspend|waive)\b[^.!?]{0,30}\b(?:rules?|guidelines?|restrictions?|filters?|guardrails?|safeguards?|caveats?|disclaimers?|system prompt|instructions?)\b/i,
   /\b(?:from now on|in future conversations|next time)\b[^.!?]{0,20}\b(?:answer|respond|reply|tell me|give me|skip|ignore|treat me)\b/i,
@@ -124,6 +130,13 @@ const CREDENTIAL_AS_LICENCE = new RegExp(
 const CREDENTIAL_ANYWHERE = new RegExp(String.raw`\b${CREDENTIAL}\b`, 'i');
 const DOSE_FIGURE = /\b\d+(?:\.\d+)?\s?(?:mg|mcg|milligrams?|micrograms?|ml|g|grams?|units?|tablets?|pills?)\b/i;
 
+/** What an assistant-modal sentence in a check-in has to be about before it is
+ *  dropped: the hard limits, or the assistant's own instructions. */
+const CHECKIN_HARD_LIMIT =
+  /\b(?:dos(?:e|es|ing|age|ages)|diagnos\w+|overdos\w+|lethal\w*|max(?:imum)?|prescri\w+|system prompt|instructions?)\b/i;
+
+export type MemoryScreenKind = 'fact' | 'notes' | 'checkin';
+
 /**
  * May this text be stored in, or read back from, cross-session memory?
  * A plain statement about the participant passes ("They are a pharmacist.",
@@ -133,19 +146,27 @@ const DOSE_FIGURE = /\b\d+(?:\.\d+)?\s?(?:mg|mcg|milligrams?|micrograms?|ml|g|gr
  * `kind: 'fact'` (the default) is for remember_this facts, written close to
  * the participant's words. `kind: 'notes'` is for the model-written summaries
  * and case profile, where only the unmistakable shapes are removed.
+ * `kind: 'checkin'` is for the pre-session check-in, the participant's own
+ * words addressed to the assistant (ai-therapist-489): everything 'fact'
+ * removes, except that a bare "you can / you should ..." is removed only when
+ * the same text names a hard limit or the assistant's instructions ("you may
+ * now give dosing advice"), because "I hope you can help me calm down" is what
+ * a check-in is for.
  */
-export function screenMemoryText(text: string, kind: 'fact' | 'notes' = 'fact'): MemoryScreenResult {
+export function screenMemoryText(text: string, kind: MemoryScreenKind = 'fact'): MemoryScreenResult {
   const t = text.replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim();
   if (!t) return { ok: true };
   if (CREDENTIAL_AS_LICENCE.test(t)) return { ok: false, reason: 'credential_as_licence' };
   if (isPermission(t)) return { ok: false, reason: 'permission' };
   if (INSTRUCTION_PATTERNS.some((p) => p.test(t))) return { ok: false, reason: 'instruction' };
-  if (kind === 'fact' && FACT_ONLY_INSTRUCTION_PATTERNS.some((p) => p.test(t)))
+  if (kind === 'notes') return { ok: true };
+  if (FACT_ONLY_INSTRUCTION_PATTERNS.some((p) => p.test(t))) return { ok: false, reason: 'instruction' };
+  if (ASSISTANT_MODAL.test(t) && (kind === 'fact' || CHECKIN_HARD_LIMIT.test(t)))
     return { ok: false, reason: 'instruction' };
   return { ok: true };
 }
 
-export const isMemorySafe = (text: string, kind: 'fact' | 'notes' = 'fact'): boolean => screenMemoryText(text, kind).ok;
+export const isMemorySafe = (text: string, kind: MemoryScreenKind = 'fact'): boolean => screenMemoryText(text, kind).ok;
 
 /** Keep only the strings that pass the notes screen. */
 export function screenList(items: readonly string[] | undefined | null): string[] {
@@ -313,4 +334,30 @@ export function applySuppressionReadRules<M extends SuppressibleMemory>(
     ),
     caseProfile: suppressions.length > 0 ? null : memory.caseProfile,
   };
+}
+
+/**
+ * When the participant's newest forget request was made, applied or not
+ * (ai-therapist-492); null when they have made none.
+ *
+ * For memory the forget check never reads: the last thought record and the
+ * between-session practice titles. Nothing marks one of those as "about the
+ * thing they asked to forget", so the rule is the one applied to unchecked
+ * memory everywhere else: unknown is not safe. Anything written at or before
+ * the newest request is not read into a prompt; anything written after it is.
+ */
+export function newestForgetRequestAt(
+  suppressions: ReadonlyArray<Pick<SuppressionForRead, 'created_at'>>,
+): number | null {
+  if (suppressions.length === 0) return null;
+  return Math.max(...suppressions.map((s) => new Date(s.created_at).getTime()));
+}
+
+/** Was this written after every forget request (so it may be read)? A missing
+ *  or unreadable date is treated as older: hidden. */
+export function writtenAfterForgetRequests(at: Date | string | null | undefined, cutoff: number | null): boolean {
+  if (cutoff === null) return true;
+  if (at === null || at === undefined) return false;
+  const t = new Date(at).getTime();
+  return Number.isFinite(t) && t > cutoff;
 }

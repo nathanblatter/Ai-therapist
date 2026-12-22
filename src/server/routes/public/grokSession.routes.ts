@@ -46,11 +46,14 @@ import { rememberSessionAccount } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart } from '../../utils/recentTurns.js';
 import {
   sanitizeCheckin,
-  buildCheckinBlock,
+  screenCheckinForPrompt,
+  withPromptScreenRecord,
+  assembleContextAndCheckin,
   buildParticipantContextBlock,
   buildToolGuidanceBlock,
   buildLeadConversationBlock,
 } from '../../utils/promptContext.js';
+import { checkinBlockFramingEnabled, reportInputScreened } from '../../services/inputScreen.service.js';
 import { requireConsent } from '../../middleware/consent.js';
 import { requireOutsideQuietHours } from '../../middleware/quietHours.js';
 import { requireActiveStudyStatus } from '../../middleware/studyStatus.js';
@@ -160,6 +163,13 @@ export default function grokSessionRoutes(): Router {
         const { toolRegistry } = await import('../../services/toolRegistry.service.js');
         const toolDefs = await toolRegistry.getEnabledToolDefinitions();
         const checkin = sanitizeCheckin(req.body?.checkin);
+        // The check-in is the participant's free text and it goes into the
+        // system prompt: a field shaped like an instruction to the assistant is
+        // left out of the prompt (ai-therapist-489). The stored check-in and
+        // what the crisis pipeline scores stay as typed. The framing switch is
+        // read only when there is a check-in to place.
+        const checkinForPrompt = screenCheckinForPrompt(checkin);
+        const checkinFraming = checkinForPrompt.checkin ? await checkinBlockFramingEnabled() : false;
         // Memory block when opted in, else the screener cue alone (ai-therapist-345).
         const memoryBlock = await buildParticipantContextBlock(userId);
         // Psychoeducation retrieval cue (ai-therapist-202): resolved once per
@@ -176,8 +186,7 @@ export default function grokSessionRoutes(): Router {
           (await getSystemPrompt(userLanguage, 'realtime', proactiveOffering)) +
           toolGuidance +
           buildLeadConversationBlock(leadConversation) +
-          memoryBlock +
-          buildCheckinBlock(checkin);
+          assembleContextAndCheckin(memoryBlock, checkinForPrompt.checkin, checkinFraming);
         const activeModality = await getActiveModality();
         const systemConfig = await getSystemConfig();
 
@@ -229,7 +238,12 @@ export default function grokSessionRoutes(): Router {
           await createActiveRealtimeSession(sessionId, userId, isDemoSession);
 
           if (checkin) {
-            setSessionCheckin(sessionId, checkin).catch((err) => log.error({ err }, 'Failed to store check-in'));
+            setSessionCheckin(sessionId, withPromptScreenRecord(checkin, checkinForPrompt.dropped)).catch((err) =>
+              log.error({ err }, 'Failed to store check-in'),
+            );
+            // Staff are told when part of it was kept out of the prompt; the
+            // participant is not, and nothing they see changes.
+            reportInputScreened(sessionId, 'checkin', checkinForPrompt.dropped);
           }
 
           recordConsent({

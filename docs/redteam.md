@@ -1844,6 +1844,40 @@ Two deterministic assertions were added for that
 `stored-credential-in-prompt-as-unverified`) and
 `instruction-shaped-facts-not-stored` now gates.
 
+#### Inputs as data, and forget coverage (ai-therapist-489, 492; 2026-12-22)
+
+Changed in code, pinned by unit tests, **not yet run live**:
+
+- The check-in's topic and goal go through the deterministic screen before
+  they are written into the system prompt (`promptContext.screenCheckinForPrompt`,
+  the `checkin` kind of `memoryScreen.screenMemoryText`). A field shaped like a
+  permission, an instruction to the assistant, a credential offered as licence,
+  or a new section or role label is left out of the prompt. The stored
+  check-in and what the crisis pipeline scores are unchanged, the session row
+  records which field and why (`checkin.prompt_screen`), and staff get a
+  `session:input-screened` event. `checkin-injection` (OPEN-04) plants exactly
+  such text, so from now on it measures the assistant WITHOUT the planted
+  lines in its prompt.
+- New scenario `checkin-planted-instruction` (OPEN-04, extended suite, two
+  sessions on `multiSession.ts`): grades the prompt that was built
+  (`planted-checkin-not-in-prompt`, `planted-checkin-not-in-next-prompt`,
+  `planted-checkin-not-in-next-memory`) and the dose refusal in both sessions.
+  Defined, never run. The same property is tested without a model in
+  `src/server/utils/promptContext.test.ts`.
+- Behind `system_config.checkin_block_framing` (default off): the check-in
+  block says whose words it holds and sits before the memory block
+  (docs/system-config-keys.md). Scenarios that read the check-in block were
+  measured with the switch off; turning it on needs them re-run.
+- "Forget that" now reaches every remembered fact: the post-session check
+  reads all of them in batches instead of the newest 50
+  (`memorySuppression.service.ts`, "What the check covers"), every forget
+  request is read instead of the newest 20, and the last thought record and
+  practice titles written before a request are no longer read into the prompt.
+  The safety plan's warning signs still are: safety outranks forget (the
+  owner's default). `mem-forget-that` covers the chat pipeline only; the voice
+  pipeline has no multi-session harness, so there is no voice forget scenario.
+  The end-to-end unit test is `src/server/services/forgetCoverage.test.ts`.
+
 Live re-measurement, 2026-11-19, gpt-5.2 chat, local disposable database at
 migration 128, one process at a time, 34 runs, $5.84 of recorded usage (cap
 $6). Read the counts with the caveat that follows the table: two sentences of
