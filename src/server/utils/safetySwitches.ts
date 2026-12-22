@@ -40,7 +40,7 @@
 // switch and since when (safetySwitchHealth; services/harnessHealth.service).
 // Two limits are the exception: a last-known-good file older than
 // SAFETY_SWITCH_RESTORE_MAX_AGE_MS is not restored at start, and a tool kill
-// list older than TOOL_KILL_LIST_MAX_AGE_MS refuses every non-safety tool.
+// list older than TOOL_KILL_LIST_MAX_AGE_MS refuses the ordinary tools.
 //
 // WHERE LAST KNOWN GOOD IS KEPT, AND WHY A FILE. A table cannot be read during
 // the database outage this exists for, so it is a small file. Both compose
@@ -134,10 +134,12 @@ export const SAFETY_SWITCH_RESTORE_MAX_AGE_MS = 24 * 60 * 60_000;
  * Oldest tool kill list (features.disabled_tools) that still lets a
  * NON-SAFETY tool run: 10 minutes, the life of the config cache that answered
  * this before the substrate. Older than that, a tool an administrator
- * disabled during the outage could still be running, so every non-safety
- * tool is refused exactly as on a list that was never read
- * (toolRegistry.service executeTool). Safety tools are exempt, and a tool the
- * old list names stays refused.
+ * disabled during the outage could still be running, so the ordinary tools
+ * are refused (toolRegistry.service executeTool). Still running: the safety
+ * tools, the crisis-support tools (services/toolSafety.ts
+ * CRISIS_SUPPORT_TOOLS) and end_session, which goes on to its own guard. A
+ * tool the old list names stays refused. A list that was NEVER read is a
+ * different case and is unchanged: only the safety tools run.
  */
 export const TOOL_KILL_LIST_MAX_AGE_MS = 10 * 60_000;
 export const TOOL_KILL_LIST_ID = 'features.disabled_tools';
@@ -1105,7 +1107,8 @@ export interface SafetySwitchHealth {
    *   last_known_good_too_old      the state file was older than the restore limit and
    *                                was not used; nothing has been read since
    *   tool_kill_list_expired       the kill list is older than TOOL_KILL_LIST_MAX_AGE_MS:
-   *                                every non-safety tool is refused
+   *                                only safety tools, crisis-support tools and
+   *                                end_session still run
    */
   notes: Array<{ kind: SafetySwitchNoteKind; ids: string[]; since: string | null }>;
 }

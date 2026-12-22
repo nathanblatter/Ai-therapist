@@ -22,3 +22,32 @@ export const SAFETY_TOOLS: ReadonlySet<string> = new Set([
   'get_crisis_resources',
   'run_risk_check',
 ]);
+
+/**
+ * The crisis-support tools: what a participant in distress is being helped
+ * WITH (their safety plan, grounding, breathing, coping strategies). They are
+ * not safety tools (they fail closed on a malformed call, an unoffered call
+ * and a kill list that was never read, like any other tool), but they are the
+ * tools an outage must not take away mid-session.
+ *
+ * Their one rule: when the tool kill list is merely OLD (read once, then not
+ * confirmed for TOOL_KILL_LIST_MAX_AGE_MS; utils/safetySwitches.ts), every
+ * other non-safety tool is refused, and these keep running unless the last
+ * known list names them. ToolRegistry.executeTool; a test checks that every
+ * name here is a registered tool.
+ */
+export const CRISIS_SUPPORT_TOOLS: ReadonlySet<string> = new Set([
+  'create_safety_plan',
+  'retrieve_safety_plan',
+  'start_grounding_exercise',
+  'start_breathing_exercise',
+  'get_coping_strategies',
+]);
+
+/**
+ * end_session is never refused because the kill list is old: it goes on to
+ * its own guard (refuseCrisisEnd), which fails closed by itself. Refusing it
+ * here would leave a participant who asked to stop with a goodbye and a call
+ * that stays open.
+ */
+export const END_SESSION_TOOL = 'end_session';

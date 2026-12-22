@@ -92,12 +92,17 @@ export default function healthRoutes(): Router {
   // (retried every 5 s). The body says so in `readiness`.
   router.get('/health/deep', async (_req, res) => {
     const [db, health] = await Promise.all([pingDatabase(), harnessHealthBlock()]);
-    let readiness: { ready: boolean; reason: string | null; basis: string | null };
+    // Built field by field: this route is public. `basis` (read from the
+    // database, or restored from the file) stays out of it: "restored" says
+    // the process booted without its database. Staff read it on the Safety
+    // switches pill (GET /admin/api/health).
+    let readiness: { ready: boolean; reason: string | null };
     try {
-      readiness = safetySwitchReadiness();
+      const r = safetySwitchReadiness();
+      readiness = { ready: r.ready, reason: r.reason };
     } catch {
       // The reading itself failed: not known to be ready.
-      readiness = { ready: false, reason: 'readiness_check_failed', basis: null };
+      readiness = { ready: false, reason: 'readiness_check_failed' };
     }
     const r = redactionHealthSnapshot();
     const redaction = {

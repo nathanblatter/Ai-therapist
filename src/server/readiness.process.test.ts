@@ -136,7 +136,7 @@ describe('a real server process, started while the database is unreachable', () 
     const { status, body } = answers.none;
     expect(status).toBe(503);
     expect(body.db).toBe(false);
-    expect(body.readiness).toEqual({ ready: false, reason: 'safety_switches_not_read', basis: null });
+    expect(body.readiness).toEqual({ ready: false, reason: 'safety_switches_not_read' });
     expect(servers.none.log()).toMatch(/SAFETY SWITCHES NOT READ AT START/);
     expect(servers.none.log()).toMatch(/There is no last known good/);
     // The public reading still carries status and since only.
@@ -150,7 +150,9 @@ describe('a real server process, started while the database is unreachable', () 
     // Still 503: the database is down. Readiness is not what holds it.
     expect(status).toBe(503);
     expect(body.db).toBe(false);
-    expect(body.readiness).toEqual({ ready: true, reason: null, basis: 'last_known_good' });
+    // Public body: ready and reason only (not how). That it was a restore is in the log below.
+    expect(body.readiness).toEqual({ ready: true, reason: null });
+    expect(JSON.stringify(body)).not.toMatch(/last_known_good|basis/);
     const log = servers.file.log();
     expect(log).toMatch(new RegExp(`restored ${SAFETY_SWITCHES.length} safety switches from last known good`));
     const restored = /restored \d+ safety switches from last known good[^"]*ON: ([^"\\]*)/.exec(log)?.[1] ?? '';
@@ -161,7 +163,7 @@ describe('a real server process, started while the database is unreachable', () 
   it('with a file older than 24 hours: NOT READY, and the file is refused out loud', () => {
     const { status, body } = answers.old;
     expect(status).toBe(503);
-    expect(body.readiness).toEqual({ ready: false, reason: 'safety_switches_not_read', basis: null });
+    expect(body.readiness).toEqual({ ready: false, reason: 'safety_switches_not_read' });
     expect(servers.old.log()).toMatch(/older than 24 h: \d+ values NOT restored/);
     expect(servers.old.log()).not.toMatch(/restored \d+ safety switches from last known good/);
   });

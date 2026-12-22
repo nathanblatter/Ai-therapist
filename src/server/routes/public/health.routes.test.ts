@@ -213,6 +213,8 @@ describe('health routes', () => {
 // and has no last known good must not be reported healthy to the deploy.
 describe('/health/deep boot readiness (safety switches read or restored)', () => {
   const NOT_READY = { ready: false, reason: 'safety_switches_not_read', basis: null };
+  /** What the public body carries of it: never `basis`. */
+  const PUBLIC_NOT_READY = { ready: false, reason: 'safety_switches_not_read' };
   /** What both compose healthchecks do with the answer: `statusCode < 500 ? 0 : 1`. */
   const containerHealthcheckPasses = (status: number): boolean => status < 500;
 
@@ -228,7 +230,7 @@ describe('/health/deep boot readiness (safety switches read or restored)', () =>
     expect(res.status).toBe(503);
     expect(res.body.db).toBe(true);
     expect(res.body.status).toBe('degraded');
-    expect(res.body.readiness).toEqual(NOT_READY);
+    expect(res.body.readiness).toEqual(PUBLIC_NOT_READY);
     // The deploy: the container healthcheck fails, the new container never
     // reads `healthy`, the blue-green step stops and removes it.
     expect(containerHealthcheckPasses(res.status)).toBe(false);
@@ -238,7 +240,7 @@ describe('/health/deep boot readiness (safety switches read or restored)', () =>
     readinessMock.mockReturnValue({ ready: true, reason: null, basis: 'read' });
     const res = await request(app()).get('/health/deep');
     expect(res.status).toBe(200);
-    expect(res.body.readiness).toEqual({ ready: true, reason: null, basis: 'read' });
+    expect(res.body.readiness).toEqual({ ready: true, reason: null });
     expect(containerHealthcheckPasses(res.status)).toBe(true);
   });
 
@@ -247,7 +249,11 @@ describe('/health/deep boot readiness (safety switches read or restored)', () =>
     readinessMock.mockReturnValue({ ready: true, reason: null, basis: 'last_known_good' });
     const res = await request(app()).get('/health/deep');
     expect(res.status).toBe(503);
-    expect(res.body).toMatchObject({ db: false, readiness: { ready: true, basis: 'last_known_good' } });
+    expect(res.body.db).toBe(false);
+    // Public: ready and reason only. How it became ready (restored: it booted
+    // without its database) is not said here.
+    expect(res.body.readiness).toEqual({ ready: true, reason: null });
+    expect(JSON.stringify(res.body)).not.toMatch(/last_known_good|basis/);
   });
 
   it('a readiness reading that throws is not ready', async () => {
@@ -256,7 +262,7 @@ describe('/health/deep boot readiness (safety switches read or restored)', () =>
     });
     const res = await request(app()).get('/health/deep');
     expect(res.status).toBe(503);
-    expect(res.body.readiness).toEqual({ ready: false, reason: 'readiness_check_failed', basis: null });
+    expect(res.body.readiness).toEqual({ ready: false, reason: 'readiness_check_failed' });
   });
 
   it('a degraded strip (stale switches on a running instance) never changes the code: only readiness does', async () => {

@@ -198,7 +198,7 @@ export function explain(pill: ComponentHealth): string {
         }
         if (detail?.includes('tool_kill_list_expired')) {
           notes.push(
-            'The list of disabled tools has not been confirmed for over 10 minutes: every tool except the safety tools is refused.',
+            'The list of disabled tools has not been confirmed for over 10 minutes: tools are refused, except the safety tools, the safety plan, grounding, breathing and coping tools, and ending the session.',
           );
         }
         const unread = Boolean(detail && /(^|; )(never_read|stale): /.test(detail));

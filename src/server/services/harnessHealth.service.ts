@@ -65,7 +65,7 @@ import { vendorHealthSnapshot } from './vendorHealth.service.js';
 import { getPagingHealth } from './pagingHealth.service.js';
 import { sessionConfigRecordHealth } from './sessionConfigRecord.service.js';
 import { getRedactionBacklog } from '../db/redactionBacklog.queries.js';
-import { safetySwitchHealth } from '../utils/safetySwitches.js';
+import { safetySwitchHealth, safetySwitchReadiness } from '../utils/safetySwitches.js';
 import { sweepProblems, sweepReading, type SweepReading } from '../utils/sweepLiveness.js';
 import { outputGuardHealthSnapshot } from './outputGuardHealth.js';
 import { safetyWriteLossSnapshot } from '../utils/safetyWriteLoss.js';
@@ -259,7 +259,27 @@ function versionRecordHealth(): ComponentHealth {
  *  with its last known value; this is what tells staff. */
 function safetySwitchesHealth(): ComponentHealth {
   const s = safetySwitchHealth();
-  return { component: 'safety_switches', status: s.status, since: s.since, detail: s.detail, source: 'process' };
+  // Boot readiness, for staff only (the public deep check carries ready and
+  // reason, never how): a process that is not ready says so, and one
+  // that became ready by restoring the file and has still not read the
+  // database says that it is running on last known good.
+  // A process that never started the reader has no readiness to report.
+  if (s.detail === 'not_started') {
+    return { component: 'safety_switches', status: s.status, since: s.since, detail: s.detail, source: 'process' };
+  }
+  const readiness = safetySwitchReadiness();
+  const parts = [
+    ...(s.detail ? [s.detail] : []),
+    ...(readiness.ready ? [] : ['not_ready']),
+    ...(readiness.basis === 'last_known_good' ? ['ready_on_last_known_good'] : []),
+  ];
+  return {
+    component: 'safety_switches',
+    status: s.status,
+    since: s.since,
+    detail: parts.length ? parts.join('; ') : null,
+    source: 'process',
+  };
 }
 
 /** Background safety records this process could not write. */

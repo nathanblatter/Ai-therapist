@@ -204,7 +204,7 @@ describe('explain', () => {
       /cannot be read from the database.*more than 24 hours old and were not used/,
     );
     expect(at('stale: features.disabled_tools; tool_kill_list_expired: features.disabled_tools')).toMatch(
-      /every tool except the safety tools is refused/,
+      /tools are refused, except the safety tools, the safety plan, grounding, breathing and coping tools, and ending the session/,
     );
   });
 

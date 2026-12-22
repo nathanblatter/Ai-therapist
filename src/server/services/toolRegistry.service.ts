@@ -11,7 +11,7 @@ import { CRISIS_READ_DEADLINE_MS, withReadDeadline } from '../utils/readDeadline
 import { FORGET_SAFETY_EXCEPTION } from '../utils/memoryScreen.js';
 import { isSystemConfigUnavailable } from '../utils/systemConfigFallback.js';
 import { checkToolArgs } from './toolArgs.js';
-import { SAFETY_TOOLS } from './toolSafety.js';
+import { CRISIS_SUPPORT_TOOLS, END_SESSION_TOOL, SAFETY_TOOLS } from './toolSafety.js';
 import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
 import {
   TOOL_KILL_LIST_MAX_AGE_MS,
@@ -594,11 +594,18 @@ export class ToolRegistry {
     // 1. Admin kill switch (features.disabled_tools) also guards execution, in
     // case a session was minted before the tool was disabled. Bounded
     // (ai-therapist-369): on a cache miss it is a database read, and it stands
-    // in front of escalate_to_human's page. A fresh read that failed or was
-    // slow falls back to the config this process last read, whatever its age
-    // (ai-therapist-497): a database blip must not take every tool away. Only
-    // a process that has never read a config knows nothing: there a safety
-    // tool runs anyway and every other tool is refused for this call.
+    // in front of escalate_to_human's page. The list is answered from memory
+    // (utils/safetySwitches.ts); a refresh that failed or was slow leaves the
+    // last list read in force (ai-therapist-497): a database blip must not
+    // take every tool away. Three cases follow, in this order:
+    //   a. a tool the list names is refused, at any age of the list;
+    //   b. a process that has NEVER read the list knows nothing: a safety
+    //      tool runs anyway and every other tool is refused for this call
+    //      (end_session and the crisis-support tools included, as always);
+    //   c. a list that was read and has not been confirmed for
+    //      TOOL_KILL_LIST_MAX_AGE_MS (10 minutes): still (a), and beyond it
+    //      only the safety tools, the crisis-support tools and end_session
+    //      run; every other tool is refused.
     const disabled = await this.disabledToolsForExecution();
     if (disabled.known && disabled.names.includes(name)) {
       console.warn(`[ToolRegistry] Blocked disabled tool: ${name}`);
@@ -610,11 +617,17 @@ export class ToolRegistry {
       );
       return { error: `The ${name} tool is temporarily unavailable. Continue the conversation without it.` };
     }
-    // A list that could not be confirmed for TOOL_KILL_LIST_MAX_AGE_MS is
-    // handled as one that was never read: a tool an administrator disabled
-    // since then may be on it. Safety tools stay exempt, as above; the model
-    // is given the same line as for a never-read list.
-    if (disabled.expired && !safety) {
+    // (c) A list that could not be confirmed for TOOL_KILL_LIST_MAX_AGE_MS: a
+    // tool an administrator disabled since then may be missing from it, so
+    // the ordinary tools stop, with the line the model is given for a
+    // never-read list. Not everything stops (services/toolSafety.ts): the
+    // safety tools run; the crisis-support tools (safety plan, grounding,
+    // breathing, coping strategies) run, because an outage is when a
+    // participant may need them and the last known list did not name them;
+    // and end_session goes on to its own guard, which fails closed by itself
+    // (refused here, a participant who asked to stop would be told goodbye on
+    // a call that stays open).
+    if (disabled.expired && !safety && name !== END_SESSION_TOOL && !CRISIS_SUPPORT_TOOLS.has(name)) {
       this.noteKillListExpiredRefusal(name);
       return { error: `The ${name} tool is temporarily unavailable. Continue the conversation without it.` };
     }
@@ -744,7 +757,7 @@ export class ToolRegistry {
     this.killListExpiredLoggedAt = now;
     console.error(
       `[ToolRegistry] The tool kill list has not been confirmed for over ${TOOL_KILL_LIST_MAX_AGE_MS / 60_000} min; ` +
-        `refusing ${name} and every other non-safety tool until it is read again (fail closed)`,
+        `refusing ${name} and every other tool but the safety tools, the crisis-support tools and end_session until it is read again`,
     );
   }
 
@@ -780,7 +793,7 @@ export class ToolRegistry {
         return {
           known: true,
           // Still the names it holds (a tool it disables stays refused), and
-          // too old to let any other non-safety tool run.
+          // too old to let an ordinary tool run (executeTool, case c).
           expired: toolKillListExpired(),
           names: disabledToolNames({
             disabled_tools: safetySwitch(KILL_SWITCH_ID).value,

@@ -607,3 +607,59 @@ describe('output content guard screener on the strip (third audit 4(c))', () => 
     expect((await reading('output_guard')).status).toBe('ok');
   });
 });
+
+describe('boot readiness on the Safety switches pill (staff only; the public check says ready and reason, never how)', () => {
+  beforeEach(() => vi.useFakeTimers({ now: new Date('2026-12-22T10:00:00.000Z') }));
+  const bootNow = async () => {
+    const pending = bootSafetySwitches();
+    await vi.advanceTimersByTimeAsync(6_000);
+    return pending;
+  };
+
+  it('never read and nothing restored: the detail ends with not_ready', async () => {
+    _configureSafetySwitchesForTests({
+      loader: vi.fn(async () => {
+        throw new Error('db down');
+      }),
+    });
+    await bootNow();
+    const s = await reading('safety_switches');
+    expect(s.status).toBe('degraded');
+    expect(s.detail).toMatch(/^never_read: .*; not_ready$/);
+  });
+
+  it('read from the database: nothing is added', async () => {
+    await switchesRead();
+    expect(await reading('safety_switches')).toMatchObject({ status: 'ok', detail: null });
+  });
+
+  it('ready by restoring the file, database still down: ready_on_last_known_good', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'health-lkg-'));
+    const stateFile = path.join(dir, 'lkg.json');
+    try {
+      let down = false;
+      const loader = vi.fn(async () => {
+        if (down) throw new Error('db down');
+        return new Map<string, unknown>();
+      });
+      _configureSafetySwitchesForTests({ loader, stateFile });
+      await bootNow();
+      const { _restartSafetySwitchesForTests, _settleSafetySwitchPersistForTests } = await import(
+        '../utils/safetySwitches.js'
+      );
+      await _settleSafetySwitchPersistForTests();
+      _restartSafetySwitchesForTests();
+      down = true;
+      await bootNow();
+      const s = await reading('safety_switches');
+      expect(s.detail).toMatch(/ready_on_last_known_good$/);
+      expect(s.detail).not.toMatch(/not_ready/);
+      await _settleSafetySwitchPersistForTests();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
