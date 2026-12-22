@@ -502,6 +502,22 @@ nothing else). Verified on a scratch database built by the bootstrap: applied tw
 back twice, applied again; SQL exercised by
 `SESSION_TRACE_SQL_DATABASE_URL=... npx vitest run src/server/db/sessionTrace.queries.live.test.ts`.
 
+## Output content guard record (`output_guard_events`, migration 155, audit row 20)
+
+`155_output_content_guard.sql` seeds `system_config.output_content_guard = {"enabled": false}`
+(never overwrites a row) and creates `output_guard_events`: one row per result of the screen
+of model-written text that is worth keeping (`services/outputContentGuard.service.ts`,
+docs/crisis.md "Output content guard"). `mode = 'shadow'` rows are what the guard would have
+done with the switch off; `mode = 'enforced'` rows are what it did. `withheld_content` holds
+text a participant was NOT shown (raw model output, no redacted copy): it is written only for
+an enforced withhold, served by no route, and nulled by the content wipe on the transcript's
+cutoff (`wipeAgedWithheldOutput`). Rows cascade with their session. Queries:
+`src/server/db/outputGuard.queries.ts` (tolerates the table being absent). Live SQL test:
+`src/server/db/outputGuard.queries.live.test.ts` (pr-verify `sql-tests`).
+
+Rollback: `155_output_content_guard_rollback.sql` drops the table (the rows, including any
+withheld text, are lost) and deletes the switch row, which reads as off.
+
 ## Audit tables and their read surfaces
 
 Four append-only accountability tables record who did what to participant

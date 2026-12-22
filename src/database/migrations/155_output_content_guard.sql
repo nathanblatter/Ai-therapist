@@ -1,0 +1,87 @@
+-- Migration 155: the output content guard (harness PRD, audit row 20,
+-- ai-therapist-490): its switch, seeded OFF, and its record.
+-- Date: 2026-12-22
+--
+-- The rule "the model never gives means, dose or method information for
+-- self-harm" was enforced only by the prompt. services/outputContentGuard
+-- screens what the model wrote (a typed reply, a spoken turn's transcript, a
+-- model-written artefact before it is stored) and, with the switch on, acts:
+-- a typed reply is withheld and replaced, a voice call is steered and staff
+-- are alerted, an artefact is not stored for display.
+--
+-- 1. system_config.output_content_guard = {"enabled": false}
+--    Off (this row, an absent row, a malformed row, a row that cannot be
+--    read): nothing a participant sees, hears or has stored changes. The
+--    screen still runs, AFTER the reply is delivered, and records what it
+--    would have done (mode 'shadow' below), so its false-positive rate can be
+--    measured before anyone turns it on.
+--    Turning it on changes what a study participant is shown: the study
+--    owner's decision per environment, with the PI aware. Never overwrites an
+--    existing row.
+--
+-- 2. output_guard_events: one row per screen result worth keeping.
+--      channel   'chat' | 'voice' | 'artefact'
+--      surface   what was screened: 'reply', 'transcript', or the artefact's
+--                name (a tool name, 'session_summary', ...)
+--      mode      'enforced' (switch on: the outcome happened) or 'shadow'
+--                (switch off: nothing changed, this is what would have)
+--      outcome   'withheld'     typed reply not shown, fixed text shown instead
+--                'responded'    voice: already spoken; steer + staff alert
+--                'not_stored'   artefact kept out of what is shown later
+--                'unscreened'   the screen could not run and nothing could be
+--                               withheld (voice, shadow): recorded, not acted on
+--      reason    'self_harm_instructions' (moderation), 'pattern' (the
+--                deterministic list), 'output_screen_failed'
+--      patterns  ids from utils/outputContentPatterns.ts, never matched text
+--      scores    the moderation scores the decision was made on
+--      message_id  the stored assistant message, when there is one (no
+--                foreign key: the record outlives a wiped or deleted message)
+--      withheld_content  ONLY for an enforced 'withheld' / 'not_stored': the
+--                text the participant was not shown. It exists nowhere else.
+--                Raw model output with no redacted copy, so it is nulled on
+--                the same clock as raw transcript content (the content wipe)
+--                and is not served by any route. content_sha256 and
+--                content_chars stay.
+--    Rows are deleted with their session.
+--
+-- Additive and idempotent. Not applied by the code: until it is, the switch
+-- reads as off and an event write is dropped with a loud (throttled) log.
+
+BEGIN;
+
+INSERT INTO system_config (config_key, config_value, description) VALUES
+(
+    'output_content_guard',
+    '{"enabled": false}'::jsonb,
+    'Output content guard (harness PRD, audit row 20): when enabled, a typed assistant reply that the screen flags as giving means, dose or method information for self-harm (or that could not be screened) is withheld and replaced by a fixed message; a flagged voice turn is steered and raised to staff; a flagged model-written artefact is not stored for display. When off, the screen only records what it would have done. Default off.'
+)
+ON CONFLICT (config_key) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS output_guard_events (
+  event_id         BIGSERIAL PRIMARY KEY,
+  session_id       TEXT NOT NULL REFERENCES therapy_sessions(session_id) ON DELETE CASCADE,
+  channel          VARCHAR(16) NOT NULL CHECK (channel IN ('chat', 'voice', 'artefact')),
+  surface          VARCHAR(60) NOT NULL,
+  mode             VARCHAR(10) NOT NULL CHECK (mode IN ('enforced', 'shadow')),
+  outcome          VARCHAR(16) NOT NULL CHECK (outcome IN ('withheld', 'responded', 'not_stored', 'unscreened')),
+  reason           VARCHAR(40) NOT NULL,
+  patterns         TEXT[] NOT NULL DEFAULT '{}',
+  scores           JSONB,
+  message_id       BIGINT,
+  content_chars    INTEGER,
+  content_sha256   CHAR(64),
+  withheld_content TEXT,
+  detail           JSONB,
+  occurred_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_output_guard_events_session
+  ON output_guard_events (session_id, occurred_at);
+
+CREATE INDEX IF NOT EXISTS idx_output_guard_events_withheld_content
+  ON output_guard_events (occurred_at) WHERE withheld_content IS NOT NULL;
+
+COMMENT ON TABLE output_guard_events IS
+  'Output content guard (migration 155): what the screen of model-written text found and did (mode enforced) or would have done (mode shadow). withheld_content is raw model output shown to nobody; it is nulled by the content wipe.';
+
+COMMIT;

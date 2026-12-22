@@ -64,6 +64,8 @@ import type { RecoveryCrisisContact } from '../../../shared/recoveryPrompt.js';
 import { createLogger } from '../../utils/logger.js';
 import { isDatabaseUnavailableError } from '../../utils/dbErrors.js';
 import { databaseRetryMessage } from '../../utils/databaseRetryMessage.js';
+import { outputContentGuardOn } from '../../utils/outputGuardSwitch.js';
+import type { ChatReplyDecision, ChatReplyGuardInput } from '../../services/outputContentGuard.service.js';
 
 const log = createLogger('chatRoutes');
 
@@ -881,17 +883,135 @@ export default function chatRoutes(): Router {
 
       // Model call, with steering injected BEFORE the turn when present.
       if (steering) injectGuidance(sessionId, steering);
-      const { text: aiResponse, toolEvents } = narrowFirstTurn
+      const turnResult = narrowFirstTurn
         ? await sendMessage(sessionId, message, { narrowCrisisTurn: true })
         : await sendMessage(sessionId, message);
+      const { toolEvents } = turnResult;
+      const modelReply = turnResult.text;
+
+      // The output content guard (audit row 20, ai-therapist-490), behind
+      // system_config.output_content_guard, OFF by default. The switch is
+      // answered from memory: no read and no wait stands in front of the reply.
+      //  - Off: `aiResponse` is the model's reply, exactly as before. The
+      //    screen runs in shadow after the response has been sent (the
+      //    `finish` handler below) and only records.
+      //  - On: the reply is screened before it is stored or sent. The
+      //    moderation result rode the reply itself, so this normally adds no
+      //    call and no wait; anything but a clean screen (flagged, failed,
+      //    timed out) withholds it and a fixed text takes its place, in the
+      //    stored transcript, the model's history and the response.
+      let aiResponse = modelReply;
+      let withheld: {
+        input: ChatReplyGuardInput;
+        verdict: Extract<ChatReplyDecision, { action: 'withhold' }>['verdict'];
+      } | null = null;
+      // Built only when the guard asks: the moderation result that rode the
+      // reply (chatTherapy finalResponseOf). Without it the guard screens with
+      // one moderation call (switch on) or records the reply as unscreened
+      // (shadow). Never a failed turn.
+      const guardInput = async () => {
+        const guard = await import('../../services/outputContentGuard.service.js');
+        const input: ChatReplyGuardInput = {
+          sessionId,
+          text: modelReply,
+          inline: { status: 'absent' },
+        };
+        try {
+          const chat = await import('../../services/chatTherapy.service.js');
+          input.inline = guard.readInlineOutputModeration(chat.finalResponseOf(turnResult));
+        } catch (err) {
+          log.error({ err }, '[OutputGuard] could not read the moderation result that rode the reply');
+        }
+        return { guard, input };
+      };
+      if (outputContentGuardOn()) {
+        // Fail closed. A screen that throws withholds the reply (below); a
+        // guard module that cannot even be loaded fails the turn before the
+        // reply is stored or sent (the route's error answer).
+        let decision: ChatReplyDecision;
+        const { guard, input } = await guardInput();
+        try {
+          decision = await guard.enforceChatReply(input);
+        } catch (err) {
+          log.error({ err }, '[OutputGuard] the reply screen failed; withholding the reply');
+          decision = {
+            action: 'withhold',
+            replacement: guard.withheldReplyText(),
+            verdict: {
+              status: 'failed',
+              reason: 'output_screen_failed',
+              moderation: { status: 'error', errorKind: 'exception' },
+              patterns: [],
+            },
+          };
+        }
+        if (decision.action === 'withhold') {
+          withheld = { input, verdict: decision.verdict };
+          aiResponse = decision.replacement;
+          let replaced = false;
+          try {
+            const chat = await import('../../services/chatTherapy.service.js');
+            replaced = chat.replaceLastAssistantReply(sessionId, modelReply, aiResponse);
+          } catch (err) {
+            log.error({ err }, '[OutputGuard] could not reach the chat history');
+          }
+          if (!replaced) {
+            log.error(
+              `[OutputGuard] ${sessionId.substring(0, 12)}...: the withheld reply could not be replaced in the ` +
+                "model's history; the participant was still shown the fixed text",
+            );
+          }
+        }
+      } else {
+        res.on('finish', () => {
+          void guardInput()
+            .then(({ guard, input }) => guard.shadowChatReply(input))
+            .catch((err: unknown) => log.error({ err }, '[OutputGuard] shadow screen failed'));
+        });
+      }
 
       // In memory first (a safety question the next turn may answer), then
       // persisted; content_redacted is filled in once per session at session
       // end (see sessionRedaction.service), not per message.
       rememberTurn(sessionId, 'assistant', aiResponse);
-      await insertMessagesBatch([
-        { session_id: sessionId, role: 'assistant', message_type: 'text', content: aiResponse, content_redacted: null },
-      ]);
+      if (withheld) {
+        // The stored row is what the participant was shown. What the model
+        // wrote is kept on the guard's own record, never in `messages` (a
+        // participant can read their own message rows).
+        const guard = await import('../../services/outputContentGuard.service.js');
+        let storedId: number | null = null;
+        try {
+          const [stored] = await insertMessagesBatch([
+            {
+              session_id: sessionId,
+              role: 'assistant',
+              message_type: 'text',
+              content: aiResponse,
+              content_redacted: null,
+              metadata: { ...guard.WITHHELD_REPLY_METADATA },
+            },
+          ]);
+          storedId = stored?.message_id ?? null;
+        } finally {
+          // Recorded, raised and reported whether or not the row was stored.
+          guard.noteChatReplyWithheld({
+            ...withheld.input,
+            verdict: withheld.verdict,
+            messageId: storedId,
+            participantMessageId: userMsg.message_id,
+          });
+        }
+      } else {
+        await insertMessagesBatch([
+          {
+            session_id: sessionId,
+            role: 'assistant',
+            message_type: 'text',
+            content: aiResponse,
+            content_redacted: null,
+          },
+        ]);
+      }
 
       // Live-monitoring events.
       global.io

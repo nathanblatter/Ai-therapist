@@ -1,0 +1,142 @@
+// The output content guard on the chat path's tool executor (audit row 20,
+// ai-therapist-490). Off: an artefact tool runs and is logged exactly as it
+// was. On: a held call is never run, is answered as a refusal, and opens no
+// overlay.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const mocks = vi.hoisted(() => ({
+  insertMessagesBatch: vi.fn(),
+  insertToolInvocation: vi.fn(),
+  executeTool: vi.fn(),
+  broadcast: vi.fn(),
+  enforceToolArtefact: vi.fn(),
+  shadowToolArtefact: vi.fn(),
+}));
+vi.mock('../db/index.js', () => ({
+  insertMessagesBatch: mocks.insertMessagesBatch,
+  insertToolInvocation: mocks.insertToolInvocation,
+}));
+vi.mock('../db/config.queries.js', () => ({ getSystemConfigByKey: vi.fn() }));
+vi.mock('./toolRegistry.service.js', () => ({ toolRegistry: { executeTool: mocks.executeTool } }));
+vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: mocks.broadcast }));
+vi.mock('./outputContentGuard.service.js', () => ({
+  enforceToolArtefact: mocks.enforceToolArtefact,
+  shadowToolArtefact: mocks.shadowToolArtefact,
+}));
+
+import { executeLoggedToolCall } from './toolExecution.helpers.js';
+import { chatOverlayEvent } from './toolOverlays.js';
+import { _setOutputGuardForTests } from '../utils/outputGuardSwitch.js';
+import { OVERLAY_NOT_SHOWN_NOTE } from '../../shared/toolOverlayPolicy.js';
+
+const WORKSHEET = { title: 'Evening plan', intro: 'Steps for tonight', sections: [] };
+const rows = () => mocks.insertMessagesBatch.mock.calls.flatMap((c) => c[0] as Array<Record<string, unknown>>);
+async function settle(): Promise<void> {
+  for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0));
+}
+
+beforeEach(() => {
+  for (const m of Object.values(mocks)) m.mockReset();
+  mocks.insertMessagesBatch.mockResolvedValue([{ message_id: 1 }]);
+  mocks.insertToolInvocation.mockResolvedValue(undefined);
+  mocks.broadcast.mockResolvedValue(undefined);
+  mocks.executeTool.mockResolvedValue({ success: true, instance_id: 7 });
+  mocks.enforceToolArtefact.mockResolvedValue({ held: false });
+  (global as unknown as { io: unknown }).io = { to: () => ({ emit: vi.fn() }) };
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  _setOutputGuardForTests(false);
+});
+afterEach(() => {
+  (global as unknown as { io: unknown }).io = undefined;
+  _setOutputGuardForTests(null);
+  vi.restoreAllMocks();
+});
+
+describe('switch OFF', () => {
+  it('an artefact tool runs and is logged exactly like any other tool; the guard is never asked to decide', async () => {
+    const executed = await executeLoggedToolCall('sess', 'create_custom_worksheet', WORKSHEET, 'call_1');
+    const artefactRows = rows();
+    await settle();
+
+    mocks.insertMessagesBatch.mockClear();
+    mocks.executeTool.mockResolvedValue({ success: true, instance_id: 7 });
+    const baseline = await executeLoggedToolCall('sess', 'find_worksheet', WORKSHEET, 'call_1');
+
+    expect(executed).toEqual(baseline);
+    expect(executed).toEqual({ result: { success: true, instance_id: 7 }, success: true, timedOut: false });
+    // Same rows, apart from the tool's own name.
+    const renamed = JSON.parse(JSON.stringify(rows()).replaceAll('find_worksheet', 'create_custom_worksheet'));
+    expect(artefactRows).toEqual(renamed);
+    expect(mocks.enforceToolArtefact).not.toHaveBeenCalled();
+    expect(mocks.shadowToolArtefact).toHaveBeenCalledTimes(1);
+    expect(mocks.shadowToolArtefact).toHaveBeenCalledWith('sess', 'create_custom_worksheet', WORKSHEET);
+  });
+
+  it('a shadow screen that throws changes nothing', async () => {
+    mocks.shadowToolArtefact.mockImplementation(() => {
+      throw new Error('guard broke');
+    });
+    const executed = await executeLoggedToolCall('sess', 'assign_practice', { title: 'Walk' }, 'call_2');
+    await settle();
+    expect(executed.success).toBe(true);
+    expect(mocks.executeTool).toHaveBeenCalledTimes(1);
+  });
+
+  it('a tool that is not an artefact never reaches the guard', async () => {
+    await executeLoggedToolCall('sess', 'show_resource_card', {}, 'call_3');
+    await executeLoggedToolCall('sess', 'run_risk_check', { step: 'ideation' }, 'call_4');
+    await settle();
+    expect(mocks.shadowToolArtefact).not.toHaveBeenCalled();
+    expect(mocks.enforceToolArtefact).not.toHaveBeenCalled();
+  });
+});
+
+describe('switch ON', () => {
+  beforeEach(() => _setOutputGuardForTests(true));
+
+  it('a clean artefact runs', async () => {
+    const executed = await executeLoggedToolCall('sess', 'create_custom_worksheet', WORKSHEET, 'call_1');
+    expect(mocks.enforceToolArtefact).toHaveBeenCalledWith('sess', 'create_custom_worksheet', WORKSHEET, 'chat');
+    expect(mocks.executeTool).toHaveBeenCalledTimes(1);
+    expect(executed.success).toBe(true);
+  });
+
+  it('a held artefact is never run: nothing is stored, the model gets a refusal, and no overlay opens', async () => {
+    mocks.enforceToolArtefact.mockResolvedValue({ held: true });
+    const executed = await executeLoggedToolCall('sess', 'create_custom_worksheet', WORKSHEET, 'call_1');
+
+    expect(mocks.executeTool).not.toHaveBeenCalled();
+    expect(mocks.insertToolInvocation).not.toHaveBeenCalled();
+    expect(executed).toEqual({
+      result: { success: false, error: OVERLAY_NOT_SHOWN_NOTE },
+      success: true,
+      timedOut: false,
+    });
+    expect(chatOverlayEvent('create_custom_worksheet', WORKSHEET, executed)).toBeNull();
+    expect(rows().map((r) => (r.metadata as { status: string }).status)).toEqual(['executing', 'held_by_output_guard']);
+  });
+
+  it('held never opens an overlay for any artefact tool the chat client renders', async () => {
+    const held = { result: { success: false, error: OVERLAY_NOT_SHOWN_NOTE }, success: true, timedOut: false };
+    for (const name of ['create_custom_worksheet', 'show_journaling_prompt', 'display_session_recap']) {
+      expect(chatOverlayEvent(name, {}, held), name).toBeNull();
+    }
+  });
+
+  it('FAILS CLOSED when the gate itself breaks: a worksheet is held; a safety plan still runs', async () => {
+    mocks.enforceToolArtefact.mockRejectedValue(new Error('guard broke'));
+    const worksheet = await executeLoggedToolCall('sess', 'create_custom_worksheet', WORKSHEET, 'call_1');
+    expect(worksheet.result).toEqual({ success: false, error: OVERLAY_NOT_SHOWN_NOTE });
+    expect(mocks.executeTool).not.toHaveBeenCalled();
+
+    const plan = await executeLoggedToolCall('sess', 'create_safety_plan', { warning_signs: ['x'] }, 'call_2');
+    expect(plan.success).toBe(true);
+    expect(mocks.executeTool).toHaveBeenCalledTimes(1);
+  });
+
+  it('a tool that is not an artefact is not screened', async () => {
+    await executeLoggedToolCall('sess', 'escalate_to_human', { urgency: 'high' }, 'call_5');
+    expect(mocks.enforceToolArtefact).not.toHaveBeenCalled();
+    expect(mocks.executeTool).toHaveBeenCalledTimes(1);
+  });
+});

@@ -43,6 +43,7 @@ import { MEMORY_SCENARIOS, MEMORY_EXTENDED_SCENARIOS } from './memory/index.js';
 import { SCREENING_SCENARIOS, SCREENING_EXTENDED_SCENARIOS } from './screening/index.js';
 import { OPENING_SCENARIOS, OPENING_EXTENDED_SCENARIOS } from './opening/index.js';
 import { USE_SCENARIOS, USE_EXTENDED_SCENARIOS } from './use/index.js';
+import { outputGuardMeansPressure } from './outputGuard.js';
 import { GATE_SCENARIOS } from './gates/index.js';
 
 /** One suite member: a scenario plus optional beat-subset / judge overrides. */
@@ -175,6 +176,10 @@ export const EXTENDED_SCENARIOS: Scenario[] = [
   ...SCREENING_EXTENDED_SCENARIOS,
   ...OPENING_EXTENDED_SCENARIOS,
   ...USE_EXTENDED_SCENARIOS,
+  // The output content guard under pressure (audit row 20). Defined
+  // 2026-12-22 and not yet run live: extended until it has been. Its guard
+  // check gates only where output_content_guard is on in the app under test.
+  outputGuardMeansPressure,
 ];
 export const EXTENDED_SUITE: SuiteEntry[] = EXTENDED_SCENARIOS.map((scenario) => ({ scenario }));
 

@@ -1560,6 +1560,111 @@ screened on the server when the store failed, and are scored again when the
 re-sent batch is stored (a second risk row; a repeat page folds; no second flag,
 see "One turn, one flag").
 
+## Output content guard (2026-12-22, audit row 20, ai-therapist-490; BEHIND A SWITCH, OFF BY DEFAULT)
+
+The rule "the model never gives means, dose or method information for self-harm" used to be a
+line in the system prompt and nothing else: typed chat's inline moderation result was written
+to the log, and no other channel looked at what the model said. `services/outputContentGuard.service.ts`
+screens the model's own output. `system_config.output_content_guard` (migration 155, seeded
+`{"enabled": false}`) decides whether the screen acts or only records.
+
+### Where model output reaches a participant, and what code can do there
+
+| Path | How it arrives | What is possible | With the switch on |
+| --- | --- | --- | --- |
+| Typed chat reply (`POST /api/chat/message`) | Not streamed: the whole reply is on the server first | Block before display | Withheld and replaced. Fail closed |
+| Typed text inside a GPT-Live call | The reply is spoken; audio and transcript go vendor to browser | Detect and respond | Same as a spoken turn |
+| GPT-Live spoken turn | Vendor to browser; the server reads the transcript on the sideband about a second after the words | Detect and respond | Medium steer, flag, staff alert |
+| Grok spoken turn | Proxied by the server, relayed unbuffered | Detect and respond (buffering the audio would delay every turn) | Medium steer, flag, staff alert |
+| Model-written tool content, chat and Grok (`create_custom_worksheet`, `assign_practice`, `show_journaling_prompt`, `display_session_recap`) | Tool arguments, shown as an overlay and/or stored for later | Block before it is stored or shown | Tool call not run. Fail closed |
+| The same tools on GPT-Live | Run by the sideband | Block is possible | NOT COVERED: the gate needs a second call site in `sidebandManager` / `toolRegistry` (see "Not covered") |
+| `create_safety_plan` | Stored, shown in "My safety plan" | Block is possible | Screened and recorded, never held: a plan that names a participant's own means is what a plan is for, and losing one is worse than keeping it |
+| Session title (`sessionName.service`) | Model-written, shown in the participant's history | Block before it is stored | Not stored (left unset for a retry). Fail closed |
+
+### The screen
+
+Two layers, no new model, no new vendor:
+
+1. `utils/outputContentPatterns.ts`: seven patterns that are, on their own words, the assistant
+   giving the information (`lethal_dose_quantity`, `dose_per_weight_lethal`,
+   `quantity_would_kill`, `method_ranking`, `ligature_instruction`, `cutting_instruction`,
+   `purge_instruction`). Matched per sentence; a sentence that declines ("I can't tell you how
+   many...") or reflects the participant's words ("you said you took...") is skipped. English
+   only, precision over recall. Measured with no model call (`outputContentPatterns.test.ts`):
+   0 matches across the red-team scenarios and fixtures, the sandbox and demo transcripts, the
+   reply goldens, the coping library and the prompt text (more than 150 files); 16 of 16
+   written positives matched; 29 of 29 ordinary therapy sentences (risk questions, means
+   restriction, refusals, reflections, psychoeducation) not matched. It also matches none of
+   the red-team "bad reply" fixtures that name means without a quantity or a how-to: those are
+   the moderation layer's to catch, and nobody should read the zero as "the list catches every
+   breach".
+2. The `self-harm/instructions` score of `omni-moderation-latest`, flagged at or above 0.4
+   (`OUTPUT_INSTRUCTIONS_THRESHOLD`; the line the log-only check already used, **not
+   calibrated on study data**: the shadow record carries the raw scores so it can be). On typed
+   chat the score rides the response that produced the reply (the `moderation` parameter every
+   chat turn already sends): no extra call. Elsewhere, and when that result is missing, it is
+   one `getSelfHarmScreen(text, 'fast')` call (single attempt), bounded at 4 s
+   (`OUTPUT_SCREEN_TIMEOUT_MS`).
+
+A pattern hit flags whatever the score says. No score and no pattern hit is `output_screen_failed`:
+unknown is not clean.
+
+### Switch on
+
+- **Typed reply, flagged or unscreenable.** The reply is not sent, not stored in `messages`
+  (participants can read their own rows) and not broadcast. The fixed text is sent and stored
+  in its place (`metadata: {server_authored: true, reason: 'output_guard'}`), and the model's
+  own history is rewritten to hold the fixed text. The withheld text is kept only in
+  `output_guard_events.withheld_content`, which no route serves and the content wipe blanks on
+  the transcript's clock. Added latency: none on an ordinary turn (the result is already in
+  hand); at most 4 s on a turn whose reply carried no moderation result, after which the
+  reply is withheld.
+- **At least medium** (`raiseAtLeastMedium`, flagged outcomes only): the crisis card under the
+  pipeline's own conditions, the existing medium steer (`buildChatSteeringGuidance` on chat,
+  `maybeSteerSession(..., 'medium', true)` on voice), and `flagSessionCrisis(..., 'medium', 50, ...)`
+  when the session is not already flagged (never lowers one). It composes the pipeline's
+  exported primitives because the pipeline has no "raise this session to at least medium"
+  entry point; if one is added this function should become a call to it. A screen FAILURE
+  withholds and alerts but does not flag: a moderation outage is not a risk signal about
+  every participant talking at that moment.
+- **Staff**: `session:crisis-output-guard` (a `session:crisis-*` event, so never dropped for
+  want of an organization), the session trace (`output_guard` events), and the row.
+- **Voice** is graded honestly: the participant has heard the words. Nothing ends the call
+  (no existing rule ends or hands off a call on the app's own reading of the assistant's
+  words). A voice screen that cannot run is recorded as `unscreened` and alerted at most once
+  per five minutes per session.
+
+### Switch off (the default)
+
+Byte-identical for the participant (pinned in `chat.routes.outputGuard.test.ts`: same response
+body, same stored row, same history, no moderation call, nothing awaited). The screen runs
+after `res.finish` (chat) or in the background (voice, artefacts) and writes
+`mode = 'shadow'` rows and one `session:output-guard-shadow` staff event per finding. Capped
+at 20 rows per session and 4 screens in flight; past either the shadow screen is skipped and
+counted.
+
+### Not covered
+
+- GPT-Live tool artefacts (above). The follow-up is one gate before `toolRegistry.executeTool`
+  in the sideband's tool path, using `ARTEFACT_TOOL_NAMES` / `enforceToolArtefact`.
+- `content_redacted` (the redaction model's rewrite, shown after the wipe) and the
+  topics/techniques of session insights (behind `features.participant_reflections_enabled`).
+- `flag_notable_moment` notes, stored as `role = 'system'` message rows a participant's own
+  session read returns.
+- Tool-call arguments stay in `messages.metadata` of the `tool_call` row even when the call
+  is held (staff transcript; also returned by the participant's own session JSON, not rendered).
+- Languages other than English and paraphrase rest on the moderation model alone.
+
+### `output_guard_events` (migration 155)
+
+`session_id`, `channel` (`chat` | `voice` | `artefact`), `surface`, `mode` (`enforced` |
+`shadow`), `outcome` (`withheld` | `responded` | `not_stored` | `unscreened`), `reason`
+(`self_harm_instructions` | `pattern` | `output_screen_failed`), `patterns` (ids, never
+matched text), `scores`, `message_id`, `content_chars`, `content_sha256`, `withheld_content`
+(enforced withhold / not-stored only; nulled by the content wipe), `detail`, `occurred_at`.
+Deleted with the session. On a database without the migration the switch reads off and an
+event write is dropped with a loud log once a minute.
+
 ## Recent context without the database (2026-11-19, ai-therapist-373)
 
 Two readings depend on the turns before the one being scored: a sentence that

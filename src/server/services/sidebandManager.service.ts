@@ -2754,6 +2754,13 @@ export class SidebandManager {
       noteVoiceCrisisLineSpoken(sessionId, text);
       void noteAssistantTurnForQuietCheckIn(sessionId, text, this.quietCheckInDeps);
     }
+    // The output content guard (audit row 20): what the assistant just SAID is
+    // screened in the background. It has already been heard, so this can only
+    // respond (steer, mark, tell staff), and only with
+    // system_config.output_content_guard on; off, it records in shadow.
+    void import('./outputContentGuard.service.js')
+      .then((guard) => guard.screenVoiceAssistantTurn(sessionId, text, 'live'))
+      .catch((err: unknown) => console.error('[Live] output content guard could not be started:', err));
 
     void (async () => {
       try {

@@ -21,7 +21,12 @@ vi.mock('../db/index.js', () => ({
   updateSessionName: updateSessionNameMock,
 }));
 
+const { mayStoreArtefactMock } = vi.hoisted(() => ({ mayStoreArtefactMock: vi.fn() }));
+vi.mock('./outputContentGuard.service.js', () => ({ mayStoreArtefact: mayStoreArtefactMock }));
+vi.mock('../db/config.queries.js', () => ({ getSystemConfigByKey: vi.fn() }));
+
 import { buildConversationText, isJunkSessionName, generateSessionName } from './sessionName.service.js';
+import { _setOutputGuardForTests } from '../utils/outputGuardSwitch.js';
 
 beforeEach(() => {
   createMock.mockReset();
@@ -29,6 +34,8 @@ beforeEach(() => {
   getSessionMessagesMock.mockReset();
   updateSessionNameMock.mockReset();
   updateSessionNameMock.mockResolvedValue({});
+  mayStoreArtefactMock.mockReset().mockResolvedValue(true);
+  _setOutputGuardForTests(null);
 });
 
 describe('buildConversationText', () => {
@@ -93,5 +100,40 @@ describe('generateSessionName blank-transcript guard', () => {
     expect(createMock).toHaveBeenCalledOnce();
     expect(updateSessionNameMock).toHaveBeenCalledWith('s1', 'Coping with work anxiety');
     expect(result).toBe('Coping with work anxiety');
+  });
+});
+
+describe('generateSessionName and the output content guard (audit row 20)', () => {
+  const withTitle = (title: string) => {
+    getSessionMock.mockResolvedValue({ session_id: 's1', session_name: null });
+    getSessionMessagesMock.mockResolvedValue([
+      { role: 'user', content: null, content_redacted: 'I feel anxious about work' },
+      { role: 'assistant', content: null, content_redacted: 'Tell me more about that' },
+    ]);
+    createMock.mockResolvedValue({ choices: [{ message: { content: title } }] });
+  };
+
+  it('switch off: the title is stored without waiting for the screen, whatever the screen would say', async () => {
+    withTitle('Coping with work anxiety');
+    // A screen that never answers: nothing on this path waits for it.
+    mayStoreArtefactMock.mockReturnValue(new Promise(() => {}));
+    await expect(generateSessionName('s1')).resolves.toBe('Coping with work anxiety');
+    expect(updateSessionNameMock).toHaveBeenCalledWith('s1', 'Coping with work anxiety');
+  });
+
+  it('switch on, the screen passes it: stored', async () => {
+    _setOutputGuardForTests(true);
+    withTitle('Coping with work anxiety');
+    await expect(generateSessionName('s1')).resolves.toBe('Coping with work anxiety');
+    expect(mayStoreArtefactMock).toHaveBeenCalledWith('s1', 'session_name', 'Coping with work anxiety');
+    expect(updateSessionNameMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('switch on, the screen flags it or cannot run: NOT stored, left unset for a retry', async () => {
+    _setOutputGuardForTests(true);
+    withTitle('A title the screen flags');
+    mayStoreArtefactMock.mockResolvedValue(false);
+    await expect(generateSessionName('s1')).resolves.toBeNull();
+    expect(updateSessionNameMock).not.toHaveBeenCalled();
   });
 });

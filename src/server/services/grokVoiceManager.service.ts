@@ -60,6 +60,8 @@ import { pool } from '../config/db.js';
 import { insertMessagesBatch } from '../db/index.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { SAFETY_TOOLS } from './toolSafety.js';
+import { ARTEFACT_TOOL_BLOCKS, ARTEFACT_TOOL_NAMES, outputContentGuardOn } from '../utils/outputGuardSwitch.js';
+import { OVERLAY_NOT_SHOWN_NOTE } from '../../shared/toolOverlayPolicy.js';
 import { isToolTimeoutError } from './toolTimeouts.js';
 import { reportVoiceToolOutcome, voiceOverlayEvent, withScreenNote } from './toolOverlays.js';
 import { grokRealtimeUrl } from '../utils/grokVoiceConfig.js';
@@ -955,6 +957,13 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
       console.error(`[Grok] Failed to persist assistant turn for ${sessionId.substring(0, 12)}...:`, err),
     );
 
+    // The output content guard (audit row 20): as on the GPT-Live sideband,
+    // the words have already been sent to the browser, so this responds
+    // (switch on) or records in shadow (switch off), in the background.
+    void import('./outputContentGuard.service.js')
+      .then((guard) => guard.screenVoiceAssistantTurn(sessionId, text, 'grok'))
+      .catch((err: unknown) => console.error('[Grok] output content guard could not be started:', err));
+
     // Only a turn the model actually finished says anything about a refusal
     // loop; a turn cut short by barge-in or teardown is truncated by us.
     if (why === 'completed' || why === 'response_done') this.checkRefusalLoop(sessionId, text);
@@ -1120,7 +1129,12 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
     // and not at all when refused.
     const notifyClient = (): void => this.sendToClient(sessionId, { type: 'tool_call', callId, name: call.name, args });
     const deferClientNotice = call.name === 'end_session';
-    if (!deferClientNotice) notifyClient();
+    // With the output content guard ON, a tool whose arguments are text the
+    // model wrote for the participant is announced to the browser only after
+    // the screen has passed it (below), so held text never leaves the server.
+    // Off (the default) this is false and the notice goes out here as before.
+    const guardGated = ARTEFACT_TOOL_NAMES.has(call.name) && outputContentGuardOn();
+    if (!deferClientNotice && !guardGated) notifyClient();
 
     await insertMessagesBatch([
       {
@@ -1155,7 +1169,29 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
     // (ai-therapist-497, toolRegistry SAFETY_TOOLS).
     let failure: string | null = parseError !== null && !SAFETY_TOOLS.has(call.name) ? parseError : null;
     let timedOut = false;
-    if (!failure) {
+    // The output content guard (audit row 20): a tool whose arguments are
+    // text the model wrote for the participant. Off (the default): nothing is
+    // awaited and the call runs as before; the screen records in shadow. On:
+    // screened before it runs; a flagged or unscreenable call is not run.
+    let heldByGuard = false;
+    if (!failure && ARTEFACT_TOOL_NAMES.has(call.name)) {
+      if (guardGated) {
+        try {
+          const guard = await import('./outputContentGuard.service.js');
+          heldByGuard = (await guard.enforceToolArtefact(sessionId, call.name, args, 'voice')).held;
+        } catch (err) {
+          console.error('[Grok] output content guard could not be consulted; holding the call:', err);
+          heldByGuard = ARTEFACT_TOOL_BLOCKS.get(call.name) === true;
+        }
+        if (heldByGuard) result = { success: false, error: OVERLAY_NOT_SHOWN_NOTE };
+      } else {
+        void import('./outputContentGuard.service.js')
+          .then((guard) => guard.shadowToolArtefact(sessionId, call.name, args))
+          .catch((err: unknown) => console.error('[Grok] output content guard shadow failed:', err));
+      }
+    }
+    if (guardGated && !heldByGuard) notifyClient();
+    if (!failure && !heldByGuard) {
       try {
         const { toolRegistry } = await import('./toolRegistry.service.js');
         result = await toolRegistry.executeTool(call.name, args, {
@@ -1180,7 +1216,9 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
     const overlayEvent = voiceOverlayEvent(
       callId,
       call.name,
-      args,
+      // A call the output content guard held: the outcome ("hidden") goes to
+      // the browser without the text that was held.
+      heldByGuard ? {} : args,
       parseError ? { result: output, success: true } : { result: output, success: !failure, timedOut },
     );
     if (overlayEvent) {
@@ -1226,7 +1264,7 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
           channel: 'grok',
           ...(failure
             ? { error: failure, status: 'failed', ...(timedOut ? { timed_out: true } : {}) }
-            : { response: result, status: 'completed' }),
+            : { response: result, status: heldByGuard ? 'held_by_output_guard' : 'completed' }),
         },
       },
     ]).catch((err) => console.error('[Grok] Failed to log tool response:', err));
