@@ -129,6 +129,7 @@ describe('the crisis card and the overlays that could cover it', () => {
 
 describe('switch off: the card is drawn exactly where main draws it', () => {
   const overlays = source('ToolOverlays.tsx');
+  const app = source('App.tsx');
 
   it('the shell uses z-40 / z-50 unless it is told to raise', () => {
     expect(overlays).toContain(
@@ -137,28 +138,112 @@ describe('switch off: the card is drawn exactly where main draws it', () => {
     expect(overlays).toContain(
       "className={`fixed inset-0 ${raised ? CRISIS_CARD_RAISED_Z : 'z-50'} flex items-end sm:items-center justify-center sm:p-4`}",
     );
-    // `raised` defaults to false at both levels, and only the resource card passes it on.
-    expect(overlays.match(/raised = false,/g)).toHaveLength(2);
+    expect(overlays.match(/raised = false,/g)).toHaveLength(2); // Shell and ResourceCard
+  });
+
+  it('ONLY the dedicated server card is raised: no card in the ordinary overlay slot ever is', () => {
+    // One place passes `raised` with no condition: RaisedCrisisCard.
+    expect(overlays.match(/ raised \/>/g)).toHaveLength(1);
+    expect(overlays).toContain(
+      'return <ResourceCard resourceType="all" onClose={onClose} onUnmuteAgentVoice={onUnmuteAgentVoice} raised />;',
+    );
+    // ResourceCard hands its own prop to the shell, and the slot's dispatcher
+    // (the assistant's show_resource_card, a first-arrival server card) passes none.
     expect(overlays.match(/raised=\{raised\}/g)).toHaveLength(1);
-    expect(overlays.match(/raised=\{raiseCrisisCard\}/g)).toHaveLength(1);
+    const dispatcher = overlays.slice(overlays.indexOf('export default function ToolOverlays'));
+    expect(dispatcher).not.toMatch(/raised/);
+    expect(overlays).not.toContain('raiseCrisisCard');
   });
 
-  it('the page raises it only on what the server said the switch is, and starts lowered', () => {
-    const app = source('App.tsx');
-    expect(app).toContain('const [crisisCardRaised, setCrisisCardRaised] = useState(false);');
-    expect(app.match(/setCrisisCardRaised/g)).toHaveLength(2); // its declaration and the controller's callback
-    expect(app).toContain('onRepresentChange: setCrisisCardRaised,');
-    expect(app).toContain('raiseCrisisCard={crisisCardRaised}');
+  it('the page mounts the raised card from one state, set in one place, which does nothing with the switch off', () => {
+    expect(app).toContain('const [raisedCrisisCard, setRaisedCrisisCard] = useState(false);');
+    expect(app.match(/setRaisedCrisisCard\(true\)/g)).toHaveLength(1);
+    const ensure = app.slice(
+      app.indexOf('const ensureCrisisCardOnScreen = '),
+      app.indexOf('setRaisedCrisisCard(true);'),
+    );
+    // First statement: off means return, before anything is scheduled or touched.
+    expect(ensure).toMatch(
+      /^const ensureCrisisCardOnScreen = \(afterMs = 0\) => \{\n\s+if \(!cardDelivery\.represent\(\)\) return;\n/,
+    );
+    expect(app).toContain('{raisedCrisisCard && (');
+    expect(app.match(/<RaisedCrisisCard/g)).toHaveLength(1);
   });
 
-  it('a re-sent card that the page already has does nothing on screen: both handlers return on "skip" first', () => {
-    const app = source('App.tsx');
+  it('a re-sent card that the page already has does nothing on screen: every handler returns on "skip" first', () => {
     expect(app).toContain("if (verdict === 'skip' || handoffRef.current) return;");
     expect(app.match(/if \(verdict === 'skip'\) return;/g)).toHaveLength(2);
   });
 
-  it('only a card that lists 988 is marked as the crisis card; a narrow resource card is not', () => {
-    expect(overlays).toContain("crisisNumbers={list.some((r) => r.key === 'suicide') ? 'card' : undefined}");
+  it('the marker is on the 988 entry itself, so only a card that lists 988 is the crisis card', () => {
+    expect(overlays).toContain("{...(r.key === 'suicide' ? { [CRISIS_NUMBERS_ATTR]: 'card' } : {})}");
+    expect(overlays.match(/CRISIS_NUMBERS_ATTR\]/g)).toHaveLength(1); // not on the dialog
     expect(overlays).toMatch(/key: 'suicide',\s+name: '988 Suicide & Crisis Lifeline'/);
+  });
+});
+
+describe('switch on: getting the numbers on screen never discards what the participant has open', () => {
+  const overlays = source('ToolOverlays.tsx');
+  const app = source('App.tsx');
+  const ensure = app.slice(
+    app.indexOf('const ensureCrisisCardOnScreen = '),
+    app.indexOf('};', app.indexOf('setRaisedCrisisCard(true);')),
+  );
+
+  it('"reopen" never replaces the overlay slot: all three handlers go to ensureCrisisCardOnScreen', () => {
+    expect(app.match(/if \(verdict === 'reopen'\) return ensureCrisisCardOnScreen\(\);/g)).toHaveLength(3);
+    // No handler opens the slot card on a reopen any more.
+    expect(app).not.toMatch(/verdict === 'reopen'\) \{\s+setToolUI/);
+  });
+
+  it('numbers already on screen, or scrollable into view, confirm without a second card', () => {
+    const scroll = ensure.indexOf('scrollCrisisNumbersIntoView()');
+    const onScreen = ensure.indexOf('if (crisisNumbersOnScreen() !== null) {');
+    const raise = ensure.indexOf('setRaisedCrisisCard(true)');
+    expect(scroll).toBeGreaterThan(-1);
+    expect(onScreen).toBeGreaterThan(scroll);
+    expect(ensure.slice(onScreen, onScreen + 120)).toMatch(/cardDelivery\.check\(\);\s+return;/);
+    expect(raise).toBeGreaterThan(onScreen); // the raised card is the last resort
+  });
+
+  it('the raised card closes only a 988 resource card under it (the same card), never another overlay', () => {
+    expect(ensure).toContain(
+      "if (shown?.kind === 'resource' && resourceCardListsCrisisNumbers(shown.resourceType)) {\n          applyToolSlot(closeOverlay(toolSlotRef.current));",
+    );
+    expect(ensure.match(/applyToolSlot|setToolUI|replaceOverlay/g)).toEqual(['applyToolSlot']);
+  });
+
+  it('a camera grant ends before the raised card shows, whatever the severity', () => {
+    const release = app.indexOf("videoGrantRef.current?.release('safety');\n        setRaisedCrisisCard(true);");
+    expect(release).toBeGreaterThan(-1);
+  });
+
+  it('a hidden tab raises nothing (there is nothing to show it on)', () => {
+    expect(ensure).toContain("if (!cardDelivery.represent() || document.visibilityState !== 'visible') return;");
+  });
+
+  it('Escape on the raised card closes it alone', () => {
+    expect(overlays).toContain('if (raised) e.stopPropagation();');
+    expect(overlays).toContain("window.addEventListener('keydown', onKey, raised);");
+  });
+
+  it('closing tells the controller BEFORE the card leaves the screen, and only for a card that lists 988', () => {
+    const slotClose = app.slice(app.indexOf('const closing = toolSlotRef.current.shown;'));
+    expect(
+      slotClose.indexOf('cardDelivery.closed(resourceCardListsCrisisNumbers(closing.resourceType));'),
+    ).toBeLessThan(slotClose.indexOf('applyToolSlot(closeOverlay(toolSlotRef.current));'));
+    expect(app).toMatch(
+      /cardDelivery\.closed\(true\); \/\/ before it leaves the screen\n\s+setRaisedCrisisCard\(false\);/,
+    );
+    expect(app.match(/cardDelivery\.closed\(/g)).toHaveLength(2);
+  });
+
+  it('resourceCardListsCrisisNumbers: the full card and the 988 card do, a narrowed one does not', async () => {
+    const { resourceCardListsCrisisNumbers } = await import('./ToolOverlays');
+    expect(resourceCardListsCrisisNumbers('all')).toBe(true);
+    expect(resourceCardListsCrisisNumbers('suicide')).toBe(true);
+    expect(resourceCardListsCrisisNumbers('not_a_type')).toBe(true); // falls back to every resource
+    expect(resourceCardListsCrisisNumbers('domestic_violence')).toBe(false);
+    expect(resourceCardListsCrisisNumbers('substance_abuse')).toBe(false);
   });
 });

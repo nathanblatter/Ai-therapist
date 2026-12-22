@@ -106,10 +106,12 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 scored (reason: reconnect, reattach)
  *   card_not_shown                the crisis card of a HIGH turn was sent and
  *                                 the participant's browser did not confirm
- *                                 it was on screen in time; staff were
- *                                 alerted (reason: not_acknowledged = a
+ *                                 it was on screen in time; the staff alert
+ *                                 is sent separately and its time is on the
+ *                                 card's row (reason: not_acknowledged = a
  *                                 browser was connected; participant_unreachable
- *                                 = none was). Migration 153; on a database
+ *                                 = none was; room_unreadable = the server
+ *                                 could not tell for a minute). Migration 153; on a database
  *                                 without it the write fails loudly and the
  *                                 alert is still raised.
  */
@@ -156,6 +158,7 @@ const REASON_LABEL: Record<string, string> = {
   reattach: 'reattached after a restart; the length of the gap is not known',
   not_acknowledged: "the participant's browser was connected and did not confirm the card",
   participant_unreachable: 'no participant browser was connected to receive the card',
+  room_unreadable: 'the server could not establish whether a participant browser was connected',
 };
 
 /** "Unknown" lines are built from a fixed vocabulary only: never free text. */

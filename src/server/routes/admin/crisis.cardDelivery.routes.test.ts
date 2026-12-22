@@ -51,6 +51,8 @@ const ANSWER = {
       shown_at: null,
       not_shown_at: '2026-12-22T18:00:20.000Z',
       not_shown_reason: 'participant_unreachable',
+      not_shown_alert_at: '2026-12-22T18:00:21.000Z',
+      closed_unseen_at: null,
     },
   ],
 };

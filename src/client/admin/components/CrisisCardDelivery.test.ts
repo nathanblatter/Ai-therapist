@@ -18,6 +18,8 @@ const base: CardDeliveryItem = {
   last_sent_via: null,
   not_shown_at: null,
   not_shown_reason: null,
+  not_shown_alert_at: null,
+  closed_unseen_at: null,
 };
 
 describe('cardLine', () => {
@@ -48,9 +50,11 @@ describe('cardLine', () => {
       ...base,
       not_shown_at: '2026-12-22T18:00:20.000Z',
       not_shown_reason: 'participant_unreachable',
+      not_shown_alert_at: '2026-12-22T18:00:21.000Z',
     });
     expect(unreachable.state).toBe('not_shown_alerted');
     expect(unreachable.text).toContain('NOT CONFIRMED SHOWN');
+    expect(unreachable.text).toMatch(/Staff were alerted at \d+:00:21/);
     expect(unreachable.text).toContain('no participant browser was connected');
     const silent = cardLine({
       ...base,
@@ -80,12 +84,47 @@ describe('cardLine', () => {
     expect(replay.text).toContain('(sent again on join)');
   });
 
+  it('never says staff were alerted when the alert is not recorded as sent', () => {
+    const unsent = cardLine({
+      ...base,
+      not_shown_at: '2026-12-22T18:00:20.000Z',
+      not_shown_reason: 'participant_unreachable',
+    });
+    expect(unsent.state).toBe('not_shown_alert_unsent');
+    expect(unsent.text).toContain('NOT CONFIRMED SHOWN');
+    expect(unsent.text).toContain('The staff alert is NOT recorded as sent');
+    expect(unsent.text).not.toMatch(/Staff were alerted/);
+    // Shown later: no alert is remembered that was never sent.
+    const later = cardLine({
+      ...base,
+      not_shown_at: '2026-12-22T18:00:20.000Z',
+      not_shown_reason: 'participant_unreachable',
+      shown_at: '2026-12-22T18:01:00.000Z',
+      ack_source: 'socket:card',
+    });
+    expect(later.text).not.toMatch(/alerted/);
+  });
+
+  it('closed while it was not on screen: said, and still not confirmed', () => {
+    const line = cardLine({ ...base, closed_unseen_at: '2026-12-22T18:00:05.000Z' });
+    expect(line.state).toBe('not_confirmed');
+    expect(line.text).toMatch(
+      /The participant closed the card at \d+:00:05.* while it was not visible on their screen/,
+    );
+  });
+
   it('every state reads differently', () => {
     const texts = [
       cardDeliveryStatus({ ...base, shown_at: '2026-12-22T18:00:02.000Z', ack_source: 'socket:card' }).text,
       cardDeliveryStatus(base).text,
       cardDeliveryStatus({ ...base, not_shown_at: '2026-12-22T18:00:20.000Z', not_shown_reason: 'not_acknowledged' })
         .text,
+      cardDeliveryStatus({
+        ...base,
+        not_shown_at: '2026-12-22T18:00:20.000Z',
+        not_shown_reason: 'not_acknowledged',
+        not_shown_alert_at: '2026-12-22T18:00:21.000Z',
+      }).text,
       cardDeliveryStatus({ ...base, not_shown_at: '2026-12-22T18:00:20.000Z', not_shown_reason: 'legacy_client' }).text,
       cardDeliveryStatus({ ...base, display_recorded: false }).text,
     ];

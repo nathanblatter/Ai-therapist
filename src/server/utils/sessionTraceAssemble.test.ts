@@ -1685,6 +1685,7 @@ describe('the crisis card: sent, shown at <time>, or not confirmed shown', () =>
     const t = story({
       not_shown_at: at(30),
       not_shown_reason: 'participant_unreachable',
+      not_shown_alert_at: at(31),
       send_count: 3,
       last_sent_via: 'join',
     });
@@ -1694,10 +1695,29 @@ describe('the crisis card: sent, shown at <time>, or not confirmed shown', () =>
     expect(chain(t)).toBe('crisis card sent to the browser: NOT confirmed shown, staff were alerted');
   });
 
+  it('a verdict whose staff alert is not recorded as sent never reads as "staff were alerted"', () => {
+    const t = story({ not_shown_at: at(30), not_shown_reason: 'participant_unreachable' });
+    expect(cardOf(t).summary).toContain('NOT CONFIRMED SHOWN');
+    expect(cardOf(t).summary).toContain('The staff alert is NOT recorded as sent');
+    expect(cardOf(t).summary).not.toMatch(/Staff were alerted/);
+    expect(cardOf(t).detail.shown).toBe('not_shown_alert_unsent');
+    expect(chain(t)).toBe(
+      'crisis card sent to the browser: NOT confirmed shown, the staff alert is not recorded as sent',
+    );
+  });
+
+  it('a card closed while it was not on screen stays "not confirmed", and says so', () => {
+    const t = story({ closed_unseen_at: at(4) });
+    expect(cardOf(t).summary).toMatch(/Sent, not confirmed shown: .*The participant closed the card at/);
+    expect(cardOf(t).detail.shown).toBe('not_confirmed');
+    expect(cardOf(t).detail.closed_unseen_at).toEqual(at(4));
+  });
+
   it('confirmed after the alert keeps both facts', () => {
     const t = story({
       not_shown_at: at(30),
       not_shown_reason: 'not_acknowledged',
+      not_shown_alert_at: at(31),
       shown_at: at(95),
       ack_source: 'socket:card',
     });

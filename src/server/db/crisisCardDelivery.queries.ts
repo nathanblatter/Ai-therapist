@@ -98,6 +98,8 @@ export interface ShownCardRow {
   named: boolean;
   not_shown_at: Date | null;
   not_shown_reason: string | null;
+  /** When the staff alert for the "not shown" verdict was sent; null if it never was. */
+  not_shown_alert_at: Date | null;
 }
 
 /**
@@ -138,7 +140,7 @@ export async function markCrisisCardsShown(
           AND (c.emit_key = ANY($2::uuid[])
                OR (c.emit_id < top.emit_id AND c.emit_key IS NOT NULL AND ${rankSql('c')} <= top.rank))
        RETURNING c.emit_key, COALESCE(c.emit_key = ANY($2::uuid[]), false) AS named,
-                 c.not_shown_at, c.not_shown_reason`,
+                 c.not_shown_at, c.not_shown_reason, c.not_shown_alert_at`,
       [sessionId, emitKeys, ackSource],
     );
     return result.rows;
@@ -168,47 +170,142 @@ export async function noteCrisisCardResent(emitKey: string, via: string): Promis
   }
 }
 
+/**
+ * The participant closed these cards while they were NOT on screen (covered,
+ * or the tab hidden). Not a confirmation: only the time is kept, the first
+ * one, on rows of this session that are still unconfirmed. Returns how many
+ * rows took it. Null: not recorded on this database (migration 153).
+ */
+export async function noteCrisisCardsClosedUnseen(sessionId: string, emitKeys: string[]): Promise<number | null> {
+  if (emitKeys.length === 0) return 0;
+  try {
+    const result = await pool.query(
+      `UPDATE crisis_resource_emits
+          SET closed_unseen_at = COALESCE(closed_unseen_at, now())
+        WHERE session_id = $1 AND emit_key = ANY($2::uuid[]) AND shown_at IS NULL`,
+      [sessionId, emitKeys],
+    );
+    return result.rowCount ?? 0;
+  } catch (err) {
+    if (isCardRecordMissing(err)) return null;
+    throw err;
+  }
+}
+
+const ALERT_REASONS_SQL = CARD_NOT_SHOWN_ALERT_REASONS.map((reason) => `'${reason}'`).join(', ');
+
+/**
+ * A card whose "not shown" verdict is still open: no verdict yet, or a
+ * verdict that owes a staff alert which is not recorded as sent and which no
+ * instance has tried to send for `$<leaseParam>` seconds.
+ */
+const notShownOpenSql = (alias: string, leaseParam: number): string =>
+  `(${alias}.shown_at IS NULL
+    AND ${alias}.not_shown_alert_at IS NULL
+    AND (${alias}.not_shown_at IS NULL
+         OR (${alias}.not_shown_reason IN (${ALERT_REASONS_SQL})
+             AND (${alias}.not_shown_alert_try_at IS NULL
+                  OR ${alias}.not_shown_alert_try_at < now() - make_interval(secs => $${leaseParam}::double precision)))))`;
+
 export type NotShownClaim =
-  /** This call wrote the verdict; `reason` is what was written. */
-  | { outcome: 'claimed'; reason: string }
-  /** The card is confirmed, or another instance already wrote the verdict. */
+  /** This call holds the verdict now. `reason` is what the row says (the
+   *  first verdict's reason is kept); `first` is false when the verdict was
+   *  written earlier and only its unsent alert was taken up again. */
+  | { outcome: 'claimed'; reason: string; first: boolean }
+  /** The card is confirmed, the alert is sent, no alert is owed, or another
+   *  instance is sending it right now. */
   | { outcome: 'settled' }
   /** There is no row for this card (its write failed or has not landed). */
   | { outcome: 'no_row' };
 
 /**
- * Write the "not confirmed in time" verdict for one card, once across every
- * instance: only an unconfirmed row with no verdict takes it. A demo session
- * or a red-team harness session (db/paging.queries harnessSessionSql, the
- * rule the page retry uses) is written as 'harness_or_demo' whatever reason
- * was asked for, and the caller raises nothing for it. Null: not recorded on
- * this database (migration 153).
+ * Take the "not confirmed in time" verdict for one card, so that one instance
+ * at a time raises its staff alert. A row with no verdict gets one
+ * (`not_shown_at`, `not_shown_reason`); a row whose verdict owes an alert that
+ * is not recorded as sent is taken again once `leaseSeconds` have passed since
+ * the last attempt. Either way the attempt is stamped; the caller sends the
+ * alert and then calls markCardNotShownAlertSent, and if it cannot, the lease
+ * runs out and the sweep takes the row again.
+ *
+ * A demo session or a red-team harness session (db/paging.queries
+ * harnessSessionSql, the rule the page retry uses) is written as
+ * 'harness_or_demo' whatever reason was asked for; no alert is owed for it.
+ * Null: not recorded on this database (migration 153).
  */
-export async function claimCardNotShown(emitKey: string, reason: string): Promise<NotShownClaim | null> {
+export async function claimCardNotShown(
+  emitKey: string,
+  reason: string,
+  leaseSeconds: number,
+): Promise<NotShownClaim | null> {
   try {
-    const result = await pool.query<{ claimed_reason: string | null; present: boolean }>(
-      `WITH claimed AS (
+    const result = await pool.query<{ claimed_reason: string | null; first: boolean | null; present: boolean }>(
+      `WITH old AS (
+         SELECT c.emit_id, c.not_shown_at
+           FROM crisis_resource_emits c
+          WHERE c.emit_key = $1::uuid
+            FOR UPDATE
+       ), claimed AS (
          UPDATE crisis_resource_emits c
-            SET not_shown_at = now(),
+            SET not_shown_at = COALESCE(c.not_shown_at, now()),
+                not_shown_alert_try_at = now(),
                 not_shown_reason = CASE
+                  WHEN c.not_shown_at IS NOT NULL THEN c.not_shown_reason
                   WHEN EXISTS (SELECT 1 FROM therapy_sessions ts
                                 WHERE ts.session_id = c.session_id
                                   AND (ts.is_demo IS TRUE OR ${harnessSessionSql('ts')}))
                   THEN 'harness_or_demo' ELSE $2 END
-          WHERE c.emit_key = $1::uuid AND c.shown_at IS NULL AND c.not_shown_at IS NULL
-          RETURNING c.not_shown_reason
+           FROM old
+          WHERE c.emit_id = old.emit_id AND ${notShownOpenSql('c', 3)}
+          RETURNING c.not_shown_reason, (old.not_shown_at IS NULL) AS first
        )
        SELECT (SELECT not_shown_reason FROM claimed) AS claimed_reason,
-              EXISTS (SELECT 1 FROM crisis_resource_emits WHERE emit_key = $1::uuid) AS present`,
-      [emitKey, reason],
+              (SELECT first FROM claimed) AS first,
+              EXISTS (SELECT 1 FROM old) AS present`,
+      [emitKey, reason, leaseSeconds],
     );
     const row = result.rows[0];
-    if (row?.claimed_reason) return { outcome: 'claimed', reason: row.claimed_reason };
+    if (row?.claimed_reason) return { outcome: 'claimed', reason: row.claimed_reason, first: row.first === true };
     return row?.present ? { outcome: 'settled' } : { outcome: 'no_row' };
   } catch (err) {
     if (isCardRecordMissing(err)) return null;
     throw err;
   }
+}
+
+/**
+ * The staff alert for this card's "not shown" verdict was sent. Only a row
+ * that has the verdict and no recorded alert takes it. False when none did.
+ * Null: not recorded on this database (migration 153).
+ */
+export async function markCardNotShownAlertSent(emitKey: string): Promise<boolean | null> {
+  try {
+    const result = await pool.query(
+      `UPDATE crisis_resource_emits
+          SET not_shown_alert_at = now()
+        WHERE emit_key = $1::uuid AND not_shown_at IS NOT NULL AND not_shown_alert_at IS NULL`,
+      [emitKey],
+    );
+    return (result.rowCount ?? 0) > 0;
+  } catch (err) {
+    if (isCardRecordMissing(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * Is this a demo session or a red-team harness session? Read from the session
+ * row alone (therapy_sessions.is_demo, the harness account or id prefix), so
+ * it answers on a database without migration 153. Null when there is no such
+ * session row. Throws on a failed read.
+ */
+export async function isHarnessOrDemoSession(sessionId: string): Promise<boolean | null> {
+  const result = await pool.query<{ harness_or_demo: boolean }>(
+    `SELECT (ts.is_demo IS TRUE OR ${harnessSessionSql('ts')}) AS harness_or_demo
+       FROM therapy_sessions ts
+      WHERE ts.session_id = $1`,
+    [sessionId],
+  );
+  return result.rows[0] ? result.rows[0].harness_or_demo === true : null;
 }
 
 export interface OverdueCardRow {
@@ -221,15 +318,18 @@ export interface OverdueCardRow {
 }
 
 /**
- * HIGH cards unconfirmed for longer than `afterMs` that have no verdict yet,
- * emitted within `lookbackMs`: what the sweep settles when the instance that
- * emitted the card is gone. Demo and harness sessions are included on
- * purpose: claimCardNotShown gives them their own verdict, which takes them
- * out of this list. Null: not recorded on this database (migration 153).
+ * HIGH cards unconfirmed for longer than `afterMs` whose verdict is still
+ * open (none yet, or one whose staff alert is not recorded as sent and has
+ * not been tried for `leaseSeconds`), emitted within `lookbackMs`: what the
+ * sweep settles when the instance that emitted the card is gone or could not
+ * finish. Demo and harness sessions are included on purpose:
+ * claimCardNotShown gives them their own verdict, which takes them out of
+ * this list. Null: not recorded on this database (migration 153).
  */
 export async function getOverdueUnshownHighCards(
   afterMs: number,
   lookbackMs: number,
+  leaseSeconds: number,
 ): Promise<OverdueCardRow[] | null> {
   try {
     const result = await pool.query<{
@@ -243,15 +343,14 @@ export async function getOverdueUnshownHighCards(
       `SELECT c.emit_key, c.session_id, c.reason, c.risk_score, c.send_count,
               (EXTRACT(EPOCH FROM (now() - c.emitted_at)) * 1000)::bigint AS age_ms
          FROM crisis_resource_emits c
-        WHERE c.shown_at IS NULL
-          AND c.emit_key IS NOT NULL
-          AND c.not_shown_at IS NULL
+        WHERE c.emit_key IS NOT NULL
           AND c.severity = 'high'
           AND c.emitted_at <= now() - make_interval(secs => $1::double precision)
           AND c.emitted_at > now() - make_interval(secs => $2::double precision)
+          AND ${notShownOpenSql('c', 3)}
         ORDER BY c.emitted_at ASC
         LIMIT 50`,
-      [afterMs / 1000, lookbackMs / 1000],
+      [afterMs / 1000, lookbackMs / 1000, leaseSeconds],
     );
     return result.rows.map((row) => ({
       emit_key: row.emit_key,

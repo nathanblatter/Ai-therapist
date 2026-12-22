@@ -12,7 +12,12 @@ import SessionLimitScreen from './SessionLimitScreen';
 import { sessionLimitNotice, type SessionLimitNotice } from '../lib/sessionLimitNotice';
 import { createLogBatcher, type LogBatcher } from '../lib/logBatch';
 import ExerciseOverlay, { type ActiveExercise } from './ExerciseOverlay';
-import ToolOverlays, { type ToolUI, type SafetyPlanData } from './ToolOverlays';
+import ToolOverlays, {
+  RaisedCrisisCard,
+  resourceCardListsCrisisNumbers,
+  type ToolUI,
+  type SafetyPlanData,
+} from './ToolOverlays';
 import PendingToolNotice from './PendingToolNotice';
 import {
   emptySlot,
@@ -149,6 +154,7 @@ import {
   crisisNumbersOnScreen,
   fetchPendingCards,
   postCardAck,
+  scrollCrisisNumbersIntoView,
   type CardDelivery,
   type CardVerdict,
 } from '../lib/crisisCardDelivery';
@@ -263,6 +269,9 @@ interface CaptionRow {
 // that row. It is an application choice, not a protocol value: a display group
 // is not a semantic turn, and both speakers can be mid-row at the same time.
 const CAPTION_GAP_MS = 2000;
+/** How long a crisis card that was just opened is given to render before the
+ *  page asks whether it is really on screen (crisis_card_redelivery only). */
+const CARD_RENDER_SETTLE_MS = 500;
 
 export default function App() {
   const [isClient, setIsClient] = useState(false);
@@ -404,9 +413,10 @@ export default function App() {
   // the crisis numbers are really on this screen, and asks for a card over
   // HTTP while the socket is down. One for the life of the page. With a
   // connection that works it changes nothing the participant sees.
-  // `crisisCardRaised` is system_config.crisis_card_redelivery as the server
-  // last said it (false until it does): the card drawn above other overlays.
-  const [crisisCardRaised, setCrisisCardRaised] = useState(false);
+  // `raisedCrisisCard`: the server's crisis card drawn above the other
+  // overlays (RaisedCrisisCard). Only ever set by ensureCrisisCardOnScreen,
+  // which does nothing unless system_config.crisis_card_redelivery is on.
+  const [raisedCrisisCard, setRaisedCrisisCard] = useState(false);
   const cardDeliveryRef = useRef<CardDelivery | null>(null);
   if (cardDeliveryRef.current === null) {
     cardDeliveryRef.current = createCardDelivery({
@@ -426,10 +436,44 @@ export default function App() {
       fetchPending: (pendingSessionId) => fetchPendingCards(pendingSessionId),
       surfaceOnScreen: () => crisisNumbersOnScreen(),
       socketConnected: () => socketRef.current?.connected === true,
-      onRepresentChange: setCrisisCardRaised,
     });
   }
   const cardDelivery = cardDeliveryRef.current;
+  /**
+   * Only with system_config.crisis_card_redelivery on (off: returns at once,
+   * and the page is exactly what it was). The server's crisis card is not
+   * confirmed on screen: get the crisis numbers there without discarding what
+   * the participant has open.
+   *   1. If they are on screen already, nothing changes (the check confirms).
+   *   2. If an open overlay holds them out of view (a safety plan scrolled
+   *      away from its crisis lines), scroll them into view.
+   *   3. Otherwise draw the card ABOVE everything that does not carry the
+   *      numbers (RaisedCrisisCard). The overlay slot underneath keeps its
+   *      state; only a resource card listing 988 in it, which is this same
+   *      card drawn lower, is closed so that there are not two. A camera
+   *      grant ends first, whatever the card's severity: its "Turn off" bar
+   *      would sit under the raised card's backdrop.
+   * `afterMs`: let a card that was just opened render first.
+   */
+  const ensureCrisisCardOnScreen = (afterMs = 0) => {
+    if (!cardDelivery.represent()) return;
+    window.setTimeout(() => {
+      requestAnimationFrame(() => {
+        if (!cardDelivery.represent() || document.visibilityState !== 'visible') return;
+        if (crisisNumbersOnScreen() === null) scrollCrisisNumbersIntoView();
+        if (crisisNumbersOnScreen() !== null) {
+          cardDelivery.check();
+          return;
+        }
+        const shown = toolSlotRef.current.shown;
+        if (shown?.kind === 'resource' && resourceCardListsCrisisNumbers(shown.resourceType)) {
+          applyToolSlot(closeOverlay(toolSlotRef.current));
+        }
+        videoGrantRef.current?.release('safety');
+        setRaisedCrisisCard(true);
+      });
+    }, afterMs);
+  };
   // Artifacts the participant chose to keep/share during the session, for
   // "Download my work" (ai-therapist-76) — never the raw transcript.
   const [sessionRecap, setSessionRecap] = useState<SessionRecapData | null>(null);
@@ -1256,10 +1300,13 @@ export default function App() {
     //
     // `verdict` (lib/crisisCardDelivery.ts): 'first' for a card this page has
     // not had, which is every card when the connection works; 'skip' for a
-    // re-send of one it has; 'reopen' only with crisis_card_redelivery on.
+    // re-send of one it has; 'reopen' only with crisis_card_redelivery on,
+    // and then nothing on screen is replaced (ensureCrisisCardOnScreen).
     const onCrisisEmergency = (verdict: CardVerdict) => {
       if (verdict === 'skip' || handoffRef.current) return;
+      if (verdict === 'reopen') return ensureCrisisCardOnScreen();
       setToolUI({ kind: 'resource', resourceType: 'all' });
+      ensureCrisisCardOnScreen(CARD_RENDER_SETTLE_MS);
     };
     socket.on('session:crisis-emergency', (data: { emitId?: unknown } | undefined) => {
       onCrisisEmergency(cardDelivery.receive(chatSessionId, data?.emitId));
@@ -3066,16 +3113,15 @@ export default function App() {
     // is the handler as it always was. A re-send of a card it already has is
     // 'skip' and does nothing at all (in particular it is not counted as a
     // second crisis signal); 'reopen', only with crisis_card_redelivery on,
-    // puts the card back up and nothing else.
+    // gets the numbers on screen without replacing what is open, and nothing
+    // else (ensureCrisisCardOnScreen).
     const onCrisisEmergency = (data: { severity?: unknown } | undefined, verdict: CardVerdict) => {
       if (verdict === 'skip') return;
-      if (verdict === 'reopen') {
-        setToolUI({ kind: 'resource', resourceType: 'all' });
-        return;
-      }
+      if (verdict === 'reopen') return ensureCrisisCardOnScreen();
       if (crisisEmergencyMarksCrisis(data)) crisisActiveRef.current = true;
       openingCrisisRef.current = true;
       setToolUI({ kind: 'resource', resourceType: 'all' });
+      ensureCrisisCardOnScreen(CARD_RENDER_SETTLE_MS);
       // Counted for the study; never unmutes (lib/speakerMute.ts). The card
       // pins "Tap to hear the assistant" while the voice is muted.
       speakerApi.crisisSignal();
@@ -3092,6 +3138,7 @@ export default function App() {
     // count above; the call's audio is not touched (lib/mediumCrisisCard.ts).
     const onMediumResources = (data: { severity?: unknown } | undefined, verdict: CardVerdict) => {
       if (verdict === 'skip') return;
+      if (verdict === 'reopen') return ensureCrisisCardOnScreen();
       onVoiceMediumResources(data, () =>
         applyToolSlot(slotWithMediumCard(toolSlotRef.current, { kind: 'resource', resourceType: 'all' })),
       );
@@ -4226,7 +4273,17 @@ export default function App() {
   useEffect(() => {
     const id = requestAnimationFrame(() => cardDelivery.check());
     return () => cancelAnimationFrame(id);
-  }, [cardDelivery, toolUI, moderationRecovery, handoff, hasPostSession, signedOutShown, studyStatusBlock, sessionId]);
+  }, [
+    cardDelivery,
+    toolUI,
+    raisedCrisisCard,
+    moderationRecovery,
+    handoff,
+    hasPostSession,
+    signedOutShown,
+    studyStatusBlock,
+    sessionId,
+  ]);
   useEffect(() => {
     const id = setInterval(() => cardDelivery.tick(), 1000);
     const onVisible = () => {
@@ -4243,7 +4300,10 @@ export default function App() {
   useEffect(() => {
     if (!isSessionActive || !sessionId) return;
     cardDelivery.resume(sessionId); // nothing, unless its watch was dropped
-    return () => cardDelivery.endWatch(sessionId);
+    return () => {
+      cardDelivery.endWatch(sessionId);
+      setRaisedCrisisCard(false); // the raised card belongs to the session that ended
+    };
   }, [cardDelivery, isSessionActive, sessionId]);
   useEffect(() => {
     const onVisibility = () => videoGrantRef.current?.setHidden(document.visibilityState === 'hidden');
@@ -4519,12 +4579,16 @@ export default function App() {
       <ToolOverlays
         ui={toolUI}
         onClose={() => {
-          // Closing the crisis card counts as having seen it: it is confirmed
-          // to the server and never opened again by a re-send.
-          if (toolSlotRef.current.shown?.kind === 'resource') cardDelivery.dismissed();
+          // Before it leaves the screen: closing a card that lists 988 while
+          // it is on screen counts as having seen it; closing it unseen
+          // (Escape under another screen) does not, and closing any other
+          // overlay says nothing about the crisis card.
+          const closing = toolSlotRef.current.shown;
+          if (closing?.kind === 'resource') {
+            cardDelivery.closed(resourceCardListsCrisisNumbers(closing.resourceType));
+          }
           applyToolSlot(closeOverlay(toolSlotRef.current));
         }}
-        raiseCrisisCard={crisisCardRaised}
         onShareText={(text) => {
           sendTextMessage(text);
           // Only journal uses onShareText; keep it for "Download my work" (ai-therapist-76).
@@ -4586,6 +4650,21 @@ export default function App() {
         agentVoiceMuted={isSessionActive && sessionType === 'realtime' && speakerMuted}
         onUnmuteAgentVoice={() => speakerApi.set(false)}
       />
+
+      {/* The server's crisis card, above every overlay that does not carry the
+          crisis numbers, when it could not be shown any other way. Only with
+          system_config.crisis_card_redelivery on (ensureCrisisCardOnScreen). */}
+      {raisedCrisisCard && (
+        <RaisedCrisisCard
+          onClose={() => {
+            cardDelivery.closed(true); // before it leaves the screen
+            setRaisedCrisisCard(false);
+          }}
+          onUnmuteAgentVoice={
+            isSessionActive && sessionType === 'realtime' && speakerMuted ? () => speakerApi.set(false) : undefined
+          }
+        />
+      )}
 
       {/* Content-filter recovery (incident 2026-09-11). z-[70] — above every
           other overlay, including quiet hours: a participant whose session was

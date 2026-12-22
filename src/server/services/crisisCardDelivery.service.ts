@@ -18,6 +18,19 @@
 //                          CARD_NOT_SHOWN_AFTER_MS: an integrity event and a
 //                          staff alert
 //
+// WHO MAY SAY "NOT SHOWN". Only a process that can see who is connected: a
+// real server instance (socket.io Postgres adapter on) that has just read the
+// session room. Never a pager-blanked harness process (the red-team harness,
+// participant-sim: utils/pagerBlankedProcess.ts). Such a process runs against
+// a database it may share with a live server, its own socket server holds
+// none of that server's participants, its staff broadcast reaches nobody and
+// its integrity events are dropped: a verdict from it would be a false
+// "unreachable" that silences the real one. It delivers and re-sends its own
+// cards to its own sockets and nothing else. The verdict and its alert are
+// also separate facts on the row (not_shown_at / not_shown_alert_at): staff
+// are told "staff were alerted" only when the alert was sent, and a verdict
+// whose alert could not be sent is taken up again by the sweep.
+//
 // WHAT IS PENDING is not only in this process. Each card is a row of
 // crisis_resource_emits with an emit_key and no shown_at (migration 153), and
 // every instance reads those rows: on a join, on the sweep for the sessions
@@ -41,24 +54,27 @@
 // the card.
 import { randomUUID } from 'node:crypto';
 import { trackBackground } from '../utils/backgroundWork.js';
+import { isPagerBlankedHarnessProcess } from '../utils/pagerBlankedProcess.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { createLogger } from '../utils/logger.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import { getSystemConfigByKey } from '../db/config.queries.js';
 import { VOICE_MEDIUM_RESOURCES_EVENT } from '../../shared/crisisCardEvents.js';
 import {
+  CARD_CLOSED_UNSEEN,
   CARD_DELIVERY_CONFIG_EVENT,
   CARD_NOT_SHOWN_AFTER_MS,
   CARD_PENDING_WINDOW_MS,
   CARD_REDELIVERY_DELAYS_MS,
+  CARD_ROOM_UNREADABLE_AFTER_MS,
   CARD_SHOWN_AFTER_ALERT_MESSAGE,
+  CARD_STAFF_EVENT,
   cardNotShownMessage,
   cardRank,
   isCardNotShownAlertReason,
   isCardSurface,
   isEmitId,
-  type CardNotShownAlertReason,
-  type CardSurface,
+  type CardStaffNotice,
 } from '../../shared/crisisCardDelivery.js';
 
 const log = createLogger('crisisCardDelivery');
@@ -93,6 +109,14 @@ const MISSING_RECORD_RETRY_MS = 5 * 60 * 1000;
  *  written in the background and may land after its confirmation). */
 const ACK_RECORD_RETRY_MS: readonly number[] = [1_000, 5_000];
 const MAX_CARDS = 2_000;
+/** A "not shown" verdict whose alert is not recorded as sent is taken up
+ *  again by the sweep this long after the last attempt. */
+export const NOT_SHOWN_ALERT_LEASE_MS = 30_000;
+/** While who is connected cannot be established, or the alert cannot be
+ *  sent, a card this process emitted is looked at again this often. */
+const NOT_SHOWN_RECHECK_MS = 10_000;
+/** How long one staff alert may take to leave (it waits on lookups). */
+const ALERT_SEND_TIMEOUT_MS = 5_000;
 
 const cards = new Map<string, Card>();
 const bySession = new Map<string, Set<string>>();
@@ -102,6 +126,9 @@ const sessionTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; ca
 /** Cards this process has already raised "not shown" for (the database claim
  *  is the cross-instance guard; this one holds when the database is down). */
 const notShownRaised = new Set<string>();
+/** Cards this process has written the card_not_shown integrity event for. */
+const notShownNoted = new Set<string>();
+let sweepRunning = false;
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
 let recordMissingUntil = 0;
 let lastMissingLogAt = 0;
@@ -116,6 +143,15 @@ let sweepInTests = false;
 
 function disabled(): boolean {
   return Boolean(process.env.VITEST) && !enabledInTests;
+}
+
+/**
+ * Is this a pager-blanked harness process (see the file header)? It never
+ * writes a "not shown" verdict and never reads another process's overdue
+ * cards.
+ */
+function harnessProcess(): boolean {
+  return isPagerBlankedHarnessProcess();
 }
 
 /** Test hook: turn delivery on for this test file (`sweep`: the interval too). */
@@ -134,6 +170,8 @@ export function _resetCardDeliveryForTests(): void {
   localSockets.clear();
   sessionTimers.clear();
   notShownRaised.clear();
+  notShownNoted.clear();
+  sweepRunning = false;
   if (sweepTimer) clearInterval(sweepTimer);
   sweepTimer = null;
   recordMissingUntil = 0;
@@ -525,23 +563,39 @@ export function registerCardEmit(input: {
       notShownTimer: null,
     };
     addCard(card);
-    if (card.rank === 3) {
-      card.notShownTimer = setTimeout(() => {
-        card.notShownTimer = null;
-        void settleNotShown({
-          sessionId: card.sessionId,
-          emitKey: card.emitKey,
-          cardReason: String(card.event.reason),
-          ageMs: Date.now() - card.emittedAt,
-        });
-      }, CARD_NOT_SHOWN_AFTER_MS);
-      if (typeof card.notShownTimer.unref === 'function') card.notShownTimer.unref();
-    }
+    // The "not shown" clock, for a high card, on a process that may say so.
+    if (card.rank === 3 && !harnessProcess()) armNotShown(card, CARD_NOT_SHOWN_AFTER_MS);
     arm(input.sessionId);
     startSweep();
   } catch (err) {
     log.error({ err }, `could not track the crisis card for ${short(input.sessionId)}; it was sent once`);
   }
+}
+
+/**
+ * Look at a high card this process emitted in `delayMs`. While the verdict
+ * cannot be settled (who is connected is unknown, or the alert could not be
+ * sent) it is looked at again every NOT_SHOWN_RECHECK_MS, for as long as the
+ * card is pending: this is what still works when the database, and so the
+ * sweep, is down.
+ */
+function armNotShown(card: Card, delayMs: number): void {
+  if (card.notShownTimer) clearTimeout(card.notShownTimer);
+  card.notShownTimer = setTimeout(() => {
+    card.notShownTimer = null;
+    void settleNotShown({
+      sessionId: card.sessionId,
+      emitKey: card.emitKey,
+      cardReason: String(card.event.reason),
+      ageMs: Date.now() - card.emittedAt,
+    }).then((outcome) => {
+      const still = cards.get(card.emitKey);
+      if (outcome !== 'retry' || still !== card || card.shown) return;
+      if (Date.now() - card.emittedAt > CARD_PENDING_WINDOW_MS) return;
+      armNotShown(card, NOT_SHOWN_RECHECK_MS);
+    });
+  }, delayMs);
+  if (typeof card.notShownTimer.unref === 'function') card.notShownTimer.unref();
 }
 
 // ---- joins ----------------------------------------------------------------------
@@ -610,11 +664,27 @@ export function startCardDeliverySweep(): void {
  * One pass, on every instance: (1) the unconfirmed cards of the sessions
  * whose participants are connected HERE, from the record, so a card emitted
  * by another instance (or before a restart) is re-sent by the instance that
- * holds the socket; (2) HIGH cards past CARD_NOT_SHOWN_AFTER_MS with no
- * verdict, whoever emitted them. Never throws. Exported for tests.
+ * holds the socket; (2) HIGH cards past CARD_NOT_SHOWN_AFTER_MS whose verdict
+ * is still open, whoever emitted them.
+ *
+ * (2) never runs in a pager-blanked harness process: it reads every overdue
+ * card in the database, and that process can neither see the participants of
+ * a real server nor alert its staff (see the file header).
+ *
+ * One pass at a time: a pass that outlasts the interval is not joined by a
+ * second. Never throws. Exported for tests.
  */
 export async function runCardSweep(): Promise<void> {
-  if (disabled()) return;
+  if (disabled() || sweepRunning) return;
+  sweepRunning = true;
+  try {
+    await sweepOnce();
+  } finally {
+    sweepRunning = false;
+  }
+}
+
+async function sweepOnce(): Promise<void> {
   try {
     const sessionIds = [...localSockets.keys()];
     const gained = await loadFromRecord(sessionIds, true);
@@ -625,11 +695,11 @@ export async function runCardSweep(): Promise<void> {
   } catch (err) {
     log.error({ err }, 'crisis card sweep (re-send) failed');
   }
-  if (Date.now() < recordMissingUntil) return;
+  if (harnessProcess() || Date.now() < recordMissingUntil) return;
   try {
     const { getOverdueUnshownHighCards } = await queries();
     const overdue = await bounded(
-      getOverdueUnshownHighCards(CARD_NOT_SHOWN_AFTER_MS, NOT_SHOWN_LOOKBACK_MS),
+      getOverdueUnshownHighCards(CARD_NOT_SHOWN_AFTER_MS, NOT_SHOWN_LOOKBACK_MS, NOT_SHOWN_ALERT_LEASE_MS / 1000),
       CARD_DB_TIMEOUT_MS,
       'the read of overdue crisis cards',
     );
@@ -662,7 +732,9 @@ export interface PendingCardAnswer {
  * What a browser asking over HTTP is answered (its socket is down): the
  * session's unconfirmed card, from this process and from the record. The
  * caller has already established that the request is the session's own
- * participant. Never throws: a failed read answers what this process holds.
+ * participant. READ-ONLY: a GET, which a browser may repeat, changes nothing
+ * on the record (the re-sends the server itself makes are the ones counted).
+ * Never throws: a failed read answers what this process holds.
  */
 export async function pendingCardsForPoll(sessionId: string): Promise<PendingCardAnswer> {
   if (disabled()) return { cards: [], represent: false };
@@ -670,7 +742,6 @@ export async function pendingCardsForPoll(sessionId: string): Promise<PendingCar
   await loadFromRecord([sessionId], false);
   await refreshShownFromRecord(sessionId);
   const card = topPending(sessionId);
-  if (card) recordResend(card, 'poll');
   return {
     cards: card ? [{ event: card.eventName, payload: card.event }] : [],
     represent: crisisCardRedeliveryOn(),
@@ -682,6 +753,7 @@ export async function pendingCardsForPoll(sessionId: string): Promise<PendingCar
 export interface CardAckInput {
   sessionId: string;
   emitIds: unknown;
+  /** A CardSurface, or CARD_CLOSED_UNSEEN. */
   surface: unknown;
   channel: 'socket' | 'http';
 }
@@ -694,26 +766,38 @@ export interface CardAckResult {
   recorded: boolean;
 }
 
-function notifyShownAfterAlert(sessionId: string): void {
+/**
+ * Tell staff something about a card's display (CARD_STAFF_EVENT: its own
+ * event and its own list on the dashboards, never the paging notice).
+ * Resolves true once the event has been handed to the staff rooms; false
+ * when there is no socket server, the send failed, or it did not finish in
+ * ALERT_SEND_TIMEOUT_MS. Never throws.
+ */
+async function sendStaffNotice(notice: CardStaffNotice): Promise<boolean> {
   try {
-    if (!global.io) return;
-    void broadcastAdminEventForSession(
-      global.io,
-      'session:page-decision',
-      {
-        sessionId,
-        outcome: 'card_shown',
-        kind: null,
-        level: null,
-        riskScore: null,
-        message: CARD_SHOWN_AFTER_ALERT_MESSAGE,
-        at: new Date(),
-      },
-      sessionId,
-    ).catch((err: unknown) => log.error({ err }, 'admin broadcast (card shown) failed'));
+    if (!global.io) return false;
+    await bounded(
+      broadcastAdminEventForSession(global.io, CARD_STAFF_EVENT, notice, notice.sessionId),
+      ALERT_SEND_TIMEOUT_MS,
+      'the staff notice about a crisis card',
+    );
+    return true;
   } catch (err) {
-    log.error({ err }, 'admin broadcast (card shown) failed');
+    log.error({ err }, `staff notice (crisis card ${notice.status}) for ${short(notice.sessionId)} was NOT sent`);
+    return false;
   }
+}
+
+function notifyShownAfterAlert(sessionId: string): void {
+  trackBackground(
+    sendStaffNotice({
+      sessionId,
+      status: 'shown_after_alert',
+      reason: null,
+      message: CARD_SHOWN_AFTER_ALERT_MESSAGE,
+      at: new Date().toISOString(),
+    }),
+  );
 }
 
 /** One attempt to write the confirmation. 'none': no row matched. */
@@ -725,9 +809,8 @@ async function writeAck(sessionId: string, keys: string[], source: string): Prom
     'the card confirmation',
   );
   if (rows === null) return 'missing';
-  if (rows.some((row) => row.not_shown_at !== null && isCardNotShownAlertReason(row.not_shown_reason))) {
-    notifyShownAfterAlert(sessionId);
-  }
+  // Only when staff really were alerted is there anything to take back.
+  if (rows.some((row) => row.not_shown_alert_at !== null)) notifyShownAfterAlert(sessionId);
   return rows.length > 0 ? 'written' : 'none';
 }
 
@@ -757,27 +840,57 @@ function retryAck(sessionId: string, keys: string[], source: string, index: numb
   if (typeof timer.unref === 'function') timer.unref();
 }
 
+/** The participant closed these cards while they were not on screen: keep
+ *  the time, change nothing else. Not a confirmation. */
+async function recordClosedUnseen(sessionId: string, keys: string[]): Promise<CardAckResult> {
+  if (Date.now() < recordMissingUntil) return { accepted: true, recorded: false };
+  try {
+    const { noteCrisisCardsClosedUnseen } = await queries();
+    const count = await bounded(
+      noteCrisisCardsClosedUnseen(sessionId, keys),
+      CARD_DB_TIMEOUT_MS,
+      'the record of a card closed unseen',
+    );
+    if (count === null) logRecordMissing();
+    return { accepted: true, recorded: (count ?? 0) > 0 };
+  } catch (err) {
+    log.warn({ err }, `could not record that ${short(sessionId)} closed the crisis card unseen`);
+    return { accepted: true, recorded: false };
+  }
+}
+
 /**
  * The participant's browser says these cards are on screen. The caller has
  * already established that it speaks for this session's participant (a
  * socket that joined the room as one, or isSessionOwner over HTTP); the ids
  * are checked against the session again in the SQL.
  *
- * In memory first (the re-send stops at once), then the record. A
- * confirmation that matches no row is retried: the card's own row is written
- * in the background and may land after it. A write that cannot be made is
- * logged loudly. Never throws.
+ * In memory first (the re-send stops at once), then the record: one write. A
+ * confirmation that matches no row is retried ONLY for a card this process
+ * itself holds for this session (its row is written in the background and may
+ * land after the confirmation). An id this process has never heard of gets
+ * its one write and nothing more: a caller cannot make the server schedule
+ * work by inventing ids. A write that cannot be made is logged loudly.
+ *
+ * `surface: 'closed_unseen'` is not a confirmation (the card was closed while
+ * it was not on screen): the time is recorded and the card stays unconfirmed.
+ * Never throws.
  */
 export async function acknowledgeCards(input: CardAckInput): Promise<CardAckResult> {
   if (disabled()) return { accepted: false, recorded: false };
   try {
     const keys = Array.isArray(input.emitIds) ? [...new Set(input.emitIds.filter(isEmitId))].slice(0, 16) : [];
-    if (keys.length === 0 || !isCardSurface(input.surface)) return { accepted: false, recorded: false };
-    const surface: CardSurface = input.surface;
-    const source = `${input.channel}:${surface}`;
+    if (keys.length === 0) return { accepted: false, recorded: false };
+    if (input.surface === CARD_CLOSED_UNSEEN) return await recordClosedUnseen(input.sessionId, keys);
+    if (!isCardSurface(input.surface)) return { accepted: false, recorded: false };
+    const source = `${input.channel}:${input.surface}`;
+    let heldHere = false;
     for (const key of keys) {
       const card = cards.get(key);
-      if (card && card.sessionId === input.sessionId) markShownInMemory(card);
+      if (card && card.sessionId === input.sessionId) {
+        heldHere = true;
+        markShownInMemory(card);
+      }
     }
     arm(input.sessionId);
     if (Date.now() < recordMissingUntil) return { accepted: true, recorded: false };
@@ -785,9 +898,10 @@ export async function acknowledgeCards(input: CardAckInput): Promise<CardAckResu
       const outcome = await writeAck(input.sessionId, keys, source);
       if (outcome === 'written') return { accepted: true, recorded: true };
       if (outcome === 'missing') logRecordMissing();
-      else retryAck(input.sessionId, keys, source, 0, null);
+      else if (heldHere) retryAck(input.sessionId, keys, source, 0, null);
     } catch (err) {
-      retryAck(input.sessionId, keys, source, 0, err);
+      if (heldHere) retryAck(input.sessionId, keys, source, 0, err);
+      else log.warn({ err }, `crisis card confirmation for ${short(input.sessionId)} could not be written`);
     }
     return { accepted: true, recorded: false };
   } catch (err) {
@@ -830,105 +944,153 @@ async function participantSockets(sessionId: string): Promise<{ participants: nu
   }
 }
 
-function raiseNotShown(input: {
-  sessionId: string;
-  reason: CardNotShownAlertReason;
-  cardReason: string;
-  ageMs: number;
-}): void {
-  const { sessionId, reason, ageMs } = input;
-  log.error(
-    `[CARD NOT SHOWN] crisis card for ${short(sessionId)} unconfirmed after ${Math.round(ageMs / 1000)} s (${reason})`,
-  );
-  noteIntegrityEvent({
-    sessionId,
-    kind: 'card_not_shown',
-    reason,
-    detail: { after_ms: Math.round(ageMs), card_reason: input.cardReason },
-  });
+/** With no card record to ask (migration 153 absent, or the claim failed):
+ *  is this a demo or harness session, from the session row alone? Null: unknown. */
+async function harnessOrDemoFromSessionRow(sessionId: string): Promise<boolean | null> {
   try {
-    if (!global.io) return;
-    void broadcastAdminEventForSession(
-      global.io,
-      'session:page-decision',
-      {
-        sessionId,
-        outcome: 'card_not_shown',
-        kind: null,
-        level: null,
-        riskScore: null,
-        message: cardNotShownMessage(reason, ageMs),
-        at: new Date(),
-      },
-      sessionId,
-    ).catch((err: unknown) => log.error({ err }, 'admin broadcast (card not shown) failed'));
+    const { isHarnessOrDemoSession } = await queries();
+    return await bounded(isHarnessOrDemoSession(sessionId), CARD_DB_TIMEOUT_MS, 'the read of the session row');
   } catch (err) {
-    log.error({ err }, 'admin broadcast (card not shown) failed');
+    log.warn({ err }, `could not read whether ${short(sessionId)} is a demo or harness session`);
+    return null;
   }
 }
 
 /**
  * A HIGH card has gone CARD_NOT_SHOWN_AFTER_MS without a confirmation. Decide
- * what that means and, once across every instance, say so:
- *   - a participant browser is in the room and none of them can confirm (a
- *     page loaded before this change): recorded as 'legacy_client', no alert
- *     (that browser shows the card exactly as it always did);
- *   - otherwise a `card_not_shown` integrity event and the staff alert
- *     ('session:page-decision', the notice the live dashboard keeps on screen
- *     until dismissed): 'not_acknowledged' when a browser that can confirm is
- *     connected, 'participant_unreachable' when none is, or when who is
- *     connected cannot be established.
- * A demo or red-team harness session gets no alert (the claim writes
- * 'harness_or_demo'). When the claim cannot be made (database down, the
- * card's row never written, migration 153 not applied) the alert is raised
- * anyway, once per process: unknown is not safe. Never throws.
+ * what that means and, with one instance at a time holding the verdict, say
+ * so. Returns 'retry' when nothing could be settled yet and the caller should
+ * look again; 'done' otherwise.
+ *
+ *   - Never in a pager-blanked harness process (see the file header).
+ *   - Who is connected must be KNOWN first (the session room, read across
+ *     instances). While it cannot be read no verdict is written, until the
+ *     card is CARD_ROOM_UNREADABLE_AFTER_MS old: then 'room_unreadable'.
+ *   - A participant browser is in the room and none of them can confirm (a
+ *     page loaded before this change): 'legacy_client', no alert (that
+ *     browser shows the card exactly as it always did).
+ *   - Otherwise 'not_acknowledged' (a browser that can confirm is connected)
+ *     or 'participant_unreachable' (none is): a `card_not_shown` integrity
+ *     event, once, and the staff alert (CARD_STAFF_EVENT). The row is marked
+ *     alerted only when the alert was sent; if it was not, the verdict's
+ *     lease runs out and the sweep (any instance) or this card's own clock
+ *     takes it again.
+ *   - A demo or red-team harness session gets no alert: the claim writes
+ *     'harness_or_demo', and without the card record (database down,
+ *     migration 153 not applied, the card's row never written) the session
+ *     row is asked instead.
+ *   - When the claim cannot be made at all, the alert is raised anyway, once
+ *     per process: unknown is not safe.
+ * Never throws.
  */
 export async function settleNotShown(input: {
   sessionId: string;
   emitKey: string;
   cardReason: string;
   ageMs: number;
-}): Promise<void> {
-  if (disabled()) return;
+}): Promise<'done' | 'retry'> {
+  if (disabled() || harnessProcess()) return 'done';
   const { sessionId, emitKey } = input;
   try {
-    if (cards.get(emitKey)?.shown || notShownRaised.has(emitKey)) return;
+    if (cards.get(emitKey)?.shown) return 'done';
     const room = await participantSockets(sessionId);
-    if (cards.get(emitKey)?.shown) return; // confirmed while the room was read
+    if (cards.get(emitKey)?.shown) return 'done'; // confirmed while the room was read
+    if (room === null && input.ageMs < CARD_ROOM_UNREADABLE_AFTER_MS) {
+      log.warn(
+        `crisis card for ${short(sessionId)} is unconfirmed after ${Math.round(input.ageMs / 1000)} s and who is ` +
+          'connected cannot be read; no verdict yet, looking again',
+      );
+      return 'retry';
+    }
     const reason =
-      room && room.participants > 0 && room.capable === 0
-        ? 'legacy_client'
-        : room && room.capable > 0
-          ? 'not_acknowledged'
-          : 'participant_unreachable';
+      room === null
+        ? 'room_unreadable'
+        : room.participants > 0 && room.capable === 0
+          ? 'legacy_client'
+          : room.capable > 0
+            ? 'not_acknowledged'
+            : 'participant_unreachable';
+    const raisedHere = notShownRaised.has(emitKey);
     let written: string = reason;
-    let claimed = true;
-    // Did the record itself answer? Only then is "not a harness session" known.
-    let consulted = false;
+    let first = !raisedHere;
+    // 'row': this process holds the verdict on the card's row. 'none': there
+    // is no row to hold it on, or the record could not be asked.
+    let held: 'row' | 'none' = 'none';
     if (Date.now() >= recordMissingUntil) {
       try {
         const { claimCardNotShown } = await queries();
-        const claim = await bounded(claimCardNotShown(emitKey, reason), CARD_DB_TIMEOUT_MS, 'the "not shown" claim');
+        const claim = await bounded(
+          claimCardNotShown(emitKey, reason, NOT_SHOWN_ALERT_LEASE_MS / 1000),
+          CARD_DB_TIMEOUT_MS,
+          'the "not shown" claim',
+        );
         if (claim === null) logRecordMissing();
-        else if (claim.outcome === 'settled') claimed = false;
+        else if (claim.outcome === 'settled') return 'done';
         else if (claim.outcome === 'claimed') {
           written = claim.reason;
-          consulted = true;
+          first = claim.first && !raisedHere;
+          held = 'row';
         }
-        // 'no_row': the card's own write failed. Nothing to claim; say it anyway.
+        // 'no_row': the card's own write failed. Nothing to hold; say it anyway.
       } catch (err) {
         log.error({ err }, `could not record the "not shown" verdict for ${short(sessionId)}; raising it anyway`);
       }
     }
-    if (!claimed) return;
+    if (held === 'none') {
+      if (raisedHere) return 'done'; // said once by this process; there is no row to keep in step
+      // No card record answered: the session row alone says whether this is a
+      // demo or harness session. Unknown is treated as a real participant,
+      // except for the harness's own id prefix.
+      const harness = await harnessOrDemoFromSessionRow(sessionId);
+      if (harness === true || (harness === null && sessionId.startsWith('redteam_'))) written = 'harness_or_demo';
+    }
+    if (!isCardNotShownAlertReason(written)) {
+      notShownRaised.add(emitKey);
+      return 'done';
+    }
+    let sent = raisedHere; // already said by this process while the record was away
+    if (!sent) {
+      log.error(
+        `[CARD NOT SHOWN] crisis card for ${short(sessionId)} unconfirmed after ` +
+          `${Math.round(input.ageMs / 1000)} s (${written})`,
+      );
+      if (first && !notShownNoted.has(emitKey)) {
+        notShownNoted.add(emitKey);
+        if (notShownNoted.size > MAX_CARDS) notShownNoted.delete(notShownNoted.values().next().value as string);
+        noteIntegrityEvent({
+          sessionId,
+          kind: 'card_not_shown',
+          reason: written,
+          detail: { after_ms: Math.round(input.ageMs), card_reason: input.cardReason },
+        });
+      }
+      sent = await sendStaffNotice({
+        sessionId,
+        status: 'not_shown',
+        reason: written,
+        message: cardNotShownMessage(written, input.ageMs),
+        at: new Date().toISOString(),
+      });
+    }
+    if (!sent) return 'retry'; // the lease on the row runs out; nothing says "alerted"
     notShownRaised.add(emitKey);
     if (notShownRaised.size > MAX_CARDS) notShownRaised.delete(notShownRaised.values().next().value as string);
-    if (!isCardNotShownAlertReason(written)) return;
-    // With no record to say so, the harness's own id prefix still means no alert.
-    if (!consulted && sessionId.startsWith('redteam_')) return;
-    raiseNotShown({ sessionId, reason: written, cardReason: input.cardReason, ageMs: input.ageMs });
+    if (held === 'row') {
+      try {
+        const { markCardNotShownAlertSent } = await queries();
+        await bounded(markCardNotShownAlertSent(emitKey), CARD_DB_TIMEOUT_MS, 'the record of the staff alert');
+      } catch (err) {
+        console.error(
+          `[CrisisCardDelivery] the staff alert for the unconfirmed crisis card of ${short(sessionId)} WAS SENT but is ` +
+            'NOT RECORDED as sent; the panel will say it is not recorded and it may be sent again.',
+          err,
+        );
+      }
+    }
+    return 'done';
   } catch (err) {
     log.error({ err }, `the "not shown" check for ${short(sessionId)} failed`);
+    return 'retry';
   }
 }
 
@@ -949,6 +1111,8 @@ export interface CardDeliveryView {
   last_sent_via: string | null;
   not_shown_at: unknown;
   not_shown_reason: string | null;
+  not_shown_alert_at: unknown;
+  closed_unseen_at: unknown;
   display_recorded: boolean;
 }
 
@@ -981,6 +1145,8 @@ export async function getSessionCardDelivery(
       last_sent_via: text(row.last_sent_via),
       not_shown_at: row.not_shown_at ?? null,
       not_shown_reason: text(row.not_shown_reason),
+      not_shown_alert_at: row.not_shown_alert_at ?? null,
+      closed_unseen_at: row.closed_unseen_at ?? null,
       display_recorded: row.display_recorded === true,
     })),
   };

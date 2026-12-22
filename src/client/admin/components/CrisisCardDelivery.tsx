@@ -1,8 +1,8 @@
 // Crisis panels: was the crisis card (988, text line, 911) that code sent to
 // this session's participant actually on their screen? (harness PRD wave 3,
 // audit rows 1 and 2.) One line per card: "Shown at <time>", "NOT CONFIRMED
-// SHOWN" (staff were alerted), "Sent, not confirmed shown", or sent to a
-// browser that cannot confirm. Backed by
+// SHOWN" (with "staff were alerted" only when the alert was really sent),
+// "Sent, not confirmed shown", or sent to a browser that cannot confirm. Backed by
 // GET /admin/api/sessions/:id/crisis-cards: reasons, severities and times
 // only, no participant text. Renders nothing for a session with no card.
 import { useEffect, useState } from 'react';
@@ -37,6 +37,7 @@ export const CARD_REASON_LABEL: Record<string, string> = {
 const TONE: Record<CardDeliveryState, string> = {
   shown: 'text-green-800',
   not_shown_alerted: 'text-red-800 font-semibold',
+  not_shown_alert_unsent: 'text-red-800 font-semibold',
   not_confirmed: 'text-amber-800',
   unconfirmable: 'text-gray-700',
   display_not_recorded: 'text-gray-600',

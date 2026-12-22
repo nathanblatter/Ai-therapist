@@ -11,6 +11,9 @@ DROP INDEX IF EXISTS idx_crisis_resource_emits_unshown;
 DROP INDEX IF EXISTS idx_crisis_resource_emits_emit_key;
 
 ALTER TABLE crisis_resource_emits
+  DROP COLUMN IF EXISTS closed_unseen_at,
+  DROP COLUMN IF EXISTS not_shown_alert_try_at,
+  DROP COLUMN IF EXISTS not_shown_alert_at,
   DROP COLUMN IF EXISTS not_shown_reason,
   DROP COLUMN IF EXISTS not_shown_at,
   DROP COLUMN IF EXISTS last_sent_via,

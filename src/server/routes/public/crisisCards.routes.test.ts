@@ -21,7 +21,7 @@ vi.mock('../../services/crisisCardDelivery.service.js', () => ({
 vi.mock('../../middleware/caseload.js', () => ({ canAdminAccessSessionLive: m.canAdminAccessSessionLive }));
 vi.mock('../../middleware/org.js', () => ({ orgIdFor: m.orgIdFor }));
 
-import crisisCardsRoutes from './crisisCards.routes.js';
+import crisisCardsRoutes, { CARD_ACK_LIMIT_PER_MIN, CARD_POLL_LIMIT_PER_MIN } from './crisisCards.routes.js';
 
 const SESSION_ID = 'sess-1';
 const EMIT_ID = '0b0f2a52-6f0e-4d2a-9d55-3f1f5a8f1c11';
@@ -149,5 +149,54 @@ describe('POST /api/sessions/:id/crisis-cards/ack', () => {
   it('a session that does not exist is a 404', async () => {
     m.getSessionAccessInfo.mockResolvedValue(null);
     await request(makeApp(OWNER_BY_COOKIE)).post(ACK).send(body).expect(404);
+  });
+});
+
+describe('both routes are rate-limited', () => {
+  it('the poll: past the limit a 429, which the browser reads as "ask again", and the card is not read', async () => {
+    const app = makeApp(OWNER_BY_COOKIE);
+    const agent = request(app);
+    const statuses: number[] = [];
+    for (let n = 0; n < CARD_POLL_LIMIT_PER_MIN + 3; n++) statuses.push((await agent.get(PENDING)).status);
+    expect(statuses.filter((status) => status === 200)).toHaveLength(CARD_POLL_LIMIT_PER_MIN);
+    expect(statuses.slice(CARD_POLL_LIMIT_PER_MIN)).toEqual([429, 429, 429]);
+    expect(m.pendingCardsForPoll).toHaveBeenCalledTimes(CARD_POLL_LIMIT_PER_MIN);
+  });
+
+  it('the confirmation: past the limit a 429 and nothing is recorded', async () => {
+    const app = makeApp(OWNER_BY_COOKIE);
+    const agent = request(app);
+    const statuses: number[] = [];
+    for (let n = 0; n < CARD_ACK_LIMIT_PER_MIN + 2; n++) {
+      statuses.push((await agent.post(ACK).send({ emitIds: [EMIT_ID], surface: 'card' })).status);
+    }
+    expect(statuses.filter((status) => status === 200)).toHaveLength(CARD_ACK_LIMIT_PER_MIN);
+    expect(statuses.slice(CARD_ACK_LIMIT_PER_MIN)).toEqual([429, 429]);
+    expect(m.acknowledgeCards).toHaveBeenCalledTimes(CARD_ACK_LIMIT_PER_MIN);
+  });
+
+  it('a request that is refused for who it is still counts: probing other sessions is limited too', async () => {
+    const app = makeApp({ ownedSessions: ['sess-2'] });
+    const agent = request(app);
+    let last = 0;
+    for (let n = 0; n < CARD_POLL_LIMIT_PER_MIN + 1; n++) last = (await agent.get(PENDING)).status;
+    expect(last).toBe(429);
+    expect(m.pendingCardsForPoll).not.toHaveBeenCalled();
+  });
+});
+
+describe('a card closed while it was not on screen', () => {
+  it('is passed on as what it is, not as a confirmation', async () => {
+    m.acknowledgeCards.mockResolvedValue({ accepted: true, recorded: true });
+    await request(makeApp(OWNER_BY_COOKIE))
+      .post(ACK)
+      .send({ emitIds: [EMIT_ID], surface: 'closed_unseen' })
+      .expect(200);
+    expect(m.acknowledgeCards).toHaveBeenCalledExactlyOnceWith({
+      sessionId: SESSION_ID,
+      emitIds: [EMIT_ID],
+      surface: 'closed_unseen',
+      channel: 'http',
+    });
   });
 });

@@ -9,6 +9,7 @@ import {
   crisisNumbersOnScreen,
   fetchPendingCards,
   postCardAck,
+  scrollCrisisNumbersIntoView,
   type CardDeliveryDeps,
   type PendingCardAnswer,
 } from './crisisCardDelivery';
@@ -192,37 +193,101 @@ describe('the confirmation reaches the server one way or another', () => {
   });
 });
 
-describe('rule 2: a dismissed card counts as shown and is never opened again', () => {
-  it('closing it confirms it as dismissed, and a re-send of it is skipped', async () => {
+describe('rule 2: closing the card counts as shown only if it was on screen at that moment', () => {
+  it('closed while on screen, before the screen check saw it: confirmed as dismissed, and never opened again', async () => {
     const h = harness();
     h.delivery.watch(S, vi.fn());
     h.delivery.receive(S, A);
-    h.delivery.dismissed(); // closed before the screen check saw it (Escape under another dialog)
+    h.world.surface = 'card'; // topmost and visible as the close happens
+    h.delivery.closed(true);
     await h.flush();
     expect(h.socketAck).toHaveBeenCalledExactlyOnceWith(S, [A], 'dismissed');
     h.delivery.setRepresent(true);
     expect(h.delivery.receive(S, A)).toBe('skip'); // even with re-presentation on
   });
 
-  it('a card already confirmed as shown is not re-confirmed as dismissed when it is closed', async () => {
+  it('closed while NOT on screen (Escape under another screen, a hidden tab): told as closed_unseen, NOT confirmed', async () => {
+    const h = harness();
+    h.delivery.watch(S, vi.fn());
+    h.delivery.receive(S, A);
+    h.world.surface = null;
+    h.delivery.closed(true);
+    await h.flush();
+    expect(h.socketAck).toHaveBeenCalledExactlyOnceWith(S, [A], 'closed_unseen');
+    expect(h.delivery.state()).toMatchObject({ awaiting: [A], shown: [] });
+    // Said once, however many times it is closed again.
+    h.delivery.closed(true);
+    await h.flush();
+    expect(h.socketAck).toHaveBeenCalledTimes(1);
+    // Switch off: a re-send still changes nothing on screen. Switch on: it may come back.
+    expect(h.delivery.receive(S, A)).toBe('skip');
+    h.delivery.setRepresent(true);
+    expect(h.delivery.receive(S, A)).toBe('reopen');
+    // And when the numbers do get on screen it is confirmed as any card is.
+    h.world.surface = 'card';
+    h.delivery.check();
+    await h.flush();
+    expect(h.socketAck).toHaveBeenLastCalledWith(S, [A], 'card');
+  });
+
+  it('another surface covering the card as it is closed is not "the card was on screen"', async () => {
+    const h = harness();
+    h.delivery.watch(S, vi.fn());
+    h.delivery.receive(S, A);
+    h.delivery.receive(S, B);
+    // The recovery screen is what the screen shows; the check has not run yet.
+    h.world.surface = 'recovery_screen';
+    h.delivery.closed(true);
+    await h.flush();
+    expect(h.socketAck).toHaveBeenCalledExactlyOnceWith(S, [A, B], 'closed_unseen');
+  });
+
+  it('closing an overlay that does not list 988 says nothing about the crisis card', async () => {
+    const h = harness();
+    h.delivery.watch(S, vi.fn());
+    h.delivery.receive(S, A);
+    h.world.surface = null;
+    h.delivery.closed(false); // a model-called card narrowed to another resource
+    h.world.surface = 'card';
+    h.delivery.closed(false);
+    await h.flush();
+    expect(h.socketAck).not.toHaveBeenCalled();
+    expect(h.delivery.state()).toMatchObject({ awaiting: [A], shown: [] });
+  });
+
+  it('a card already confirmed as shown is not re-labelled when it is closed', async () => {
     const h = harness();
     h.delivery.watch(S, vi.fn());
     h.delivery.receive(S, A);
     h.world.surface = 'card';
     h.delivery.check();
+    h.delivery.closed(true);
     h.world.surface = null;
-    h.delivery.dismissed();
+    h.delivery.closed(true);
     await h.flush();
     expect(h.socketAck.mock.calls).toEqual([[S, [A], 'card']]);
   });
 
-  it('closing a card does not confirm a card of another session', async () => {
+  it('closing a card does not touch a card of another session', async () => {
     const h = harness();
     h.delivery.watch('chat_2', vi.fn());
     h.delivery.receive(S, A);
-    h.delivery.dismissed();
+    h.world.surface = 'card';
+    h.delivery.closed(true);
+    h.world.surface = null;
+    h.delivery.closed(true);
     await h.flush();
     expect(h.socketAck).not.toHaveBeenCalled();
+  });
+
+  it('closed_unseen that reaches nobody is retried like any message, over HTTP when the socket is down', async () => {
+    const h = harness();
+    h.delivery.watch(S, vi.fn());
+    h.world.connected = false;
+    h.delivery.receive(S, A);
+    h.delivery.closed(true);
+    await h.flush();
+    expect(h.httpAck).toHaveBeenCalledExactlyOnceWith(S, [A], 'closed_unseen');
   });
 });
 
@@ -254,12 +319,29 @@ describe('rule 4: a re-send of a card received but not yet shown', () => {
     for (let i = 0; i < 8; i++) expect(h.delivery.receive(S, A)).toBe('skip');
   });
 
-  it('switch on: opened again, and nothing else', () => {
+  it('switch on: the page is asked to get it on screen, for the session it is showing', () => {
     const h = harness();
+    h.delivery.watch(S, vi.fn());
     h.delivery.receive(S, A);
     h.delivery.setRepresent(true);
     expect(h.onRepresentChange).toHaveBeenCalledExactlyOnceWith(true);
     expect(h.delivery.receive(S, A)).toBe('reopen');
+  });
+
+  it('switch on, but the card is for a session that is NOT the one on screen: skipped', () => {
+    // The chat socket stays connected while the voice call it returns to is
+    // starting: its card must not be opened into that call.
+    const h = harness();
+    h.delivery.watch('chat_1', vi.fn());
+    h.delivery.receive('chat_1', A);
+    h.delivery.setRepresent(true);
+    h.delivery.watch('voice_2', vi.fn()); // the call is what the page shows now
+    expect(h.delivery.receive('chat_1', A)).toBe('skip');
+    expect(h.delivery.receive('voice_2', B)).toBe('first');
+    expect(h.delivery.receive('voice_2', B)).toBe('reopen');
+    // No session on screen at all: skipped.
+    h.delivery.endWatch();
+    expect(h.delivery.receive('voice_2', B)).toBe('skip');
   });
 
   it('only a literal true turns it on', () => {
@@ -450,64 +532,135 @@ interface FakeEl {
   attr: string | null;
   rect: { left: number; right: number; top: number; bottom: number };
   children?: FakeEl[];
+  parent?: FakeEl;
+  style?: { opacity?: string; visibility?: string; display?: string };
+  /** The browser's own answer, where it has one. */
+  checkVisibility?: () => boolean;
+  scrolled?: number;
 }
 
 function fakeDoc(elements: FakeEl[], topAt: (x: number, y: number) => FakeEl | null, visible = true) {
-  const wrap = (el: FakeEl) => ({
-    getAttribute: () => el.attr,
-    getBoundingClientRect: () => el.rect,
-    contains: (other: unknown) => other === el || (el.children ?? []).includes(other as FakeEl),
-  });
-  const wrapped = elements.map(wrap);
+  const wrapped = new Map<FakeEl, unknown>();
+  const wrap = (el: FakeEl): unknown => {
+    if (!wrapped.has(el)) {
+      const node = {
+        getAttribute: () => el.attr,
+        getBoundingClientRect: () => el.rect,
+        contains: (other: unknown) => other === el || (el.children ?? []).includes(other as FakeEl),
+        get parentElement() {
+          return el.parent ? wrap(el.parent) : null;
+        },
+        scrollIntoView: () => {
+          el.scrolled = (el.scrolled ?? 0) + 1;
+        },
+        fake: el,
+        ...(el.checkVisibility ? { checkVisibility: el.checkVisibility } : {}),
+      };
+      wrapped.set(el, node);
+    }
+    return wrapped.get(el);
+  };
   return {
     visibilityState: visible ? 'visible' : 'hidden',
     documentElement: { clientWidth: 400, clientHeight: 800 },
-    querySelectorAll: () => wrapped,
+    querySelectorAll: () => elements.map(wrap),
     elementFromPoint: (x: number, y: number) => topAt(x, y),
+    defaultView: { getComputedStyle: (node: { fake: FakeEl }) => node.fake.style ?? {} },
   } as unknown as Parameters<typeof crisisNumbersOnScreen>[0];
 }
 
 describe('crisisNumbersOnScreen: what the browser is really drawing', () => {
-  const panel: FakeEl = { attr: 'card', rect: { left: 20, right: 380, top: 100, bottom: 700 }, children: [] };
+  // The marked element is the 988 entry itself, not the dialog around it.
+  const dialog: FakeEl = { attr: null, rect: { left: 20, right: 380, top: 100, bottom: 700 } };
+  const numbers: FakeEl = { attr: 'card', rect: { left: 40, right: 360, top: 160, bottom: 280 }, parent: dialog };
   const link: FakeEl = { attr: null, rect: { left: 0, right: 0, top: 0, bottom: 0 } };
-  panel.children = [link];
+  numbers.children = [link];
   const other: FakeEl = { attr: null, rect: { left: 0, right: 400, top: 0, bottom: 800 } };
+  const at = (rect: FakeEl['rect'], extra: Partial<FakeEl> = {}): FakeEl => {
+    const el: FakeEl = { attr: 'card', rect, parent: dialog, ...extra };
+    return el;
+  };
 
-  it('the card drawn on top in a visible tab: card', () => {
-    expect(crisisNumbersOnScreen(fakeDoc([panel], () => link))).toBe('card');
+  it('the numbers drawn on top in a visible tab: card', () => {
+    expect(crisisNumbersOnScreen(fakeDoc([numbers], () => link))).toBe('card');
   });
 
   it('a hidden tab shows nothing', () => {
-    expect(crisisNumbersOnScreen(fakeDoc([panel], () => link, false))).toBeNull();
+    expect(crisisNumbersOnScreen(fakeDoc([numbers], () => link, false))).toBeNull();
   });
 
   it('another full-screen overlay drawn over it: not shown', () => {
-    expect(crisisNumbersOnScreen(fakeDoc([panel], () => other))).toBeNull();
+    expect(crisisNumbersOnScreen(fakeDoc([numbers], () => other))).toBeNull();
+  });
+
+  it('the dialog being on top is not enough: the numbers themselves must be what is drawn', () => {
+    // The points land on the dialog's own chrome (the numbers are under something inside it).
+    expect(crisisNumbersOnScreen(fakeDoc([numbers], () => dialog))).toBeNull();
   });
 
   it('a toast across one of the three points does not hide it; across two it does', () => {
     let n = 0;
-    expect(crisisNumbersOnScreen(fakeDoc([panel], () => (n++ === 0 ? other : link)))).toBe('card');
+    expect(crisisNumbersOnScreen(fakeDoc([numbers], () => (n++ === 0 ? other : link)))).toBe('card');
     n = 0;
-    expect(crisisNumbersOnScreen(fakeDoc([panel], () => (n++ < 2 ? other : link)))).toBeNull();
+    expect(crisisNumbersOnScreen(fakeDoc([numbers], () => (n++ < 2 ? other : link)))).toBeNull();
   });
 
-  it('an element with no box, or scrolled out of the viewport, is not on screen', () => {
-    const empty: FakeEl = { attr: 'card', rect: { left: 0, right: 0, top: 0, bottom: 0 } };
-    const below: FakeEl = { attr: 'safety_plan', rect: { left: 20, right: 380, top: 900, bottom: 1100 } };
-    expect(crisisNumbersOnScreen(fakeDoc([empty, below], () => empty))).toBeNull();
+  it('the numbers must be inside the viewport, not merely their dialog', () => {
+    // Scrolled away inside a dialog that still fills the screen: below the fold.
+    const below = at({ left: 40, right: 360, top: 900, bottom: 1020 });
+    expect(crisisNumbersOnScreen(fakeDoc([below], () => below))).toBeNull();
+    // A sliver peeking in at the bottom edge (20 of 120 px) is not "shown".
+    const sliver = at({ left: 40, right: 360, top: 780, bottom: 900 });
+    expect(crisisNumbersOnScreen(fakeDoc([sliver], () => sliver))).toBeNull();
+    // Most of it in view is.
+    const mostly = at({ left: 40, right: 360, top: 720, bottom: 840 });
+    expect(crisisNumbersOnScreen(fakeDoc([mostly], () => mostly))).toBe('card');
+    // No box at all.
+    const empty = at({ left: 0, right: 0, top: 0, bottom: 0 });
+    expect(crisisNumbersOnScreen(fakeDoc([empty], () => empty))).toBeNull();
+  });
+
+  it('transparent or hidden, itself or through an ancestor, is not shown', () => {
+    for (const style of [{ opacity: '0' }, { visibility: 'hidden' }, { display: 'none' }]) {
+      const own = at(numbers.rect, { style });
+      expect(crisisNumbersOnScreen(fakeDoc([own], () => own)), JSON.stringify(style)).toBeNull();
+      const hiddenDialog: FakeEl = { attr: null, rect: dialog.rect, style };
+      const inside = at(numbers.rect, { parent: hiddenDialog });
+      expect(crisisNumbersOnScreen(fakeDoc([inside], () => inside)), `ancestor ${JSON.stringify(style)}`).toBeNull();
+    }
+    // Partly transparent (a fade in progress) is drawn.
+    const fading = at(numbers.rect, { style: { opacity: '0.4' } });
+    expect(crisisNumbersOnScreen(fakeDoc([fading], () => fading))).toBe('card');
+  });
+
+  it("the browser's own visibility answer is used where there is one", () => {
+    const no = at(numbers.rect, { checkVisibility: () => false });
+    const yes = at(numbers.rect, { checkVisibility: () => true, style: { opacity: '0' } });
+    expect(crisisNumbersOnScreen(fakeDoc([no], () => no))).toBeNull();
+    expect(crisisNumbersOnScreen(fakeDoc([yes], () => yes))).toBe('card');
   });
 
   it('a card over the pinned lines names the card; the pinned lines alone name themselves', () => {
     const pinned: FakeEl = { attr: 'pinned_card', rect: { left: 0, right: 400, top: 60, bottom: 140 } };
-    expect(crisisNumbersOnScreen(fakeDoc([pinned, panel], (_x, y) => (y < 100 ? pinned : link)))).toBe('card');
+    expect(crisisNumbersOnScreen(fakeDoc([pinned, numbers], (_x, y) => (y < 150 ? pinned : link)))).toBe('card');
     expect(crisisNumbersOnScreen(fakeDoc([pinned], () => pinned))).toBe('pinned_card');
   });
 
-  it('an unknown marker, or "dismissed", is never a surface', () => {
-    const odd: FakeEl = { attr: 'something_else', rect: panel.rect };
-    const dismissed: FakeEl = { attr: 'dismissed', rect: panel.rect };
-    expect(crisisNumbersOnScreen(fakeDoc([odd, dismissed], () => odd))).toBeNull();
+  it('an unknown marker, or "dismissed" / "closed_unseen", is never a surface', () => {
+    const odd: FakeEl = { attr: 'something_else', rect: numbers.rect };
+    const dismissed: FakeEl = { attr: 'dismissed', rect: numbers.rect };
+    const unseen: FakeEl = { attr: 'closed_unseen', rect: numbers.rect };
+    expect(crisisNumbersOnScreen(fakeDoc([odd, dismissed, unseen], () => odd))).toBeNull();
+  });
+
+  it('scrollCrisisNumbersIntoView scrolls every marked element, and nothing else', () => {
+    const plan: FakeEl = { attr: 'safety_plan', rect: { left: 40, right: 360, top: 1200, bottom: 1350 } };
+    const odd: FakeEl = { attr: 'something_else', rect: numbers.rect };
+    const target: FakeEl = { attr: 'card', rect: numbers.rect };
+    const doc = fakeDoc([plan, odd, target], () => null);
+    expect(scrollCrisisNumbersIntoView(doc as unknown as Document)).toBe(2);
+    expect([plan.scrolled, odd.scrolled, target.scrolled]).toEqual([1, undefined, 1]);
+    expect(scrollCrisisNumbersIntoView(fakeDoc([], () => null) as unknown as Document)).toBe(0);
   });
 });
 

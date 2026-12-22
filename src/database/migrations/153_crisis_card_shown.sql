@@ -24,7 +24,7 @@
 --                   lower severity that a later confirmed card stands for.
 --   send_count      how many times the card has been sent (1 = the first
 --                   emit only), and last_sent_at / last_sent_via for the
---                   latest re-send (join, timer, sweep, poll)
+--                   latest re-send (join, timer, sweep)
 --   not_shown_at    when the server gave up waiting for the confirmation of
 --                   a HIGH card (CARD_NOT_SHOWN_AFTER_MS after the emit), and
 --   not_shown_reason  what it then did: 'not_acknowledged' /
@@ -33,6 +33,17 @@
 --                   'legacy_client' (the browser runs a page from before this
 --                   change and cannot confirm: no alert). A row can have both
 --                   not_shown_at and a later shown_at.
+--   not_shown_alert_at  when the staff alert for that verdict was actually
+--                   SENT. The verdict and the alert are separate facts: a
+--                   verdict whose alert could not be sent has this NULL, is
+--                   never shown to staff as "staff were alerted", and is
+--                   taken up again by the sweep.
+--   not_shown_alert_try_at  when an instance last took the verdict to send
+--                   its alert (a short lease, so two instances do not alert
+--                   at once and a failed attempt is retried).
+--   closed_unseen_at  the participant closed the card while it was NOT on
+--                   screen (covered by another screen, or the tab hidden).
+--                   That is not a confirmation: shown_at stays NULL.
 --
 -- session_integrity_events.kind gains 'card_not_shown'. The CHECK from
 -- migration 141 is widened in place by ADDING the value to whatever list the
@@ -60,7 +71,10 @@ ALTER TABLE crisis_resource_emits
   ADD COLUMN IF NOT EXISTS last_sent_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS last_sent_via VARCHAR(16),
   ADD COLUMN IF NOT EXISTS not_shown_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS not_shown_reason VARCHAR(40);
+  ADD COLUMN IF NOT EXISTS not_shown_reason VARCHAR(40),
+  ADD COLUMN IF NOT EXISTS not_shown_alert_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS not_shown_alert_try_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS closed_unseen_at TIMESTAMPTZ;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_crisis_resource_emits_emit_key
   ON crisis_resource_emits (emit_key) WHERE emit_key IS NOT NULL;

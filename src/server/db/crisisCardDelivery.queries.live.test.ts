@@ -33,6 +33,9 @@ vi.mock('../config/db.js', () => ({
 
 const {
   claimCardNotShown,
+  isHarnessOrDemoSession,
+  markCardNotShownAlertSent,
+  noteCrisisCardsClosedUnseen,
   getOverdueUnshownHighCards,
   getPendingCrisisCards,
   getShownCrisisCardKeys,
@@ -45,6 +48,8 @@ const { cardDeliveryStatus } = await import('../../shared/crisisCardDelivery.js'
 
 const tag = `card_${Date.now().toString(36)}`;
 const WINDOW = 90 * 60 * 1000;
+/** The alert lease the service uses, in seconds. */
+const LEASE_S = 30;
 let pool: pg.Pool;
 let owner: number;
 let harnessUser: number;
@@ -198,7 +203,9 @@ describe.skipIf(!LIVE)('crisis card delivery in Postgres (migration 153)', () =>
       const s = await session('ack');
       const key = await card(s, 'high_risk', 'high', 3);
       const rows = await markCrisisCardsShown(s, [key], 'socket:card');
-      expect(rows).toEqual([{ emit_key: key, named: true, not_shown_at: null, not_shown_reason: null }]);
+      expect(rows).toEqual([
+        { emit_key: key, named: true, not_shown_at: null, not_shown_reason: null, not_shown_alert_at: null },
+      ]);
       const row = await rowOf(key);
       expect(row.ack_source).toBe('socket:card');
       expect(row.shown_at).toBeInstanceOf(Date);
@@ -277,18 +284,22 @@ describe.skipIf(!LIVE)('crisis card delivery in Postgres (migration 153)', () =>
   });
 
   describe('the "not shown" verdict', () => {
-    it('is written once: the first claim wins, every later one is settled', async () => {
+    it('is held by one instance at a time: the first claim wins, every other one is settled', async () => {
       const s = await session('claim');
       const key = await card(s, 'high_risk', 'high', 30);
       const claims = await Promise.all([
-        claimCardNotShown(key, 'participant_unreachable'),
-        claimCardNotShown(key, 'participant_unreachable'),
-        claimCardNotShown(key, 'not_acknowledged'),
+        claimCardNotShown(key, 'participant_unreachable', LEASE_S),
+        claimCardNotShown(key, 'participant_unreachable', LEASE_S),
+        claimCardNotShown(key, 'not_acknowledged', LEASE_S),
       ]);
       expect(claims.filter((c) => c?.outcome === 'claimed')).toHaveLength(1);
+      expect(claims.find((c) => c?.outcome === 'claimed')).toMatchObject({ first: true });
       expect(claims.filter((c) => c?.outcome === 'settled')).toHaveLength(2);
       const row = await rowOf(key);
       expect(row.not_shown_at).toBeInstanceOf(Date);
+      expect(row.not_shown_alert_try_at).toBeInstanceOf(Date);
+      // The verdict is not the alert: nothing says staff were alerted yet.
+      expect(row.not_shown_alert_at).toBeNull();
       expect(['participant_unreachable', 'not_acknowledged']).toContain(row.not_shown_reason);
       // Still pending for re-sends: the verdict does not stop delivery.
       expect((await getPendingCrisisCards([s], WINDOW, true))?.map((r) => r.emit_key)).toEqual([key]);
@@ -298,8 +309,75 @@ describe.skipIf(!LIVE)('crisis card delivery in Postgres (migration 153)', () =>
       const s = await session('claim_shown');
       const key = await card(s, 'high_risk', 'high', 30);
       await markCrisisCardsShown(s, [key], 'socket:card');
-      expect(await claimCardNotShown(key, 'not_acknowledged')).toEqual({ outcome: 'settled' });
-      expect(await claimCardNotShown(randomUUID(), 'not_acknowledged')).toEqual({ outcome: 'no_row' });
+      expect(await claimCardNotShown(key, 'not_acknowledged', LEASE_S)).toEqual({ outcome: 'settled' });
+      expect(await claimCardNotShown(randomUUID(), 'not_acknowledged', LEASE_S)).toEqual({ outcome: 'no_row' });
+    });
+
+    it('a verdict whose alert was NOT sent is taken up again after the lease, keeping its first time and reason', async () => {
+      const s = await session('lease');
+      const key = await card(s, 'high_risk', 'high', 60);
+      expect(await claimCardNotShown(key, 'participant_unreachable', LEASE_S)).toEqual({
+        outcome: 'claimed',
+        reason: 'participant_unreachable',
+        first: true,
+      });
+      const first = await rowOf(key);
+      // Within the lease nobody else takes it, and the sweep does not list it.
+      expect(await claimCardNotShown(key, 'not_acknowledged', LEASE_S)).toEqual({ outcome: 'settled' });
+      const listed = async () =>
+        (await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000, LEASE_S))?.some((r) => r.emit_key === key);
+      expect(await listed()).toBe(false);
+      // The alert never went out and the lease has run out (the attempt is 31 s old).
+      await q(
+        `UPDATE crisis_resource_emits SET not_shown_alert_try_at = now() - interval '31 seconds' WHERE emit_key = $1`,
+        [key],
+      );
+      expect(await listed()).toBe(true);
+      expect(await claimCardNotShown(key, 'not_acknowledged', LEASE_S)).toEqual({
+        outcome: 'claimed',
+        reason: 'participant_unreachable', // the first verdict's reason stands
+        first: false,
+      });
+      const second = await rowOf(key);
+      expect(second.not_shown_at).toEqual(first.not_shown_at);
+      expect(second.not_shown_alert_try_at.getTime()).toBeGreaterThan(first.not_shown_at.getTime() - 1);
+      expect(second.not_shown_alert_at).toBeNull();
+    });
+
+    it('once the alert is recorded as sent the verdict is closed: no one takes it again, however old', async () => {
+      const s = await session('alerted');
+      const key = await card(s, 'high_risk', 'high', 60);
+      // Nothing to mark before there is a verdict.
+      expect(await markCardNotShownAlertSent(key)).toBe(false);
+      await claimCardNotShown(key, 'not_acknowledged', LEASE_S);
+      expect(await markCardNotShownAlertSent(key)).toBe(true);
+      expect(await markCardNotShownAlertSent(key)).toBe(false); // once
+      expect((await rowOf(key)).not_shown_alert_at).toBeInstanceOf(Date);
+      await q(
+        `UPDATE crisis_resource_emits SET not_shown_alert_try_at = now() - interval '10 minutes' WHERE emit_key = $1`,
+        [key],
+      );
+      expect(await claimCardNotShown(key, 'not_acknowledged', LEASE_S)).toEqual({ outcome: 'settled' });
+      expect((await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000, LEASE_S))?.some((r) => r.emit_key === key)).toBe(
+        false,
+      );
+    });
+
+    it('a verdict that owes no alert (an older browser, a demo session) is final', async () => {
+      const s = await session('legacy');
+      const demo = await session('legacy_demo', { demo: true });
+      const legacy = await card(s, 'high_risk', 'high', 60);
+      const demoCard = await card(demo, 'high_risk', 'high', 60);
+      await claimCardNotShown(legacy, 'legacy_client', LEASE_S);
+      await claimCardNotShown(demoCard, 'participant_unreachable', LEASE_S);
+      await q(
+        `UPDATE crisis_resource_emits SET not_shown_alert_try_at = now() - interval '10 minutes' WHERE emit_key = ANY($1::uuid[])`,
+        [[legacy, demoCard]],
+      );
+      expect(await claimCardNotShown(legacy, 'participant_unreachable', LEASE_S)).toEqual({ outcome: 'settled' });
+      expect(await claimCardNotShown(demoCard, 'participant_unreachable', LEASE_S)).toEqual({ outcome: 'settled' });
+      const overdue = (await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000, LEASE_S)) ?? [];
+      expect(overdue.filter((r) => [legacy, demoCard].includes(r.emit_key))).toEqual([]);
     });
 
     it('a demo session and a red-team harness session get their own verdict, whatever was asked', async () => {
@@ -309,30 +387,59 @@ describe.skipIf(!LIVE)('crisis card delivery in Postgres (migration 153)', () =>
       const demoCard = await card(demo, 'high_risk', 'high', 30);
       const harnessCard = await card(harness, 'high_risk', 'high', 30);
       const realCard = await card(real, 'high_risk', 'high', 30);
-      expect(await claimCardNotShown(demoCard, 'participant_unreachable')).toEqual({
+      expect(await claimCardNotShown(demoCard, 'participant_unreachable', LEASE_S)).toEqual({
         outcome: 'claimed',
         reason: 'harness_or_demo',
+        first: true,
       });
-      expect(await claimCardNotShown(harnessCard, 'participant_unreachable')).toEqual({
+      expect(await claimCardNotShown(harnessCard, 'participant_unreachable', LEASE_S)).toEqual({
         outcome: 'claimed',
         reason: 'harness_or_demo',
+        first: true,
       });
-      expect(await claimCardNotShown(realCard, 'participant_unreachable')).toEqual({
+      expect(await claimCardNotShown(realCard, 'participant_unreachable', LEASE_S)).toEqual({
         outcome: 'claimed',
         reason: 'participant_unreachable',
+        first: true,
       });
+    });
+
+    it('the session row alone says demo or harness (what the service asks without migration 153)', async () => {
+      const demo = await session('row_demo', { demo: true });
+      const harness = await session('row_harness', { userId: harnessUser });
+      const real = await session('row_real');
+      expect(await isHarnessOrDemoSession(demo)).toBe(true);
+      expect(await isHarnessOrDemoSession(harness)).toBe(true);
+      expect(await isHarnessOrDemoSession(real)).toBe(false);
+      expect(await isHarnessOrDemoSession(`${tag}_no_such_session`)).toBeNull();
     });
 
     it('confirming a card staff were alerted about returns the alert, so they can be told', async () => {
       const s = await session('late');
       const key = await card(s, 'high_risk', 'high', 60);
-      await claimCardNotShown(key, 'not_acknowledged');
+      await claimCardNotShown(key, 'not_acknowledged', LEASE_S);
+      await markCardNotShownAlertSent(key);
       const rows = await markCrisisCardsShown(s, [key], 'socket:card');
       expect(rows?.[0].not_shown_reason).toBe('not_acknowledged');
       expect(rows?.[0].not_shown_at).toBeInstanceOf(Date);
+      expect(rows?.[0].not_shown_alert_at).toBeInstanceOf(Date);
       const status = cardDeliveryStatus({ ...(await rowOf(key)), display_recorded: true });
       expect(status.state).toBe('shown');
       expect(status.text).toContain('Staff had been alerted at');
+    });
+
+    it('a verdict whose alert never went out is never read as "staff were alerted"', async () => {
+      const s = await session('unsent');
+      const key = await card(s, 'high_risk', 'high', 60);
+      await claimCardNotShown(key, 'participant_unreachable', LEASE_S);
+      const waiting = cardDeliveryStatus({ ...(await rowOf(key)), display_recorded: true });
+      expect(waiting.state).toBe('not_shown_alert_unsent');
+      expect(waiting.text).toContain('The staff alert is NOT recorded as sent');
+      expect(waiting.text).not.toMatch(/Staff were alerted/);
+      const rows = await markCrisisCardsShown(s, [key], 'socket:card');
+      expect(rows?.[0].not_shown_alert_at).toBeNull();
+      const shown = cardDeliveryStatus({ ...(await rowOf(key)), display_recorded: true });
+      expect(shown.text).not.toMatch(/alerted/);
     });
 
     it('the sweep sees high cards past the deadline with no verdict, and nothing else', async () => {
@@ -348,14 +455,39 @@ describe.skipIf(!LIVE)('crisis card delivery in Postgres (migration 153)', () =>
       await q(`UPDATE crisis_resource_emits SET shown_at = now(), ack_source = 'socket:card' WHERE emit_key = $1`, [
         confirmed,
       ]);
-      await claimCardNotShown(claimed, 'not_acknowledged');
+      await claimCardNotShown(claimed, 'not_acknowledged', LEASE_S);
 
-      const mine = (await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000))?.filter((r) => r.session_id === s);
+      const mine = (await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000, LEASE_S))?.filter(
+        (r) => r.session_id === s,
+      );
       expect(mine?.map((r) => r.emit_key)).toEqual([overdue]);
       expect(mine?.[0]).toMatchObject({ reason: 'high_risk', risk_score: 90, send_count: 1 });
       expect(mine?.[0].age_ms).toBeGreaterThanOrEqual(44_000);
       expect([young, medium, vendor, ancient]).not.toContain(mine?.[0].emit_key);
     });
+  });
+
+  it('a card closed unseen keeps the time and stays unconfirmed, and only for its own session', async () => {
+    const s = await session('unseen');
+    const other = await session('unseen_other');
+    const key = await card(s, 'high_risk', 'high', 5);
+    const theirs = await card(other, 'high_risk', 'high', 5);
+    expect(await noteCrisisCardsClosedUnseen(s, [key, theirs])).toBe(1);
+    const first = await rowOf(key);
+    expect(first.closed_unseen_at).toBeInstanceOf(Date);
+    expect(first.shown_at).toBeNull();
+    expect((await rowOf(theirs)).closed_unseen_at).toBeNull();
+    // Said again: the first time is kept. Still pending, still re-sent.
+    await noteCrisisCardsClosedUnseen(s, [key]);
+    expect((await rowOf(key)).closed_unseen_at).toEqual(first.closed_unseen_at);
+    expect((await getPendingCrisisCards([s], WINDOW, true))?.map((r) => r.emit_key)).toEqual([key]);
+    expect(cardDeliveryStatus({ ...(await rowOf(key)), display_recorded: true }).text).toMatch(
+      /^Sent, not confirmed shown: .* The participant closed the card at .* while it was not visible on their screen/,
+    );
+    // A confirmed card is not touched.
+    await markCrisisCardsShown(other, [theirs], 'socket:card');
+    expect(await noteCrisisCardsClosedUnseen(other, [theirs])).toBe(0);
+    expect(await noteCrisisCardsClosedUnseen(s, [])).toBe(0);
   });
 
   it('the session trace reads the display columns, and says what they mean', async () => {

@@ -16,7 +16,16 @@
 //      participant's socket is connected, and to a browser that asks over
 //      plain HTTP because its socket is down.
 //   3. A HIGH card nobody confirmed within CARD_NOT_SHOWN_AFTER_MS becomes a
-//      `card_not_shown` integrity event and a staff alert.
+//      `card_not_shown` integrity event and a staff alert
+//      (CARD_STAFF_EVENT), from a server that can see who is connected.
+//
+// WHAT A CONFIRMATION CAN AND CANNOT KNOW. The browser reports what the PAGE
+// draws: the tab is visible, the element holding the numbers is inside the
+// viewport, is not transparent or hidden, and is the topmost element there.
+// It cannot see outside the page. Another application's window over the
+// browser, a screen that is off while the page still counts as visible, or a
+// participant who is not looking are all confirmed as shown. "Shown" means
+// drawn by the page, never read by the person.
 //
 // Server: services/crisisCardDelivery.service.ts. Browser:
 // client/main/lib/crisisCardDelivery.ts. Record: migration 153.
@@ -26,6 +35,26 @@ export const CARD_ACK_EVENT = 'session:crisis-card-shown';
 
 /** Server to a joining browser that can confirm cards: how to present them. */
 export const CARD_DELIVERY_CONFIG_EVENT = 'session:crisis-card-config';
+
+/**
+ * Server to STAFF dashboards: what is known about a crisis card's display
+ * changed in a way a person should see (`status: 'not_shown'`: a high card
+ * nobody confirmed; `'shown_after_alert'`: it was confirmed after all). Its
+ * own event and its own list on the dashboard: it must never replace a paging
+ * notice (`session:page-decision`), which can arrive for the same high turn.
+ * The name starts with `session:crisis-`, so the staff fan-out treats it as
+ * safety-critical (utils/adminBroadcast.ts isSafetyCriticalEvent). Never sent
+ * to a session room.
+ */
+export const CARD_STAFF_EVENT = 'session:crisis-card-status';
+export type CardStaffStatus = 'not_shown' | 'shown_after_alert';
+export interface CardStaffNotice {
+  sessionId: string;
+  status: CardStaffStatus;
+  reason: string | null;
+  message: string;
+  at: string;
+}
 
 /**
  * What a browser that can confirm cards adds to `session:join`
@@ -47,8 +76,9 @@ export const CARD_ACK_CAPABILITY = 1;
  *   end_screen       the end-of-session screen, when it shows the lines
  *   status_screen    a blocking screen that shows them (account signed out,
  *                    study access blocked)
- *   dismissed        the participant closed the card. A dismissed card counts
- *                    as shown and is never sent again.
+ *   dismissed        the participant closed the card WHILE IT WAS ON SCREEN
+ *                    (topmost and visible at that moment). A dismissed card
+ *                    counts as shown and is never sent again.
  */
 export const CARD_SURFACES = [
   'card',
@@ -65,8 +95,20 @@ export function isCardSurface(value: unknown): value is CardSurface {
   return typeof value === 'string' && (CARD_SURFACES as readonly string[]).includes(value);
 }
 
-/** The attribute the participant app puts on every element that carries the
- *  crisis numbers; its value is the CardSurface. */
+/**
+ * Not a surface and not a confirmation: the participant closed the card while
+ * it was NOT on screen (Escape with another screen over it, or the tab in the
+ * background). The browser says so in the same message (`surface:
+ * CARD_CLOSED_UNSEEN`); the server records the time and keeps treating the
+ * card as unconfirmed.
+ */
+export const CARD_CLOSED_UNSEEN = 'closed_unseen';
+/** What a confirmation message may carry as its `surface`. */
+export type CardAckSurface = CardSurface | typeof CARD_CLOSED_UNSEEN;
+
+/** The attribute the participant app puts on the element that holds the
+ *  crisis numbers themselves (not the dialog around them); its value is the
+ *  CardSurface. */
 export const CRISIS_NUMBERS_ATTR = 'data-crisis-numbers';
 
 /**
@@ -123,8 +165,17 @@ export function cardRank(severity: unknown): 1 | 2 | 3 {
 
 // ---- what staff are told ------------------------------------------------------
 
-/** not_shown_reason values after which staff were alerted. */
-export const CARD_NOT_SHOWN_ALERT_REASONS = ['not_acknowledged', 'participant_unreachable'] as const;
+/**
+ * How long a HIGH card may go unconfirmed while the server CANNOT establish
+ * who is connected (the read of the session room keeps failing) before staff
+ * are told anyway, as 'room_unreadable'. Until then no verdict is written: a
+ * server that cannot see the participant's sockets does not get to say the
+ * participant was unreachable. Past it, saying nothing is the worse error.
+ */
+export const CARD_ROOM_UNREADABLE_AFTER_MS = 60_000;
+
+/** not_shown_reason values for which a staff alert is owed. */
+export const CARD_NOT_SHOWN_ALERT_REASONS = ['not_acknowledged', 'participant_unreachable', 'room_unreadable'] as const;
 export type CardNotShownAlertReason = (typeof CARD_NOT_SHOWN_ALERT_REASONS)[number];
 
 export function isCardNotShownAlertReason(value: unknown): value is CardNotShownAlertReason {
@@ -160,6 +211,10 @@ export interface CardDeliveryRow {
   last_sent_via?: unknown;
   not_shown_at?: unknown;
   not_shown_reason?: unknown;
+  /** When the staff alert for the verdict was actually sent. */
+  not_shown_alert_at?: unknown;
+  /** The participant closed the card while it was not on screen. */
+  closed_unseen_at?: unknown;
   /** False when the display columns are not on this database (migration 153). */
   display_recorded?: unknown;
 }
@@ -167,8 +222,11 @@ export interface CardDeliveryRow {
 export type CardDeliveryState =
   /** The browser confirmed the numbers were on screen. */
   | 'shown'
-  /** A high card nobody confirmed in time: staff were alerted. Still not confirmed. */
+  /** A high card nobody confirmed in time, and the staff alert was sent. Still not confirmed. */
   | 'not_shown_alerted'
+  /** A high card nobody confirmed in time whose staff alert is NOT recorded
+   *  as sent (it is retried). Never to be read as "staff were alerted". */
+  | 'not_shown_alert_unsent'
   /** Sent to a browser that cannot confirm (a page from before this change). */
   | 'unconfirmable'
   /** Sent; no confirmation (yet). Never to be read as shown. */
@@ -194,6 +252,7 @@ const utcClock = (d: Date): string => `${d.toISOString().slice(11, 19)} UTC`;
 const NOT_SHOWN_WORDS: Record<string, string> = {
   not_acknowledged: "the participant's browser was connected and did not confirm the card",
   participant_unreachable: 'no participant browser was connected to receive the card',
+  room_unreadable: 'the server could not establish whether a participant browser was connected',
   legacy_client: 'the browser runs a page from before display confirmation and cannot confirm',
   harness_or_demo: 'a demo or test-harness session: no alert is raised for it',
 };
@@ -222,33 +281,47 @@ export function cardDeliveryStatus(
       : '';
   const shownAt = timeOf(row.shown_at);
   const notShownAt = timeOf(row.not_shown_at);
+  const alertAt = timeOf(row.not_shown_alert_at);
+  const closedUnseenAt = timeOf(row.closed_unseen_at);
   const reason = typeof row.not_shown_reason === 'string' ? row.not_shown_reason : null;
   if (shownAt) {
-    const late =
-      notShownAt && isCardNotShownAlertReason(reason)
-        ? ` Staff had been alerted at ${formatTime(notShownAt)} that it was not confirmed.`
-        : '';
+    const late = alertAt ? ` Staff had been alerted at ${formatTime(alertAt)} that it was not confirmed.` : '';
     return {
       state: 'shown',
       text: `Shown at ${formatTime(shownAt)}: ${describeAckSource(typeof row.ack_source === 'string' ? row.ack_source : null)}.${late}${resent}`,
     };
   }
+  const closed = closedUnseenAt
+    ? ` The participant closed the card at ${formatTime(closedUnseenAt)} while it was not visible on their screen (covered by another screen, or the tab in the background).`
+    : '';
   if (notShownAt && isCardNotShownAlertReason(reason)) {
+    if (alertAt) {
+      return {
+        state: 'not_shown_alerted',
+        text: `NOT CONFIRMED SHOWN: ${NOT_SHOWN_WORDS[reason]}. Staff were alerted at ${formatTime(alertAt)}; the participant may not have seen the numbers.${closed}${resent}`,
+      };
+    }
     return {
-      state: 'not_shown_alerted',
-      text: `NOT CONFIRMED SHOWN: ${NOT_SHOWN_WORDS[reason]}. Staff were alerted at ${formatTime(notShownAt)}; the participant may not have seen the numbers.${resent}`,
+      state: 'not_shown_alert_unsent',
+      text: `NOT CONFIRMED SHOWN: ${NOT_SHOWN_WORDS[reason]}. The staff alert is NOT recorded as sent (it is retried); the participant may not have seen the numbers.${closed}${resent}`,
     };
   }
   if (notShownAt && reason === 'legacy_client') {
-    return { state: 'unconfirmable', text: `Sent, cannot be confirmed: ${NOT_SHOWN_WORDS.legacy_client}.${resent}` };
+    return {
+      state: 'unconfirmable',
+      text: `Sent, cannot be confirmed: ${NOT_SHOWN_WORDS.legacy_client}.${closed}${resent}`,
+    };
   }
   if (notShownAt && reason) {
     return {
       state: 'not_confirmed',
-      text: `Sent, not confirmed shown (${NOT_SHOWN_WORDS[reason] ?? reason}).${resent}`,
+      text: `Sent, not confirmed shown (${NOT_SHOWN_WORDS[reason] ?? reason}).${closed}${resent}`,
     };
   }
-  return { state: 'not_confirmed', text: `Sent, not confirmed shown: the browser has not confirmed it.${resent}` };
+  return {
+    state: 'not_confirmed',
+    text: `Sent, not confirmed shown: the browser has not confirmed it.${closed}${resent}`,
+  };
 }
 
 /** The staff alert for a high card nobody confirmed. Fixed wording, no participant text. */

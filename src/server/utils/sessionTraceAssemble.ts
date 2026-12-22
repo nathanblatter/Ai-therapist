@@ -1240,6 +1240,8 @@ function buildDrafts(records: TraceRecords): Built {
             'last_sent_via',
             'not_shown_at',
             'not_shown_reason',
+            'not_shown_alert_at',
+            'closed_unseen_at',
           ]),
           shown: delivery.state,
         },
@@ -1266,6 +1268,7 @@ function buildDrafts(records: TraceRecords): Built {
 const CARD_SHOWN_WORDS: Record<string, string> = {
   shown: 'confirmed shown on the screen',
   not_shown_alerted: 'NOT confirmed shown, staff were alerted',
+  not_shown_alert_unsent: 'NOT confirmed shown, the staff alert is not recorded as sent',
   unconfirmable: 'the browser could not confirm display',
   not_confirmed: 'not confirmed shown',
   display_not_recorded: 'display not recorded',

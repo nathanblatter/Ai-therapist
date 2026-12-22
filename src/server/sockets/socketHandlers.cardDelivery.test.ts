@@ -33,8 +33,17 @@ vi.mock('../db/crisisCardDelivery.queries.js', () => ({
   markCrisisCardsShown: vi.fn(async (sessionId: string, keys: string[], source: string) => {
     store.marks.push({ sessionId, keys, source });
     for (const key of keys) store.shown.set(key, source);
-    return keys.map((key) => ({ emit_key: key, named: true, not_shown_at: null, not_shown_reason: null }));
+    return keys.map((key) => ({
+      emit_key: key,
+      named: true,
+      not_shown_at: null,
+      not_shown_reason: null,
+      not_shown_alert_at: null,
+    }));
   }),
+  noteCrisisCardsClosedUnseen: vi.fn(async () => 1),
+  markCardNotShownAlertSent: vi.fn(async () => true),
+  isHarnessOrDemoSession: vi.fn(async () => false),
   noteCrisisCardResent: vi.fn(async () => true),
   claimCardNotShown: vi.fn(async () => ({ outcome: 'settled' })),
   getOverdueUnshownHighCards: vi.fn(async () => []),
@@ -58,7 +67,7 @@ vi.mock('../services/sessionLifecycle.service.js', () => ({
 }));
 vi.mock('../services/sidebandManager.service.js', () => ({ sidebandManager: {} }));
 
-import { registerSocketHandlers } from './socketHandlers.js';
+import { registerSocketHandlers, CARD_ACK_SOCKET_LIMIT } from './socketHandlers.js';
 import { clearCrisisResourceState, emitCrisisResources } from '../services/crisisResources.js';
 import * as delivery from '../services/crisisCardDelivery.service.js';
 import {
@@ -248,6 +257,39 @@ describe('who is sent re-sends, and who may confirm', () => {
     });
     browser.emit(CARD_ACK_EVENT, { sessionId: 'sess-own' }); // no callback at all
     await flush(browser);
+  });
+
+  it('a card closed while it was not on screen is accepted and confirms nothing', async () => {
+    const browser = await client('owner');
+    browser.emit('session:join', { sessionId: 'sess-own', cardAck: CARD_ACK_CAPABILITY });
+    await flush(browser);
+    emitCrisisResources('sess-own', { reason: 'high_risk', severity: 'high', riskScore: 91 });
+    const emitId = delivery._cardDeliveryStateForTests('sess-own').pending;
+    expect(await sendAck(browser, { sessionId: 'sess-own', emitIds: [emitId], surface: 'closed_unseen' })).toEqual({
+      ok: true,
+      recorded: true,
+    });
+    expect(store.marks).toEqual([]);
+    expect(delivery._cardDeliveryStateForTests('sess-own').pending).toBe(emitId);
+  });
+
+  it('confirmations are rate-limited per socket: past the limit the answer is "not ok" and nothing is written', async () => {
+    const browser = await client('owner');
+    browser.emit('session:join', { sessionId: 'sess-own', cardAck: CARD_ACK_CAPABILITY });
+    await flush(browser);
+    const id = (n: number) => `11111111-2222-4333-8444-${String(n).padStart(12, '0')}`;
+    const answers: { ok: boolean }[] = [];
+    for (let n = 0; n < CARD_ACK_SOCKET_LIMIT + 5; n++) {
+      answers.push(await sendAck(browser, { sessionId: 'sess-own', emitIds: [id(n)], surface: 'card' }));
+    }
+    expect(answers.filter((a) => a.ok)).toHaveLength(CARD_ACK_SOCKET_LIMIT);
+    expect(answers.slice(CARD_ACK_SOCKET_LIMIT).every((a) => !a.ok)).toBe(true);
+    expect(store.marks).toHaveLength(CARD_ACK_SOCKET_LIMIT);
+    // Another socket is not affected by this one's flood.
+    const other = await client('owner');
+    other.emit('session:join', { sessionId: 'sess-own', cardAck: CARD_ACK_CAPABILITY });
+    await flush(other);
+    expect((await sendAck(other, { sessionId: 'sess-own', emitIds: [id(999)], surface: 'card' })).ok).toBe(true);
   });
 
   it('leaving the room or disconnecting stops the timer for that socket', async () => {

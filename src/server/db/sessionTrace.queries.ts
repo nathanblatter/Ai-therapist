@@ -283,7 +283,9 @@ export async function getTraceCrisisCards(sessionIds: string[]): Promise<Row[] |
               (to_jsonb(c)->>'last_sent_at')::timestamptz AS last_sent_at,
               to_jsonb(c)->>'last_sent_via' AS last_sent_via,
               (to_jsonb(c)->>'not_shown_at')::timestamptz AS not_shown_at,
-              to_jsonb(c)->>'not_shown_reason' AS not_shown_reason
+              to_jsonb(c)->>'not_shown_reason' AS not_shown_reason,
+              (to_jsonb(c)->>'not_shown_alert_at')::timestamptz AS not_shown_alert_at,
+              (to_jsonb(c)->>'closed_unseen_at')::timestamptz AS closed_unseen_at
          FROM crisis_resource_emits c
         WHERE c.session_id = ANY($1::text[])
         ORDER BY c.emitted_at ASC, c.emit_id ASC`,

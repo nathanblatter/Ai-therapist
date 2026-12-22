@@ -508,14 +508,19 @@ back twice, applied again; SQL exercised by
 Additive columns on the card record: `emit_key` UUID (the id the browser confirms; unique
 where not null; NULL on rows from before and on legacy join-replay rows), `shown_at`,
 `ack_source` (`<socket|http>:<surface>`, or `covered_by_later_card`), `send_count` (1 + the
-re-sends), `last_sent_at`, `last_sent_via` (`join`, `timer`, `sweep`, `poll`), `not_shown_at`
-and `not_shown_reason` (`not_acknowledged`, `participant_unreachable`, `legacy_client`,
-`harness_or_demo`). A partial index covers unconfirmed rows. The migration also widens
+re-sends), `last_sent_at`, `last_sent_via` (`join`, `timer`, `sweep`), `not_shown_at`
+and `not_shown_reason` (the verdict: `not_acknowledged`, `participant_unreachable`,
+`room_unreadable`, `legacy_client`, `harness_or_demo`), `not_shown_alert_at` (the staff alert
+was sent; the only column "staff were alerted" is read from), `not_shown_alert_try_at` (the
+30 s lease of the instance sending that alert) and `closed_unseen_at` (the participant
+closed the card while it was not on screen; not a confirmation). A partial index covers
+unconfirmed rows. The migration also widens
 `session_integrity_events_kind_check` with `card_not_shown` by editing the stored
 definition, so kinds added by other migrations are kept, and seeds
 `crisis_card_redelivery` `{"enabled": false}`. Queries:
 `src/server/db/crisisCardDelivery.queries.ts` (pending cards, the confirmation, the
-once-only "not shown" claim, the overdue sweep); each answers `null` on a database without
+leased "not shown" claim and its alert-sent mark, the overdue sweep, the session-row
+demo/harness read); each answers `null` on a database without
 the migration (42P01 / 42703), and `insertCrisisResourceEmit` then writes the row as
 migration 149 knew it with a loud, throttled `NOT RECORDED: migration 153` log. Delivery
 itself does not depend on the columns: it then runs from the process's memory.

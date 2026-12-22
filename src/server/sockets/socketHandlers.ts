@@ -29,6 +29,10 @@ import { replayVideoGrantBlock } from '../services/videoPrototype.service.js';
 import { noteSessionActivity, scheduleAbandonCheck } from '../services/sessionLifecycle.service.js';
 import { createLogger } from '../utils/logger.js';
 
+/** Crisis card confirmations one socket may send per window (shared/crisisCardDelivery.ts). */
+export const CARD_ACK_SOCKET_LIMIT = 30;
+export const CARD_ACK_SOCKET_WINDOW_MS = 60_000;
+
 // Same logger names as src/server/index.ts, where this code lived.
 const log = createLogger('server');
 const socketLog = createLogger('socketio');
@@ -264,6 +268,8 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
     // (shared/crisisCardDelivery.ts). Only for a session this socket joined
     // as its participant: staff in the room cannot confirm for them, and a
     // socket cannot confirm a card of a session it does not own.
+    let cardAckWindowStart = 0;
+    let cardAckCount = 0;
     socket.on(
       CARD_ACK_EVENT,
       (
@@ -273,6 +279,19 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
         const sessionId = payload?.sessionId;
         const answer = typeof reply === 'function' ? reply : () => {};
         if (typeof sessionId !== 'string' || !participantSessions.has(sessionId)) {
+          answer({ ok: false, recorded: false });
+          return;
+        }
+        // Rate limit, per socket: a page sends a handful of these per card.
+        // Over the limit the answer is "not ok", which the page retries over
+        // HTTP (itself limited) and later.
+        const now = Date.now();
+        if (now - cardAckWindowStart >= CARD_ACK_SOCKET_WINDOW_MS) {
+          cardAckWindowStart = now;
+          cardAckCount = 0;
+        }
+        cardAckCount += 1;
+        if (cardAckCount > CARD_ACK_SOCKET_LIMIT) {
           answer({ ok: false, recorded: false });
           return;
         }
