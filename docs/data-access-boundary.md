@@ -302,6 +302,13 @@ it was admitted on (`on_duty`, `crisis_response`, `recent_high_risk`,
 the transcript and asks for the room again when a crisis flag lands on or
 leaves the open session.
 
+The session trace (`GET /admin/api/sessions/:sessionId/trace`) reads the
+transcript and the crisis records through
+`src/server/services/sessionTraceServing.ts`, and the same rule is applied
+there: each session of a story is decided on its own, so an ended, unflagged
+session stays gated beside a flagged continuation that is open for response.
+Its audit rows carry the ground each session was served on.
+
 Exports (`/admin/api/export`, the research dataset, the `exportDataset.ts`
 script) and semantic search are research use by definition: with the switch
 on they are always gated, whatever the session's state.
@@ -403,6 +410,7 @@ values produced from the redacted transcript; they are not gated.
 | Transcript view | R, active, crisis state unreadable | raw | raw (audited as `state_unknown`) |
 | Transcript view | R, ended, crisis state unreadable and not remembered as flagged | redacted column as stored | gated |
 | Session row beside the transcript | R, gated view | whole row | free text withheld with marker (§8.3) |
+| Session trace | R, per session of the story | as the transcript and crisis routes: raw if active, stored redacted column if ended; records whole | per session, the same ground as the transcript view: gated sessions get verified text, held rows with their reason, and records as structured part plus marker; flagged, recent-high-risk and on-duty sessions as with the switch off |
 | Transcript view | R, active or ended, crisis-flagged | raw if active, redacted column if ended | same as off (audited as `crisis_response`) |
 | Transcript view | R, ended, not flagged | redacted column as stored, including failed, flagged and never-checked rows | verified redacted text; other rows withheld with reason |
 | Live session room (socket) | R, active, not on duty, not flagged, no recent high risk | joins | join refused (`session:join-denied`), shown on the session page |

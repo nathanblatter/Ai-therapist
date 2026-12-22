@@ -48,6 +48,7 @@ import { registrySwitchDescriptions, registrySwitchIds } from '../../utils/sessi
 import type { ResearcherGateInfo } from '../../../shared/researcherRedactionGate.js';
 import { researcherViewOfSession } from '../../services/researcherRedactionGate.service.js';
 import { gateSessionFeedback, gateSessionRow } from '../../utils/researcherGateScrub.js';
+import { transcriptContentColumn } from '../../utils/transcriptView.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('adminSessionsRoutes');
@@ -623,8 +624,11 @@ export default function adminSessionsRoutes(): Router {
         },
       );
       const gated = !view.legacy;
-      const liveExempt = req.session.userRole === 'therapist' || (session.status === 'active' && !gated);
-      const contentColumn: MessageContentColumn = liveExempt ? 'content' : 'content_redacted';
+      // Not gated: raw or redacted per viewer and session state, the one
+      // decision shared with the session trace (utils/transcriptView.ts).
+      const contentColumn: MessageContentColumn = gated
+        ? 'content_redacted'
+        : transcriptContentColumn(req.session.userRole, session.status == null ? null : String(session.status));
       const messages = gated
         ? await getAdminSessionMessages(sessionId, contentColumn, { verifiedOnly: true })
         : await getAdminSessionMessages(sessionId, contentColumn);

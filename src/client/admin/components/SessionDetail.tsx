@@ -1,5 +1,18 @@
 import { useState, useEffect, useRef } from 'react';
-import { X, AlertTriangle, Eye, FileText, Link2, Check, Clock, Download, Info, Lock } from 'react-feather';
+import {
+  X,
+  AlertTriangle,
+  Eye,
+  FileText,
+  Link2,
+  Check,
+  Clock,
+  Download,
+  Info,
+  List,
+  MessageSquare,
+  Lock,
+} from 'react-feather';
 import {
   describeTrack,
   trackDataMissingNotice,
@@ -14,6 +27,7 @@ import SessionAlliancePanel from './SessionAlliancePanel';
 import SessionFeaturesPanel from './SessionFeaturesPanel';
 import RiskTimeline from './RiskTimeline';
 import SessionIntegrityPanel from './SessionIntegrityPanel';
+import SessionTrace from './SessionTrace';
 import SessionCrisisEvents from './SessionCrisisEvents';
 import SessionHandoffLinks from './SessionHandoffLinks';
 import SessionConfigRecord from './SessionConfigRecord';
@@ -165,6 +179,8 @@ interface SessionDetailProps {
   sessionId: string;
   onClose: () => void;
   isEditMode?: boolean;
+  /** Open the trace on this event (a deep link: #session=<id>&event=<event id>). */
+  initialTraceEventId?: string | null;
 }
 
 interface NewMessagesData {
@@ -193,7 +209,12 @@ interface FlagCrisisResponse {
   flaggedBy: string;
 }
 
-export default function SessionDetail({ sessionId, onClose, isEditMode = false }: SessionDetailProps) {
+export default function SessionDetail({
+  sessionId,
+  onClose,
+  isEditMode = false,
+  initialTraceEventId = null,
+}: SessionDetailProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
@@ -244,6 +265,34 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
       if (crisisRecheckTimer.current) clearTimeout(crisisRecheckTimer.current);
     },
     [sessionId],
+  );
+  // Trace or the older panels and transcript (harness S1). Null: not chosen
+  // yet, so the default below applies once the session has loaded.
+  const [chosenView, setChosenView] = useState<'trace' | 'record' | null>(initialTraceEventId ? 'trace' : null);
+  const [recordOpened, setRecordOpened] = useState(false);
+
+  // The trace shows conversation content, so it is offered to the roles the
+  // transcript is (the server enforces the same). An ended session opens on
+  // the trace; a live one on the transcript, which is what live monitoring
+  // needs. The older panels load when their tab is first opened.
+  const canTrace = userRole === 'therapist' || userRole === 'researcher';
+  const view: 'trace' | 'record' = !canTrace
+    ? 'record'
+    : (chosenView ?? (session && session.status !== 'active' ? 'trace' : 'record'));
+  useEffect(() => {
+    if (view === 'record' && !loading) setRecordOpened(true);
+  }, [view, loading]);
+  const panelsReady = !loading && (view === 'record' || recordOpened);
+
+  // Researcher redaction gate (harness PRD R3): which view this is and why, a
+  // refused live room, and the session row's withheld fields. Shown over the
+  // transcript and over the trace. All absent with the gate off.
+  const gateNotices = loading ? null : (
+    <>
+      {redactionGate && <RedactionGateBanner gate={redactionGate} />}
+      {liveJoinDenied && session?.status === 'active' && <LiveJoinDeniedNotice />}
+      <RawDerivedWithheldNote marker={session?.redaction_withheld} />
+    </>
   );
 
   const { socket } = useSocket();
@@ -927,9 +976,59 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
           </button>
         </header>
 
-        <div ref={messagesContainerRef} className="flex-1 overflow-y-auto p-4">
+        {canTrace && (
+          <div
+            className="flex gap-1 border-b border-gray-200 bg-gray-50 px-4 pt-2"
+            role="tablist"
+            aria-label="Session views"
+          >
+            {(['trace', 'record'] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                id={`session-view-${tab}`}
+                aria-selected={view === tab}
+                onClick={() => setChosenView(tab)}
+                className={`inline-flex items-center gap-1 rounded-t border border-b-0 px-3 py-2 text-sm font-medium ${
+                  view === tab
+                    ? 'border-gray-200 bg-white text-navy'
+                    : 'border-transparent text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                {tab === 'trace' ? (
+                  <List size={14} aria-hidden="true" />
+                ) : (
+                  <MessageSquare size={14} aria-hidden="true" />
+                )}
+                {tab === 'trace' ? 'Trace' : 'Transcript and panels'}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {view === 'trace' && (
+          <div className="flex-1 overflow-y-auto p-4" role="tabpanel" aria-labelledby="session-view-trace">
+            {/* Researcher redaction gate: the same notices as over the
+                transcript, since the trace is where an ended session opens. */}
+            {gateNotices}
+            {/* Keyed so the trace is read again when what this viewer may see
+                changes (duty declared, a crisis flag landing or leaving). */}
+            <SessionTrace
+              key={`${sessionId}:${dutyVersion}`}
+              sessionId={sessionId}
+              initialEventId={initialTraceEventId}
+            />
+          </div>
+        )}
+
+        <div
+          ref={messagesContainerRef}
+          className={`flex-1 overflow-y-auto p-4${view === 'trace' ? ' hidden' : ''}`}
+          {...(canTrace ? { role: 'tabpanel', 'aria-labelledby': 'session-view-record' } : {})}
+        >
           {/* AI insights: check-in, memory summary, SOAP review (therapist only) */}
-          {!loading && (
+          {panelsReady && (
             <SessionInsightsPanel
               sessionId={sessionId}
               userRole={userRole}
@@ -940,35 +1039,35 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
           )}
 
           {/* Integrity flags: what could not be established about this session (harness S2 / R2) */}
-          {!loading && <SessionIntegrityPanel sessionId={sessionId} />}
+          {panelsReady && <SessionIntegrityPanel sessionId={sessionId} />}
 
           {/* Per-message risk scores with the LLM's context judgment + reasoning */}
-          {!loading && <RiskTimeline sessionId={sessionId} />}
+          {panelsReady && <RiskTimeline sessionId={sessionId} />}
 
           {/* Structured C-SSRS-style ladder logged by run_risk_check (198) */}
-          {!loading && <RiskCheckLadder sessionId={sessionId} />}
+          {panelsReady && <RiskCheckLadder sessionId={sessionId} />}
 
           {/* Crisis events for this session with the WP2 adjudication widget */}
-          {!loading && <SessionCrisisEvents sessionId={sessionId} />}
+          {panelsReady && <SessionCrisisEvents sessionId={sessionId} />}
 
           {/* Text hand-off links: voice call -> vendor cut -> typed chat (356) */}
-          {!loading && <SessionHandoffLinks sessionId={sessionId} />}
+          {panelsReady && <SessionHandoffLinks sessionId={sessionId} />}
 
           {/* Version record: models, prompt versions, commit, switches at start (PRD R1) */}
-          {!loading && <SessionConfigRecord sessionId={sessionId} />}
+          {panelsReady && <SessionConfigRecord sessionId={sessionId} />}
 
           {/* LLM-judge quality scores (ended sessions only) */}
-          {!loading && <SessionEvalPanel sessionId={sessionId} sessionStatus={session?.status} />}
+          {panelsReady && <SessionEvalPanel sessionId={sessionId} sessionStatus={session?.status} />}
           {/* Working-alliance markers (ai-therapist-173): researcher-only, shown only when a rating exists */}
-          {!loading && userRole === 'researcher' && session?.status === 'ended' && (
+          {panelsReady && userRole === 'researcher' && session?.status === 'ended' && (
             <SessionAlliancePanel sessionId={sessionId} />
           )}
           {/* Structured session features (ai-therapist-172): researcher-only, shown only when a row exists */}
-          {!loading && userRole === 'researcher' && session?.status === 'ended' && (
+          {panelsReady && userRole === 'researcher' && session?.status === 'ended' && (
             <SessionFeaturesPanel sessionId={sessionId} />
           )}
           {/* Cost/token tracking (ai-therapist-25c) + participant feedback (ai-therapist-25b) */}
-          {!loading && (cost || feedback) && (
+          {panelsReady && (cost || feedback) && (
             <div className="mb-4 grid grid-cols-1 md:grid-cols-2 gap-4">
               {cost && (
                 <div className="bg-gray-50 border rounded-lg p-4">
@@ -1107,9 +1206,7 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
 
           {/* Researcher redaction gate (harness PRD R3): say which view this is
               and why. Absent with the gate off. */}
-          {!loading && redactionGate && <RedactionGateBanner gate={redactionGate} />}
-          {!loading && liveJoinDenied && session?.status === 'active' && <LiveJoinDeniedNotice />}
-          {!loading && <RawDerivedWithheldNote marker={session?.redaction_withheld} />}
+          {gateNotices}
 
           {error && userRole !== 'caseworker' && (
             <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded">Error: {error}</div>

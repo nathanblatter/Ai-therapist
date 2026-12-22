@@ -24,6 +24,7 @@
 // Nothing here throws: an emission problem must never break a crisis path.
 
 import { noteLiveOpeningCrisis } from './liveOpening.service.js';
+import { trackBackground } from '../utils/backgroundWork.js';
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
 
 export type CrisisResourceReason =
@@ -74,6 +75,43 @@ export const CRISIS_RESOURCE_JOIN_REPLAY_MS = 10 * 60 * 1000;
 const participantJoined = new Set<string>();
 const pendingForJoin = new Map<string, { at: number; event: Record<string, unknown> }>();
 
+// Unit tests only (the arrangement of sessionIntegrity.service.ts): most
+// suites that reach the emitter leave the database pool unmocked, so under
+// NODE_ENV=test nothing is written unless the test asked for it. There is no
+// switch that turns the record off outside tests.
+let recordInTests = false;
+
+/** Test hook: let the card record through to the (mocked) pool in this test file. */
+export function _recordCrisisResourceEmitsInTests(on: boolean): void {
+  recordInTests = on;
+}
+
+/**
+ * Record that the card was sent (crisis_resource_emits, migration 149), for
+ * the session trace. In the background, after the emit, and never throwing:
+ * the record must not delay or break the card it records.
+ */
+function noteCrisisResourceEmit(event: Record<string, unknown>, delivery: 'room_emit' | 'replayed_on_join'): void {
+  if (process.env.NODE_ENV === 'test' && !recordInTests) return;
+  try {
+    trackBackground(
+      import('../db/sessionTrace.queries.js')
+        .then((m) =>
+          m.insertCrisisResourceEmit({
+            sessionId: String(event.sessionId),
+            reason: String(event.reason),
+            severity: typeof event.severity === 'string' ? event.severity : null,
+            riskScore: typeof event.riskScore === 'number' ? Math.round(event.riskScore) : null,
+            delivery,
+          }),
+        )
+        .catch((err: unknown) => console.error('[CrisisResources] could not record the card sent:', err)),
+    );
+  } catch (err) {
+    console.error('[CrisisResources] could not start recording the card sent:', err);
+  }
+}
+
 function kindOf(reason: CrisisResourceReason): Kind {
   return reason === 'high_risk' ? 'high' : reason === 'medium_risk' ? 'medium' : 'vendor';
 }
@@ -119,6 +157,7 @@ export function emitCrisisResources(sessionId: string, payload: CrisisResourcePa
       reason: payload.reason,
     };
     global.io.to(`session:${sessionId}`).emit('session:crisis-emergency', event);
+    noteCrisisResourceEmit(event, 'room_emit');
     // A medium card raised before the join is held the same way, but never
     // replaces a high one already waiting (the browser reads its severity).
     const holdsHigh = kind === 'medium' && pendingForJoin.get(sessionId)?.event.severity === 'high';
@@ -173,6 +212,7 @@ export function noteParticipantJoined(
     pendingForJoin.delete(sessionId);
     if (now - pending.at > CRISIS_RESOURCE_JOIN_REPLAY_MS) return false;
     send('session:crisis-emergency', pending.event);
+    noteCrisisResourceEmit(pending.event, 'replayed_on_join');
     return true;
   } catch (err) {
     console.error(`[CrisisResources] replay on join failed for ${sessionId.substring(0, 12)}...:`, err);

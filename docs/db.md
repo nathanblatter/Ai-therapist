@@ -484,6 +484,23 @@ the column; the recorded statuses and events are lost, nothing else).
 Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
 (`INTEGRITY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
 
+## Crisis card record (`crisis_resource_emits`, migration 149, harness PRD S1)
+
+One row per crisis resource card sent to a participant's browser: `emit_id` BIGSERIAL,
+`session_id` (FK, ON DELETE CASCADE), `reason` (`CrisisResourceReason` in
+`src/server/services/crisisResources.ts`), `severity` (NULL for a vendor stop or cut),
+`risk_score`, `delivery` (CHECK: `room_emit`, `replayed_on_join`), `emitted_at`. Indexed on
+`(session_id, emitted_at)`. No message text. Written in the background after the socket emit
+by `insertCrisisResourceEmit` (`src/server/db/sessionTrace.queries.ts`), which never throws;
+read only by the session trace (`getTraceCrisisCards`). Nothing decides anything from it.
+
+Code tolerates the migration not being applied (42P01): the write is dropped with a loud,
+throttled `NOT RECORDED: migration 149` log and the trace says the send is not recorded.
+Rollback: `149_crisis_resource_emits_rollback.sql` drops the table (the rows are lost,
+nothing else). Verified on a scratch database built by the bootstrap: applied twice, rolled
+back twice, applied again; SQL exercised by
+`SESSION_TRACE_SQL_DATABASE_URL=... npx vitest run src/server/db/sessionTrace.queries.live.test.ts`.
+
 ## Audit tables and their read surfaces
 
 Four append-only accountability tables record who did what to participant
