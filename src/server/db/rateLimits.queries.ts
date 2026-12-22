@@ -1,5 +1,6 @@
 // Data-access for session rate-limit views (per-user status + admin roster).
 import { pool } from '../config/db.js';
+import { staffScopeSql, type StaffReadScope } from './staffScope.js';
 
 export interface SessionsTodayRow {
   session_count: string;
@@ -31,7 +32,11 @@ export interface RateLimitedUserRow {
 export async function getRateLimitedParticipants(
   todayStart: Date,
   maxSessionsPerDay: number,
+  scope?: StaffReadScope,
 ): Promise<RateLimitedUserRow[]> {
+  // With a scope (the admin route always passes one): only participants the
+  // caller may read, their organisation or their caseload.
+  const scoped = scope ? staffScopeSql(scope, 'u.userid', '$3') : null;
   const result = await pool.query<RateLimitedUserRow>(
     `
     SELECT
@@ -43,12 +48,12 @@ export async function getRateLimitedParticipants(
     FROM users u
     LEFT JOIN therapy_sessions ts ON u.userid = ts.user_id
       AND ts.created_at >= $1
-    WHERE u.role = 'participant'
+    WHERE u.role = 'participant'${scoped ? ` AND ${scoped.sql}` : ''}
     GROUP BY u.userid, u.username, u.role
     HAVING COUNT(ts.session_id) >= $2
     ORDER BY last_session_at DESC
   `,
-    [todayStart, maxSessionsPerDay],
+    scoped ? [todayStart, maxSessionsPerDay, scoped.value] : [todayStart, maxSessionsPerDay],
   );
   return result.rows;
 }

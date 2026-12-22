@@ -129,8 +129,19 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 could not tell for a minute). Migration 153; on a database
  *                                 without it the write fails loudly and the
  *                                 alert is still raised.
+ *   org_unknown_broadcast         a safety-critical staff event was sent to
+ *                                 every organisation as a minimal payload
+ *                                 because the session's organisation could
+ *                                 not be determined in time (migration 156;
+ *                                 detail.outcome says how the alert ended:
+ *                                 delivered, sandbox_retracted or
+ *                                 irb_study_fallback)
+ *   gate_state_unknown_view       with the researcher redaction gate on, the
+ *                                 session's crisis state could not be read and
+ *                                 a researcher not on duty was served it as a
+ *                                 responder (migration 156; one per outage)
  */
-export const INTEGRITY_EVENT_KINDS = [
+export const INTEGRITY_EVENT_KINDS_141 = [
   'turn_unscored',
   'score_not_recorded',
   'pipeline_error_after_scoring',
@@ -139,8 +150,17 @@ export const INTEGRITY_EVENT_KINDS = [
   'vendor_cut_assistant_turn',
   'vendor_cut_participant_turn',
   'sideband_gap',
+] as const;
+/** Kinds added to the CHECK by migration 156 (the staff live feed). Until it
+ *  is applied a write of one of these is dropped and logged. */
+export const INTEGRITY_EVENT_KINDS_156 = ['org_unknown_broadcast', 'gate_state_unknown_view'] as const;
+export const INTEGRITY_EVENT_KINDS = [
+  ...INTEGRITY_EVENT_KINDS_141,
+  // Added by migration 152 (a turn that was never risk-assessed).
   'turn_never_assessed',
+  // Added by migration 153 (the crisis card).
   'card_not_shown',
+  ...INTEGRITY_EVENT_KINDS_156,
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
@@ -155,6 +175,8 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   sideband_gap: 'Server detached from the call',
   turn_never_assessed: 'Participant turn never risk-assessed',
   card_not_shown: "Crisis card not confirmed on the participant's screen",
+  org_unknown_broadcast: 'Safety alert sent to every organisation without details',
+  gate_state_unknown_view: 'Served to a researcher not on duty while its crisis state was unreadable',
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -183,6 +205,14 @@ const REASON_LABEL: Record<string, string> = {
   not_acknowledged: "the participant's browser was connected and did not confirm the card",
   participant_unreachable: 'no participant browser was connected to receive the card',
   room_unreadable: 'the server could not establish whether a participant browser was connected',
+  session_row_missing: 'the session row was not there yet',
+  session_lookup_failed: 'the session lookup failed',
+  session_lookup_slow: 'the session lookup did not answer in time',
+  organization_lookup_failed: "the participant's organisation lookup failed",
+  organization_lookup_slow: "the participant's organisation lookup did not answer in time",
+  sandbox_status_unconfirmed: 'an old "sandbox account" reading could not be confirmed',
+  no_organization: 'the participant has no organisation on record',
+  state_read_failed: 'the session-state read was failing',
 };
 
 /** "Unknown" lines are built from a fixed vocabulary only: never free text. */

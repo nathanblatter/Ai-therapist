@@ -29,6 +29,8 @@ import { leakCheckNeedsReviewSql } from './leakCheckSql.js';
 import {
   ASSESSMENT_STATUSES,
   INTEGRITY_EVENT_KINDS,
+  INTEGRITY_EVENT_KINDS_141,
+  INTEGRITY_EVENT_KINDS_156,
   INTEGRITY_FILTERS,
   INTEGRITY_FLAGS,
   isOptionalIntegrityFlag,
@@ -328,15 +330,33 @@ describe('migration 141 agrees with the code', () => {
     expect(check![1].split(',').map((v) => v.trim())).toEqual(quotedList(ASSESSMENT_STATUSES));
   });
 
-  it('the event kind CHECK lists exactly the shared kinds (141, then the kinds later migrations add)', () => {
+  it("the event kind CHECK lists exactly migration 141's kinds", () => {
     const check = /CHECK \(kind IN \(([^)]+)\)\)/.exec(sql);
     expect(check).not.toBeNull();
+    expect(check![1].split(',').map((v) => v.trim())).toEqual(quotedList(INTEGRITY_EVENT_KINDS_141));
+  });
+
+  it('migration 156 adds exactly its own two kinds, keeping the ones already allowed', () => {
+    const sql156 = readFileSync(
+      fileURLToPath(new URL('../../database/migrations/156_staff_feed_integrity_kinds.sql', import.meta.url)),
+      'utf8',
+    );
+    const wanted = /wanted TEXT\[\] := ARRAY\[([^\]]+)\]/.exec(sql156);
+    expect(wanted).not.toBeNull();
+    expect(wanted![1].split(',').map((v) => v.trim())).toEqual(quotedList(INTEGRITY_EVENT_KINDS_156));
+    // Containment, not equality: other migrations add kinds of their own
+    // (each is checked against its own list where it is added).
+    expect(INTEGRITY_EVENT_KINDS).toEqual(
+      expect.arrayContaining([...INTEGRITY_EVENT_KINDS_141, ...INTEGRITY_EVENT_KINDS_156]),
+    );
+    // Built from the constraint as it stands, not from a fixed list.
+    expect(sql156).toContain('pg_get_constraintdef');
+    expect(sql156).not.toMatch(/CHECK \(kind IN \('turn_unscored'/);
+  });
+
+  it('a kind a later migration adds is added to the constraint as it stands', () => {
     // Migration 153 widens the CHECK in place for card_not_shown.
     const ADDED_LATER: Record<string, string> = { card_not_shown: '153_crisis_card_shown.sql' };
-    expect(check![1].split(',').map((v) => v.trim())).toEqual(
-      // (turn_never_assessed is added by migration 152: the next test.)
-      quotedList(INTEGRITY_EVENT_KINDS.filter((kind) => !(kind in ADDED_LATER) && kind !== 'turn_never_assessed')),
-    );
     for (const [kind, file] of Object.entries(ADDED_LATER)) {
       expect(INTEGRITY_EVENT_KINDS).toContain(kind);
       const later = readFileSync(fileURLToPath(new URL(`../../database/migrations/${file}`, import.meta.url)), 'utf8');

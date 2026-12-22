@@ -13,6 +13,9 @@ const mocks = vi.hoisted(() => ({
   getUserById: vi.fn(),
   getStudyStatusDetail: vi.fn(),
   setStudyStatus: vi.fn(),
+  // The by-id organisation gate (middleware/caseload.ts requireClientAccess).
+  getOrganizationIdForUser: vi.fn(),
+  getIrbStudyOrgId: vi.fn(),
 }));
 vi.mock('../../db/index.js', () => mocks);
 
@@ -23,7 +26,7 @@ function appAs(role: string | null) {
   app.use(express.json());
   app.use((req, _res, next) => {
     req.session = role
-      ? ({ userId: 1, userRole: role, username: 'coordinator' } as unknown as typeof req.session)
+      ? ({ userId: 1, userRole: role, username: 'coordinator', orgId: 3 } as unknown as typeof req.session)
       : ({} as unknown as typeof req.session);
     next();
   });
@@ -40,6 +43,33 @@ beforeEach(() => {
     study_status_source: 'qualtrics:R_1',
   });
   mocks.setStudyStatus.mockResolvedValue(true);
+  // The participant is in the caller's organisation (3) unless a test says otherwise.
+  mocks.getOrganizationIdForUser.mockResolvedValue(3);
+  mocks.getIrbStudyOrgId.mockResolvedValue(1);
+});
+
+// Harness audit row 12 (b): the participant must be in the researcher's own
+// organisation, for the read and for the change.
+describe('organisation scope', () => {
+  it("another organisation's participant is 404: nothing is read and nothing is changed", async () => {
+    mocks.getOrganizationIdForUser.mockResolvedValue(9);
+    expect((await request(appAs('researcher')).get('/admin/api/users/42/study-status')).status).toBe(404);
+    const post = await request(appAs('researcher'))
+      .post('/admin/api/users/42/study-status')
+      .send({ status: 'withdrawn' });
+    expect(post.status).toBe(404);
+    expect(mocks.getStudyStatusDetail).not.toHaveBeenCalled();
+    expect(mocks.setStudyStatus).not.toHaveBeenCalled();
+  });
+
+  it('an organisation lookup that fails is an error, never a pass', async () => {
+    mocks.getOrganizationIdForUser.mockRejectedValue(new Error('db down'));
+    const res = await request(appAs('researcher'))
+      .post('/admin/api/users/42/study-status')
+      .send({ status: 'withdrawn' });
+    expect(res.status).toBe(500);
+    expect(mocks.setStudyStatus).not.toHaveBeenCalled();
+  });
 });
 
 describe('role guards', () => {

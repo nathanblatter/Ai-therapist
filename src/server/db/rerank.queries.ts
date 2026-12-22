@@ -2,6 +2,7 @@
 // One row per listwise LLM rerank call (fallbacks included) so movement /
 // fallback-rate / latency can be judged before building a real rerank eval.
 import { pool } from '../config/db.js';
+import { staffScopeSql, type StaffReadScope } from './staffScope.js';
 
 export interface RerankCandidateLog {
   chunk_id: number;
@@ -53,21 +54,42 @@ export interface RerankDecisionRow {
 }
 
 /** Recent rerank decisions, newest first, optionally filtered by tool and/or session. */
-export async function listRerankDecisions(filter: {
-  toolName?: string | null;
-  sessionId?: string | null;
-  limit?: number;
-}): Promise<RerankDecisionRow[]> {
+export async function listRerankDecisions(
+  filter: {
+    toolName?: string | null;
+    sessionId?: string | null;
+    limit?: number;
+  },
+  scope?: StaffReadScope,
+): Promise<RerankDecisionRow[]> {
+  // A decision row holds its session id and the retrieval query, which is
+  // text taken from the conversation. With a scope (the admin route always
+  // passes one) only decisions of sessions the caller may read are listed:
+  // their organisation, or their caseload; a decision with no session (a
+  // corpus test, or its session was deleted) is ownerless (irb-study
+  // researchers only).
+  const scoped = scope
+    ? staffScopeSql(
+        scope,
+        '(SELECT rts.user_id FROM therapy_sessions rts WHERE rts.session_id = rag_rerank_decisions.session_id)',
+        '$4',
+      )
+    : null;
   const limit = Math.min(Math.max(filter.limit ?? 100, 1), 500);
   const toolName = filter.toolName && filter.toolName !== 'all' ? filter.toolName : null;
   const sessionId = filter.sessionId && filter.sessionId.trim() ? filter.sessionId.trim() : null;
   const result = await pool.query<RerankDecisionRow>(
     `SELECT * FROM rag_rerank_decisions
      WHERE ($1::text IS NULL OR tool_name = $1)
-       AND ($3::text IS NULL OR session_id = $3)
+       AND ($3::text IS NULL OR session_id = $3)${
+         scoped
+           ? `
+       AND ${scoped.sql}`
+           : ''
+       }
      ORDER BY created_at DESC
      LIMIT $2`,
-    [toolName, limit, sessionId],
+    scoped ? [toolName, limit, sessionId, scoped.value] : [toolName, limit, sessionId],
   );
   return result.rows;
 }

@@ -113,6 +113,16 @@ function requireOrgId(ctx: AssistantContext): number {
   return ctx.orgId;
 }
 
+/**
+ * The organization a researcher's bulk read is limited to. A researcher with
+ * no organization reads nothing (the tool fails, as above) rather than every
+ * organization: the queries below treat a null organization as "unscoped".
+ * Care-team callers are scoped by their caseload and keep what they pass.
+ */
+function researcherOrgId(ctx: AssistantContext): number | null {
+  return ctx.role === 'researcher' ? requireOrgId(ctx) : ctx.orgId;
+}
+
 const TOOLS: AssistantTool[] = [
   {
     name: 'study_overview',
@@ -187,7 +197,7 @@ const TOOLS: AssistantTool[] = [
           offset: 0,
         },
         scope,
-        ctx.orgId,
+        researcherOrgId(ctx),
       );
       return project(rows as Array<Record<string, unknown>>, [
         'session_id',
@@ -212,7 +222,7 @@ const TOOLS: AssistantTool[] = [
     roles: ['researcher', 'therapist', 'caseworker'],
     run: async (ctx) => {
       const scope = isCareTeamRole(ctx.role) ? ctx.userId : null;
-      const data = await getAllCrisisData(scope, ctx.orgId);
+      const data = await getAllCrisisData(scope, researcherOrgId(ctx));
       return project((data.crisisEvents ?? []) as Array<Record<string, unknown>>, [
         'event_id',
         'session_id',
@@ -241,7 +251,7 @@ const TOOLS: AssistantTool[] = [
       const openOnly = typeof args.open_only === 'boolean' ? args.open_only : true;
       const rows = await listEscalations(
         ctx.role === 'researcher'
-          ? { orgId: ctx.orgId, openOnly }
+          ? { orgId: requireOrgId(ctx), openOnly }
           : { memberId: ctx.userId, memberRole: ctx.role, openOnly },
       );
       return project(rows as unknown as Array<Record<string, unknown>>, [

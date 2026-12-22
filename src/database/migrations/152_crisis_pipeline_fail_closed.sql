@@ -45,7 +45,7 @@ BEGIN
     RETURN;
   END IF;
   SELECT array_agg(DISTINCT m[1]) INTO kinds
-    FROM regexp_matches(existing, '''([a-z_]+)''', 'g') AS m;
+    FROM regexp_matches(existing, '''([a-z0-9_]+)''', 'g') AS m;
   IF 'turn_never_assessed' = ANY(kinds) THEN
     RETURN;
   END IF;
