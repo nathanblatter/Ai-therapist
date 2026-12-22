@@ -10,6 +10,9 @@ import {
   createDeviation,
   updateDeviation,
   deleteDeviation,
+  listDeviations,
+  deviationSessionInOrg,
+  DeviationScopeUnavailableError,
   scanForDeviations,
 } from './studyOps.queries.js';
 
@@ -81,34 +84,117 @@ describe('getStudyOpsSummary', () => {
   });
 });
 
-describe('deviation CRUD', () => {
-  it('createDeviation inserts a manual row', async () => {
+describe('deviation CRUD is organisation-scoped (migration 157, harness audit row 12)', () => {
+  const noColumn = () => Object.assign(new Error('column "organization_id" does not exist'), { code: '42703' });
+  const sqlOf = (n: number) => String(queryMock.mock.calls[n][0]);
+  const paramsOf = (n: number) => queryMock.mock.calls[n][1] as unknown[];
+
+  it('createDeviation inserts a manual row stamped with the caller organisation', async () => {
     queryMock.mockResolvedValueOnce({ rows: [{ deviation_id: 1, source: 'manual', category: 'procedure' }] });
-    const row = await createDeviation({ category: 'procedure', description: 'x', created_by: 'alice' });
+    const row = await createDeviation({
+      category: 'procedure',
+      description: 'x',
+      created_by: 'alice',
+      organization_id: 7,
+    });
     expect(row.deviation_id).toBe(1);
-    const [sql, params] = queryMock.mock.calls[0];
-    expect(sql).toContain('INSERT INTO protocol_deviations');
-    expect(params).toContain('alice');
+    expect(sqlOf(0)).toContain('INSERT INTO protocol_deviations');
+    expect(sqlOf(0)).toContain('organization_id)');
+    expect(paramsOf(0)).toContain('alice');
+    expect(paramsOf(0)[6]).toBe(7);
   });
 
-  it('updateDeviation stamps resolved_by/at when moving to resolved', async () => {
+  it('listDeviations reads only the caller organisation', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [{ deviation_id: 3 }] });
+    expect(await listDeviations(7, 'open', 50)).toEqual([{ deviation_id: 3 }]);
+    expect(sqlOf(0)).toContain('WHERE organization_id = $2');
+    expect(paramsOf(0)).toEqual([50, 7]);
+  });
+
+  it('updateDeviation stamps resolved_by/at when moving to resolved, and only inside the organisation', async () => {
     queryMock.mockResolvedValueOnce({ rows: [{ deviation_id: 1, status: 'resolved', resolved_by: 'bob' }] });
-    await updateDeviation(1, { status: 'resolved' }, 'bob');
-    const sql = String(queryMock.mock.calls[0][0]);
-    expect(sql).toContain('resolved_by =');
-    expect(sql).toContain('resolved_at = CURRENT_TIMESTAMP');
+    await updateDeviation(7, 1, { status: 'resolved' }, 'bob');
+    expect(sqlOf(0)).toContain('resolved_by =');
+    expect(sqlOf(0)).toContain('resolved_at = CURRENT_TIMESTAMP');
+    expect(sqlOf(0)).toMatch(/WHERE deviation_id = \$3 AND organization_id = \$4/);
+    expect(paramsOf(0)).toEqual(['resolved', 'bob', 1, 7]);
+  });
+
+  it("updateDeviation on another organisation's row changes nothing and answers null", async () => {
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    expect(await updateDeviation(8, 1, { severity: 'major' }, 'eve')).toBeNull();
+    // An empty patch is a scoped read, not an unscoped one.
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    expect(await updateDeviation(8, 1, {}, 'eve')).toBeNull();
+    expect(sqlOf(1)).toContain('WHERE deviation_id = $1 AND organization_id = $2');
   });
 
   it('deleteDeviation refuses auto rows (WHERE source = manual) and reports no-op', async () => {
     queryMock.mockResolvedValueOnce({ rowCount: 0 });
-    const ok = await deleteDeviation(99);
+    const ok = await deleteDeviation(7, 99);
     expect(ok).toBe(false);
-    expect(String(queryMock.mock.calls[0][0])).toContain("source = 'manual'");
+    expect(sqlOf(0)).toContain("source = 'manual'");
+    expect(sqlOf(0)).toContain('AND organization_id = $2');
+    expect(paramsOf(0)).toEqual([99, 7]);
   });
 
   it('deleteDeviation returns true when a manual row is removed', async () => {
     queryMock.mockResolvedValueOnce({ rowCount: 1 });
-    expect(await deleteDeviation(5)).toBe(true);
+    expect(await deleteDeviation(7, 5)).toBe(true);
+  });
+
+  it('deviationSessionInOrg: the owner organisation, an anonymous session counted as the study organisation', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [{ '?column?': 1 }] });
+    expect(await deviationSessionInOrg(7, 's1')).toBe(true);
+    expect(sqlOf(0)).toContain(
+      "COALESCE(u.organization_id, (SELECT org_id FROM organizations WHERE slug = 'irb-study')) = $2",
+    );
+    expect(paramsOf(0)).toEqual(['s1', 7]);
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    expect(await deviationSessionInOrg(7, 'other-org-session')).toBe(false);
+  });
+
+  describe('before migration 157 (no organization_id column)', () => {
+    /** First statement fails with 42703; the organisation lookup answers `studyOrgId`. */
+    function withoutColumn(studyOrgId: number, legacy: unknown) {
+      queryMock.mockImplementation((sqlArg: unknown) => {
+        const sql = String(sqlArg);
+        if (sql.includes("FROM organizations WHERE slug = 'irb-study'") && !sql.includes('protocol_deviations')) {
+          return Promise.resolve({ rows: [{ org_id: studyOrgId }] });
+        }
+        if (sql.includes('organization_id')) return Promise.reject(noColumn());
+        return Promise.resolve(legacy);
+      });
+    }
+
+    it('the study organisation is served the table as it was', async () => {
+      withoutColumn(1, { rows: [{ deviation_id: 9 }], rowCount: 1 });
+      expect(await listDeviations(1, 'all')).toEqual([{ deviation_id: 9 }]);
+      expect(await createDeviation({ category: 'c', description: 'd', created_by: 'a', organization_id: 1 })).toEqual({
+        deviation_id: 9,
+      });
+      expect(await updateDeviation(1, 9, { status: 'acknowledged' }, 'a')).toEqual({ deviation_id: 9 });
+      expect(await deleteDeviation(1, 9)).toBe(true);
+    });
+
+    it('any other organisation reads nothing and writes nothing: a missing column never widens', async () => {
+      withoutColumn(1, { rows: [{ deviation_id: 9 }], rowCount: 1 });
+      expect(await listDeviations(2, 'all')).toEqual([]);
+      await expect(
+        createDeviation({ category: 'c', description: 'd', created_by: 'a', organization_id: 2 }),
+      ).rejects.toBeInstanceOf(DeviationScopeUnavailableError);
+      expect(await updateDeviation(2, 9, { status: 'acknowledged' }, 'a')).toBeNull();
+      expect(await deleteDeviation(2, 9)).toBe(false);
+      // No unscoped statement ever ran for it.
+      const ran = queryMock.mock.calls.map((c) => String(c[0]));
+      expect(ran.filter((q) => q.includes('protocol_deviations') && !q.includes('organization_id'))).toEqual([]);
+    });
+
+    it('a failure that is not "no such column" is not read as one', async () => {
+      queryMock.mockRejectedValueOnce(new Error('connection lost'));
+      await expect(listDeviations(1, 'all')).rejects.toThrow('connection lost');
+      expect(queryMock).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

@@ -17,7 +17,7 @@ import {
   requireEscalationAccess,
   careNoteBelongsToClient,
 } from '../../middleware/caseload.js';
-import { orgIdFor, resolveClientOrgId } from '../../middleware/org.js';
+import { orgIdFor, resolveClientOrgId, isAccountGone } from '../../middleware/org.js';
 import {
   createEscalation,
   listEscalations,
@@ -475,6 +475,8 @@ export default function escalationsRoutes(): Router {
         emitEscalationEvent('escalation:updated', updated);
         res.json({ escalation: updated });
       } catch (err) {
+        // The caller's account row is gone: denied, not a 500.
+        if (isAccountGone(err)) return res.status(404).json({ error: 'Not found' });
         log.error({ err }, 'claim failed');
         res.status(500).json({ error: 'Failed to claim escalation' });
       }

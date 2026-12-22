@@ -23,6 +23,8 @@ export const DATA_ACCESS_ACTION_LABELS: Record<string, string> = {
   monitoring_duty_end: 'Safety-monitoring duty ended',
   live_monitor_join: 'Joined the live session room',
   recording_withheld: 'Recording withheld (redaction gate)',
+  organization_fallback: 'Account with no organisation served as the study organisation',
+  redaction_review_view: 'Redaction Review queue opened (redaction gate)',
 };
 
 /** Label for one row; the chart bundle (ai-therapist-199) shares the

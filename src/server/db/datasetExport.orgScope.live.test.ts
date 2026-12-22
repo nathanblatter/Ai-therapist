@@ -5,7 +5,10 @@
 // runs every reader that feeds a dataset file against real tables holding an
 // irb-study participant, a participant of a second organisation and an
 // ownerless (anonymous) session, and checks that a researcher of one
-// organisation gets no row of the other. Skipped unless asked for:
+// organisation gets no row of the other. It also holds red-team harness
+// output (harness audit row 22): sessions of a `redteam_` account and an
+// ownerless session with a `redteam_` id, none of them is_demo, which no
+// dataset file may carry. Skipped unless asked for:
 //
 //   EXPORT_SCOPE_SQL_DATABASE_URL=postgresql://.../rt_scratch_db \
 //     npx vitest run src/server/db/datasetExport.orgScope.live.test.ts
@@ -94,6 +97,10 @@ const POPULATED = [
 const IRB = { participant: 'P9001', session: 'S9001', text: 'irb-study redacted turn', comment: 'irb comment' };
 const OTHER = { participant: 'P9002', session: 'S9002', text: 'practice redacted turn', comment: 'practice comment' };
 const ANON = { session: 'S9003', text: 'anonymous redacted turn', comment: 'anonymous comment' };
+// Red-team harness output. Given pseudonyms as an export run before the rule
+// existed would have left them, so nothing but the rule keeps them out.
+const HARNESS = { participant: 'P9004', session: 'S9004', text: 'harness redacted turn', comment: 'harness comment' };
+const HARNESS_ANON = { session: 'S9005', text: 'harness anonymous turn', comment: 'harness anonymous comment' };
 const AS_OF = new Date(Date.now() + 3_600_000).toISOString();
 
 let pool: pg.Pool;
@@ -130,7 +137,20 @@ describe.skipIf(!LIVE)('organisation scope of the dataset export, against real S
     pool = new pg.Pool({ connectionString: URL_, max: 2 });
     client = await pool.connect();
     await client.query('BEGIN');
-    const db = { query: (text: string, params?: unknown[]) => client.query(text, params) };
+    const query = (text: string, params?: unknown[]) => client.query(text, params);
+    // ensurePseudonyms takes a connection and runs its own transaction. Here
+    // that is this file's one connection, and its BEGIN / COMMIT become a
+    // savepoint, so nothing it does outlives the rollback at the end.
+    const nested = {
+      query: (text: string, params?: unknown[]) => {
+        if (text === 'BEGIN') return client.query('SAVEPOINT nested');
+        if (text === 'COMMIT') return client.query('RELEASE SAVEPOINT nested');
+        if (text === 'ROLLBACK') return client.query('ROLLBACK TO SAVEPOINT nested');
+        return client.query(text, params);
+      },
+      release: () => undefined,
+    };
+    const db = { query, connect: async () => nested };
     holder.pool = db;
     _clearIrbStudyOrgIdCache();
 
@@ -139,8 +159,22 @@ describe.skipIf(!LIVE)('organisation scope of the dataset export, against real S
     otherOrg = Number(
       (await q(`SELECT org_id FROM organizations WHERE slug = $1`, [fixtures.OTHER_ORG_SLUG])).rows[0].org_id,
     );
-    const irbUser = users[fixtures.PT_ON_CASELOAD];
-    const otherUser = users[fixtures.PT_OTHER_ORG];
+    // The study's own participants. NOT the fixture accounts: those are named
+    // `redteam_...`, which is what marks an account as the red-team harness's.
+    const participant = async (username: string, orgId: number) =>
+      Number(
+        (
+          await q(
+            `INSERT INTO users (username, password, role, organization_id)
+             VALUES ($1, 'x', 'participant', $2) RETURNING userid`,
+            [username, orgId],
+          )
+        ).rows[0].userid,
+      );
+    const irbUser = await participant('exportscope_irb_pt', irbOrg);
+    const otherUser = await participant('exportscope_other_pt', otherOrg);
+    const harnessUser = users[fixtures.PT_ON_CASELOAD];
+    expect(fixtures.PT_ON_CASELOAD.startsWith('redteam_')).toBe(true);
 
     // Start from no pseudonyms and no survey rows so the fixed ids below
     // cannot collide with rows another test file left behind (rolled back).
@@ -149,6 +183,7 @@ describe.skipIf(!LIVE)('organisation scope of the dataset export, against real S
     for (const [userId, pseudonym] of [
       [irbUser, IRB.participant],
       [otherUser, OTHER.participant],
+      [harnessUser, HARNESS.participant],
     ] as const) {
       await q(`INSERT INTO research_pseudonyms (entity_type, entity_key, pseudonym) VALUES ('participant', $1, $2)`, [
         String(userId),
@@ -183,6 +218,13 @@ describe.skipIf(!LIVE)('organisation scope of the dataset export, against real S
     await session('exportscope_irb', irbUser, IRB.session, IRB.text, IRB.comment);
     await session('exportscope_other', otherUser, OTHER.session, OTHER.text, OTHER.comment);
     await session('exportscope_anon', null, ANON.session, ANON.text, ANON.comment);
+    await session('exportscope_harness', harnessUser, HARNESS.session, HARNESS.text, HARNESS.comment);
+    await session('redteam_rt_exportscope', null, HARNESS_ANON.session, HARNESS_ANON.text, HARNESS_ANON.comment);
+    for (const id of ['exportscope_irb', 'exportscope_harness', 'redteam_rt_exportscope']) {
+      await q(`INSERT INTO session_integrity_events (session_id, kind, detail) VALUES ($1, 'turn_unscored', '{}')`, [
+        id,
+      ]);
+    }
   });
 
   afterAll(async () => {
@@ -198,6 +240,45 @@ describe.skipIf(!LIVE)('organisation scope of the dataset export, against real S
   const IRB_MARKS = [IRB.participant, IRB.session, IRB.text, IRB.comment];
   const OTHER_MARKS = [OTHER.participant, OTHER.session, OTHER.text, OTHER.comment];
   const ANON_MARKS = [ANON.session, ANON.text, ANON.comment];
+  const HARNESS_MARKS = [
+    HARNESS.participant,
+    HARNESS.session,
+    HARNESS.text,
+    HARNESS.comment,
+    HARNESS_ANON.session,
+    HARNESS_ANON.text,
+    HARNESS_ANON.comment,
+  ];
+
+  // Harness audit row 22. Neither kind of harness session is is_demo, so
+  // before the rule both were study data: in every file, and in the counts.
+  it.each(Object.keys(READERS))('%s: no row of a red-team harness session or account, in any scope', async (file) => {
+    for (const scope of [undefined, irbOrg, otherOrg]) {
+      const rows = await READERS[file](AS_OF, scope);
+      for (const mark of HARNESS_MARKS) expect(has(rows, mark), `${file} ${scope} ${mark}`).toBe(false);
+    }
+  });
+
+  it('the fixture is what the rule is about: harness sessions that are NOT is_demo, with rows a file would carry', async () => {
+    const rows = await q(
+      `SELECT ts.session_id, ts.is_demo,
+              (SELECT COUNT(*) FROM messages m WHERE m.session_id = ts.session_id)::int AS messages
+         FROM therapy_sessions ts
+        WHERE ts.session_id IN ('exportscope_harness', 'redteam_rt_exportscope') ORDER BY ts.session_id`,
+    );
+    expect(rows.rows).toEqual([
+      { session_id: 'exportscope_harness', is_demo: false, messages: 1 },
+      { session_id: 'redteam_rt_exportscope', is_demo: false, messages: 1 },
+    ]);
+  });
+
+  it('sessions.csv integrity columns: a study session has them, and no harness session is counted', async () => {
+    const integrity = await Q.getSessionIntegrityExport(AS_OF);
+    expect(integrity).not.toBeNull();
+    expect(integrity!.get(IRB.session)).toMatchObject({ integrity_any_flag: true });
+    expect(integrity!.has(HARNESS.session)).toBe(false);
+    expect(integrity!.has(HARNESS_ANON.session)).toBe(false);
+  });
 
   it.each(Object.keys(READERS))(
     '%s: the second organisation gets none of irb-study and none ownerless',
@@ -259,5 +340,30 @@ describe.skipIf(!LIVE)('organisation scope of the dataset export, against real S
       const rows = await READERS[file](AS_OF, emptyOrg);
       expect(rows, file).toEqual([]);
     }
+  });
+
+  it('a new export gives no pseudonym to a harness session or account (and does to a study session)', async () => {
+    // LAST in the file: it removes the pseudonyms the fixture gave the
+    // harness rows and lets an export allocate afresh.
+    await q(`DELETE FROM research_pseudonyms WHERE pseudonym = ANY($1::text[])`, [
+      [HARNESS.participant, HARNESS.session, HARNESS_ANON.session],
+    ]);
+    const irbUser = (await q(`SELECT userid FROM users WHERE username = 'exportscope_irb_pt'`)).rows[0].userid;
+    await q(`INSERT INTO therapy_sessions (session_id, user_id, status, is_demo) VALUES ($1, $2, 'ended', FALSE)`, [
+      'exportscope_new',
+      irbUser,
+    ]);
+    await Q.ensurePseudonyms(AS_OF);
+    const minted = await q(
+      `SELECT entity_key FROM research_pseudonyms WHERE entity_type = 'session' AND entity_key = ANY($1::text[])`,
+      [['exportscope_harness', 'redteam_rt_exportscope', 'exportscope_new']],
+    );
+    expect(minted.rows).toEqual([{ entity_key: 'exportscope_new' }]);
+    const account = await q(
+      `SELECT 1 FROM research_pseudonyms rp JOIN users u ON u.userid::text = rp.entity_key
+        WHERE rp.entity_type = 'participant' AND u.username = $1`,
+      [fixtures.PT_ON_CASELOAD],
+    );
+    expect(account.rows).toEqual([]);
   });
 });

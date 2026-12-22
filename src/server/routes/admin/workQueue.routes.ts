@@ -4,7 +4,7 @@
 // "does not exist". Researchers get an org-scoped read-only view.
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
-import { orgIdFor } from '../../middleware/org.js';
+import { orgIdFor, isAccountGone } from '../../middleware/org.js';
 import {
   listWorkItemsForMember,
   listWorkItemsForOrg,
@@ -126,6 +126,8 @@ export default function workQueueRoutes(): Router {
         void emitWorkItemUpdated(item);
         res.json({ item });
       } catch (err) {
+        // The caller's account row is gone: denied, not a 500.
+        if (isAccountGone(err)) return res.status(404).json({ error: 'Not found' });
         log.error({ err, itemId }, 'Failed to ack work item');
         res.status(500).json({ error: 'Failed to acknowledge work item' });
       }
@@ -164,6 +166,8 @@ export default function workQueueRoutes(): Router {
         void emitWorkItemUpdated(item);
         res.json({ item });
       } catch (err) {
+        // The caller's account row is gone: denied, not a 500.
+        if (isAccountGone(err)) return res.status(404).json({ error: 'Not found' });
         log.error({ err, itemId }, 'Failed to resolve work item');
         res.status(500).json({ error: 'Failed to resolve work item' });
       }

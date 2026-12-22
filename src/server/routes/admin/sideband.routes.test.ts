@@ -21,6 +21,8 @@ const dbMocks = vi.hoisted(() => ({
   // Researcher org scoping (ai-therapist-272): caller org resolved via orgIdFor.
   getOrganizationIdForUser: vi.fn().mockResolvedValue(1),
   getIrbStudyOrgId: vi.fn().mockResolvedValue(1),
+  getUserOrgScope: vi.fn(),
+  logDataAccess: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('../../db/index.js', () => dbMocks);
 
@@ -215,6 +217,25 @@ describe('POST /admin/api/sideband/trigger-tool', () => {
       .post('/admin/api/sideband/trigger-tool')
       .send({ sessionId: SESSION_ID, toolName: 'start_breathing_exercise' })
       .expect(403);
+    expect(sidebandMocks.triggerTool).not.toHaveBeenCalled();
+  });
+
+  // Harness audit row 12 (ii): a live-session control must deny, not 500,
+  // when the caller's account row is gone (orgIdFor now refuses it).
+  it('a researcher whose account row is gone is denied like any caller without access (404), and nothing is triggered', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.session = { userId: 1, userRole: 'researcher', username: 'tester' } as unknown as typeof req.session;
+      next();
+    });
+    app.use(sidebandRoutes());
+    dbMocks.getOrganizationIdForUser.mockResolvedValueOnce(null);
+    dbMocks.getUserOrgScope.mockResolvedValueOnce(null); // no such row
+    const res = await request(app)
+      .post('/admin/api/sideband/trigger-tool')
+      .send({ sessionId: SESSION_ID, toolName: 'start_breathing_exercise' });
+    expect(res.status).toBe(404);
     expect(sidebandMocks.triggerTool).not.toHaveBeenCalled();
   });
 

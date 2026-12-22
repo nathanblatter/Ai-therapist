@@ -218,14 +218,90 @@ export interface DeviationRow {
   updated_at: Date;
 }
 
-export async function listDeviations(status: 'open' | 'all', limit = 100): Promise<DeviationRow[]> {
-  const whereOpen = status === 'open' ? `WHERE status IN ('open','acknowledged')` : '';
-  const result = await pool.query<DeviationRow>(
-    `SELECT * FROM protocol_deviations ${whereOpen}
-      ORDER BY occurred_at DESC, deviation_id DESC LIMIT $1`,
-    [limit],
+// ---- Organisation scope (migration 157, harness audit row 12) ---------------
+//
+// Every deviation belongs to one organisation, and every read, update and
+// delete below is filtered by the CALLER'S organisation: a row of another
+// organisation does not exist for them (404, never 403).
+//
+// Migration 157 may not be applied yet (prod lags the code). Without the
+// column every row is, by that migration's own backfill, the study
+// organisation's. So when the column is missing the study organisation is
+// served the table as it was, and every other organisation is served nothing
+// and may write nothing: the missing column never widens a read.
+
+const UNDEFINED_COLUMN = '42703';
+
+function isOrgColumnMissing(err: unknown): boolean {
+  return (err as { code?: string } | null)?.code === UNDEFINED_COLUMN;
+}
+
+/** Thrown when another organisation writes a deviation before migration 157. */
+export class DeviationScopeUnavailableError extends Error {
+  constructor() {
+    super('protocol deviations are not organisation-scoped on this database yet (migration 157)');
+    this.name = 'DeviationScopeUnavailableError';
+  }
+}
+
+async function isStudyOrg(orgId: number): Promise<boolean> {
+  const r = await pool.query<{ org_id: number }>(`SELECT org_id FROM organizations WHERE slug = 'irb-study'`);
+  return r.rows[0]?.org_id === orgId;
+}
+
+/**
+ * Run the organisation-scoped statement; on a database without the column,
+ * run the unscoped one for the study organisation and `denied()` for anyone
+ * else.
+ */
+async function scopedOrLegacy<T>(
+  orgId: number,
+  scoped: () => Promise<T>,
+  legacy: () => Promise<T>,
+  denied: () => T,
+): Promise<T> {
+  try {
+    return await scoped();
+  } catch (err) {
+    if (!isOrgColumnMissing(err)) throw err;
+    return (await isStudyOrg(orgId)) ? legacy() : denied();
+  }
+}
+
+export async function listDeviations(orgId: number, status: 'open' | 'all', limit = 100): Promise<DeviationRow[]> {
+  const open = status === 'open' ? `status IN ('open','acknowledged')` : 'TRUE';
+  const order = 'ORDER BY occurred_at DESC, deviation_id DESC';
+  return scopedOrLegacy(
+    orgId,
+    async () =>
+      (
+        await pool.query<DeviationRow>(
+          `SELECT * FROM protocol_deviations WHERE organization_id = $2 AND ${open} ${order} LIMIT $1`,
+          [limit, orgId],
+        )
+      ).rows,
+    async () =>
+      (await pool.query<DeviationRow>(`SELECT * FROM protocol_deviations WHERE ${open} ${order} LIMIT $1`, [limit]))
+        .rows,
+    () => [],
   );
-  return result.rows;
+}
+
+/**
+ * May a deviation of `orgId` name this session? Only a session of that
+ * organisation: its owner's, or (an anonymous session) the study
+ * organisation's. A session that does not exist is refused too.
+ */
+export async function deviationSessionInOrg(orgId: number, sessionId: string): Promise<boolean> {
+  const r = await pool.query(
+    `SELECT 1
+       FROM therapy_sessions ts
+       LEFT JOIN users u ON u.userid = ts.user_id
+      WHERE ts.session_id = $1
+        AND COALESCE(u.organization_id, (SELECT org_id FROM organizations WHERE slug = 'irb-study')) = $2`,
+    [sessionId, orgId],
+  );
+  return r.rows.length > 0;
 }
 
 export interface CreateDeviationInput {
@@ -235,24 +311,45 @@ export interface CreateDeviationInput {
   session_id?: string | null;
   description: string;
   created_by: string;
+  /** The organisation the row belongs to: the caller's. */
+  organization_id: number;
 }
 
 export async function createDeviation(input: CreateDeviationInput): Promise<DeviationRow> {
-  const result = await pool.query<DeviationRow>(
-    `INSERT INTO protocol_deviations
-       (occurred_at, source, category, severity, session_id, description, created_by)
-     VALUES (COALESCE($1::timestamptz, CURRENT_TIMESTAMP), 'manual', $2, $3, $4, $5, $6)
-     RETURNING *`,
-    [
-      input.occurred_at ?? null,
-      input.category,
-      input.severity ?? 'minor',
-      input.session_id ?? null,
-      input.description,
-      input.created_by,
-    ],
+  const values = [
+    input.occurred_at ?? null,
+    input.category,
+    input.severity ?? 'minor',
+    input.session_id ?? null,
+    input.description,
+    input.created_by,
+  ];
+  return scopedOrLegacy<DeviationRow>(
+    input.organization_id,
+    async () =>
+      (
+        await pool.query<DeviationRow>(
+          `INSERT INTO protocol_deviations
+             (occurred_at, source, category, severity, session_id, description, created_by, organization_id)
+           VALUES (COALESCE($1::timestamptz, CURRENT_TIMESTAMP), 'manual', $2, $3, $4, $5, $6, $7)
+           RETURNING *`,
+          [...values, input.organization_id],
+        )
+      ).rows[0],
+    async () =>
+      (
+        await pool.query<DeviationRow>(
+          `INSERT INTO protocol_deviations
+             (occurred_at, source, category, severity, session_id, description, created_by)
+           VALUES (COALESCE($1::timestamptz, CURRENT_TIMESTAMP), 'manual', $2, $3, $4, $5, $6)
+           RETURNING *`,
+          values,
+        )
+      ).rows[0],
+    () => {
+      throw new DeviationScopeUnavailableError();
+    },
   );
-  return result.rows[0];
 }
 
 export interface UpdateDeviationInput {
@@ -262,6 +359,7 @@ export interface UpdateDeviationInput {
 }
 
 export async function updateDeviation(
+  orgId: number,
   id: number,
   patch: UpdateDeviationInput,
   actor: string,
@@ -290,23 +388,66 @@ export async function updateDeviation(
   sets.push(`updated_at = CURRENT_TIMESTAMP`);
   if (sets.length === 1) {
     // Only updated_at would change — nothing meaningful to patch.
-    const cur = await pool.query<DeviationRow>('SELECT * FROM protocol_deviations WHERE deviation_id = $1', [id]);
-    return cur.rows[0] ?? null;
+    return scopedOrLegacy<DeviationRow | null>(
+      orgId,
+      async () =>
+        (
+          await pool.query<DeviationRow>(
+            'SELECT * FROM protocol_deviations WHERE deviation_id = $1 AND organization_id = $2',
+            [id, orgId],
+          )
+        ).rows[0] ?? null,
+      async () =>
+        (await pool.query<DeviationRow>('SELECT * FROM protocol_deviations WHERE deviation_id = $1', [id])).rows[0] ??
+        null,
+      () => null,
+    );
   }
   params.push(id);
-  const result = await pool.query<DeviationRow>(
-    `UPDATE protocol_deviations SET ${sets.join(', ')} WHERE deviation_id = $${i} RETURNING *`,
-    params,
+  return scopedOrLegacy<DeviationRow | null>(
+    orgId,
+    async () =>
+      (
+        await pool.query<DeviationRow>(
+          `UPDATE protocol_deviations SET ${sets.join(', ')}
+            WHERE deviation_id = $${i} AND organization_id = $${i + 1} RETURNING *`,
+          [...params, orgId],
+        )
+      ).rows[0] ?? null,
+    async () =>
+      (
+        await pool.query<DeviationRow>(
+          `UPDATE protocol_deviations SET ${sets.join(', ')} WHERE deviation_id = $${i} RETURNING *`,
+          params,
+        )
+      ).rows[0] ?? null,
+    () => null,
   );
-  return result.rows[0] ?? null;
 }
 
 /** Delete a MANUAL deviation. Auto-flagged rows (source='auto') are refused. */
-export async function deleteDeviation(id: number): Promise<boolean> {
-  const result = await pool.query(`DELETE FROM protocol_deviations WHERE deviation_id = $1 AND source = 'manual'`, [
-    id,
-  ]);
-  return (result.rowCount ?? 0) > 0;
+export async function deleteDeviation(orgId: number, id: number): Promise<boolean> {
+  const count = await scopedOrLegacy<number>(
+    orgId,
+    async () =>
+      (
+        await pool.query(
+          `DELETE FROM protocol_deviations WHERE deviation_id = $1 AND source = 'manual' AND organization_id = $2`,
+          [id, orgId],
+        )
+      ).rowCount ?? 0,
+    async () =>
+      (await pool.query(`DELETE FROM protocol_deviations WHERE deviation_id = $1 AND source = 'manual'`, [id]))
+        .rowCount ?? 0,
+    () => 0,
+  );
+  return count > 0;
+}
+
+/** Is this the study organisation (irb-study)? The automatic scan flags
+ *  study-level anomalies and files them there. */
+export async function isStudyOrganization(orgId: number): Promise<boolean> {
+  return isStudyOrg(orgId);
 }
 
 // --------------------------- Anomaly auto-flag scan -------------------------

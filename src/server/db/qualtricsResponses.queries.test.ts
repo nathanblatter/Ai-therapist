@@ -182,7 +182,7 @@ describe('getEnrollmentFunnel', () => {
 
 describe('export queries', () => {
   const EXPORT_SCOPE =
-    /JOIN research_pseudonyms rp\s+ON rp\.entity_type = 'participant' AND rp\.entity_key = qr\.user_id::text\s+JOIN users u ON u\.userid = qr\.user_id\s+WHERE qr\.finished\s+AND qr\.recorded_at <= \$1::timestamptz\s+AND u\.is_sandbox IS NOT TRUE\s+ORDER BY rp\.pseudonym, qr\.recorded_at/;
+    /JOIN research_pseudonyms rp\s+ON rp\.entity_type = 'participant' AND rp\.entity_key = qr\.user_id::text\s+JOIN users u ON u\.userid = qr\.user_id\s+WHERE qr\.finished\s+AND qr\.recorded_at <= \$1::timestamptz\s+AND u\.is_sandbox IS NOT TRUE AND u\.username NOT LIKE 'redteam\\_%'\s+ORDER BY rp\.pseudonym, qr\.recorded_at/;
 
   it('getSurveyAnswersForExport keys on the pseudonym, excludes sandbox users, and ships answers', async () => {
     await getSurveyAnswersForExport('2026-03-01T00:00:00Z');
@@ -200,7 +200,9 @@ describe('export queries', () => {
     expect(sql).toContain('rp.pseudonym AS participant_id');
     expect(sql).toContain('qr.finished,');
     expect(sql).not.toContain('answers');
-    expect(sql).not.toContain('username');
+    // No username is SELECTED: it is read only to leave the red-team harness's
+    // accounts out (harness audit row 22).
+    expect(sql.slice(0, sql.indexOf('FROM qualtrics_responses'))).not.toContain('username');
     expect(sql).toMatch(EXPORT_SCOPE);
     expect(params).toEqual(['2026-03-01T00:00:00Z']);
   });

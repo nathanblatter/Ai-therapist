@@ -11,7 +11,7 @@ import {
   mayCareTeamAccessSession,
   researcherOrgAllows,
 } from '../../middleware/caseload.js';
-import { orgIdFor } from '../../middleware/org.js';
+import { orgIdFor, isAccountGone } from '../../middleware/org.js';
 import {
   projectRows,
   CRISIS_EVENT_SUMMARY_FIELDS,
@@ -60,8 +60,23 @@ const log = createLogger('crisisRoutes');
 async function careTeamMayAccessSession(req: Request, sessionId: string): Promise<boolean> {
   return mayCareTeamAccessSession(req.session.userRole, req.session.userId, sessionId, {
     caseworkerPolicy: 'assigned',
-    callerOrgId: await orgIdFor(req),
+    callerOrgId: await callerOrgOrDenied(req),
   });
+}
+
+/**
+ * The caller's organisation for an access check. An account whose row is gone
+ * has none (null: every organisation rule denies it), so these routes answer
+ * "not found" like any caller without access rather than 500. A lookup that
+ * FAILED still throws.
+ */
+async function callerOrgOrDenied(req: Request): Promise<number | null> {
+  try {
+    return await orgIdFor(req);
+  } catch (err) {
+    if (isAccountGone(err)) return null;
+    throw err;
+  }
 }
 
 // Summary-tier projection for a risk-check ladder: the summary shape (bands,
@@ -307,7 +322,7 @@ export default function crisisRoutes(): Router {
   async function mayAdjudicateEvent(req: Request, eventId: number): Promise<boolean> {
     const info = await getCrisisEventClientInfo(eventId);
     if (!info) return false;
-    const callerOrgId = await orgIdFor(req);
+    const callerOrgId = await callerOrgOrDenied(req);
     if (info.session_id) {
       return mayCareTeamAccessSession(req.session.userRole, req.session.userId, info.session_id, {
         caseworkerPolicy: 'deny',

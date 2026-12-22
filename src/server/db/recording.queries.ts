@@ -96,20 +96,36 @@ export async function flagParticipantAudioProblem(
   sessionId: string,
   details: ParticipantAudioProblemDetails,
 ): Promise<boolean> {
-  const res = await pool.query(
-    `INSERT INTO protocol_deviations
-            (source, category, severity, session_id, description, details, auto_key, created_by)
-     SELECT 'auto', 'technical_failure', 'minor', ts.session_id, $2, $3::jsonb, $4, 'system'
+  const values = [
+    sessionId,
+    PARTICIPANT_AUDIO_DESCRIPTION[details.problem],
+    JSON.stringify(details),
+    `participant_audio:${sessionId}`,
+  ];
+  const insert = (orgColumn: string, orgValue: string): Promise<{ rowCount: number | null }> =>
+    pool.query(
+      `INSERT INTO protocol_deviations
+            (source, category, severity, session_id, description, details, auto_key, created_by${orgColumn})
+     SELECT 'auto', 'technical_failure', 'minor', ts.session_id, $2, $3::jsonb, $4, 'system'${orgValue}
        FROM therapy_sessions ts
       WHERE ts.session_id = $1 AND ts.is_demo IS NOT TRUE
      ON CONFLICT (auto_key) DO NOTHING`,
-    [
-      sessionId,
-      PARTICIPANT_AUDIO_DESCRIPTION[details.problem],
-      JSON.stringify(details),
-      `participant_audio:${sessionId}`,
-    ],
-  );
+      values,
+    );
+  let res: { rowCount: number | null };
+  try {
+    // Filed with the organisation the session belongs to (migration 157): its
+    // owner's, or the study organisation's for an anonymous session.
+    res = await insert(
+      ', organization_id',
+      `, COALESCE((SELECT u.organization_id FROM users u WHERE u.userid = ts.user_id),
+                  (SELECT org_id FROM organizations WHERE slug = 'irb-study'))`,
+    );
+  } catch (err) {
+    if ((err as { code?: string } | null)?.code !== '42703') throw err;
+    // Migration 157 not applied yet: the row as it was written before.
+    res = await insert('', '');
+  }
   return (res.rowCount ?? 0) > 0;
 }
 
