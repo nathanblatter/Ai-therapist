@@ -1250,7 +1250,8 @@ function responseClaimFromRow(row: ResponseClaimRow): ClaimedResponseAct {
 
 /**
  * Claim scored turns whose response is still owed: 'acting' and untouched for
- * `staleSeconds` (counted from the row's write, or from the last claim).
+ * `staleSeconds` (counted from the row's write, from the last heartbeat of
+ * the pass that scored the turn (touchResponseAct), or from the last claim).
  * Oldest first, no older than `maxAgeSeconds`, resumed fewer than
  * `maxResumes` times. One conditional UPDATE, so one instance resumes each.
  * Never a demo, sandbox or harness session (notRescoredSessionSql).
@@ -1300,12 +1301,32 @@ export async function claimResponseActFor(
         SET ${RESPONSE_CLAIM_SET_SQL(2)}
       WHERE h.history_id = $1
         AND ${RESPONSE_ACTING_SQL('h')}
-        AND COALESCE((h.score_factors #>> '{response,actingAt}')::timestamptz, '-infinity')
-              < now() - make_interval(secs => $3::int)
+        AND ((h.score_factors #>> '{response,claimedBy}') IS NULL
+             OR COALESCE((h.score_factors #>> '{response,actingAt}')::timestamptz, '-infinity')
+                  < now() - make_interval(secs => $3::int))
       RETURNING ${RESPONSE_CLAIM_RETURNING_SQL}`,
     [historyId, claimedBy, freshSeconds],
   );
   return result.rows[0] ? responseClaimFromRow(result.rows[0]) : null;
+}
+
+/**
+ * The pass that scored the turn is still responding to it: move the row's
+ * `actingAt` forward so the backstop (claimResponseActs, which reads it) does
+ * not take the response over while it is legitimately still being made (a
+ * slow database). Only while nobody has claimed the row: once a resume holds
+ * it the heartbeat does nothing. Returns whether the row was stamped.
+ */
+export async function touchResponseAct(historyId: number): Promise<boolean> {
+  const result = await pool.query(
+    `UPDATE risk_score_history h
+        SET score_factors = jsonb_set(h.score_factors, '{response,actingAt}', to_jsonb(now()))
+      WHERE h.history_id = $1
+        AND ${RESPONSE_ACTING_SQL('h')}
+        AND (h.score_factors #>> '{response,claimedBy}') IS NULL`,
+    [historyId],
+  );
+  return (result.rowCount ?? 0) > 0;
 }
 
 const RESPONSE_END_SQL = (extra: string): string => `score_factors = jsonb_set(
@@ -1422,6 +1443,11 @@ export interface ResponseRecord {
   page: boolean;
   /** A crisis card was sent to the browser since the turn. */
   card: boolean;
+  /** The high-risk response's actions other than its own row were carried
+   *  out since the turn (its monitoring change is on record, which it makes
+   *  after the safety protocol and the dashboard alert): a resumed pass
+   *  then only writes the missing row. */
+  respondActs?: boolean;
 }
 
 /** What a resumed response is decided from. */
@@ -1477,6 +1503,7 @@ export async function getResponseRecord(
     flag: boolean;
     auto_flag: boolean;
     respond: boolean;
+    respond_acts: boolean;
     page: boolean;
     unflagged_since: boolean | null;
     since: Date;
@@ -1494,12 +1521,15 @@ export async function getResponseRecord(
                        AND ia.action_type = 'risk_steering'
                        AND ia.action_details->>'trigger' = 'risk_check_required'
                        AND COALESCE(ia.action_details->>'delivered', '') <> 'false') AS ladder,
-            EXISTS (SELECT 1 FROM crisis_events ce
+            (EXISTS (SELECT 1 FROM crisis_events ce
                      WHERE ce.session_id = t.session_id
                        AND ce.event_type = 'flagged'
                        ${base === 'rescore' ? `AND ce.created_at >= ${since}` : ''}
                        AND ((t.message_id IS NOT NULL AND ce.message_id::text = t.message_id::text)
-                            OR (t.message_id IS NULL AND ce.created_at >= ${since}))) AS flag,
+                            OR (t.message_id IS NULL AND ce.created_at >= ${since})))
+              /* or a flag written for THIS row by a keyed writer
+                 (flagSessionCrisis historyId) */
+              OR (t.score_factors #>> '{response,${base === 'rescore' ? 'rescoreFlagAt' : 'flagAt'}}') IS NOT NULL) AS flag,
             EXISTS (SELECT 1 FROM intervention_actions ia
                      WHERE ia.session_id = t.session_id
                        AND ia.performed_at >= ${since}
@@ -1510,6 +1540,11 @@ export async function getResponseRecord(
                      WHERE ia.session_id = t.session_id
                        AND ia.performed_at >= ${since}
                        AND ia.action_type = 'high_risk_emergency') AS respond,
+            EXISTS (SELECT 1 FROM intervention_actions ia
+                     WHERE ia.session_id = t.session_id
+                       AND ia.performed_at >= ${since}
+                       AND ia.action_type = 'monitoring_increased'
+                       AND ia.action_details->>'newFrequency' = 'critical') AS respond_acts,
             EXISTS (SELECT 1 FROM intervention_actions ia
                      WHERE ia.session_id = t.session_id
                        AND ia.action_type IN ('crisis_sms_alert', 'external_api_called')
@@ -1555,6 +1590,7 @@ export async function getResponseRecord(
       respond: row.respond === true,
       page: row.page === true,
       card,
+      respondActs: row.respond_acts === true,
     },
     unflaggedSince: row.unflagged_since === true,
   };

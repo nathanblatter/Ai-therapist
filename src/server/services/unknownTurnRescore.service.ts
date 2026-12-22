@@ -438,6 +438,11 @@ async function actOnRescore(input: {
       // The row is gone: nothing to respond to.
       return;
     }
+    if (read.unflaggedSince && responseOnRecord(input.verdict, read.record)) {
+      // The response was in fact made; only its mark was lost.
+      await db.finishRescoreAct(input.historyId);
+      return;
+    }
     if (read.unflaggedSince) {
       // A person unflagged the session after the late score was recorded:
       // its response is not finished behind their back.
@@ -493,6 +498,9 @@ async function actOnRescore(input: {
     } catch (err) {
       log.error({ err }, `[rescore] could not hand the late steer to chat ${short}...`);
     }
+  }
+  if (result.steerNotDeliveredLate) {
+    await noteSteerNotDelivered(input.sessionId, input.messageId, input.historyId, input.lateSeconds);
   }
   await db.finishRescoreAct(input.historyId);
 }
@@ -772,7 +780,9 @@ export async function completeResponseNow(
       const claim = await db.claimResponseActFor(owed.historyId, INSTANCE_ID, RESPONSE_FRESH_CLAIM_S);
       // Finished meanwhile, or another instance has it.
       if (!claim) return 'nothing';
-      return await resumeResponse(claim);
+      // What this process's own first pass carried out counts as done too:
+      // the rows that would say so may be what the database lost.
+      return await resumeResponse(claim, owed.doneSteps);
     }
     // No row: nothing on record can be tied to the turn, so the record is
     // what the first pass itself carried out. A step it did not carry out
@@ -789,11 +799,14 @@ export async function completeResponseNow(
       respond: did('respond'),
       page: did('page') || did('respond'),
       card: did('card'),
+      respondActs: did('respond_acts'),
     };
     const turnAt = new Date(failedAt);
     // A person unflagged the session since: nothing is finished behind
     // their back. A failed read throws: nothing is done on a guess.
     if (await db.sessionUnflaggedSince(owed.sessionId, turnAt)) {
+      // (nothing was left to finish: no record of something not done)
+      if (responseOnRecord(owed.verdict, record)) return 'nothing';
       log.warn(`[response] the response to a turn of ${short}... is not finished: staff unflagged the session since`);
       await noteResponseWithdrawn(owed.sessionId, owed.messageId === null ? null : Number(owed.messageId), null);
       return 'nothing';
@@ -857,9 +870,13 @@ async function finishResponse(input: {
     input.channel,
     {
       completing: {
-        // "Was the session flagged high" was read when the turn was said;
-        // whether to page is a question about now (as for a re-score).
-        verdict: { ...input.verdict, sessionFlaggedHigh: null },
+        // The verdict as it was stored, INCLUDING what was known of the
+        // session when the turn was said (`sessionFlaggedHigh`): a response
+        // being finished may only send a page the turn's own pass would
+        // have sent. Blanking it made every finished high turn page, even
+        // an ordinary one in a session already flagged high whose only
+        // fault was a lost "done" mark.
+        verdict: input.verdict,
         live: input.live,
         lateSeconds: input.lateSeconds,
         turnAt: input.turnAt,
@@ -873,6 +890,12 @@ async function finishResponse(input: {
       `[response] the response to a turn of ${short}... is still incomplete (${result.responseIncomplete?.join(', ')})`,
     );
     return 'incomplete';
+  }
+  // The response is closed, and a steer it owed was never made: the turn was
+  // no longer the live conversation's when the response was resumed. Said
+  // to staff, once (a pass that is not the last says nothing).
+  if (result.steerNotDeliveredLate) {
+    await noteSteerNotDelivered(input.sessionId, input.messageId, input.historyId ?? null, input.lateSeconds);
   }
   // Chat has no sideband: the steer rides with the participant's next
   // message, as for a late score (actOnRescore).
@@ -894,7 +917,11 @@ async function finishResponse(input: {
  * counted against the cap, reads again); it used to repeat every step on a
  * guess.
  */
-async function resumeResponse(claim: ClaimedResponseAct): Promise<'completed' | 'incomplete' | 'nothing'> {
+async function resumeResponse(
+  claim: ClaimedResponseAct,
+  /** Steps this process's own first pass carried out (the prompt retry). */
+  doneHere: string[] = [],
+): Promise<'completed' | 'incomplete' | 'nothing'> {
   const short = claim.sessionId.substring(0, 12);
   const db = await import('../db/unknownTurns.queries.js');
   const verdict = claim.act as Verdict | null;
@@ -914,7 +941,15 @@ async function resumeResponse(claim: ClaimedResponseAct): Promise<'completed' | 
     return 'incomplete';
   }
   if (!read) return 'nothing';
+  const record = withDoneHere(read.record, doneHere);
   if (read.unflaggedSince) {
+    // The response was in fact made (only its "done" mark was lost): it is
+    // closed as done. Saying "not finished because staff unflagged" would
+    // be false.
+    if (responseOnRecord(verdict, record)) {
+      await db.finishResponseAct(claim.historyId);
+      return 'nothing';
+    }
     // A person unflagged the session after the turn was said. Whether or
     // not the turn's flag is on record, nothing more is done for it: no
     // alert row, no dashboard alert, no page, no steer, no work item. The
@@ -927,7 +962,6 @@ async function resumeResponse(claim: ClaimedResponseAct): Promise<'completed' | 
     await noteResponseWithdrawn(claim.sessionId, claim.messageId, claim.historyId);
     return 'nothing';
   }
-  const record = read.record;
   const at = await turnToActOn(claim.sessionId, claim.messageId, isCheckin);
   log.warn(
     `[response] finishing the response to turn ${claim.historyId} of ${short}... (${verdict.severity}, attempt ` +
@@ -954,6 +988,59 @@ async function resumeResponse(claim: ClaimedResponseAct): Promise<'completed' | 
   });
   if (outcome === 'completed') await db.finishResponseAct(claim.historyId);
   return outcome;
+}
+
+/** A record read from the database, with what this process itself carried
+ *  out counted as done. */
+function withDoneHere(record: ResponseRecord, doneHere: string[]): ResponseRecord {
+  if (doneHere.length === 0) return record;
+  const did = (step: string): boolean => doneHere.includes(step);
+  return {
+    steer: record.steer || did('steer'),
+    ladder: record.ladder || did('ladder'),
+    flag: record.flag || did('flag'),
+    autoFlag: record.autoFlag || did('auto_flag'),
+    respond: record.respond || did('respond'),
+    page: record.page || did('page'),
+    card: record.card || did('card'),
+    respondActs: record.respondActs === true || did('respond_acts'),
+  };
+}
+
+/**
+ * Is everything the pipeline keeps a response owed for on record: the flag
+ * event, the alert row and, for a high turn, the high-risk response? (The
+ * steer, the ladder and the card are not part of the debt: see the pipeline's
+ * "what is and is not closed".) Exported for tests.
+ */
+export function responseOnRecord(verdict: Verdict | null, record: ResponseRecord): boolean {
+  if (!verdict) return false;
+  return record.flag && record.autoFlag && (verdict.severity !== 'high' || record.respond);
+}
+
+/** The staff-visible trace of a steer a resumed response did not make
+ *  because it was resumed too late. Best-effort. */
+async function noteSteerNotDelivered(
+  sessionId: string,
+  messageId: number | null,
+  historyId: number | null,
+  lateSeconds: number,
+): Promise<void> {
+  try {
+    const { insertIntegrityEvent } = await import('../db/sessionIntegrity.queries.js');
+    await insertIntegrityEvent({
+      sessionId,
+      messageId,
+      kind: 'pipeline_error_after_scoring',
+      reason: 'steer_not_delivered_resumed_too_late',
+      detail: {
+        ...(historyId === null ? {} : { history_id: historyId }),
+        late_seconds: Math.max(0, Math.round(lateSeconds)),
+      },
+    });
+  } catch (err) {
+    log.error({ err }, '[response] could not record that a steer was never delivered');
+  }
 }
 
 /** The staff-visible trace of a response closed because a person unflagged

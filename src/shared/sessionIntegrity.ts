@@ -91,7 +91,10 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 response_never_completed: it never was;
  *                                 response_not_finished_staff_unflagged: a
  *                                 person unflagged the session after the
- *                                 turn, so the rest was not carried out
+ *                                 turn, so the rest was not carried out;
+ *                                 steer_not_delivered_resumed_too_late: the
+ *                                 response was finished, but too late to
+ *                                 steer the model about the turn
  *   handoff_incomplete_read       the typed hand-off after a vendor cut was
  *                                 decided without a complete read of the cut
  *                                 call (reason: wait_timed_out, wait_failed,
@@ -175,6 +178,8 @@ const REASON_LABEL: Record<string, string> = {
   response_never_completed: 'the response to the scored turn was never completed; review the session',
   response_not_finished_staff_unflagged:
     'staff unflagged the session after the turn, so the rest of its response was not carried out',
+  steer_not_delivered_resumed_too_late:
+    'no steer for this turn is on record, and its response was resumed too late to steer the conversation',
   not_acknowledged: "the participant's browser was connected and did not confirm the card",
   participant_unreachable: 'no participant browser was connected to receive the card',
   room_unreadable: 'the server could not establish whether a participant browser was connected',

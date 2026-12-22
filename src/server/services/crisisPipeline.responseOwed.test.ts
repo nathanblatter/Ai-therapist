@@ -37,7 +37,9 @@ const m = vi.hoisted(() => ({
   emitCrisisResources: vi.fn(),
   markResponseDone: vi.fn(async () => undefined),
   scheduleResponseCompletion: vi.fn(),
+  touchResponseAct: vi.fn(async (..._args: unknown[]) => true),
 }));
+vi.mock('../db/unknownTurns.queries.js', () => ({ touchResponseAct: m.touchResponseAct }));
 
 vi.mock('./crisisDetection.service.js', () => ({
   analyzeMessageRisk: m.analyzeMessageRisk,
@@ -343,6 +345,125 @@ describe('one step throws after the score: the others still run, and the respons
     expect(m.markResponseDone).toHaveBeenCalledTimes(1);
   });
 
+  // Review F4: the retry of a failed high flag and a pass finishing the same
+  // turn's response are two writers. Both name the turn's risk row, and
+  // flagSessionCrisis writes one event per row (live:
+  // unknownTurns.responses.live.test.ts).
+  it('a HIGH flag write that fails on a turn with NO message id: its retry is keyed on the risk row', async () => {
+    m.analyzeMessageRisk.mockResolvedValue(verdict(85, 'high'));
+    m.flagSessionCrisis.mockRejectedValueOnce(new Error('pool timeout'));
+    const t = { ...turn(), messageId: null };
+    await runCrisisPipeline(t, 'realtime');
+    await _settleBackgroundForTests();
+    // The turn's own write: the eight arguments it always had.
+    expect(m.flagSessionCrisis.mock.calls[0]).toHaveLength(8);
+    const retry = m.retryCrisisRecord.mock.calls[0][0] as { write: () => Promise<string> };
+    m.flagSessionCrisis.mockResolvedValueOnce('written');
+    expect(await retry.write()).toBe('written');
+    expect(m.flagSessionCrisis.mock.calls[1][5]).toBeNull();
+    expect(m.flagSessionCrisis.mock.calls[1][8]).toMatchObject({ retry: true, historyId: HID });
+    // And a pass finishing the same turn names the same row.
+    await runCrisisPipeline({ ...t, content: '' }, 'realtime', {
+      completing: {
+        verdict: verdict(85, 'high') as never,
+        live: true,
+        lateSeconds: 5,
+        turnAt: new Date('2026-12-22T10:00:00Z'),
+        historyId: HID,
+        record: { ...NOTHING },
+      },
+    });
+    await _settleBackgroundForTests();
+    expect(m.flagSessionCrisis.mock.calls[2][8]).toMatchObject({ retry: true, historyId: HID });
+  });
+
+  it('no risk row and no message id: the pass finishing the response asks this process whether the retry already wrote the flag', async () => {
+    m.analyzeMessageRisk.mockResolvedValue(verdict(85, 'high', { riskRowWritten: false, riskHistoryId: undefined }));
+    m.flagSessionCrisis.mockRejectedValueOnce(new Error('pool timeout'));
+    const t = { ...turn(), messageId: null };
+    await runCrisisPipeline(t, 'realtime');
+    await _settleBackgroundForTests();
+    const retry = m.retryCrisisRecord.mock.calls[0][0] as { write: () => Promise<string> };
+    m.flagSessionCrisis.mockResolvedValueOnce('written');
+    expect(await retry.write()).toBe('written');
+    expect(m.flagSessionCrisis).toHaveBeenCalledTimes(2);
+    await runCrisisPipeline(t, 'realtime', {
+      completing: {
+        verdict: verdict(85, 'high') as never,
+        live: true,
+        lateSeconds: 5,
+        turnAt: new Date('2026-12-22T10:00:00Z'),
+        record: { ...NOTHING },
+      },
+    });
+    await _settleBackgroundForTests();
+    // No third write: one flag event for the turn.
+    expect(m.flagSessionCrisis).toHaveBeenCalledTimes(2);
+  });
+
+  // Review F3: the pass that scored the turn holds its own row.
+  describe('the on-time pass holds its row while it is still responding', () => {
+    afterEach(() => vi.useRealTimers());
+
+    it('a slow tail: the row is stamped in the background every 45 s until the pass settles, and nothing waits for it', async () => {
+      const { RESPONSE_HEARTBEAT_MS } = await import('./crisisPipeline.service.js');
+      expect(RESPONSE_HEARTBEAT_MS).toBe(45_000);
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      m.analyzeMessageRisk.mockResolvedValue(verdict(55, 'medium'));
+      // The flag write hangs (a database that does not answer).
+      let release: (v: string) => void = () => undefined;
+      m.flagSessionCrisis.mockReturnValue(new Promise<string>((resolve) => (release = resolve)));
+      const pass = runCrisisPipeline(turn(), 'realtime');
+      await vi.waitFor(() => expect(m.flagSessionCrisis).toHaveBeenCalledTimes(1));
+      expect(m.touchResponseAct).not.toHaveBeenCalled();
+      // Four minutes: longer than the backstop's 3-minute staleness.
+      for (let beat = 1; beat <= 5; beat++) {
+        vi.advanceTimersByTime(RESPONSE_HEARTBEAT_MS);
+        await vi.waitFor(() => expect(m.touchResponseAct).toHaveBeenCalledTimes(beat));
+      }
+      expect(m.touchResponseAct).toHaveBeenLastCalledWith(HID);
+      release('written');
+      await pass;
+      vi.advanceTimersByTime(RESPONSE_HEARTBEAT_MS * 3);
+      await _settleBackgroundForTests();
+      // Settled: no more beats.
+      expect(m.touchResponseAct).toHaveBeenCalledTimes(5);
+      expect(m.markResponseDone).toHaveBeenCalledTimes(1);
+    });
+
+    it('an ordinary turn (done in moments) writes no heartbeat; nor does a pass finishing a response, or a low turn', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      m.analyzeMessageRisk.mockResolvedValue(verdict(85, 'high'));
+      await runCrisisPipeline(turn(), 'realtime');
+      m.analyzeMessageRisk.mockResolvedValue(verdict(10, 'low'));
+      await runCrisisPipeline(turn(), 'realtime');
+      await runCrisisPipeline(turn(), 'realtime', {
+        completing: {
+          verdict: verdict(85, 'high') as never,
+          live: true,
+          lateSeconds: 5,
+          turnAt: new Date('2026-12-22T10:00:00Z'),
+          historyId: 77,
+          record: { ...NOTHING },
+        },
+      });
+      vi.advanceTimersByTime(10 * 60_000);
+      await _settleBackgroundForTests();
+      expect(m.touchResponseAct).not.toHaveBeenCalled();
+    });
+
+    it("a pass that never ends stops holding the row after about ten minutes: it is then the backstop's", async () => {
+      const { RESPONSE_HEARTBEAT_MS, RESPONSE_HEARTBEAT_MAX_BEATS } = await import('./crisisPipeline.service.js');
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      m.analyzeMessageRisk.mockResolvedValue(verdict(55, 'medium'));
+      m.flagSessionCrisis.mockReturnValue(new Promise<string>(() => undefined));
+      void runCrisisPipeline(turn(), 'realtime');
+      await vi.waitFor(() => expect(m.flagSessionCrisis).toHaveBeenCalledTimes(1));
+      vi.advanceTimersByTime(RESPONSE_HEARTBEAT_MS * (RESPONSE_HEARTBEAT_MAX_BEATS + 10));
+      await vi.waitFor(() => expect(m.touchResponseAct).toHaveBeenCalledTimes(RESPONSE_HEARTBEAT_MAX_BEATS));
+    });
+  });
+
   it('the risk row could not be written: the backstop is told there is no stored debt', async () => {
     m.analyzeMessageRisk.mockResolvedValue(verdict(85, 'high', { riskRowWritten: false, riskHistoryId: undefined }));
     m.maybeSteerSession.mockRejectedValue(new Error('x'));
@@ -432,6 +553,112 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
     expect(m.scheduleResponseCompletion).not.toHaveBeenCalled();
   });
 
+  // Review F2. The on-time pass of an ordinary high turn in a session that
+  // is already flagged high does not page at once (pageAtOnce). A pass that
+  // finishes its response must not either: the stored verdict keeps what was
+  // known of the session when the turn was said.
+  it('an ordinary high turn in an ALREADY-HIGH session, response complete, "done" mark lost: no page, nothing at all', async () => {
+    m.getSessionCrisisState.mockResolvedValue({ crisis_flagged: true, crisis_severity: 'high', crisis_risk_score: 85 });
+    const r = await runCrisisPipeline(
+      turn(),
+      'realtime',
+      // Everything the turn's own pass did is on record. It asked for no
+      // page of its own (the session was already high), so none is.
+      completing(
+        verdict(85, 'high', { sessionFlaggedHigh: true }),
+        { steer: true, ladder: true, flag: true, autoFlag: true, respond: true, page: false, card: true },
+        true,
+        200,
+      ),
+    );
+    await _settleBackgroundForTests();
+    expect(r.responseIncomplete).toBeUndefined();
+    expect(m.pageHighRisk).not.toHaveBeenCalled();
+    expect(m.executeGraduatedResponse).not.toHaveBeenCalled();
+    expect(m.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(m.emitCrisisResources).not.toHaveBeenCalled();
+    expect(m.maybeSteerSession).not.toHaveBeenCalled();
+  });
+
+  it('the turn that MADE the session high (not flagged high when it was said), page not on record: the page is asked for, late', async () => {
+    await runCrisisPipeline(
+      turn(),
+      'realtime',
+      completing(verdict(85, 'high', { sessionFlaggedHigh: false }), { flag: true, autoFlag: true, respond: true }),
+    );
+    await _settleBackgroundForTests();
+    expect(m.pageHighRisk).toHaveBeenCalledTimes(1);
+    expect(m.pageHighRisk.mock.calls[0][2]).toMatchObject({
+      trigger: 'response_completed_late',
+      responseHistoryId: 77,
+    });
+  });
+
+  // Review F1: the high-risk response of a resumed pass is told what is on
+  // record and whether the model may still be steered (the real function is
+  // exercised in crisisPipeline.resumedHighRisk.test.ts).
+  it('a resumed HIGH response is made step by step: the response is handed what is on record and the age rule', async () => {
+    const r = await runCrisisPipeline(
+      turn(),
+      'realtime',
+      completing(verdict(85, 'high'), { card: true, flag: true, autoFlag: true }, true, 200),
+    );
+    await _settleBackgroundForTests();
+    expect(m.executeGraduatedResponse).toHaveBeenCalledTimes(1);
+    const options = m.executeGraduatedResponse.mock.calls[0][3] as { resumed: Record<string, unknown> };
+    expect(options.resumed).toMatchObject({
+      cardOnRecord: true,
+      steerOnRecord: false,
+      actsOnRecord: false,
+      // 200 s after the turn: the backstop never steers.
+      steerAllowed: false,
+      pageOnRecord: false,
+    });
+    // (the mocked response does not say it skipped a steer; the pipeline's
+    // own steer step does)
+    expect(r.steerNotDeliveredLate).toBe(true);
+    expect(m.maybeSteerSession).not.toHaveBeenCalled();
+  });
+
+  it('inside the limit the resumed high response may steer, unless a steer is on record', async () => {
+    await runCrisisPipeline(turn(), 'realtime', completing(verdict(85, 'high'), {}, true, 5));
+    await runCrisisPipeline(turn(), 'realtime', completing(verdict(85, 'high'), { steer: true }, true, 5));
+    await runCrisisPipeline(turn(), 'realtime', completing(verdict(85, 'high'), {}, false, 5));
+    await _settleBackgroundForTests();
+    const resumed = m.executeGraduatedResponse.mock.calls.map(
+      (c) => (c[3] as { resumed: { steerAllowed: boolean; steerOnRecord: boolean } }).resumed,
+    );
+    expect(resumed[0]).toMatchObject({ steerAllowed: true, steerOnRecord: false });
+    expect(resumed[1]).toMatchObject({ steerAllowed: true, steerOnRecord: true });
+    // The session has ended: there is no model to steer.
+    expect(resumed[2]).toMatchObject({ steerAllowed: false });
+  });
+
+  it("the turn's OWN pass makes the high-risk response exactly as before: no `resumed`, the same arguments", async () => {
+    m.analyzeMessageRisk.mockResolvedValue(verdict(85, 'high'));
+    await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(m.executeGraduatedResponse).toHaveBeenCalledTimes(1);
+    const call = m.executeGraduatedResponse.mock.calls[0];
+    expect(call[3]).toEqual({ pageAlreadyRequested: true });
+  });
+
+  it('a steer skipped because the turn is stale is reported, once the steer is neither on record nor the session over', async () => {
+    const stale = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 200));
+    expect(stale.steerNotDeliveredLate).toBe(true);
+    const onRecord = await runCrisisPipeline(
+      turn(),
+      'realtime',
+      completing(verdict(55, 'medium'), { steer: true }, true, 200),
+    );
+    expect(onRecord.steerNotDeliveredLate).toBeUndefined();
+    const over = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, false, 200));
+    expect(over.steerNotDeliveredLate).toBeUndefined();
+    const fresh = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 5));
+    expect(fresh.steerNotDeliveredLate).toBeUndefined();
+    await _settleBackgroundForTests();
+  });
+
   it('a stale turn is never steered: past the limit a resumed response does everything for staff and nothing to the model', async () => {
     const { RESUMED_STEER_MAX_AGE_S } = await import('./crisisPipeline.service.js');
     expect(RESUMED_STEER_MAX_AGE_S).toBe(60);
@@ -470,9 +697,12 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
     expect(m.flagSessionCrisis).toHaveBeenCalledTimes(1);
     // Guarded against a second flag event for the same message, and against
     // undoing a staff unflag made after the turn.
+    // Keyed on the turn's risk row, so a second writer for the same turn
+    // (the retry of its own failed flag write) writes nothing (review F4).
     expect(m.flagSessionCrisis.mock.calls[0][8]).toEqual({
       retry: true,
       attemptedAt: new Date('2026-12-22T10:00:00Z'),
+      historyId: 77,
     });
     expect(String(m.flagSessionCrisis.mock.calls[0][7])).toContain(LATE_RESPONSE_NOTE);
     expect(actions('auto_flag')[0][2]).toMatchObject({ trigger: 'response_completed_late', lateSeconds: 5 });
@@ -593,7 +823,9 @@ describe('a RESUMED response to a late score (options.rescored.resumed): capped,
     await _settleBackgroundForTests();
     expect(m.maybeSteerSession).toHaveBeenCalledTimes(1);
     expect(m.flagSessionCrisis).toHaveBeenCalledTimes(1);
-    expect(m.flagSessionCrisis.mock.calls[0]).toHaveLength(8);
+    // The flag of a late score is keyed on the turn's risk row, apart from
+    // the flag the floor wrote for the turn earlier (review F4).
+    expect(m.flagSessionCrisis.mock.calls[0][8]).toEqual({ historyId: 88, historyFlag: 'rescore' });
     expect(m.enqueueWorkItem.mock.calls[0][0]).not.toHaveProperty('reopenIfClosedBefore');
   });
 });

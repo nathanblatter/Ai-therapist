@@ -508,7 +508,10 @@ JSON marks on `risk_score_history.score_factors` that need no migration:
 `response = { state: 'acting' | 'done' | 'withdrawn' | 'abandoning' | 'abandoned', ... }` (the
 response owed to a turn scored medium or high, or floored at medium; always claimed and
 closed by the row's own `history_id`; `withdrawn` carries a `reason`, `abandoning` is the
-claim under which the staff record of a given-up response is written),
+claim under which the staff record of a given-up response is written; `actingAt` is the
+last sign of life of whoever is responding: a claim's, or, with no `claimedBy`, the
+heartbeat of the pass that scored the turn; `flagAt` / `rescoreFlagAt` say a keyed flag
+writer wrote this turn's flag event, or its late score's, so no other does),
 `unknown_turn.review = { state: 'noting' | 'noted' }` (the staff record of a turn that was
 never assessed), and on a re-scored turn whose response is owed (`unknown_turn.rescore =
 'acting'`): `actResumes`, `actEnd = { state: 'noting' | 'noted', reason }` (given up) and

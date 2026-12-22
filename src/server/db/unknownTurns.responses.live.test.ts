@@ -36,6 +36,11 @@ vi.mock('../config/db.js', () => ({
   },
 }));
 
+// flagSessionCrisis drafts an adverse event after a HIGH flag commits (one
+// per crisis event). Counted here, not run: the draft is not what is tested.
+const { draftAdverseEvent } = vi.hoisted(() => ({ draftAdverseEvent: vi.fn(async (..._args: unknown[]) => 1) }));
+vi.mock('../services/adverseEvent.service.js', () => ({ draftAdverseEventFromCrisis: draftAdverseEvent }));
+
 const {
   claimNeverAssessedTurns,
   claimRescoreActAbandons,
@@ -58,8 +63,10 @@ const {
   insertUnscoredTurnRow,
   sessionHasFlooredUnknownTurn,
   sessionUnflaggedSince,
+  touchResponseAct,
   withdrawResponseAct,
 } = await import('./unknownTurns.queries.js');
+const { flagSessionCrisis } = await import('../services/crisisDetection.service.js');
 const { insertRiskScoreRow, insertIntegrityEvent } = await import('./sessionIntegrity.queries.js');
 
 const tag = `resp152_${Date.now().toString(36)}`;
@@ -161,7 +168,16 @@ async function rescoredRow(
   return newestRow(sessionId, opts.ageSeconds ?? 900);
 }
 
-const NOTHING = { steer: false, ladder: false, flag: false, autoFlag: false, respond: false, page: false, card: false };
+const NOTHING = {
+  steer: false,
+  ladder: false,
+  flag: false,
+  autoFlag: false,
+  respond: false,
+  page: false,
+  card: false,
+  respondActs: false,
+};
 
 /** A risk row as the scorer writes one for an unknown turn. */
 async function unknownRow(
@@ -280,6 +296,179 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
       });
       const claims = await claimResponseActs(50, 'inst-A', STALE, TWO_HOURS, MAX_RESUMES);
       expect(claims.find((c) => c.historyId === id)).toMatchObject({ resumes: 3 });
+      await settleAll();
+    });
+
+    // Review F3: the pass that scored the turn is still responding (a slow
+    // database) when the backstop's pass comes by.
+    describe('the on-time pass holds its own row (touchResponseAct)', () => {
+      it('an on-time tail overlapping a sweep: a row past the staleness by its age, but stamped by its own pass, is NOT taken', async () => {
+        const s = await session();
+        // Scored 4 minutes ago and still responding: past the 3-minute
+        // staleness counted from the row's write.
+        const id = await owedRow(s, await msg(s, 'user', 'x', 240), { ageSeconds: 240 });
+        expect(await touchResponseAct(id)).toBe(true);
+        const response = (await factors(id)).response;
+        expect(response).toHaveProperty('actingAt');
+        // The heartbeat is not a claim: no claimedBy, no resume counted.
+        expect(response).not.toHaveProperty('claimedBy');
+        expect(response).not.toHaveProperty('resumes');
+        expect(
+          (await claimResponseActs(50, 'inst-B', STALE, TWO_HOURS, MAX_RESUMES)).map((c) => c.historyId),
+        ).not.toContain(id);
+        await settleAll();
+      });
+
+      it('without the heartbeat the same row IS taken (what happened before), and a heartbeat gone quiet is taken too', async () => {
+        const s = await session();
+        const quiet = await owedRow(s, await msg(s, 'user', 'x', 240), { ageSeconds: 240 });
+        const died = await owedRow(s, await msg(s, 'user', 'y', 900), {
+          ageSeconds: 900,
+          // Its pass stamped it, then the process stopped 5 minutes ago.
+          response: { actingAt: new Date(Date.now() - 300_000).toISOString() },
+        });
+        const claimed = (await claimResponseActs(50, 'inst-B', STALE, TWO_HOURS, MAX_RESUMES)).map((c) => c.historyId);
+        expect(claimed).toContain(quiet);
+        expect(claimed).toContain(died);
+        await settleAll();
+      });
+
+      it("the prompt retry of the same process is not held off by its own pass's heartbeat; another instance's claim still is respected", async () => {
+        const s = await session();
+        const id = await owedRow(s, await msg(s, 'user', 'x', 60), { ageSeconds: 60 });
+        expect(await touchResponseAct(id)).toBe(true);
+        // Stamped a moment ago, claimed by nobody: the retry takes it.
+        expect(await claimResponseActFor(id, 'inst-A', 30)).toMatchObject({ historyId: id, resumes: 1 });
+        // Now it IS claimed: another instance's retry does not, and the
+        // first pass's late heartbeat no longer moves the claim.
+        expect(await claimResponseActFor(id, 'inst-B', 30)).toBeNull();
+        expect(await touchResponseAct(id)).toBe(false);
+        await settleAll();
+      });
+
+      it('a row that is done, or not owed anything, is never stamped', async () => {
+        const s = await session();
+        const id = await owedRow(s, await msg(s, 'user', 'x', 5));
+        expect(await finishResponseAct(id)).toBe(true);
+        expect(await touchResponseAct(id)).toBe(false);
+        expect(await touchResponseAct(2_000_000_000)).toBe(false);
+      });
+    });
+
+    // Review F4: a high turn with NO message id whose first flag write
+    // failed has two writers afterwards, the background retry and the pass
+    // that finishes its response. Both name the turn's risk row.
+    describe('one flag event per risk row (flagSessionCrisis historyId)', () => {
+      const flagged = async (s: string): Promise<number> =>
+        Number(
+          (await q(`SELECT count(*) AS n FROM crisis_events WHERE session_id = $1 AND event_type = 'flagged'`, [s]))
+            .rows[0].n,
+        );
+      const flag = (s: string, historyId: number | null, extra: Record<string, unknown> = {}) =>
+        flagSessionCrisis(s, 'high', 85, 'system', 'auto', null, ['plan'], 'Risk score: 85', {
+          retry: true,
+          attemptedAt: new Date(Date.now() - 60_000),
+          ...(historyId === null ? {} : { historyId }),
+          ...extra,
+        });
+
+      it('the retry and the completion pass, one after the other, on a turn with no message id: ONE event, one draft', async () => {
+        const s = await session();
+        const id = await owedRow(s, null, { ageSeconds: 30 });
+        draftAdverseEvent.mockClear();
+        expect(await flag(s, id)).toBe('written');
+        expect(await flag(s, id)).toBe('skipped_duplicate');
+        expect(await flagged(s)).toBe(1);
+        expect(draftAdverseEvent).toHaveBeenCalledTimes(1);
+        // The mark is on the row, beside the debt, which is still owed.
+        const response = (await factors(id)).response;
+        expect(response.state).toBe('acting');
+        expect(response).toHaveProperty('flagAt');
+        // And the record of the response reads it as this turn's flag.
+        expect((await getResponseRecord(s, id))?.record.flag).toBe(true);
+        await settleAll();
+      });
+
+      it('both at the same moment: still one event (the row is locked for the write)', async () => {
+        const s = await session();
+        const id = await owedRow(s, null, { ageSeconds: 30 });
+        const outcomes = await Promise.all([flag(s, id), flag(s, id), flag(s, id)]);
+        expect(outcomes.filter((o) => o === 'written')).toHaveLength(1);
+        expect(outcomes.filter((o) => o === 'skipped_duplicate')).toHaveLength(2);
+        expect(await flagged(s)).toBe(1);
+        await settleAll();
+      });
+
+      it('what it was without the key: two writers with no message id wrote two events', async () => {
+        const s = await session();
+        await owedRow(s, null, { ageSeconds: 30 });
+        expect(await flag(s, null)).toBe('written');
+        expect(await flag(s, null)).toBe('written');
+        expect(await flagged(s)).toBe(2);
+        await settleAll();
+      });
+
+      it('two different turns of one session, neither with a message id: each gets its own event', async () => {
+        const s = await session();
+        const first = await owedRow(s, null, { ageSeconds: 40 });
+        const second = await owedRow(s, null, { ageSeconds: 20 });
+        expect(first).not.toBe(second);
+        expect(await flag(s, first)).toBe('written');
+        expect(await flag(s, second)).toBe('written');
+        expect(await flag(s, second)).toBe('skipped_duplicate');
+        expect(await flagged(s)).toBe(2);
+        await settleAll();
+      });
+
+      it('the flag of a LATE score has its own mark: the flag a finished floor response wrote does not stand in for it', async () => {
+        const s = await session();
+        const id = await rescoredRow(s, null);
+        // The floor's medium response was finished late and wrote its flag.
+        expect(
+          await flagSessionCrisis(s, 'medium', 60, 'system', 'auto', null, ['f'], 'floor', {
+            retry: true,
+            historyId: id,
+          }),
+        ).toBe('written');
+        // The late score's own flag is still written, once.
+        expect(await flag(s, id, { retry: false, historyFlag: 'rescore' })).toBe('written');
+        expect(await flag(s, id, { retry: false, historyFlag: 'rescore' })).toBe('skipped_duplicate');
+        expect(await flagged(s)).toBe(2);
+        expect((await factors(id)).response).toMatchObject({
+          flagAt: expect.any(String),
+          rescoreFlagAt: expect.any(String),
+        });
+        await settleAll();
+      });
+
+      it('a failed write leaves no mark: the next writer still writes', async () => {
+        const s = await session();
+        const id = await owedRow(s, null, { ageSeconds: 30 });
+        // A severity the column rejects (too long): the transaction rolls back.
+        await expect(
+          flagSessionCrisis(s, 'x'.repeat(200), 85, 'system', 'auto', null, ['plan'], null, {
+            retry: true,
+            historyId: id,
+          }),
+        ).rejects.toThrow();
+        expect((await factors(id)).response).not.toHaveProperty('flagAt');
+        expect(await flag(s, id)).toBe('written');
+        expect(await flagged(s)).toBe(1);
+        await settleAll();
+      });
+    });
+
+    it("the high-risk response's own actions are on record when its monitoring change is (respondActs)", async () => {
+      const s = await session();
+      const id = await owedRow(s, await msg(s, 'user', 'x', 30), { ageSeconds: 30 });
+      expect((await getResponseRecord(s, id))?.record.respondActs).toBe(false);
+      await q(
+        `INSERT INTO intervention_actions (session_id, action_type, action_details)
+         VALUES ($1, 'monitoring_increased', '{"previousFrequency":"normal","newFrequency":"critical"}')`,
+        [s],
+      );
+      const record = (await getResponseRecord(s, id))?.record;
+      expect(record).toMatchObject({ respondActs: true, respond: false });
       await settleAll();
     });
 
@@ -607,6 +796,8 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
           respond: true,
           page: true,
           card: true,
+          // (its monitoring change is another row: not written here)
+          respondActs: false,
         });
         await settleAll();
       });

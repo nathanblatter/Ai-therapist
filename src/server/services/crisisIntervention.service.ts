@@ -4,6 +4,7 @@ import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import { emitCrisisResources, clearCrisisResourceState } from './crisisResources.js';
+import { noteHighRiskMade } from './highRiskResponseRecord.js';
 import {
   HEADS_UP_TRIGGER_REQUESTED,
   VOICE_HEADS_UP_GUIDANCE,
@@ -854,6 +855,54 @@ export interface GraduatedResponseOptions {
    *  same facts (the crisis pipeline pages the moment a turn scores high,
    *  ai-therapist-369). Everything else in the response runs as before. */
   pageAlreadyRequested?: boolean;
+  /**
+   * Set only by the crisis pipeline when it RESUMES a response an earlier
+   * pass began (a response being finished after a failure or a restart, or
+   * a late score's response taken up again). The high-risk response is then
+   * made step by step: each of its actions is carried out only if it is not
+   * already on record, so finishing a response never shows the card, steers
+   * the model or alerts the dashboards a second time, and never steers for a
+   * turn the conversation has left. Absent (every other caller): the
+   * response is exactly what it always was.
+   */
+  resumed?: ResumedHighRiskResponse;
+  /** Filled in by the high-risk response with what it carried out, for the
+   *  crisis pipeline's record of a response that did not complete. */
+  report?: HighRiskResponseReport;
+}
+
+/** What of a turn's high-risk response is already on record, and what a
+ *  resumed pass may still do (see GraduatedResponseOptions.resumed). */
+export interface ResumedHighRiskResponse {
+  /** A crisis card for the turn is on record (crisis_resource_emits). */
+  cardOnRecord: boolean;
+  /** A delivered steer for the turn is on record. */
+  steerOnRecord: boolean;
+  /** The response's own actions other than its record row (the safety
+   *  protocol, the dashboard emergency alert, the monitoring change, the
+   *  timer lift) were carried out by an earlier pass: only the row is
+   *  missing. */
+  actsOnRecord: boolean;
+  /** The turn is recent enough, and its session live, for the model to be
+   *  steered about it (the pipeline's RESUMED_STEER_MAX_AGE_S). */
+  steerAllowed: boolean;
+  /** A page for the turn is on record: not asked for again. */
+  pageOnRecord: boolean;
+  /** Added to the facts of a page asked for here, so it says it is late and
+   *  names the turn. */
+  pageFacts?: Record<string, unknown>;
+}
+
+/** What one run of the high-risk response carried out. */
+export interface HighRiskResponseReport {
+  /** The protocol steer: sent to the live model, held for a socket that is
+   *  not open yet, not attempted (on record, or too late), or failed. */
+  steer?: 'sent' | 'held' | 'skipped' | 'failed';
+  /** The dashboard emergency alert, the monitoring change and the timer lift
+   *  were reached (they do not report failure). */
+  acts?: boolean;
+  /** The 'high_risk_emergency' row was written. */
+  row?: boolean;
 }
 
 /**
@@ -900,6 +949,8 @@ export async function executeGraduatedResponse(
           escalation: options.escalation ?? null,
           alsoSubject: options.alsoSubject ?? null,
           pageAlreadyRequested: options.pageAlreadyRequested === true,
+          ...(options.resumed ? { resumed: options.resumed } : {}),
+          ...(options.report ? { report: options.report } : {}),
         },
       );
     }
@@ -960,10 +1011,17 @@ async function executeHighRiskResponse(
     escalation?: 'plan_or_time' | 'attempt' | null;
     alsoSubject?: CrisisSubject | null;
     pageAlreadyRequested?: boolean;
+    resumed?: ResumedHighRiskResponse;
+    report?: HighRiskResponseReport;
   } = {},
 ): Promise<boolean> {
   // False: the response threw, or its record row was not written.
   let recorded = true;
+  // A resumed pass (GraduatedResponseOptions.resumed): every action below is
+  // carried out only if it is not on record. `null`: the ordinary response,
+  // unchanged.
+  const resumed = extra.resumed ?? null;
+  const report: HighRiskResponseReport = extra.report ?? {};
   const subjectDetail = subject ? { subject } : {};
   const pageFacts = {
     source,
@@ -980,7 +1038,7 @@ async function executeHighRiskResponse(
     // Not for thoughts of harming someone else: the card is the suicide and
     // crisis lines, and pushing it at someone who is angry at another person
     // is the reflex the de-escalation steer is there to avoid.
-    if (subject !== 'harm_to_others') {
+    if (subject !== 'harm_to_others' && resumed?.cardOnRecord !== true) {
       emitCrisisResources(sessionId, { reason: 'high_risk', severity: 'high', riskScore });
     }
 
@@ -995,10 +1053,13 @@ async function executeHighRiskResponse(
     // (ai-therapist-366).
     // Not when the caller has already requested it (the pipeline pages the
     // moment a turn scores high, ai-therapist-369).
-    if (!extra.pageAlreadyRequested) {
+    // Nor when a resumed pass finds the turn's page on record; one it does
+    // ask for says it is late and names the turn.
+    if (!extra.pageAlreadyRequested && resumed?.pageOnRecord !== true) {
+      const facts = resumed?.pageFacts ? { ...pageFacts, ...resumed.pageFacts } : pageFacts;
       trackBackground(
         import('./crisisPaging.service.js')
-          .then((m) => m.pageHighRisk(sessionId, riskScore, pageFacts))
+          .then((m) => m.pageHighRisk(sessionId, riskScore, facts))
           .catch((err) => console.error('Error sending crisis SMS:', err)),
       );
     }
@@ -1009,12 +1070,25 @@ async function executeHighRiskResponse(
         emergencyProtocol: 'activated',
         ...pageFacts,
       })) !== false;
+    report.row = recorded;
+
+    // A resumed pass whose earlier pass carried out everything below: only
+    // the row above was missing, and it has now been written (or not).
+    if (resumed?.actsOnRecord === true) {
+      report.steer = 'skipped';
+      return recorded;
+    }
 
     // Steer the live model into a structured safety assessment, or, when the
     // person at risk is someone else, into helping the participant respond.
+    // A resumed pass steers only when no steer for the turn is on record and
+    // the turn is still the live conversation's: the protocol is never
+    // injected twice, and never minutes after the turn it is about.
     try {
       const { sidebandManager } = await import('./sidebandManager.service.js');
-      if (sidebandManager.getActiveConnections().includes(sessionId)) {
+      if (resumed && (resumed.steerOnRecord || !resumed.steerAllowed)) {
+        report.steer = 'skipped';
+      } else if (sidebandManager.getActiveConnections().includes(sessionId)) {
         await sidebandManager.injectMessage(
           sessionId,
           'system',
@@ -1025,6 +1099,8 @@ async function executeHighRiskResponse(
           riskScore,
           ...subjectDetail,
         });
+        report.steer = 'sent';
+        noteHighRiskMade(sessionId, 'steerAt');
         console.log(`Safety protocol injected for session ${sessionId}`);
       } else {
         // No live connection yet (a check-in scored before the voice socket
@@ -1036,8 +1112,11 @@ async function executeHighRiskResponse(
           subject,
           rank: 2,
         });
+        report.steer = 'held';
+        noteHighRiskMade(sessionId, 'steerAt');
       }
     } catch (err) {
+      report.steer = 'failed';
       console.error('Error injecting safety protocol:', err);
     }
 
@@ -1064,6 +1143,8 @@ async function executeHighRiskResponse(
     }
 
     await updateMonitoringFrequency(sessionId, 'critical');
+    report.acts = true;
+    noteHighRiskMade(sessionId, 'actsAt');
 
     // Our own session timer must not cut them off (ai-therapist-281): lift it
     // to the vendor ceiling. Additive and non-fatal.

@@ -3077,11 +3077,45 @@ export async function flagSessionCrisis(
    *  unflag after that moment wins: the retry writes nothing
    *  (ai-therapist-373). With a message id, a 'flagged' crisis event already
    *  stored for the same message also means nothing is written. */
-  options: { retry?: boolean; attemptedAt?: Date } = {},
+  options: {
+    retry?: boolean;
+    attemptedAt?: Date;
+    /**
+     * The turn's own risk row (risk_score_history.history_id). Given by every
+     * writer that is NOT the turn's first, on-time flag write: the background
+     * retry of a failed high flag, a response being finished, and the
+     * response to a late score. The row is locked for the transaction and
+     * marked (`score_factors.response.flagAt`) with the event; a writer that
+     * finds the mark writes nothing. So however many of those writers there
+     * are for one turn, and whether or not the turn has a message id, exactly
+     * one flag event (and one adverse-event draft) exists for it.
+     * `historyFlag: 'rescore'`: the flag of the turn's LATE score, marked
+     * apart (`response.rescoreFlagAt`) so the flag the floor wrote for the
+     * turn earlier does not stand in for it.
+     */
+    historyId?: number | null;
+    historyFlag?: 'turn' | 'rescore';
+  } = {},
 ): Promise<'written' | 'skipped_unflagged' | 'skipped_duplicate'> {
   const client = await pool.connect();
+  const turnRowId = typeof options.historyId === 'number' ? options.historyId : null;
+  const turnFlagKey = options.historyFlag === 'rescore' ? 'rescoreFlagAt' : 'flagAt';
   try {
     await client.query('BEGIN');
+
+    if (turnRowId !== null) {
+      const marked = await client.query(
+        `SELECT (score_factors #>> '{response,${turnFlagKey}}') IS NOT NULL AS flagged
+           FROM risk_score_history
+          WHERE history_id = $1 AND session_id = $2
+            FOR UPDATE`,
+        [turnRowId, sessionId],
+      );
+      if (marked.rows?.[0]?.flagged === true) {
+        await client.query('ROLLBACK');
+        return 'skipped_duplicate';
+      }
+    }
 
     if (options.retry) {
       // The same turn was flagged by another write meanwhile (a re-sent
@@ -3166,6 +3200,18 @@ export async function flagSessionCrisis(
       },
       client,
     );
+
+    if (turnRowId !== null) {
+      await client.query(
+        `UPDATE risk_score_history
+            SET score_factors = COALESCE(score_factors, '{}'::jsonb)
+                  || jsonb_build_object(
+                       'response',
+                       COALESCE(score_factors->'response', '{}'::jsonb) || jsonb_build_object('${turnFlagKey}', now()))
+          WHERE history_id = $1 AND session_id = $2`,
+        [turnRowId, sessionId],
+      );
+    }
 
     await client.query('COMMIT');
   } catch (error) {
