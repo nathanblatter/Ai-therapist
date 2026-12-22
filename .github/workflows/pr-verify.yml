@@ -201,7 +201,9 @@ jobs:
               exit 1
             fi
           done
-          if grep -Eq 'skipped' sql-tests.log; then
+          # Only vitest's own summary lines count: the code under test logs
+          # lines such as "2 messages wiped, 1 skipped".
+          if grep -Eq '^ +(Test Files|Tests) .*skipped' sql-tests.log; then
             echo "::error::SQL tests were skipped instead of run"
             exit 1
           fi
