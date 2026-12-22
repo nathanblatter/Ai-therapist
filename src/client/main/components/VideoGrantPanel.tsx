@@ -12,7 +12,10 @@
 //
 // It sits above the exercise overlay (which covers the page, the perception
 // indicator included), so the camera's state is visible for as long as the
-// exercise is.
+// exercise is. It never sits above anything else: while a crisis or resource
+// card, a safety plan, a recovery, ending or hand-off screen or any other
+// tool overlay is up (`yielding`, decided by videoGrantYieldsTo), this
+// component draws nothing at all, and the app releases the grant.
 //
 // Presentation only: no media, no network. Renders nothing while there is
 // nothing to say, which is always the case outside the prototype.
@@ -26,6 +29,8 @@ export interface VideoGrantPanelProps {
   grant: VideoGrantSnapshot | null;
   /** The camera state read from the real track; null when it is not known here. */
   camera: CameraPerception | null;
+  /** Another screen takes precedence (lib/videoGrant.ts videoGrantYieldsTo): draw nothing. */
+  yielding: boolean;
   onAccept: () => void;
   onDecline: () => void;
   onTurnOff: () => void;
@@ -35,13 +40,14 @@ export interface VideoGrantPanelProps {
 export default function VideoGrantPanel({
   grant,
   camera,
+  yielding,
   onAccept,
   onDecline,
   onTurnOff,
   onDismissNotice,
 }: VideoGrantPanelProps) {
   const noRef = useRef<HTMLButtonElement>(null);
-  const asking = grant?.attached === true && grant.state === 'asking';
+  const asking = !yielding && grant?.attached === true && grant.state === 'asking';
 
   const declineRef = useRef(onDecline);
   declineRef.current = onDecline;
@@ -57,11 +63,11 @@ export default function VideoGrantPanel({
     return () => window.removeEventListener('keydown', onKey);
   }, [asking]);
 
-  if (!grant || !grant.attached) return null;
+  if (yielding || !grant || !grant.attached) return null;
 
   if (grant.state === 'asking') {
     return (
-      <div className="fixed inset-0 z-[70] flex items-center justify-center p-4" data-testid="video-grant-ask">
+      <div className="fixed inset-0 z-[55] flex items-center justify-center p-4" data-testid="video-grant-ask">
         <div className="absolute inset-0 bg-black/50" aria-hidden="true" onClick={onDecline} />
         <div
           role="dialog"
@@ -118,7 +124,7 @@ export default function VideoGrantPanel({
           : PERCEPTION_LABELS[cameraLabelKey(camera)].full;
     return (
       <div
-        className="fixed inset-x-0 top-0 z-[70] flex justify-center p-3"
+        className="fixed inset-x-0 top-0 z-[55] flex justify-center p-3"
         role="region"
         aria-label={W.regionLabel}
         data-testid="video-grant-bar"
@@ -144,7 +150,7 @@ export default function VideoGrantPanel({
 
   if (grant.notice) {
     return (
-      <div className="fixed inset-x-0 top-0 z-[70] flex justify-center p-3" data-testid="video-grant-notice">
+      <div className="fixed inset-x-0 top-0 z-[55] flex justify-center p-3" data-testid="video-grant-notice">
         <div
           className="flex items-center gap-3 rounded-full border border-gray-200 bg-gray-100 px-4 py-2 text-sm text-gray-800 shadow"
           role="status"

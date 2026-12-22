@@ -5,8 +5,9 @@
 // ends the check (so on prod, where lock 1 is closed, nothing after it runs:
 // no database read, no model read):
 //
-//   1. STAGE      process.env.DEMO_SITE === 'true'. Only the stage box sets
-//                 it; prod never does.
+//   1. STAGE      process.env.DEMO_SITE === 'true'. The stage compose file
+//                 pins it 'true'; docker-compose.prod.yml pins it 'false',
+//                 over whatever the box's .env says.
 //   2. SWITCH     system_config `video_input_prototype` is a literal
 //                 {"enabled": true}. Read through a short cache with a
 //                 timeout; absent, malformed, unreadable and slow are off.
@@ -40,9 +41,19 @@
 // voice vendor over the call's own connection).
 //
 // Safety: a clinical steer on a call ends its grant (noteClinicalSteer, called
-// by the sideband AFTER the steer has been sent, never awaited, never
-// throwing) and no new grant is offered on that call. Nothing in the crisis
-// pipeline waits for, reads or depends on anything here.
+// by the sideband AFTER the steer has been sent, or when it could not be sent
+// at all; never awaited, never throwing) and no new grant is offered on that
+// call. The sideband closing ends it too (noteSidebandDown): a grant needs the
+// server watching the call for its whole life. Nothing in the crisis pipeline
+// waits for, reads or depends on anything here.
+//
+// The lease: ending a grant is not left to one socket message arriving. While
+// a grant may continue the server renews a short lease over the page's socket
+// (VIDEO_GRANT_LEASE_EVENT every VIDEO_GRANT_LEASE_RENEW_MS); the browser
+// releases the camera by itself when renewals stop or its socket drops. Each
+// renewal checks again: not blocked, no risk signal, stage, the switch, the
+// sideband connected. Once a call is blocked no renewal is ever sent again,
+// and a socket that rejoins the call's room is told so (replayVideoGrantBlock).
 import type { SessionData } from 'express-session';
 import { createLogger } from '../utils/logger.js';
 import { insertClientEvent } from '../db/clientEvents.queries.js';
@@ -52,6 +63,9 @@ import { PERCEPTION_INDICATOR_CONFIG_KEY } from '../../shared/participantExperie
 import {
   VIDEO_CAPABLE_MODELS,
   VIDEO_GRANT_END_EVENT,
+  VIDEO_GRANT_LEASE_EVENT,
+  VIDEO_GRANT_LEASE_MS,
+  VIDEO_GRANT_LEASE_RENEW_MS,
   VIDEO_GRANT_QUIET_NOTE_REASONS,
   VIDEO_INPUT_PROTOTYPE_CONFIG_KEY,
   VIDEO_MODEL_NOTE_OFF,
@@ -105,7 +119,9 @@ export async function videoSwitchEnabled(now: number = Date.now()): Promise<bool
 export function _resetVideoPrototypeForTests(): void {
   switchReading = null;
   switchInFlight = null;
+  for (const state of calls.values()) stopLease(state);
   calls.clear();
+  sidebandModule = null;
 }
 
 // ---- the decision ----------------------------------------------------------------
@@ -166,6 +182,10 @@ interface CallState {
   /** A clinical steer was sent on this call: no grant from here on. */
   blocked: boolean;
   registeredAt: number;
+  /** The account that reported the grant's steps, for a stop the server records itself. */
+  userId: number | null;
+  /** The lease renewal timer; null when no grant is being kept alive. */
+  lease: ReturnType<typeof setInterval> | null;
 }
 
 const calls = new Map<string, CallState>();
@@ -175,17 +195,25 @@ const CALL_TTL_MS = 3 * 60 * 60 * 1000;
 /** The call was created with video negotiated (all locks held at that moment). */
 export function registerVideoCall(sessionId: string, now: number = Date.now()): void {
   if (calls.size >= MAX_CALLS) {
-    for (const [id, state] of calls) if (now - state.registeredAt > CALL_TTL_MS) calls.delete(id);
+    for (const [id, state] of calls) if (now - state.registeredAt > CALL_TTL_MS) forgetVideoCall(id);
     if (calls.size >= MAX_CALLS) {
       const oldest = calls.keys().next().value;
-      if (oldest !== undefined) calls.delete(oldest);
+      if (oldest !== undefined) forgetVideoCall(oldest);
     }
   }
-  calls.set(sessionId, { phase: 'none', blocked: false, registeredAt: now });
+  forgetVideoCall(sessionId);
+  calls.set(sessionId, { phase: 'none', blocked: false, registeredAt: now, userId: null, lease: null });
 }
 
 export function forgetVideoCall(sessionId: string): void {
+  const state = calls.get(sessionId);
+  if (state) stopLease(state);
   calls.delete(sessionId);
+}
+
+/** For tests: is this call closed to grants (a steer, a lost sideband, a closed lock)? */
+export function videoCallBlocked(sessionId: string): boolean | null {
+  return calls.get(sessionId)?.blocked ?? null;
 }
 
 /** For tests and the route: where this call's grant is, or null when the call is not known. */
@@ -229,6 +257,10 @@ function tellModel(sessionId: string, note: string): void {
   })();
 }
 
+type SidebandModule = typeof import('./sidebandManager.service.js');
+/** Loaded on first use (the sideband imports this file, so not at the top). */
+let sidebandModule: SidebandModule | null = null;
+
 /**
  * Is the server's own connection to this call up? Without it the server
  * cannot see the call (no transcript, no crisis scoring, no steer to end a
@@ -236,11 +268,88 @@ function tellModel(sessionId: string, note: string): void {
  */
 async function sidebandSeesCall(sessionId: string): Promise<boolean> {
   try {
-    const { sidebandManager } = await import('./sidebandManager.service.js');
-    return sidebandManager.isConnected(sessionId) === true;
+    sidebandModule ??= await import('./sidebandManager.service.js');
+    return sidebandModule.sidebandManager.isConnected(sessionId) === true;
   } catch {
     return false;
   }
+}
+
+// ---- the lease ---------------------------------------------------------------------
+
+function stopLease(state: CallState): void {
+  if (state.lease !== null) {
+    clearInterval(state.lease);
+    state.lease = null;
+  }
+}
+
+function emitToCall(sessionId: string, event: string, payload: Record<string, unknown>): void {
+  global.io?.to(`session:${sessionId}`).emit(event, payload);
+}
+
+/**
+ * The server ends whatever grant this call has, itself: the lease stops, the
+ * end is put on record here (the browser may be unreachable), and the browser
+ * is told. `block` closes the call to further grants. Synchronous up to the
+ * record write, never throws.
+ */
+function endGrantFromServer(sessionId: string, state: CallState, reason: VideoGrantReason, block: boolean): void {
+  try {
+    if (block) state.blocked = true;
+    stopLease(state);
+    const was = state.phase;
+    if (was === 'none') return;
+    state.phase = 'none';
+    void record(sessionId, state.userId, was === 'offered' ? 'declined' : 'stopped', reason);
+    emitToCall(sessionId, VIDEO_GRANT_END_EVENT, { sessionId, reason });
+  } catch (err) {
+    log.error({ err, sessionId, reason }, 'could not end the camera grant from the server');
+  }
+}
+
+/**
+ * One renewal. Sent only while everything a grant needs still holds; the
+ * first thing that does not hold ends the grant instead, and blocks the call.
+ * Never throws.
+ */
+export async function renewVideoLease(sessionId: string): Promise<boolean> {
+  const state = calls.get(sessionId);
+  if (!state) return false;
+  try {
+    if (state.phase !== 'accepted' && state.phase !== 'on') {
+      stopLease(state);
+      return false;
+    }
+    if (state.blocked || hasEmittedRiskResources(sessionId)) {
+      endGrantFromServer(sessionId, state, 'safety', true);
+      return false;
+    }
+    if (!isStageDeployment() || !(await videoSwitchEnabled())) {
+      if (calls.get(sessionId) === state) endGrantFromServer(sessionId, state, 'server_refused', true);
+      return false;
+    }
+    if (!(await sidebandSeesCall(sessionId))) {
+      if (calls.get(sessionId) === state) endGrantFromServer(sessionId, state, 'monitor_lost', true);
+      return false;
+    }
+    // The checks awaited: the call may have been steered or stopped meanwhile.
+    if (calls.get(sessionId) !== state || state.blocked) return false;
+    if (state.phase !== 'accepted' && state.phase !== 'on') return false;
+    emitToCall(sessionId, VIDEO_GRANT_LEASE_EVENT, { sessionId, ttlMs: VIDEO_GRANT_LEASE_MS });
+    return true;
+  } catch (err) {
+    log.error({ err, sessionId }, 'camera lease renewal failed; ending the grant');
+    endGrantFromServer(sessionId, state, 'server_refused', true);
+    return false;
+  }
+}
+
+function startLease(sessionId: string, state: CallState): void {
+  stopLease(state);
+  state.lease = setInterval(() => void renewVideoLease(sessionId), VIDEO_GRANT_LEASE_RENEW_MS);
+  state.lease.unref?.();
+  void renewVideoLease(sessionId);
 }
 
 export interface GrantEventResult {
@@ -268,12 +377,14 @@ export async function handleVideoGrantEvent(input: {
   const state = calls.get(sessionId);
   if (!state) return REFUSED;
   const userId = typeof session?.userId === 'number' ? session.userId : null;
+  state.userId = userId;
   const reason = isVideoGrantReason(input.reason) ? input.reason : null;
 
   if (event === 'stopped') {
     if (state.phase !== 'accepted' && state.phase !== 'on') return { allowed: true, recorded: false };
     const wasOn = state.phase === 'on';
     state.phase = 'none';
+    stopLease(state);
     const stopReason = reason ?? 'error';
     const recorded = await record(sessionId, userId, 'stopped', stopReason);
     if (wasOn && !state.blocked && VIDEO_GRANT_QUIET_NOTE_REASONS.includes(stopReason)) {
@@ -294,6 +405,7 @@ export async function handleVideoGrantEvent(input: {
   if (event === 'offered' && state.phase !== 'none') {
     const open = state.phase === 'accepted' || state.phase === 'on';
     state.phase = 'none';
+    stopLease(state);
     if (open) await record(sessionId, userId, 'stopped', 'error');
   }
 
@@ -314,25 +426,51 @@ export async function handleVideoGrantEvent(input: {
   if (calls.get(sessionId) !== state || state.phase !== expected || state.blocked) return REFUSED;
 
   state.phase = event === 'offered' ? 'offered' : event === 'accepted' ? 'accepted' : 'on';
+  // The lease starts with the yes, so it is already running (and has been
+  // renewed) by the time the camera could come on; `started` renews at once.
+  if (event === 'accepted') startLease(sessionId, state);
+  else if (event === 'started') void renewVideoLease(sessionId);
   const recorded = await record(sessionId, userId, event, null);
   if (event === 'started') tellModel(sessionId, VIDEO_MODEL_NOTE_ON);
   return { allowed: true, recorded };
 }
 
 /**
- * A clinical steer was just sent on this call (called by the sideband, after
- * the send). Ends any grant on it and closes the call to further grants.
- * Synchronous, never throws, does nothing for a call without video (every
- * call outside the prototype): one Map lookup.
+ * A clinical steer was just sent on this call, or could not be sent (called
+ * by the sideband either way). Ends any grant on it and closes the call to
+ * further grants. Synchronous, never throws, does nothing for a call without
+ * video (every call outside the prototype): one Map lookup.
  */
 export function noteClinicalSteer(sessionId: string): void {
+  const state = calls.get(sessionId);
+  if (!state) return;
+  endGrantFromServer(sessionId, state, 'safety', true);
+}
+
+/**
+ * The server's connection to this call closed, or was found closed when
+ * something had to be sent on it. Nothing is watching the call, so any grant
+ * ends and the call is closed to further grants, also if the sideband later
+ * reconnects. Synchronous, never throws, one Map lookup outside the prototype.
+ */
+export function noteSidebandDown(sessionId: string): void {
+  const state = calls.get(sessionId);
+  if (!state) return;
+  endGrantFromServer(sessionId, state, 'monitor_lost', true);
+}
+
+/**
+ * A socket has (re)joined this call's room. If the call is closed to grants,
+ * say so again: the first message may have been sent while that socket was
+ * away. Never throws; nothing is sent for a call without video.
+ */
+export function replayVideoGrantBlock(sessionId: string, emit: (event: string, payload: unknown) => void): void {
   try {
     const state = calls.get(sessionId);
     if (!state) return;
-    state.blocked = true;
-    if (state.phase === 'none') return;
-    global.io?.to(`session:${sessionId}`).emit(VIDEO_GRANT_END_EVENT, { sessionId, reason: 'safety' });
+    if (!state.blocked && !hasEmittedRiskResources(sessionId)) return;
+    emit(VIDEO_GRANT_END_EVENT, { sessionId, reason: 'safety' });
   } catch (err) {
-    log.error({ err, sessionId }, 'could not end the camera grant after a clinical steer');
+    log.error({ err, sessionId }, 'could not replay the camera block to a rejoining socket');
   }
 }

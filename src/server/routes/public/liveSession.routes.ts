@@ -94,7 +94,12 @@ import {
 } from '../../services/liveOpening.service.js';
 
 import { registerVideoCall, videoPrototypeOpen } from '../../services/videoPrototype.service.js';
-import { VIDEO_NOT_PERMITTED_ERROR, sdpAnswerAcceptsVideo, sdpOffersVideo } from '../../../shared/videoPrototype.js';
+import {
+  VIDEO_NOT_PERMITTED_ERROR,
+  VIDEO_START_NO_VENDOR_SESSION_KEY,
+  sdpAnswerAcceptsVideo,
+  sdpOffersVideo,
+} from '../../../shared/videoPrototype.js';
 
 import { createLogger } from '../../utils/logger.js';
 import { classifyOpenAIError, classifyOpenAIResponse } from '../../utils/openaiErrors.js';
@@ -481,6 +486,15 @@ export default function liveSessionRoutes(): Router {
           }
           if (failure.kind !== 'other') {
             return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
+          }
+          // Video prototype (stage only): the vendor refused an offer that
+          // carried video with a plain 4xx, so no vendor session exists. Say
+          // so, and the page starts again as the ordinary audio call. The
+          // status and error are the ones the generic failure below gives.
+          if (videoRequested && response.status >= 400 && response.status < 500) {
+            return res
+              .status(500)
+              .json({ error: 'Failed to create Live session', [VIDEO_START_NO_VENDOR_SESSION_KEY]: true });
           }
           throw new Error(`OpenAI Live API error: ${response.status} ${errorText}`);
         }

@@ -9,11 +9,12 @@ import type { VideoGrantSnapshot } from '../lib/videoGrant';
 import type { CameraPerception } from '../lib/perception';
 
 const noop = () => {};
-const render = (grant: VideoGrantSnapshot | null, camera: CameraPerception | null = null) =>
+const render = (grant: VideoGrantSnapshot | null, camera: CameraPerception | null = null, yielding = false) =>
   renderToStaticMarkup(
     createElement(VideoGrantPanel, {
       grant,
       camera,
+      yielding,
       onAccept: noop,
       onDecline: noop,
       onTurnOff: noop,
@@ -103,6 +104,31 @@ describe('VideoGrantPanel', () => {
     expect(off).toContain(`aria-label="${W.dismissNotice}"`);
     expect(off).not.toContain(W.turnOff);
     expect(text(render(snap({ notice: 'failed' }), 'off'))).toContain(W.failedNotice);
+  });
+
+  it('another screen takes precedence (a crisis card, a safety plan, an ending): nothing is drawn, whatever the grant says', () => {
+    for (const state of ['idle', 'asking', 'requesting', 'on'] as const) {
+      for (const camera of [null, 'on', 'off', 'unknown'] as const) {
+        expect(render(snap({ state }), camera, true), `${state}/${camera}`).toBe('');
+      }
+    }
+    expect(render(snap({ notice: 'off' }), 'off', true)).toBe('');
+    expect(render(snap({ notice: 'failed' }), 'off', true)).toBe('');
+  });
+
+  it('sits above the exercise overlay (z-50) and below every blocking screen (z-60 and up)', () => {
+    for (const html of [
+      render(snap({ state: 'asking' }), 'off'),
+      render(snap({ state: 'on' }), 'on'),
+      render(snap({ notice: 'off' }), 'off'),
+    ]) {
+      const layers = [...html.matchAll(/z-\[(\d+)\]|z-(\d+)/g)].map((m) => Number(m[1] ?? m[2]));
+      expect(layers.length).toBeGreaterThan(0);
+      for (const z of layers) {
+        expect(z).toBeGreaterThan(50);
+        expect(z).toBeLessThan(60);
+      }
+    }
   });
 
   it('icons, not emoji, and never a video element', () => {

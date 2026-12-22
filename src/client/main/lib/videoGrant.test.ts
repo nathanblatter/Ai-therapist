@@ -2,18 +2,27 @@
 // only, not part of the study). What must hold on every path: no camera is
 // opened before the participant said yes in the app AND the server allowed
 // it; every way out stops the real track (track.stop(), the device light) and
-// takes it off the call; and the indicator reads the real track.
+// takes it off the call; the indicator reads the real track; no frame is sent
+// before the server said yes to "started" and the indicator had its chance to
+// show it; and the grant lives only while the server's lease is renewed.
 import { describe, it, expect, vi } from 'vitest';
 import {
   RELEASES,
   createVideoGrantController,
   reportVideoGrantEvent,
   shouldNegotiateVideo,
+  videoGrantYieldsTo,
   type GrantTrack,
   type VideoGrantSnapshot,
 } from './videoGrant';
 import { createPerceptionTracker, deriveCamera, type PerceptionSnapshot } from './perception';
-import { VIDEO_GRANT_HIDDEN_MS, VIDEO_GRANT_REASONS, type VideoGrantReason } from '../../../shared/videoPrototype';
+import {
+  VIDEO_GRANT_HIDDEN_MS,
+  VIDEO_GRANT_LEASE_MS,
+  VIDEO_GRANT_LEASE_RENEW_MS,
+  VIDEO_GRANT_REASONS,
+  type VideoGrantReason,
+} from '../../../shared/videoPrototype';
 
 /** A stand-in for a camera MediaStreamTrack with the same observable surface. */
 class FakeTrack implements GrantTrack {
@@ -72,8 +81,24 @@ const tick = async () => {
   for (let i = 0; i < 10; i += 1) await Promise.resolve();
 };
 
-function harness(options: { server?: (event: string) => boolean; direction?: string | null } = {}) {
+function harness(
+  options: {
+    server?: (event: string) => boolean;
+    direction?: string | null;
+    /** false: the server's lease renewals never arrive unless the test sends one. */
+    renew?: boolean;
+    indicatorShown?: () => Promise<void>;
+  } = {},
+) {
   const sender = new FakeSender();
+  const link = { up: true };
+  /** Everything observable, in the order it happened. */
+  const order: string[] = [];
+  const replaceTrack = sender.replaceTrack.bind(sender);
+  sender.replaceTrack = async (track) => {
+    order.push(track ? 'sender:track' : 'sender:null');
+    return replaceTrack(track);
+  };
   const transceiver = { currentDirection: options.direction === undefined ? 'sendonly' : options.direction, sender };
   const reports: Array<[string, string, string | null]> = [];
   const tracks: FakeTrack[] = [];
@@ -89,9 +114,25 @@ function harness(options: { server?: (event: string) => boolean; direction?: str
     openCamera,
     report: async (sessionId, event, reason) => {
       reports.push([sessionId, event, reason]);
-      return options.server ? options.server(event) : true;
+      order.push(`report:${event}`);
+      const allowed = options.server ? options.server(event) : true;
+      // As the server does: the lease starts with its yes to "accepted".
+      if (allowed && event === 'accepted' && options.renew !== false) controller.leaseRenewed(sessionId);
+      return allowed;
     },
-    onChange: (s) => snapshots.push(s),
+    onChange: (s) => {
+      snapshots.push(s);
+      order.push(`state:${s.state}${s.track && s.track.readyState === 'live' ? '+live' : ''}`);
+    },
+    linkUp: () => link.up,
+    ...(options.indicatorShown
+      ? {
+          indicatorShown: () => {
+            order.push('indicator:wait');
+            return options.indicatorShown!();
+          },
+        }
+      : {}),
     setTimer: (fn, ms) => {
       const t = { fn, ms, cleared: false };
       timers.push(t);
@@ -109,6 +150,11 @@ function harness(options: { server?: (event: string) => boolean; direction?: str
     tracks,
     snapshots,
     timers,
+    link,
+    order,
+    /** The lease timer currently armed, if any. */
+    leaseTimer: () => timers.filter((t) => t.ms === VIDEO_GRANT_LEASE_MS && !t.cleared).at(-1),
+    hiddenTimers: () => timers.filter((t) => t.ms === VIDEO_GRANT_HIDDEN_MS),
     openCamera,
     setCamera: (fn: () => Promise<GrantTrack>) => (camera = fn),
     events: () => reports.map((r) => (r[2] ? `${r[1]}:${r[2]}` : r[1])),
@@ -193,7 +239,7 @@ describe('nothing happens without the server and the participant both saying yes
 });
 
 describe('yes', () => {
-  it('asks the server, opens the camera, puts the track on the call, and reports started, in that order', async () => {
+  it('asks the server, opens the camera, reports started, and only then puts the track on the call', async () => {
     const h = harness();
     const track = await h.on();
     expect(h.openCamera).toHaveBeenCalledTimes(1);
@@ -201,9 +247,20 @@ describe('yes', () => {
     expect(h.events()).toEqual(['offered', 'accepted', 'started']);
     expect(h.controller.snapshot()).toMatchObject({ attached: true, state: 'on', track, notice: null });
     expect(deriveCamera(h.controller.snapshot().track)).toBe('on');
+    expect(h.order).toEqual([
+      'state:idle', // attach
+      'report:offered',
+      'state:asking',
+      'state:requesting',
+      'report:accepted',
+      'state:requesting+live', // the device is open: the indicator says so already
+      'report:started',
+      'state:on+live',
+      'sender:track',
+    ]);
   });
 
-  it('the server refuses the start: the camera is stopped and taken off the call', async () => {
+  it('the server refuses the start: the camera is stopped and was never on the call', async () => {
     const h = harness({ server: (event) => event !== 'started' });
     h.controller.attach(SID, h.transceiver);
     await h.controller.offer();
@@ -211,6 +268,7 @@ describe('yes', () => {
     await tick();
     expect(h.tracks[0].stops).toBe(1);
     expect(h.sender.track).toBeNull();
+    expect(h.sender.calls.filter(Boolean)).toEqual([]);
     expect(h.controller.snapshot()).toMatchObject({ state: 'idle', notice: 'failed' });
     expect(h.events().at(-1)).toBe('stopped:server_refused');
   });
@@ -355,6 +413,7 @@ describe('every way out stops the track and takes it off the call', () => {
         return d.promise;
       },
       onChange: (s) => snapshots.push(s),
+      linkUp: () => true,
     });
     controller.attach(SID, { currentDirection: 'sendonly', sender });
     const offering = controller.offer();
@@ -414,15 +473,245 @@ describe('every way out stops the track and takes it off the call', () => {
   });
 });
 
+describe('no frame before the server said yes and the indicator showed it', () => {
+  it('while the server is deciding on "started" the track is held here, not on the call', async () => {
+    const started = deferred<boolean>();
+    const sender = new FakeSender();
+    const snapshots: VideoGrantSnapshot[] = [];
+    const track = new FakeTrack();
+    const controller = createVideoGrantController({
+      openCamera: async () => track,
+      report: (id, event) => {
+        if (event === 'accepted') controller.leaseRenewed(id);
+        return event === 'started' ? started.promise : Promise.resolve(true);
+      },
+      onChange: (s) => snapshots.push(s),
+      linkUp: () => true,
+    });
+    controller.attach(SID, { currentDirection: 'sendonly', sender });
+    await controller.offer();
+    const accepting = controller.accept();
+    await tick();
+    // The device is open and the indicator's source says so; nothing is sent.
+    expect(controller.snapshot()).toMatchObject({ state: 'requesting', track });
+    expect(deriveCamera(controller.snapshot().track)).toBe('on');
+    expect(sender.calls).toEqual([]);
+    started.resolve(true);
+    await accepting;
+    expect(sender.track).toBe(track);
+  });
+
+  it('after the yes to "started" the state is published and the indicator waited for before the track goes on', async () => {
+    const shown = deferred<void>();
+    const h = harness({ indicatorShown: () => shown.promise });
+    h.controller.attach(SID, h.transceiver);
+    await h.controller.offer();
+    const accepting = h.controller.accept();
+    await tick();
+    await tick();
+    expect(h.controller.snapshot().state).toBe('on');
+    expect(h.order.at(-1)).toBe('indicator:wait');
+    expect(h.sender.calls).toEqual([]); // "Camera on" is on screen first
+    shown.resolve();
+    await accepting;
+    expect(h.order.slice(-3)).toEqual(['state:on+live', 'indicator:wait', 'sender:track']);
+    expect(h.sender.track).toBe(h.tracks[0]);
+  });
+
+  it('released while the indicator is being waited for: the track never goes on the call', async () => {
+    const shown = deferred<void>();
+    const h = harness({ indicatorShown: () => shown.promise });
+    h.controller.attach(SID, h.transceiver);
+    await h.controller.offer();
+    const accepting = h.controller.accept();
+    await tick();
+    await tick();
+    expect(h.order.at(-1)).toBe('indicator:wait');
+    h.controller.release('safety');
+    shown.resolve();
+    await accepting;
+    await tick();
+    expect(h.tracks[0].stops).toBe(1);
+    expect(h.sender.calls.filter(Boolean)).toEqual([]);
+    expect(h.events().at(-1)).toBe('stopped:safety');
+  });
+});
+
+describe('the lease: the grant lives only while the server renews it', () => {
+  it('the lease is short, and renewed several times within it', () => {
+    expect(VIDEO_GRANT_LEASE_MS).toBeLessThanOrEqual(10_000);
+    expect(VIDEO_GRANT_LEASE_RENEW_MS * 3).toBeLessThanOrEqual(VIDEO_GRANT_LEASE_MS);
+  });
+
+  it('the socket is down: no offer is made at all', async () => {
+    const h = harness();
+    h.link.up = false;
+    h.controller.attach(SID, h.transceiver);
+    await h.controller.offer();
+    expect(h.reports).toEqual([]);
+    expect(h.controller.snapshot().state).toBe('idle');
+  });
+
+  it('the socket went down while the question was on screen: yes opens nothing', async () => {
+    const h = harness();
+    h.controller.attach(SID, h.transceiver);
+    await h.controller.offer();
+    h.link.up = false;
+    await h.controller.accept();
+    await tick();
+    expect(h.openCamera).not.toHaveBeenCalled();
+    expect(h.events()).toEqual(['offered', 'declined:lease_lost']);
+    expect(h.controller.snapshot().state).toBe('idle');
+  });
+
+  it('no renewal ever arrives: "started" is not sent, nothing goes on the call, and the lease running out releases the camera', async () => {
+    const h = harness({ renew: false });
+    h.controller.attach(SID, h.transceiver);
+    await h.controller.offer();
+    void h.controller.accept();
+    await tick();
+    expect(h.controller.snapshot().state).toBe('requesting');
+    expect(h.tracks[0].stops).toBe(0);
+    expect(h.events()).toEqual(['offered', 'accepted']);
+    expect(h.sender.calls).toEqual([]);
+    h.leaseTimer()!.fn(); // VIDEO_GRANT_LEASE_MS passed
+    await tick();
+    expect(h.tracks[0].stops).toBe(1);
+    expect(h.sender.calls.filter(Boolean)).toEqual([]);
+    expect(h.controller.snapshot()).toMatchObject({ state: 'idle', notice: 'failed' });
+    expect(h.events()).toEqual(['offered', 'accepted', 'stopped:lease_lost']);
+  });
+
+  it('a renewal that arrives after the camera opened lets the grant go on', async () => {
+    const h = harness({ renew: false });
+    h.controller.attach(SID, h.transceiver);
+    await h.controller.offer();
+    const accepting = h.controller.accept();
+    await tick();
+    expect(h.events()).toEqual(['offered', 'accepted']);
+    h.controller.leaseRenewed(SID);
+    await accepting;
+    expect(h.controller.snapshot().state).toBe('on');
+    expect(h.sender.track).toBe(h.tracks[0]);
+  });
+
+  it('a renewal for another call, or with no id, counts for nothing', async () => {
+    const h = harness({ renew: false });
+    h.controller.attach(SID, h.transceiver);
+    await h.controller.offer();
+    void h.controller.accept();
+    await tick();
+    h.controller.leaseRenewed('live_other');
+    h.controller.leaseRenewed(undefined);
+    await tick();
+    expect(h.events()).toEqual(['offered', 'accepted']);
+    expect(h.sender.calls).toEqual([]);
+  });
+
+  it('camera on: each renewal re-arms the lease; the first one missed for the whole lease stops the camera', async () => {
+    const h = harness();
+    const track = await h.on();
+    const first = h.leaseTimer()!;
+    h.controller.leaseRenewed(SID);
+    expect(first.cleared).toBe(true);
+    const second = h.leaseTimer()!;
+    expect(second).not.toBe(first);
+    expect(track.stops).toBe(0);
+    second.fn(); // the server went quiet (blocked, or unreachable)
+    expect(track.stops).toBe(1);
+    expect(h.controller.snapshot().state).toBe('idle');
+    await tick();
+    expect(h.sender.track).toBeNull();
+    expect(h.events().at(-1)).toBe('stopped:lease_lost');
+  });
+
+  it('the socket drops while the camera is on: released at once, without waiting for the lease', async () => {
+    const h = harness();
+    const track = await h.on();
+    h.controller.linkLost();
+    expect(track.stops).toBe(1);
+    expect(h.leaseTimer()).toBeUndefined();
+    await tick();
+    expect(h.sender.track).toBeNull();
+    expect(h.events().at(-1)).toBe('stopped:lease_lost');
+  });
+
+  it('the socket drops while the question is on screen: the question goes', async () => {
+    const h = harness();
+    h.controller.attach(SID, h.transceiver);
+    await h.controller.offer();
+    h.controller.linkLost();
+    await tick();
+    expect(h.controller.snapshot().state).toBe('idle');
+    expect(h.events()).toEqual(['offered', 'declined:lease_lost']);
+  });
+
+  it('no grant: a renewal and a dropped socket do nothing, and a release leaves no lease timer', async () => {
+    const h = harness();
+    h.controller.attach(SID, h.transceiver);
+    h.controller.leaseRenewed(SID);
+    h.controller.linkLost();
+    expect(h.timers).toEqual([]);
+    const track = await h.on();
+    h.controller.release('exercise_end');
+    expect(track.stops).toBe(1);
+    expect(h.leaseTimer()).toBeUndefined();
+    h.controller.leaseRenewed(SID); // a late renewal revives nothing
+    expect(h.controller.snapshot().state).toBe('idle');
+    expect(h.leaseTimer()).toBeUndefined();
+  });
+});
+
+describe('what takes the screen from the camera grant', () => {
+  const nothing = { toolKind: null, moderationRecovery: false, postSession: false, statusBlock: false, chat: false };
+  it('nothing on screen: the grant stays', () => {
+    expect(videoGrantYieldsTo(nothing)).toBeNull();
+  });
+  it('the resource (crisis) card and the safety plan: a safety release', () => {
+    expect(videoGrantYieldsTo({ ...nothing, toolKind: 'resource' })).toBe('safety');
+    expect(videoGrantYieldsTo({ ...nothing, toolKind: 'safety_plan' })).toBe('safety');
+  });
+  it('the recovery, hand-off and ending screens', () => {
+    expect(videoGrantYieldsTo({ ...nothing, moderationRecovery: true })).toBe('vendor_cut');
+    expect(videoGrantYieldsTo({ ...nothing, chat: true })).toBe('handoff');
+    expect(videoGrantYieldsTo({ ...nothing, postSession: true })).toBe('call_end');
+    expect(videoGrantYieldsTo({ ...nothing, statusBlock: true })).toBe('call_end');
+  });
+  it('any other tool overlay ends the grant too: it belongs to the grounding exercise alone', () => {
+    for (const toolKind of [
+      'thought_record',
+      'journal',
+      'recap',
+      'scale',
+      'values_sort',
+      'fear_ladder',
+      'custom_worksheet',
+    ]) {
+      expect(videoGrantYieldsTo({ ...nothing, toolKind })).toBe('exercise_end');
+    }
+  });
+  it('every screen is a reason from the release list', () => {
+    for (let bits = 1; bits < 32; bits += 1) {
+      const reason = videoGrantYieldsTo({
+        toolKind: bits & 1 ? 'resource' : bits & 2 ? 'journal' : null,
+        moderationRecovery: (bits & 4) > 0,
+        postSession: (bits & 8) > 0,
+        statusBlock: (bits & 16) > 0,
+        chat: false,
+      });
+      expect(RELEASES).toContain(reason);
+    }
+  });
+});
+
 describe('a hidden tab', () => {
   it('hidden for longer than the limit: released', async () => {
     const h = harness();
     const track = await h.on();
     h.controller.setHidden(true);
-    expect(h.timers).toHaveLength(1);
-    expect(h.timers[0].ms).toBe(VIDEO_GRANT_HIDDEN_MS);
+    expect(h.hiddenTimers()).toHaveLength(1);
     expect(track.stops).toBe(0);
-    h.timers[0].fn();
+    h.hiddenTimers()[0].fn();
     expect(track.stops).toBe(1);
     await tick();
     expect(h.events().at(-1)).toBe('stopped:tab_hidden');
@@ -433,7 +722,7 @@ describe('a hidden tab', () => {
     const track = await h.on();
     h.controller.setHidden(true);
     h.controller.setHidden(false);
-    expect(h.timers[0].cleared).toBe(true);
+    expect(h.hiddenTimers()[0].cleared).toBe(true);
     expect(track.stops).toBe(0);
     expect(h.controller.snapshot().state).toBe('on');
   });
@@ -559,6 +848,7 @@ describe('what is sent to the server', () => {
         });
       },
       onChange: () => {},
+      linkUp: () => true,
     });
     controller.attach(SID, { currentDirection: 'sendonly', sender: new FakeSender() });
     const offering = controller.offer();

@@ -12,8 +12,13 @@ import {
   isVideoGrantEvent,
   isVideoGrantReason,
   readVideoPrototypeHint,
+  VIDEO_GRANT_LEASE_MS,
+  VIDEO_GRANT_LEASE_RENEW_MS,
+  VIDEO_NOT_PERMITTED_ERROR,
+  VIDEO_START_NO_VENDOR_SESSION_KEY,
   sdpAnswerAcceptsVideo,
   sdpOffersVideo,
+  videoStartMayRetryAudioOnly,
 } from './videoPrototype';
 import { VIDEO_PROTOTYPE_WORDING, listParticipantWording, listVideoPrototypeWording } from './participantWording';
 
@@ -53,6 +58,36 @@ describe('SDP', () => {
     expect(sdpOffersVideo(AUDIO_SDP + 'a=msid:video x\r\n')).toBe(false);
   });
 
+  it('the offer test is tolerant: letter case, spacing, a byte order mark and odd line starts all count as video', () => {
+    const line = (m: string) => AUDIO_SDP + m + ' 9 UDP/TLS/RTP/SAVPF 102\r\na=sendonly\r\n';
+    for (const m of [
+      'm=video',
+      'M=video',
+      'm=VIDEO',
+      'M=Video',
+      ' m=video',
+      '\tm=video',
+      'm =video',
+      'm= video',
+      '\uFEFFm=video',
+      '\u200Bm=video',
+      'm=\u200Bvideo',
+      'm\u0000=video',
+      'x m=video', // not at the start of a line
+    ]) {
+      expect(sdpOffersVideo(line(m)), JSON.stringify(m)).toBe(true);
+    }
+    // The whole offer behind a byte order mark, or with bare CR or LF line ends.
+    expect(sdpOffersVideo('\uFEFF' + video(9, 'a=sendonly'))).toBe(true);
+    expect(sdpOffersVideo(video(9, 'a=sendonly').replace(/\r\n/g, '\r'))).toBe(true);
+    expect(sdpOffersVideo(video(9, 'a=sendonly').replace(/\r\n/g, '\n'))).toBe(true);
+    // A video line first, before any audio.
+    expect(sdpOffersVideo('m=video 9 UDP/TLS/RTP/SAVPF 102\r\n' + AUDIO_SDP)).toBe(true);
+    // And the ordinary audio offer, also behind a byte order mark, is still not video.
+    expect(sdpOffersVideo('\uFEFF' + AUDIO_SDP)).toBe(false);
+    expect(sdpOffersVideo(AUDIO_SDP.toUpperCase())).toBe(false);
+  });
+
   it('the answer accepts video only as a live, receive-only section', () => {
     expect(sdpAnswerAcceptsVideo(video(9, 'a=recvonly'))).toBe(true);
     expect(sdpAnswerAcceptsVideo(AUDIO_SDP)).toBe(false);
@@ -65,6 +100,37 @@ describe('SDP', () => {
     );
     expect(sdpAnswerAcceptsVideo('answer')).toBe(false);
     expect(sdpAnswerAcceptsVideo(null)).toBe(false);
+  });
+});
+
+describe('starting again without video', () => {
+  it('only when the server said no vendor session was created', () => {
+    expect(videoStartMayRetryAudioOnly(409, { error: VIDEO_NOT_PERMITTED_ERROR })).toBe(true);
+    expect(videoStartMayRetryAudioOnly(500, { error: 'x', [VIDEO_START_NO_VENDOR_SESSION_KEY]: true })).toBe(true);
+  });
+  it('never for any other failure: a 500 after the vendor took the call, a timeout, a gate, an unreadable body', () => {
+    for (const [status, body] of [
+      [500, { error: 'Failed to create Live session' }],
+      [500, null],
+      [500, { [VIDEO_START_NO_VENDOR_SESSION_KEY]: 'true' }],
+      [503, { error: 'provider_unavailable' }],
+      [503, { error: 'monitoring_unavailable' }],
+      [409, { error: 'live_not_active' }],
+      [409, null],
+      [403, { error: VIDEO_NOT_PERMITTED_ERROR }],
+      [429, {}],
+      [502, 'Bad gateway'],
+      [0, undefined],
+    ] as const) {
+      expect(videoStartMayRetryAudioOnly(status, body), JSON.stringify([status, body])).toBe(false);
+    }
+  });
+});
+
+describe('the lease', () => {
+  it('ten seconds at most, renewed at least three times within it', () => {
+    expect(VIDEO_GRANT_LEASE_MS).toBeLessThanOrEqual(10_000);
+    expect(VIDEO_GRANT_LEASE_MS / VIDEO_GRANT_LEASE_RENEW_MS).toBeGreaterThanOrEqual(3);
   });
 });
 

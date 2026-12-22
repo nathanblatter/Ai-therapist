@@ -12,7 +12,8 @@
 // Three locks, every one decided on the SERVER
 // (services/videoPrototype.service.ts). All three must hold or no camera code
 // path can run:
-//   1. the deployment is stage (DEMO_SITE=true; prod never sets it);
+//   1. the deployment is stage (DEMO_SITE=true; prod's compose file pins it
+//      'false');
 //   2. the system_config switch `video_input_prototype` is a literal
 //      {"enabled": true} (migration 150 seeds it off; absent, malformed and
 //      unreadable are off);
@@ -47,9 +48,26 @@ export function readVideoPrototypeHint(body: unknown): boolean {
   return (body as Record<string, unknown>)[VIDEO_PROTOTYPE_HINT_KEY] === true;
 }
 
-/** Does this SDP carry a video media section (the capability request)? */
+/**
+ * Characters that can hide a media line from a line-anchored test: a byte
+ * order mark, zero-width characters and control characters other than tab,
+ * CR and LF. Removed before the offer is examined (never from what is sent).
+ */
+// eslint-disable-next-line no-control-regex
+const SDP_INVISIBLE = /[\uFEFF\u200B-\u200D\u2060\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+
+/**
+ * Could this SDP be asking for video? Tolerant on purpose, because a "no"
+ * here lets an offer through with the locks unread: any `m=video`, in any
+ * letter case, with any spacing around the `=`, anywhere in the text (not
+ * only at the start of a line), counts, as does an offer hidden behind a
+ * byte order mark or control characters. An offer this is unsure about is
+ * treated as carrying video: with a lock closed it is refused, never
+ * forwarded. A real audio-only offer contains no such text.
+ */
 export function sdpOffersVideo(sdp: unknown): boolean {
-  return typeof sdp === 'string' && /^m=video\s/m.test(sdp);
+  if (typeof sdp !== 'string') return false;
+  return /m\s*=\s*video/i.test(sdp.replace(SDP_INVISIBLE, ''));
 }
 
 /**
@@ -114,6 +132,10 @@ export const VIDEO_GRANT_REASONS = [
   'reconnect',
   /** The server said the grant may not continue (a lock closed mid-call). */
   'server_refused',
+  /** The server's lease was not renewed in time, or the page's socket to the server dropped. */
+  'lease_lost',
+  /** The server lost its own connection to the call, so nothing is watching it. */
+  'monitor_lost',
 ] as const;
 export type VideoGrantReason = (typeof VIDEO_GRANT_REASONS)[number];
 
@@ -141,8 +163,42 @@ export const VIDEO_GRANT_HIDDEN_MS = 3_000;
 /** Socket event: the server tells the browser to release the camera now. */
 export const VIDEO_GRANT_END_EVENT = 'session:video-grant-end';
 
+/**
+ * The lease. A grant is alive in the browser only while the server keeps
+ * renewing it over the page's socket: the server sends VIDEO_GRANT_LEASE_EVENT
+ * every VIDEO_GRANT_LEASE_RENEW_MS while the grant may continue, and the
+ * browser releases the camera by itself when VIDEO_GRANT_LEASE_MS passes
+ * without one, or the socket disconnects. So a "stop" the server could not
+ * deliver (the socket was down) still stops the camera: silence is a stop.
+ */
+export const VIDEO_GRANT_LEASE_EVENT = 'session:video-grant-lease';
+export const VIDEO_GRANT_LEASE_MS = 10_000;
+export const VIDEO_GRANT_LEASE_RENEW_MS = 3_000;
+
 /** The mint refuses an offer that carries video while a lock is closed. */
 export const VIDEO_NOT_PERMITTED_ERROR = 'video_input_not_permitted';
+
+/**
+ * Set to `true` on a failed start's body when the offer carried video and the
+ * vendor refused it outright (a 4xx that is not capacity or billing): no
+ * vendor session exists, so starting again without video creates no second one.
+ */
+export const VIDEO_START_NO_VENDOR_SESSION_KEY = 'video_start_no_vendor_session';
+
+/**
+ * May a start that failed with video in its offer be tried once more as the
+ * ordinary audio call? Only when the server said, in so many words, that no
+ * vendor session was created: its own refusal of the video offer (409), or
+ * the marker above. Any other failure (a 500 after the vendor accepted the
+ * call, a timeout, a gate) is surfaced as the start error it is; retrying it
+ * could leave two vendor sessions.
+ */
+export function videoStartMayRetryAudioOnly(status: unknown, body: unknown): boolean {
+  if (typeof body !== 'object' || body === null) return false;
+  const b = body as Record<string, unknown>;
+  if (status === 409 && b.error === VIDEO_NOT_PERMITTED_ERROR) return true;
+  return b[VIDEO_START_NO_VENDOR_SESSION_KEY] === true;
+}
 
 // ---- what the model is told (prototype only) -----------------------------------
 //

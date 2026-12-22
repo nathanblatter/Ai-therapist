@@ -149,14 +149,24 @@ describe('the camera: one place, behind the server and the participant', () => {
   });
 
   it('the video line is added to the offer only when the server said the prototype is open for this page', () => {
-    expect(count('addTransceiver(')).toBe(1);
+    // App.tsx adds no transceiver itself: the one place is negotiateVideo in
+    // lib/videoGrant.ts (exercised against a fake connection in
+    // videoGrant.startPath.test.ts), and no other file in the app adds one.
+    expect(count('addTransceiver(')).toBe(0);
+    expect(count('negotiateVideo(')).toBe(1);
     expect(code).toMatch(
-      /const videoTransceiver = shouldNegotiateVideo\(\{\s*serverSaidOpen: videoPrototypeRef\.current,\s*perceptionIndicator: surfacesRef\.current\.perceptionIndicator,\s*recovery,\s*resumeFromChat: resumeFromChat !== null,\s*withoutVideo,\s*\}\)\s*\? pc\.addTransceiver\('video', \{ direction: 'sendonly' \}\)\s*: null;/,
+      /const videoTransceiver = negotiateVideo\(pc, \{\s*serverSaidOpen: videoPrototypeRef\.current,\s*perceptionIndicator: surfacesRef\.current\.perceptionIndicator,\s*recovery,\s*resumeFromChat: resumeFromChat !== null,\s*withoutVideo,\s*\}\);/,
     );
+    for (const file of sources(mainDir)) {
+      const uses = strip(readFileSync(file, 'utf8')).match(/addTransceiver\(/g) ?? [];
+      // The interface line and the one call, both inside negotiateVideo.
+      expect(uses.length, file).toBe(file === GRANT ? 2 : 0);
+    }
     // What the server said: read once, from the participant-experience answer
     // the page already fetched; after that it can only be withdrawn.
     const writes = code.match(/videoPrototypeRef\.current = [^;]*;/g) ?? [];
     expect(writes.sort()).toEqual([
+      'videoPrototypeRef.current = false;',
       'videoPrototypeRef.current = false;',
       'videoPrototypeRef.current = false;',
       'videoPrototypeRef.current = videoPrototype;',
@@ -168,10 +178,25 @@ describe('the camera: one place, behind the server and the participant', () => {
     expect(code).not.toMatch(/video-grant|video-prototype/);
   });
 
-  it('a start that fails with video in the offer is tried once more without it', () => {
+  it('a start with video is tried again without it ONLY when the server said no vendor session exists', () => {
+    // The one retry, behind videoStartMayRetryAudioOnly (the explicit 409, or
+    // the server's "no vendor session" mark; shared/videoPrototype.test.ts).
     expect(code).toMatch(
-      /if \(!response\.ok && videoTransceiver\) \{[\s\S]{0,200}videoPrototypeRef\.current = false;\s*abortStart\(true\);\s*return startRealtimeSession\(checkin, recovery, resumeFromChat, true\);\s*\}/,
+      /if \(videoTransceiver && videoStartMayRetryAudioOnly\(response\.status, errorData\)\) \{[\s\S]{0,200}videoPrototypeRef\.current = false;\s*abortStart\(true\);\s*return startRealtimeSession\(checkin, recovery, resumeFromChat, true\);\s*\}/,
     );
+    expect(count('startRealtimeSession(checkin, recovery, resumeFromChat, true)')).toBe(1);
+    // No retry keyed on "any failure" is left.
+    expect(code).not.toMatch(/if \(!response\.ok && videoTransceiver\)/);
+    // It sits inside the failed-response branch, before the ordinary refusals
+    // and the ordinary start error, which every other failure falls through to.
+    const retryAt = code.indexOf('videoStartMayRetryAudioOnly(response.status, errorData)');
+    const failedAt = code.lastIndexOf('if (!response.ok) {', retryAt);
+    const classifyAt = code.indexOf('classifySessionStartRefusal(response.status, errorData)', retryAt);
+    const errorAt = code.indexOf('Live session request failed with status', retryAt);
+    expect(failedAt).toBeGreaterThan(-1);
+    expect(retryAt - failedAt).toBeLessThan(400);
+    expect(classifyAt).toBeGreaterThan(retryAt);
+    expect(errorAt).toBeGreaterThan(classifyAt);
   });
 
   it('every release path is wired', () => {
@@ -182,14 +207,29 @@ describe('the camera: one place, behind the server and the participant', () => {
       ],
       ['decline', /onDecline=\{\(\) => videoGrantRef\.current\?\.decline\(\)\}/],
       ['Turn camera off', /onTurnOff=\{\(\) => videoGrantRef\.current\?\.release\('participant_stopped'\)\}/],
-      ['hand-off to typed chat', /if \(sessionType === 'chat'\) videoGrantRef\.current\?\.release\('handoff'\);/],
+      [
+        'any screen that takes precedence (crisis card, safety plan, recovery, hand-off, ending, other overlays)',
+        /if \(videoYieldsTo\) videoGrantRef\.current\?\.release\(videoYieldsTo\);\s*\}, \[videoYieldsTo\]\);/,
+      ],
+      [
+        'the resource card the model opens',
+        /show_resource_card: async \(args: unknown\) => \{[^;]*;\s*videoGrantRef\.current\?\.release\('safety'\);\s*setToolUI\(/,
+      ],
+      [
+        'the safety plan',
+        /create_safety_plan: async \([^)]*\) => \{[^;]*;\s*videoGrantRef\.current\?\.release\('safety'\);\s*presentToolUI\(/,
+      ],
+      [
+        'the socket to the server drops (the lease)',
+        /socket\.on\('disconnect', \(\) => \{[^}]*videoGrantRef\.current\?\.linkLost\(\);/,
+      ],
       [
         'crisis signal (high, medium, vendor stop)',
         /socket\.on\('session:crisis-emergency', \(data[^)]*\) => \{\s*videoGrantRef\.current\?\.release\('safety'\);/,
       ],
       [
         'the server ends the grant (a clinical steer)',
-        /socket\.on\(VIDEO_GRANT_END_EVENT, \(\) => \{\s*videoGrantRef\.current\?\.release\('safety'\);/,
+        /socket\.on\(VIDEO_GRANT_END_EVENT, \(data[^)]*\) => \{\s*videoGrantRef\.current\?\.release\(isVideoGrantReason\(data\?\.reason\) \? data\.reason : 'safety'\);/,
       ],
       [
         'vendor cut (takeover)',
@@ -233,5 +273,25 @@ describe('the camera: one place, behind the server and the participant', () => {
     expect(code).toMatch(/cameraTrack: videoGrant\?\.attached \? videoGrant\.track : undefined,/);
     expect(count('<VideoGrantPanel')).toBe(1);
     expect(code).toMatch(/<VideoGrantPanel\s*grant=\{videoGrant\}\s*camera=\{perception\?\.camera \?\? null\}/);
+  });
+
+  it('the camera panel draws nothing while any other screen takes precedence, decided from the same state that draws those screens', () => {
+    expect(code).toMatch(
+      /const videoYieldsTo = videoGrantYieldsTo\(\{\s*toolKind: toolUI\?\.kind \?\? null,\s*moderationRecovery: moderationRecovery !== null,\s*postSession: postSessionData !== null \|\| isEndingSession,\s*statusBlock: studyStatusBlock !== null \|\| signedOutNotice !== null,\s*chat: sessionType === 'chat' \|\| handoff !== null,\s*\}\);/,
+    );
+    expect(code).toMatch(/<VideoGrantPanel[^>]*yielding=\{videoYieldsTo !== null\}/);
+    // The screens it yields to are drawn from those same values.
+    expect(code).toMatch(/<ToolOverlays\s*ui=\{toolUI\}/);
+    expect(code).toMatch(/\{moderationRecovery && \(\s*<ModerationRecoveryScreen/);
+  });
+
+  it('the lease: renewals reach the controller, which is told whether the socket is up and waits for a paint before sending', () => {
+    expect(code).toMatch(
+      /socket\.on\(VIDEO_GRANT_LEASE_EVENT, \(data[^)]*\) => \{\s*videoGrantRef\.current\?\.leaseRenewed\(data\?\.sessionId\);/,
+    );
+    expect(code).toMatch(/linkUp: \(\) => socketRef\.current\?\.connected === true,/);
+    expect(code).toMatch(
+      /indicatorShown: \(\) =>\s*new Promise<void>\(\(resolve\) => requestAnimationFrame\(\(\) => requestAnimationFrame\(\(\) => resolve\(\)\)\)\),/,
+    );
   });
 });

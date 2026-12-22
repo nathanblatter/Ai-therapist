@@ -28,6 +28,7 @@ const dbMocks = vi.hoisted(() => ({
 const mocks = vi.hoisted(() => ({
   upstreamFetch: vi.fn(),
   switchRead: vi.fn(),
+  recordSessionOwnership: vi.fn(),
   switches: {} as Record<string, boolean>,
 }));
 
@@ -44,7 +45,7 @@ vi.mock('../../utils/sessionHelpers.js', () => ({
   resolveLeadConversation: async () => false,
   getLanguageName: async () => 'English',
 }));
-vi.mock('../../utils/sessionOwnership.js', () => ({ recordSessionOwnership: vi.fn() }));
+vi.mock('../../utils/sessionOwnership.js', () => ({ recordSessionOwnership: mocks.recordSessionOwnership }));
 vi.mock('../../utils/promptContext.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../utils/promptContext.js')>();
   return {
@@ -81,9 +82,10 @@ vi.mock('../../services/crisisPipeline.service.js', () => ({ runCheckinCrisisScr
 
 const { default: liveSessionRoutes } = await import('./liveSession.routes.js');
 const { _resetVideoPrototypeForTests, videoGrantPhase } = await import('../../services/videoPrototype.service.js');
-const { VIDEO_INPUT_PROTOTYPE_CONFIG_KEY, VIDEO_NOT_PERMITTED_ERROR } = await import(
+const { VIDEO_INPUT_PROTOTYPE_CONFIG_KEY, VIDEO_NOT_PERMITTED_ERROR, VIDEO_START_NO_VENDOR_SESSION_KEY } = await import(
   '../../../shared/videoPrototype.js'
 );
+const { readFileSync } = await import('node:fs');
 
 const AUDIO_OFFER = [
   'v=0',
@@ -152,6 +154,7 @@ beforeEach(() => {
   for (const m of Object.values(dbMocks)) m.mockReset().mockResolvedValue(undefined);
   dbMocks.getAiModel.mockResolvedValue('gpt-live-1.2');
   mocks.switchRead.mockReset().mockImplementation(async (key: string) => mocks.switches[key] === true);
+  mocks.recordSessionOwnership.mockReset();
   answer = AUDIO_ANSWER;
   vi.stubGlobal('fetch', mocks.upstreamFetch);
 });
@@ -201,6 +204,34 @@ describe('an audio-only offer: the mint is identical whatever the locks say', ()
     expect(JSON.parse(answers[0])).not.toHaveProperty('video_input');
   });
 
+  // A FIXED reference, not only "the same across lock states": the whole
+  // request to OpenAI for an audio-only offer, as it is with the prototype's
+  // code in the route, stored in __snapshots__. A change to the route that
+  // altered every lock state alike would pass the test above and fail here.
+  // The two instruction texts are replaced by a marker before the comparison:
+  // their wording belongs to other work and changes for its own reasons (the
+  // test above already holds them byte-identical across lock states). Every
+  // other field, the transport and the offer are compared as sent, so a change
+  // to the session's shape is a deliberate snapshot update.
+  it.each([
+    ['a study participant on prod (every lock closed)', { stage: false, switchOn: false, account: PARTICIPANT }],
+    ['a sandbox account on stage with the switch on (every lock open)', ALL_OPEN],
+  ])('%s: the request to OpenAI matches the stored snapshot', async (_n, locks) => {
+    const r = await mint(locks, AUDIO_OFFER);
+    expect(r.res.status).toBe(201);
+    const body = JSON.parse(r.sent!);
+    expect(typeof body.session.instructions).toBe('string');
+    expect(typeof body.session.delegation.responses.instructions).toBe('string');
+    body.session.instructions = '<voice instructions>';
+    body.session.delegation.responses.instructions = '<backend instructions>';
+    expect({
+      url: mocks.upstreamFetch.mock.calls[0][0],
+      headers: { ...r.headers, 'OpenAI-Safety-Identifier': '<per participant>' },
+      body,
+    }).toMatchSnapshot();
+    expect(r.res.body).not.toHaveProperty('video_input');
+  });
+
   it('the session sent for an audio-only offer is what it was: store follows the account, as before', async () => {
     const sandbox = JSON.parse((await mint(ALL_OPEN, AUDIO_OFFER)).sent!);
     const participant = JSON.parse((await mint({ ...ALL_OPEN, account: PARTICIPANT }, AUDIO_OFFER)).sent!);
@@ -222,6 +253,30 @@ describe('an offer that carries video', () => {
       expect(dbMocks.createActiveRealtimeSession).not.toHaveBeenCalled();
     },
   );
+
+  // The offer test is tolerant (shared/videoPrototype.test.ts): a video line
+  // in any disguise is treated as video, so with a lock closed it is refused
+  // and never forwarded as if it were an audio offer.
+  it.each([
+    ['upper-case M', 'M=video 9 UDP/TLS/RTP/SAVPF 102'],
+    ['upper-case media', 'm=VIDEO 9 UDP/TLS/RTP/SAVPF 102'],
+    ['leading whitespace', '  m=video 9 UDP/TLS/RTP/SAVPF 102'],
+    ['a byte order mark before the line', '\uFEFFm=video 9 UDP/TLS/RTP/SAVPF 102'],
+    ['a zero-width character inside it', 'm=\u200Bvideo 9 UDP/TLS/RTP/SAVPF 102'],
+    ['spaces around the equals sign', 'm = video 9 UDP/TLS/RTP/SAVPF 102'],
+  ])('a disguised video line (%s) with a lock closed: refused before OpenAI is called', async (_name, line) => {
+    const offer = AUDIO_OFFER + [line, 'a=rtpmap:102 H264/90000', 'a=sendonly', ''].join('\r\n');
+    for (const { locks } of LOCK_STATES.filter((s) => s.locks !== ALL_OPEN)) {
+      const r = await mint(locks, offer);
+      expect(r.res.status).toBe(409);
+      expect(r.res.body).toEqual({ error: VIDEO_NOT_PERMITTED_ERROR });
+      expect(r.sent).toBeNull();
+    }
+    // The same for the whole offer behind a byte order mark.
+    const bom = await mint({ ...ALL_OPEN, stage: false }, '\uFEFF' + VIDEO_OFFER);
+    expect(bom.res.status).toBe(409);
+    expect(bom.sent).toBeNull();
+  });
 
   it('not stage: refused without reading the switch at all', async () => {
     const r = await mint({ ...ALL_OPEN, stage: false }, VIDEO_OFFER);
@@ -271,16 +326,78 @@ describe('an offer that carries video', () => {
     expect(videoGrantPhase('live_video_1')).toBeNull(); // audio only: no grant possible
   });
 
-  it('a mint the vendor rejects with video in the offer creates nothing (the page starts again without it)', async () => {
-    _resetVideoPrototypeForTests();
-    mocks.switches = { [VIDEO_INPUT_PROTOTYPE_CONFIG_KEY]: true, perception_indicator: true };
-    vi.stubEnv('DEMO_SITE', 'true');
-    mocks.upstreamFetch
-      .mockReset()
-      .mockResolvedValue(new Response(JSON.stringify({ error: { code: 'invalid_request_error' } }), { status: 400 }));
-    const res = await request(makeApp(SANDBOX)).post('/api/live/session').send({ sdp: VIDEO_OFFER });
-    expect(res.status).toBe(500);
-    expect(dbMocks.createActiveRealtimeSession).not.toHaveBeenCalled();
-    expect(videoGrantPhase('live_video_1')).toBeNull();
+  describe('a failed start says whether a vendor session can exist (the page retries only when it cannot)', () => {
+    const failing = async (sdp: string, upstream: () => Promise<Response>) => {
+      _resetVideoPrototypeForTests();
+      mocks.switches = { [VIDEO_INPUT_PROTOTYPE_CONFIG_KEY]: true, perception_indicator: true };
+      vi.stubEnv('DEMO_SITE', 'true');
+      mocks.upstreamFetch.mockReset().mockImplementation(upstream);
+      return request(makeApp(SANDBOX)).post('/api/live/session').send({ sdp });
+    };
+    const vendor400 = async () =>
+      new Response(JSON.stringify({ error: { code: 'invalid_request_error' } }), { status: 400 });
+
+    it('the vendor refuses the video offer outright (4xx): nothing is created, and the failure is marked "no vendor session"', async () => {
+      const res = await failing(VIDEO_OFFER, vendor400);
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: 'Failed to create Live session', [VIDEO_START_NO_VENDOR_SESSION_KEY]: true });
+      expect(dbMocks.createActiveRealtimeSession).not.toHaveBeenCalled();
+      expect(videoGrantPhase('live_video_1')).toBeNull();
+    });
+
+    it('the same vendor refusal of an audio-only offer is the failure it always was: no mark', async () => {
+      const res = await failing(AUDIO_OFFER, vendor400);
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: 'Failed to create Live session' });
+    });
+
+    it('the vendor ACCEPTED the video call and our side failed afterwards: no mark, so the page does not start a second call', async () => {
+      // The first thing the route does with the new call throws.
+      mocks.recordSessionOwnership.mockImplementation(() => {
+        throw new Error('session store down');
+      });
+      const res = await failing(
+        VIDEO_OFFER,
+        async () =>
+          new Response(JSON.stringify({ session: { id: 'live_video_1' }, transport: { sdp: VIDEO_ANSWER } }), {
+            status: 200,
+          }),
+      );
+      expect(mocks.upstreamFetch).toHaveBeenCalled();
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({ error: 'Failed to create Live session' });
+    });
+
+    it.each([
+      ['a vendor 5xx', async () => new Response('upstream error', { status: 500 })],
+      ['a vendor answer with no session id', async () => new Response(JSON.stringify({}), { status: 200 })],
+      [
+        'a request to the vendor that did not complete',
+        async () => {
+          throw new TypeError('fetch failed');
+        },
+      ],
+    ])('%s with video in the offer: no mark (a vendor session cannot be ruled out)', async (_name, upstream) => {
+      const res = await failing(VIDEO_OFFER, upstream as () => Promise<Response>);
+      expect(res.status).toBeGreaterThanOrEqual(500);
+      expect(res.body).not.toHaveProperty(VIDEO_START_NO_VENDOR_SESSION_KEY);
+    });
+  });
+});
+
+describe('lock 1 by construction: the prod compose file pins DEMO_SITE off', () => {
+  const compose = (name: string) => readFileSync(new URL(`../../../../${name}`, import.meta.url), 'utf8');
+  const appEnvironment = (text: string) =>
+    /\n {2}app:\n[\s\S]*?\n {4}environment:\n([\s\S]*?)\n {4}\w/.exec(text)?.[1] ?? '';
+
+  it("docker-compose.prod.yml sets DEMO_SITE: 'false' in the app's environment block, which wins over the .env file", () => {
+    const text = compose('docker-compose.prod.yml');
+    expect(text).toMatch(/\n {4}env_file: \.env\n/);
+    expect(appEnvironment(text)).toMatch(/^ {6}DEMO_SITE: 'false'$/m);
+    expect(text.match(/DEMO_SITE:/g)).toHaveLength(1);
+  });
+
+  it("stage (docker-compose.yml) pins it 'true'", () => {
+    expect(compose('docker-compose.yml')).toMatch(/^ {6}DEMO_SITE: 'true'$/m);
   });
 });

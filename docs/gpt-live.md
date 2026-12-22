@@ -2028,9 +2028,21 @@ rollback has something to restore. They are inert.
 | `LIVE_FILTERED_REPLY_HANDOFF` (env) | `on`; anything else is off (default) | A reply stopped by the vendor's filter on a high-risk (or unreadable) session that has not closed 3 s later is handled as a content cut and moved to typed chat; see section 7, "A filtered reply on a session that stays open". Not run live; the study owner's decision. |
 | `SIDEBAND_ENABLED` (env) | `'false'` disables | Records the session id only; no server-side tools, transcripts, usage or crisis steering. Diagnostic use only. |
 
-`store: false` is hard-coded in the session config. Storage is what enables
-forking and recording download, neither of which we use, and the Phase 1 consent
-does not cover OpenAI-side retention of session audio.
+`store` is set per session when it is created (`buildLiveSessionConfig`,
+`storable`), and is not a config knob:
+
+- **A study participant's session: `store: false`, always.** The Phase 1
+  consent does not cover OpenAI-side retention of session audio.
+- **A non-study session (a demo account, a sandbox account, the simulated
+  harness user): `store: true`.** Storage is what makes a session forkable for
+  the counterfactual eval harness, and it means OpenAI retains that session's
+  audio for 30 days.
+- **A call whose offer carries a video line (the stage-only prototype below):
+  `store: false`, whatever the account.**
+
+(An earlier version of this paragraph said `store: false` was hard-coded for
+every session. That stopped being true when non-study sessions became
+storable.)
 
 ### gpt-live-1.2 (2026-12-21)
 
@@ -2127,9 +2139,18 @@ Source of truth:
 All three must hold or no camera code path can run. The server decides every
 time; the browser is told and never decides alone.
 
-1. **Stage.** `DEMO_SITE=true` in the server's environment. Only the stage box
-   sets it; prod never does. With it unset nothing else is read: no switch,
-   no model, and `POST /api/sessions/:id/video-grant` answers 404.
+1. **Stage.** `DEMO_SITE` is exactly `true` in the server's environment.
+   This holds by construction, not by the contents of a box's `.env`: both
+   compose files pass the whole `.env` through and then pin the value in
+   their `environment:` block, which wins. `docker-compose.yml` (stage) pins
+   `'true'`; `docker-compose.prod.yml` pins `'false'`, so a stray `DEMO_SITE`
+   line in prod's `.env` cannot open the lock. Every reader of the variable
+   compares with `=== 'true'` (`index.ts`, `magicLink.routes.ts`,
+   `videoPrototype.service.ts`), so `'false'` behaves as unset did; the one
+   visible change is that prod's per-session version record reads
+   `env.DEMO_SITE` as `false` where it used to read absent. With the lock
+   closed nothing else is read: no switch, no model, and
+   `POST /api/sessions/:id/video-grant` answers 404.
 2. **Switch.** `system_config.video_input_prototype` is a literal
    `{"enabled": true}` (migration 150 seeds `false`). Absent, malformed,
    unreadable and slower than 1 s are off. Read through a 10 s cache
@@ -2146,7 +2167,10 @@ time; the browser is told and never decides alone.
 Three preconditions on top, each closed by default: `perception_indicator`
 is on (the camera is never on without the indicator that says so),
 `system_config.ai_model` is exactly `gpt-live-1.2`, and the sideband is
-enabled.
+enabled. Two more for a grant itself: the server's sideband is connected to
+the call, and the page's socket to the server is connected (the lease below
+travels on it). The participant socket is known not to connect through some
+network paths (`lib/participantSocket.ts`); there no grant is ever offered.
 
 The locks are checked at four moments: when the page loads (the existing
 `GET /api/config/participant-experience` answer carries one more key,
@@ -2159,10 +2183,21 @@ says yes and when the camera starts.
 answer to the browser, the page's permission prompts and its network requests
 are what they were. Tests: `liveSession.routes.video.test.ts` (the request to
 OpenAI is byte-identical across every lock combination for an audio-only
-offer, and nothing about the prototype is read), `videoPrototype.routes.test.ts`
-(the participant-experience body), `videoGrant.test.ts` and
-`participantExperience.wiring.test.ts` (no video line in the offer and no
-camera request without the server's yes).
+offer, nothing about the prototype is read, and the request matches a stored
+snapshot that was checked against the route as it is on `main` without the
+prototype), `videoPrototype.routes.test.ts` (the participant-experience
+body), `videoGrant.startPath.test.ts` (a false, malformed or absent hint: no
+video transceiver, no camera request), `videoGrant.test.ts` and
+`participantExperience.wiring.test.ts`.
+
+**What counts as an offer with video** is decided tolerantly, because a "no"
+lets an offer through with the locks unread: `sdpOffersVideo` treats any
+`m=video` as video, in any letter case, with any spacing around the `=`,
+anywhere in the text, after removing a byte order mark, zero-width and
+control characters. An offer it is unsure about is an offer with video: with
+a lock closed it is refused, never forwarded. (The answer check,
+`sdpAnswerAcceptsVideo`, is strict the other way: anything unusual is "no
+video".)
 
 #### What the vendor is asked for, and when
 
@@ -2182,31 +2217,44 @@ video field in `session`, and `buildLiveSessionConfig` is untouched.
 | Moment | What OpenAI receives |
 |---|---|
 | Mint, any lock closed | The audio-only offer, as before. An offer that carries a video line while a lock is closed is refused by our server (409 `video_input_not_permitted`) before OpenAI is called; the page then starts once more without video. A crisis recovery start and a return from a hand-off chat never carry one. |
+| Mint, all locks open, OpenAI refuses the offer outright (a 4xx that is not capacity or billing) | No vendor session exists. Our answer is the usual 500 with `video_start_no_vendor_session: true`, and the page starts once more without video. |
+| Mint with video, any other failure (a 5xx, a timeout, a failure on our side after OpenAI accepted) | **No retry.** A vendor session may exist, so the page shows the normal start error and does not ask for video again; retrying could leave two calls. |
 | Mint, all locks open | The same `session` object with `store` forced to `false` (below), and an offer with one extra media section: `m=video`, send-only, no track on it. Codec and transport parameters; no picture. |
 | Call running, no grant | Nothing on the video line: its sender has no track. |
-| Grant accepted | Camera frames, from `replaceTrack(track)` until `track.stop()` / `replaceTrack(null)`. |
+| Grant accepted, camera open, server not yet asked to start | Still nothing: the track is held in the page, not on the sender. |
+| Grant started | Camera frames, from `replaceTrack(track)` until `track.stop()` / `replaceTrack(null)`. `replaceTrack(track)` runs only after the server said yes to `started` and the page has painted "Camera on". |
 | Grant ended | Nothing more on the video line. |
 
-`store` is forced off because demo and sandbox calls are otherwise created
-with `store: true` (section 10: "Storage means OpenAI retains this session's
-audio for 30 days"), and these are exactly the accounts the prototype is open
-to. A call that may carry camera input is therefore not forkable by the
-counterfactual harness.
+#### What the vendor keeps
 
-Three things the vendor's documentation says that anyone reading "nothing is
-stored" must know:
+Stated once, here; the rest of this section refers back to it. "Nothing is
+stored" is true of this app. On OpenAI's side:
 
-- "GPT-Live samples and resizes incoming video frames."
-- "When a caller shares video over WebRTC, GPT-Live-1.2 can automatically send
-  up to eight sampled camera frames per delegation to the Responses model.
-  [...] The audio opt-in `include_input_audio` doesn't control video."
-  (developers.openai.com/api/docs/guides/live-delegation, "Add images and
-  visual context".) So during a grant the **delegated backend**
-  (`live_backend_model`) receives frames too, not only the voice model, and
-  the documentation names no switch for it.
-- "Calling `replaceTrack(null)` stops new frames. Earlier images remain part
-  of the conversation. Shortly after sharing stops, GPT-Live can still send
-  recent buffered frames to the Responses model during delegation."
+1. **The call is created with `store: false`.** Demo and sandbox calls are
+   otherwise created with `store: true` (30 days of session audio on OpenAI's
+   side, "Configuration knobs" above), and those are exactly the accounts the
+   prototype is open to, so the mint forces it off whenever the offer carries
+   video. Such a call is therefore not forkable by the counterfactual harness.
+2. **During a grant, frames go to two models, not one.** The voice model
+   receives sampled, resized frames ("GPT-Live samples and resizes incoming
+   video frames"). The delegated backend (`live_backend_model`) receives them
+   too: "When a caller shares video over WebRTC, GPT-Live-1.2 can
+   automatically send up to eight sampled camera frames per delegation to the
+   Responses model. [...] The audio opt-in `include_input_audio` doesn't
+   control video." (developers.openai.com/api/docs/guides/live-delegation,
+   "Add images and visual context".) The documentation names no switch for
+   that.
+3. **Frames already sent stay in the call after the camera is off.**
+   "Calling `replaceTrack(null)` stops new frames. Earlier images remain part
+   of the conversation. Shortly after sharing stops, GPT-Live can still send
+   recent buffered frames to the Responses model during delegation."
+4. **What OpenAI retains of those frames with `store: false`, and for how
+   long, is not known to this repository.** The documentation read for this
+   work does not say, and no call was made. `store: false` is the only
+   retention setting this app has. Until that is answered by OpenAI, the
+   in-app question speaks for this app only, and is worded that way ("This
+   app does not record or save any picture or video. The live picture goes to
+   the AI service that runs the assistant, the same way your voice does.").
 
 **Cost**, from the table above (OpenAI pricing page, read 2026-12-21): "Active
 audio $0.05 / minute, standby $0.02 / minute [...] New third rate, "active
@@ -2228,10 +2276,17 @@ the OpenAI costs API, not from this table.
    camera can be turned off at any time and that the exercise is the same
    without it. "No" is the default (it has the focus; Escape and the backdrop
    mean no). The browser's own permission prompt has not appeared yet.
-3. On yes: the server is asked again (`accepted`), then
-   `getUserMedia({ video, audio: false })`, then the track goes on the call's
-   video sender, then `started`.
-4. While it is on: the perception indicator's "Camera on" pill, read from the
+3. On yes: the server is asked again (`accepted`) and starts the lease
+   (below); then `getUserMedia({ video, audio: false })`. The track is now
+   held in the page and sent nowhere; the indicator, which reads the real
+   track, already says "Camera on", because the device is open.
+4. The page waits for a lease renewal, then asks the server a third time
+   (`started`). Only after that yes does the grant's state become `on`; the
+   page then waits for a paint (two animation frames), and only then calls
+   `replaceTrack(track)`. **The participant is never sending frames while the
+   indicator says the camera is off**: the indicator turns on at step 3 and
+   frames start at the end of step 4.
+5. While it is on: the perception indicator's "Camera on" pill, read from the
    real track (`lib/perception.ts` `deriveCamera`), and a bar above the
    exercise with the same words and a "Turn camera off" button.
 
@@ -2239,12 +2294,43 @@ The grant ends, the track is stopped (`track.stop()`, so the device light
 goes off) and taken off the sender (`replaceTrack(null)`) on every one of:
 the exercise finishing or being closed; "Turn camera off"; no; the browser
 prompt refused; any error; the track ending by itself; a crisis signal
-(`session:crisis-emergency` at any severity) or a clinical steer; a vendor
-error, cut or close; the hand-off to typed chat; the call ending; a new call
-starting; the tab hidden for more than 3 s, or the page going away; the
-connection leaving `connected`. After a safety stop, a vendor cut or a
-hand-off no grant is offered again on that call. Tests: `videoGrant.test.ts`
-walks every reason with fake tracks.
+(`session:crisis-emergency` at any severity) or a clinical steer; the
+resource card, a safety plan or any other tool overlay opening; a vendor
+error, cut or close; the content-filter recovery screen; the hand-off to
+typed chat; the post-session or a study-status screen; the call ending; a new
+call starting; the tab hidden for more than 3 s, or the page going away; the
+connection leaving `connected`; the lease running out or the page's socket
+dropping (`lease_lost`); the server losing its sideband to the call
+(`monitor_lost`). After a safety stop, a vendor cut, a hand-off, a lost
+sideband or a server refusal no grant is offered again on that call. Tests:
+`videoGrant.test.ts` walks every reason with fake tracks.
+
+#### The lease: the camera fails closed
+
+Ending a grant does not depend on one socket message arriving.
+
+- From its yes to `accepted` the server sends `session:video-grant-lease` to
+  the call's room every 3 s (`VIDEO_GRANT_LEASE_RENEW_MS`), for as long as the
+  grant may continue. Before each one it checks again: the call is not
+  blocked, no risk card has been raised, the deployment is stage, the switch
+  is on, the sideband is connected. The first thing that fails ends the grant
+  instead (below) and blocks the call. **Once a call is blocked no renewal is
+  ever sent for it again.**
+- The page keeps the grant only while renewals arrive: 10 s without one
+  (`VIDEO_GRANT_LEASE_MS`) and it releases the camera by itself; the socket's
+  `disconnect` event releases it at once, without waiting. So if the socket is
+  down while the call's own connection is up, the camera goes off within the
+  lease at the latest, whatever the server could or could not deliver.
+- No frame is sent before the first renewal has arrived, and no offer is made
+  while the socket is down.
+- When the server ends a grant it does three things itself: stops the lease,
+  writes the `video_grant_stopped` (or `_declined`) row with the reason (the
+  page may be unreachable), and emits `session:video-grant-end` with the
+  reason. A socket that later rejoins the call's room is told again
+  (`replayVideoGrantBlock`, called from `session:join`), also when the block
+  came from a risk card.
+
+#### Safety
 
 #### Safety
 
@@ -2254,9 +2340,27 @@ pipeline ends the grant.
 - The sideband calls `noteClinicalSteer(sessionId)` in `appendInstructions`,
   in a `finally` after the steer has been handed to the socket: synchronous,
   never throws, one `Map` lookup that misses on every call outside the
-  prototype. For a call with a grant it emits `session:video-grant-end` to the
-  participant's room and closes the call to further grants. Any
-  `[Clinical guidance` steer does this, the crisis time notices included.
+  prototype. For a call with a grant it ends the grant as described under
+  the lease and closes the call to further grants. Any `[Clinical guidance`
+  steer does this, the crisis time notices included.
+- **A steer that could not be injected still ends the grant.** `tryInject`
+  returns early when the sideband is not connected; it now calls
+  `noteClinicalSteer` on that path too (and `noteSidebandDown` for any other
+  text, as does `tryCommentary`).
+- **A grant needs the sideband for its whole life.** The sideband socket
+  closing (`handleClose`, first statement) calls `noteSidebandDown`: the grant
+  ends with `monitor_lost` and the call stays closed to grants even if the
+  sideband reconnects. The lease check catches a sideband that is gone
+  without a close having been seen.
+- **The camera question never sits above crisis numbers.** `VideoGrantPanel`
+  draws nothing at all (question, bar or notice) while the resource card, a
+  safety plan, any other tool overlay, the recovery screen, the hand-off chat,
+  the post-session screen or a study-status screen is up
+  (`videoGrantYieldsTo`, computed from the same state that draws those
+  screens, so there is no frame with both), and the grant is released. The
+  `show_resource_card` and `create_safety_plan` handlers release it before
+  they open their card. The panel's layer is `z-[55]`: above the exercise
+  overlay (50), below every blocking screen (60 and up).
 - The browser also releases on `session:crisis-emergency` (high, medium and
   vendor stops), on the data channel's `error` and `session.closed`, and at
   the top of the content-filter takeover, each as the first statement of its
@@ -2279,8 +2383,10 @@ happened:
 SELECT DISTINCT session_id FROM client_events WHERE kind = 'video_grant_started';
 ```
 
-The rows also show in the ops dashboard's client-event counts. The switch is
-in the per-session version record (`video_input_prototype.enabled`).
+The rows are **not** counted in the ops dashboard's "client errors" list:
+`getClientEventStats` leaves the five `video_grant_*` kinds out (they share
+the table and are a record, not errors). The switch is in the per-session
+version record (`video_input_prototype.enabled`).
 
 Not stored, anywhere of ours: frames, stills, descriptions, anything derived
 from the picture. The server never receives a frame. The recording
@@ -2293,9 +2399,7 @@ canvas, a `<video>` element or browser storage, or if a `MediaRecorder`
 appears anywhere in the client. Nothing about the camera goes to the
 transcript, the logs (event names only), telemetry or analytics.
 
-On the vendor's side: see the three quotations above. `store: false` is what
-this app can set; what OpenAI keeps of video frames beyond that is not
-something this repository has verified.
+On the vendor's side: "What the vendor keeps" above.
 
 #### What the model is told
 
@@ -2324,12 +2428,17 @@ Everything about the vendor side is from the documentation, not from a call:
 - how many frames reach the delegated backend and whether
   `gpt-5.6-terra` accepts them; the added latency;
 - that `replaceTrack(null)` stops billing at the video rate at once;
-- what the vendor retains of video with `store: false`;
+- what the vendor retains of video with `store: false` ("What the vendor
+  keeps", point 4);
+- that the participant socket connects on the stage box for the testers'
+  network paths (without it no grant is offered: see the lease);
 - H.264 availability in the browsers the stage testers use (the guide says
   the offer must carry H.264).
 
-Each wrong assumption fails closed: an offer the vendor rejects is retried
-once as the ordinary audio call and the page does not ask for video again; an
+Each wrong assumption fails closed: an offer the vendor rejects outright (a
+4xx) is retried once as the ordinary audio call and the page does not ask for
+video again; any other failed start with video is not retried and shows the
+normal start error; an
 answer without an accepted video section (checked on the server,
 `sdpAnswerAcceptsVideo`, and in the browser, `currentDirection`) leaves an
 ordinary audio call on which no grant is ever offered. One case is not

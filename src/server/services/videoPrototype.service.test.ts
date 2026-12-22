@@ -1,6 +1,7 @@
 // The video prototype's server side (stage only, not part of the study):
 // the three locks, the fail-safe cached switch, the grant's steps and what is
-// recorded, and that a clinical steer ends a grant.
+// recorded, that a clinical steer or a lost sideband ends a grant, and the
+// lease that keeps a grant alive only while the server renews it.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const m = vi.hoisted(() => ({
@@ -28,7 +29,11 @@ import {
   isPrototypeAccount,
   isStageDeployment,
   noteClinicalSteer,
+  noteSidebandDown,
   registerVideoCall,
+  renewVideoLease,
+  replayVideoGrantBlock,
+  videoCallBlocked,
   videoGrantPhase,
   videoPrototypeDecision,
   videoPrototypeOpen,
@@ -36,6 +41,9 @@ import {
 } from './videoPrototype.service.js';
 import {
   VIDEO_GRANT_END_EVENT,
+  VIDEO_GRANT_LEASE_EVENT,
+  VIDEO_GRANT_LEASE_MS,
+  VIDEO_GRANT_LEASE_RENEW_MS,
   VIDEO_GRANT_REASONS,
   VIDEO_INPUT_PROTOTYPE_CONFIG_KEY,
   VIDEO_MODEL_NOTE_OFF,
@@ -68,6 +76,8 @@ beforeEach(() => {
   (globalThis as unknown as { io: unknown }).io = { to: () => ({ emit: m.emit }) };
 });
 afterEach(() => {
+  vi.useRealTimers();
+  _resetVideoPrototypeForTests(); // stops any lease timer
   vi.unstubAllEnvs();
   delete (globalThis as unknown as { io?: unknown }).io;
 });
@@ -440,5 +450,205 @@ describe('a clinical steer ends the grant (and never the other way round)', () =
       },
     };
     expect(() => noteClinicalSteer(SID)).not.toThrow();
+  });
+});
+
+describe('the lease: a grant is kept alive only by renewals, and the server stops renewing', () => {
+  const run = async (...events: Array<'offered' | 'accepted' | 'started'>) => {
+    for (const event of events) await handleVideoGrantEvent({ session: SANDBOX, sessionId: SID, event });
+  };
+  const emitted = (event: string) => m.emit.mock.calls.filter((c) => c[0] === event).map((c) => c[1]);
+  const leases = () => emitted(VIDEO_GRANT_LEASE_EVENT).length;
+  const ends = () => emitted(VIDEO_GRANT_END_EVENT);
+  const rows = () =>
+    m.insertClientEvent.mock.calls.map((c) => {
+      const row = c[0] as { kind: string; userId: number | null; detail: { reason?: string } | null };
+      return `${row.kind}:${row.detail?.reason ?? ''}:${row.userId}`;
+    });
+  const period = () => vi.advanceTimersByTimeAsync(VIDEO_GRANT_LEASE_RENEW_MS);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    registerVideoCall(SID);
+  });
+
+  it('nothing is renewed before the participant said yes', async () => {
+    await run('offered');
+    await period();
+    await period();
+    expect(leases()).toBe(0);
+    expect(await renewVideoLease(SID)).toBe(false);
+    expect(await renewVideoLease('live_unknown')).toBe(false);
+  });
+
+  it('from the yes on: a renewal at once, then one every period, each naming the call and the lease length', async () => {
+    await run('offered', 'accepted');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(emitted(VIDEO_GRANT_LEASE_EVENT)).toEqual([{ sessionId: SID, ttlMs: VIDEO_GRANT_LEASE_MS }]);
+    await period();
+    await period();
+    expect(leases()).toBe(3);
+    await run('started');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(leases()).toBe(4); // "started" renews at once
+    await period();
+    expect(leases()).toBe(5);
+    expect(ends()).toEqual([]);
+  });
+
+  it('the browser reports the stop: renewals end', async () => {
+    await run('offered', 'accepted', 'started');
+    await handleVideoGrantEvent({ session: SANDBOX, sessionId: SID, event: 'stopped', reason: 'exercise_end' });
+    const before = leases();
+    await period();
+    await period();
+    expect(leases()).toBe(before);
+    expect(ends()).toEqual([]);
+  });
+
+  it('a clinical steer: the end is sent, the stop is put on record by the server itself, and no renewal follows', async () => {
+    await run('offered', 'accepted', 'started');
+    await vi.advanceTimersByTimeAsync(0);
+    const before = leases();
+    noteClinicalSteer(SID);
+    expect(ends()).toEqual([{ sessionId: SID, reason: 'safety' }]);
+    expect(videoGrantPhase(SID)).toBe('none');
+    expect(videoCallBlocked(SID)).toBe(true);
+    await period();
+    await period();
+    await vi.advanceTimersByTimeAsync(VIDEO_GRANT_LEASE_MS * 3);
+    expect(leases()).toBe(before);
+    expect(await renewVideoLease(SID)).toBe(false);
+    expect(rows().at(-1)).toBe('video_grant_stopped:safety:7');
+    // The browser's own stop report, if it arrives, adds no second row.
+    expect(
+      await handleVideoGrantEvent({ session: SANDBOX, sessionId: SID, event: 'stopped', reason: 'safety' }),
+    ).toEqual({ allowed: true, recorded: false });
+    // And no grant again on this call.
+    await run('offered');
+    expect(videoGrantPhase(SID)).toBe('none');
+  });
+
+  it('a steer while the question is on screen: recorded as declined by the server, no renewal ever starts', async () => {
+    await run('offered');
+    noteClinicalSteer(SID);
+    expect(rows().at(-1)).toBe('video_grant_declined:safety:7');
+    expect(ends()).toEqual([{ sessionId: SID, reason: 'safety' }]);
+    expect(await handleVideoGrantEvent({ session: SANDBOX, sessionId: SID, event: 'accepted' })).toEqual({
+      allowed: false,
+      recorded: false,
+    });
+    await period();
+    expect(leases()).toBe(0);
+  });
+
+  it('a risk signal on the call mid-grant: the next renewal is an end instead', async () => {
+    await run('offered', 'accepted', 'started');
+    await vi.advanceTimersByTimeAsync(0);
+    const before = leases();
+    m.hasEmittedRiskResources.mockReturnValue(true);
+    await period();
+    expect(leases()).toBe(before);
+    expect(ends()).toEqual([{ sessionId: SID, reason: 'safety' }]);
+    expect(videoCallBlocked(SID)).toBe(true);
+  });
+
+  it('the sideband closes mid-grant: ended at once, blocked, and still blocked when the sideband is back', async () => {
+    await run('offered', 'accepted', 'started');
+    await vi.advanceTimersByTimeAsync(0);
+    const before = leases();
+    noteSidebandDown(SID);
+    expect(ends()).toEqual([{ sessionId: SID, reason: 'monitor_lost' }]);
+    expect(rows().at(-1)).toBe('video_grant_stopped:monitor_lost:7');
+    expect(videoCallBlocked(SID)).toBe(true);
+    await period();
+    expect(leases()).toBe(before);
+    await run('offered'); // the sideband (mock) is connected again
+    expect(videoGrantPhase(SID)).toBe('none');
+  });
+
+  it('the sideband is found gone at a renewal (no close was seen): the same end', async () => {
+    await run('offered', 'accepted', 'started');
+    await vi.advanceTimersByTimeAsync(0);
+    const before = leases();
+    m.isConnected.mockReturnValue(false);
+    await period();
+    expect(leases()).toBe(before);
+    expect(ends()).toEqual([{ sessionId: SID, reason: 'monitor_lost' }]);
+    expect(videoCallBlocked(SID)).toBe(true);
+  });
+
+  it('a lock closes mid-grant (not stage any more; the switch turned off): the next renewal ends the grant', async () => {
+    await run('offered', 'accepted', 'started');
+    vi.stubEnv('DEMO_SITE', 'false');
+    await period();
+    expect(ends()).toEqual([{ sessionId: SID, reason: 'server_refused' }]);
+
+    _resetVideoPrototypeForTests();
+    m.emit.mockClear();
+    vi.stubEnv('DEMO_SITE', 'true');
+    registerVideoCall(SID);
+    await run('offered', 'accepted', 'started');
+    switches[VIDEO_INPUT_PROTOTYPE_CONFIG_KEY] = false;
+    // Within one cache window plus one period of the switch turning off.
+    await vi.advanceTimersByTimeAsync(VIDEO_SWITCH_CACHE_MS + VIDEO_GRANT_LEASE_RENEW_MS);
+    expect(ends()).toEqual([{ sessionId: SID, reason: 'server_refused' }]);
+    const after = leases();
+    await period();
+    expect(leases()).toBe(after);
+  });
+
+  it('a call without video, or with no grant: the sideband closing sends nothing', () => {
+    noteSidebandDown('live_other');
+    noteSidebandDown(SID);
+    expect(m.emit).not.toHaveBeenCalled();
+    expect(videoCallBlocked(SID)).toBe(true); // but no grant from here on
+    expect(videoCallBlocked('live_other')).toBeNull();
+  });
+
+  it('never throws, even when the socket server does', async () => {
+    await run('offered', 'accepted');
+    (globalThis as unknown as { io: unknown }).io = {
+      to: () => {
+        throw new Error('boom');
+      },
+    };
+    expect(() => noteSidebandDown(SID)).not.toThrow();
+    await expect(renewVideoLease(SID)).resolves.toBe(false);
+  });
+
+  describe('a socket that rejoins the call room is told again', () => {
+    it('nothing for a call without video, or one that is not blocked', async () => {
+      const emit = vi.fn();
+      replayVideoGrantBlock('live_other', emit);
+      replayVideoGrantBlock(SID, emit);
+      await run('offered', 'accepted', 'started');
+      replayVideoGrantBlock(SID, emit);
+      expect(emit).not.toHaveBeenCalled();
+    });
+
+    it('blocked by a steer, by a lost sideband or by a risk signal: the end is replayed to that socket', async () => {
+      const emit = vi.fn();
+      noteClinicalSteer(SID);
+      replayVideoGrantBlock(SID, emit);
+      expect(emit).toHaveBeenCalledWith(VIDEO_GRANT_END_EVENT, { sessionId: SID, reason: 'safety' });
+
+      registerVideoCall('live_b');
+      noteSidebandDown('live_b');
+      replayVideoGrantBlock('live_b', emit);
+      registerVideoCall('live_c');
+      m.hasEmittedRiskResources.mockReturnValue(true);
+      replayVideoGrantBlock('live_c', emit);
+      expect(emit).toHaveBeenCalledTimes(3);
+    });
+
+    it('never throws', () => {
+      noteClinicalSteer(SID);
+      expect(() =>
+        replayVideoGrantBlock(SID, () => {
+          throw new Error('socket gone');
+        }),
+      ).not.toThrow();
+    });
   });
 });

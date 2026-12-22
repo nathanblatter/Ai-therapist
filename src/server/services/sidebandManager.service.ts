@@ -50,7 +50,7 @@ import { getSessionOfferedToolNames, insertMessagesBatch, markMessageUnverifiedS
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { emitCrisisResources, hasEmittedHighRiskResources } from './crisisResources.js';
-import { noteClinicalSteer } from './videoPrototype.service.js';
+import { noteClinicalSteer, noteSidebandDown } from './videoPrototype.service.js';
 import type { CrisisStateSource } from './crisisPaging.service.js';
 import { SAFETY_TOOLS } from './toolSafety.js';
 import { withReadDeadline } from '../utils/readDeadline.js';
@@ -3301,7 +3301,14 @@ export class SidebandManager {
   async tryInject(sessionId: string, _role: 'system' | 'user', text: string, _respond: boolean): Promise<boolean> {
     const delegate = this.delegateFor(sessionId);
     if (delegate) return delegate.tryInject(sessionId, _role, text, _respond);
-    if (!this.isConnected(sessionId)) return false;
+    if (!this.isConnected(sessionId)) {
+      // Video prototype (stage only): a steer that cannot be sent still ends
+      // a camera grant, and a sideband that is not there ends it whatever the
+      // text was. Synchronous, never throws, a Map miss outside the prototype.
+      if (text.startsWith(CLINICAL_STEER_MARKER)) noteClinicalSteer(sessionId);
+      else noteSidebandDown(sessionId);
+      return false;
+    }
     try {
       await this.appendInstructions(sessionId, withKeepSpeaking(text));
       this.armSteerResume(sessionId, text);
@@ -3505,7 +3512,10 @@ export class SidebandManager {
   async tryCommentary(sessionId: string, text: string): Promise<boolean> {
     const delegate = this.delegateFor(sessionId);
     if (delegate) return delegate.tryInject(sessionId, 'system', text, true);
-    if (!this.isConnected(sessionId)) return false;
+    if (!this.isConnected(sessionId)) {
+      noteSidebandDown(sessionId); // video prototype: no sideband, no camera grant
+      return false;
+    }
     try {
       await this.appendCommentary(sessionId, text);
       return true;
@@ -3943,6 +3953,14 @@ export class SidebandManager {
       this.sessions.delete(sessionId);
       return;
     }
+
+    // Video prototype (stage only): with the sideband gone nothing is watching
+    // this call, so a camera grant on it ends now and none is offered again,
+    // also if the sideband reconnects. Before the first await. Synchronous,
+    // never throws, a Map miss on every call outside the prototype. (Not for
+    // the opening attach above: its retries are not a lost call, and no grant
+    // can exist before the call has started.)
+    noteSidebandDown(sessionId);
 
     // Flush pending fragments before losing them with the connection.
     state?.userTranscript.flush();

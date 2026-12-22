@@ -7,10 +7,21 @@
 //
 //   exercise starts -> the server is asked whether a grant may be offered
 //                   -> the participant is asked IN THE APP (default no)
-//                   -> yes: the server is asked again, then the browser's own
-//                      permission prompt, then the camera track is put on the
-//                      call's video sender
+//                   -> yes: the server is asked again and starts the lease,
+//                      then the browser's own permission prompt opens the
+//                      camera (held here, sent nowhere yet)
+//                   -> the server is asked a third time ("started"); only
+//                      after its yes does the state become "on", the
+//                      indicator get its chance to show it, and THEN the
+//                      track go on the call's video sender. Frames are never
+//                      sent while the indicator says the camera is off.
 //   exercise ends, or anything else in RELEASES below -> release()
+//
+// The lease (shared/videoPrototype.ts): from the yes onwards the grant lives
+// only while the server keeps renewing it over the page's socket. No renewal
+// for VIDEO_GRANT_LEASE_MS, or the socket dropping, releases the camera here
+// without waiting to be told. No socket, no grant: an offer is not even made
+// while the socket is down.
 //
 // release() is the one way out and it is synchronous where it matters: the
 // camera track is stopped (track.stop(), so the device light goes off) before
@@ -24,7 +35,12 @@
 // names and a reason from a fixed list (POST /api/sessions/:id/video-grant).
 // The camera track lives in this controller and on the RTCRtpSender, nowhere
 // else. videoGrant.recorder.test.ts reads the source to keep it that way.
-import { VIDEO_GRANT_HIDDEN_MS, type VideoGrantEvent, type VideoGrantReason } from '../../../shared/videoPrototype';
+import {
+  VIDEO_GRANT_HIDDEN_MS,
+  VIDEO_GRANT_LEASE_MS,
+  type VideoGrantEvent,
+  type VideoGrantReason,
+} from '../../../shared/videoPrototype';
 import type { PerceptionTrack } from './perception';
 
 /** The parts of a camera MediaStreamTrack this uses. A real track satisfies it. */
@@ -70,13 +86,34 @@ export interface VideoGrantDeps {
    */
   report: (sessionId: string, event: VideoGrantEvent, reason: VideoGrantReason | null) => Promise<boolean>;
   onChange: (snapshot: VideoGrantSnapshot) => void;
+  /** Is the page's socket to the server connected right now? The lease travels on it. */
+  linkUp: () => boolean;
+  /**
+   * Resolves once the screen has had the chance to show the state just
+   * published (the app waits for a paint). The camera track goes on the call
+   * only after this. Defaults to resolving at once.
+   */
+  indicatorShown?: () => Promise<void>;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
 }
 
 /** Stops after which no further grant is offered on the same call. */
-const CLOSES_CALL: readonly VideoGrantReason[] = ['safety', 'vendor_cut', 'handoff', 'call_end', 'server_refused'];
-const FAILURES: readonly VideoGrantReason[] = ['permission_denied', 'error', 'server_refused'];
+const CLOSES_CALL: readonly VideoGrantReason[] = [
+  'safety',
+  'vendor_cut',
+  'handoff',
+  'call_end',
+  'server_refused',
+  'monitor_lost',
+];
+const FAILURES: readonly VideoGrantReason[] = [
+  'permission_denied',
+  'error',
+  'server_refused',
+  'lease_lost',
+  'monitor_lost',
+];
 
 /**
  * Every way a grant is released. The wiring in App.tsx calls release() with
@@ -96,6 +133,8 @@ export const RELEASES: readonly VideoGrantReason[] = [
   'tab_hidden',
   'reconnect',
   'server_refused',
+  'lease_lost',
+  'monitor_lost',
 ];
 
 export interface VideoGrantController {
@@ -115,6 +154,10 @@ export interface VideoGrantController {
   setHidden(hidden: boolean): void;
   /** The call's connection state changed (RTCPeerConnection.connectionState). */
   connectionChanged(state: string): void;
+  /** The server renewed the lease for this call (VIDEO_GRANT_LEASE_EVENT). */
+  leaseRenewed(sessionId: unknown): void;
+  /** The page's socket to the server dropped: the lease cannot be renewed. */
+  linkLost(): void;
   dismissNotice(): void;
   snapshot(): VideoGrantSnapshot;
 }
@@ -133,6 +176,11 @@ export function createVideoGrantController(deps: VideoGrantDeps): VideoGrantCont
   /** Bumped by every release and every new step: an awaited step that finds it changed stops. */
   let generation = 0;
   let hiddenTimer: unknown = null;
+  /** Fires when the lease runs out; re-armed by every renewal. Null while no grant is past the yes. */
+  let leaseTimer: unknown = null;
+  /** A renewal has arrived since the participant's yes. */
+  let leaseHeld = false;
+  let leaseWaiters: Array<(held: boolean) => void> = [];
   /** Reports go out one at a time, in order, so the server sees a grant's steps in sequence. */
   let reports: Promise<unknown> = Promise.resolve();
 
@@ -189,9 +237,35 @@ export function createVideoGrantController(deps: VideoGrantDeps): VideoGrantCont
     }
   }
 
+  function cancelLease(): void {
+    if (leaseTimer !== null) {
+      clearTimer(leaseTimer);
+      leaseTimer = null;
+    }
+    leaseHeld = false;
+    const waiting = leaseWaiters;
+    leaseWaiters = [];
+    for (const resolve of waiting) resolve(false);
+  }
+
+  function armLease(): void {
+    if (leaseTimer !== null) clearTimer(leaseTimer);
+    leaseTimer = setTimer(() => {
+      leaseTimer = null;
+      release('lease_lost');
+    }, VIDEO_GRANT_LEASE_MS);
+  }
+
+  /** Resolves true at the next renewal, false when the grant is released first (the lease timer does that). */
+  function waitForLease(): Promise<boolean> {
+    if (leaseHeld) return Promise.resolve(true);
+    return new Promise((resolve) => leaseWaiters.push(resolve));
+  }
+
   function release(reason: VideoGrantReason): void {
     generation += 1;
     cancelHiddenTimer();
+    cancelLease();
     const was = state;
     // First, and before anything asynchronous: the device.
     if (live) {
@@ -225,6 +299,8 @@ export function createVideoGrantController(deps: VideoGrantDeps): VideoGrantCont
 
     async offer() {
       if (!call || state !== 'idle' || closedForCall) return;
+      // The lease travels on the socket: without it there is no grant to offer.
+      if (!deps.linkUp()) return;
       // The vendor's own test for "video was negotiated" (docs/gpt-live.md).
       if (call.transceiver.currentDirection !== 'sendonly') return;
       const mine = ++generation;
@@ -247,8 +323,15 @@ export function createVideoGrantController(deps: VideoGrantDeps): VideoGrantCont
 
     async accept() {
       if (!call || state !== 'asking') return;
+      // The lease travels on the socket: with it down the yes opens nothing,
+      // and the question goes (recorded as declined, with the reason).
+      if (!deps.linkUp()) {
+        release('lease_lost');
+        return;
+      }
       const mine = ++generation;
       const { transceiver } = call;
+      leaseHeld = false;
       state = 'requesting';
       changed();
 
@@ -257,6 +340,9 @@ export function createVideoGrantController(deps: VideoGrantDeps): VideoGrantCont
         return;
       }
       if (mine !== generation) return;
+      // The server started the lease with its yes. From here the grant lives
+      // only while renewals keep arriving.
+      armLease();
 
       let track: GrantTrack;
       try {
@@ -278,17 +364,16 @@ export function createVideoGrantController(deps: VideoGrantDeps): VideoGrantCont
         release('error');
         return;
       }
-      // Held from here on, so a release during the next awaits stops it.
+      // Held from here on, so a release during the next awaits stops it. The
+      // device is open, so the indicator (which reads this track) says so
+      // from now; nothing is being sent yet.
       live = track;
       track.addEventListener('ended', onTrackEnded);
+      changed();
 
-      try {
-        await transceiver.sender.replaceTrack(track);
-      } catch {
-        if (mine === generation) release('error');
-        return;
-      }
-      if (mine !== generation) return;
+      // No frame leaves before: a renewal has arrived, the server has said
+      // yes to "started", and the indicator has had its chance to show it.
+      if (!(await waitForLease()) || mine !== generation) return;
 
       if (!(await send('started'))) {
         if (mine === generation) release('server_refused');
@@ -298,6 +383,20 @@ export function createVideoGrantController(deps: VideoGrantDeps): VideoGrantCont
       state = 'on';
       notice = null;
       changed();
+
+      try {
+        await (deps.indicatorShown?.() ?? Promise.resolve());
+      } catch {
+        if (mine === generation) release('error');
+        return;
+      }
+      if (mine !== generation) return;
+
+      try {
+        await transceiver.sender.replaceTrack(track);
+      } catch {
+        if (mine === generation) release('error');
+      }
     },
 
     release,
@@ -325,6 +424,24 @@ export function createVideoGrantController(deps: VideoGrantDeps): VideoGrantCont
     connectionChanged(connectionState) {
       if (connectionState === 'connected' || state === 'idle') return;
       release('reconnect');
+    },
+
+    leaseRenewed(sessionId) {
+      if (!call || sessionId !== call.sessionId) return;
+      if (state !== 'requesting' && state !== 'on') return;
+      // The server sends the first renewal with its yes to "accepted", and it
+      // can arrive on the socket before that yes arrives over HTTP: it counts
+      // once the yes is in (armLease below is only reached then).
+      leaseHeld = true;
+      if (leaseTimer === null) return;
+      armLease();
+      const waiting = leaseWaiters;
+      leaseWaiters = [];
+      for (const resolve of waiting) resolve(true);
+    },
+
+    linkLost() {
+      if (state !== 'idle') release('lease_lost');
     },
 
     dismissNotice() {
@@ -388,13 +505,7 @@ export async function openCameraTrack(): Promise<GrantTrack> {
  * start that failed with video in the offer. With any lock closed
  * `serverSaidOpen` is false and the offer is the audio-only one it always was.
  */
-export function shouldNegotiateVideo(input: {
-  serverSaidOpen: boolean;
-  perceptionIndicator: boolean;
-  recovery: boolean;
-  resumeFromChat: boolean;
-  withoutVideo: boolean;
-}): boolean {
+export function shouldNegotiateVideo(input: NegotiateVideoInput): boolean {
   return (
     input.serverSaidOpen === true &&
     input.perceptionIndicator === true &&
@@ -402,4 +513,56 @@ export function shouldNegotiateVideo(input: {
     !input.resumeFromChat &&
     !input.withoutVideo
   );
+}
+
+export interface NegotiateVideoInput {
+  serverSaidOpen: boolean;
+  perceptionIndicator: boolean;
+  recovery: boolean;
+  resumeFromChat: boolean;
+  withoutVideo: boolean;
+}
+
+/**
+ * The call start's one video step: add the send-only video line to the offer
+ * when, and only when, shouldNegotiateVideo says so. Returns the transceiver,
+ * or null when the offer stays the audio-only one. This is the only place in
+ * the participant app that adds a video transceiver; it opens no camera.
+ */
+export function negotiateVideo<T>(
+  pc: { addTransceiver(kind: 'video', init: { direction: 'sendonly' }): T },
+  input: NegotiateVideoInput,
+): T | null {
+  if (!shouldNegotiateVideo(input)) return null;
+  return pc.addTransceiver('video', { direction: 'sendonly' });
+}
+
+/** What is on screen, as far as a camera grant is concerned. */
+export interface VideoGrantScreen {
+  /** The tool overlay that is up (ToolUI kind), or null. */
+  toolKind: string | null;
+  /** The content-filter recovery screen is up. */
+  moderationRecovery: boolean;
+  /** The session is ending, or the post-session screen is up. */
+  postSession: boolean;
+  /** A study-status block or the signed-out screen is up. */
+  statusBlock: boolean;
+  /** The conversation is a typed chat, or a hand-off to one is on screen. */
+  chat: boolean;
+}
+
+/**
+ * Does something on screen take precedence over the camera grant? A crisis
+ * or resource card, a safety plan, a recovery, ending or hand-off screen, or
+ * any other tool overlay: the grant is released for the returned reason, and
+ * the camera question, bar and notice are not drawn at all while it is up,
+ * so nothing of the prototype can sit above crisis numbers. Null: nothing does.
+ */
+export function videoGrantYieldsTo(screen: VideoGrantScreen): VideoGrantReason | null {
+  if (screen.moderationRecovery) return 'vendor_cut';
+  if (screen.toolKind === 'resource' || screen.toolKind === 'safety_plan') return 'safety';
+  if (screen.chat) return 'handoff';
+  if (screen.postSession || screen.statusBlock) return 'call_end';
+  if (screen.toolKind !== null) return 'exercise_end';
+  return null;
 }

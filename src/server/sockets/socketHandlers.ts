@@ -17,6 +17,7 @@ import { canAdminAccessSessionLive } from '../middleware/caseload.js';
 import { orgIdFor } from '../middleware/org.js';
 import { joinStaffRooms, type StaffRoomState } from '../utils/staffSocketRooms.js';
 import { noteParticipantJoined } from '../services/crisisResources.js';
+import { replayVideoGrantBlock } from '../services/videoPrototype.service.js';
 import { noteSessionActivity, scheduleAbandonCheck } from '../services/sessionLifecycle.service.js';
 import { createLogger } from '../utils/logger.js';
 
@@ -181,6 +182,10 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
         // A pre-session check-in can be flagged high before this socket is in
         // the room; the crisis resource card emitted then reached nobody.
         noteParticipantJoined(sessionId, (event, data) => socket.emit(event, data));
+        // Video prototype (stage only): a call closed to camera grants says so
+        // again to a socket that was away when it was first said. A Map miss,
+        // and nothing sent, on every call outside the prototype.
+        replayVideoGrantBlock(sessionId, (event, data) => socket.emit(event, data));
       }
     });
 
