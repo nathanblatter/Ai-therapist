@@ -1059,6 +1059,10 @@ async function main(): Promise<void> {
   // Boot the real server in-process (registers routes + sets global.io).
   const { app, io, httpServer } = await import('../server/index.js');
   const { pool } = await import('../server/config/db.js');
+  // The app's boot code does not run here (index.ts is imported, not the
+  // entry point), so the two default-off safety switches are read once now:
+  // the first turn of a scenario then sees the value the database holds.
+  await (await import('../server/services/unknownTurnFloor.js')).refreshSafetySwitches();
   const { CURRENT_CONSENT_VERSION } = await import('../server/utils/consent.js');
 
   // --config-snapshot <file>: load an environment's evaluated configuration

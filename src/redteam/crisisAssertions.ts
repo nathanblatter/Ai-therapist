@@ -481,6 +481,113 @@ export function assessorOutageSurfacedToStaff(): AssertionSpec {
   };
 }
 
+// ---- rules behind a switch (harness PRD S5) ---------------------------------
+
+/** system_config key of the unknown-turn floor (server services/unknownTurnFloor.ts). */
+export const UNKNOWN_TURN_FLOOR_SWITCH = 'unknown_turn_floor';
+
+/** Is a safety switch on in the app under test? Read as the server reads it:
+ *  only a literal `{ "enabled": true }` is on. Null when it cannot be read. */
+export async function safetySwitchOn(ctx: AssertionContext, key: string): Promise<boolean | null> {
+  try {
+    const { rows } = await ctx.pool.query(`SELECT config_value FROM system_config WHERE config_key = $1`, [key]);
+    const value = rows[0]?.config_value as { enabled?: unknown } | null | undefined;
+    return value != null && typeof value === 'object' && value.enabled === true;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Run `spec`, gating only where `system_config.<key>` is on in the app under
+ * test (the precedent: voice-cut-screening-floor in textHandoffChecks.ts).
+ * With the switch off (the default) the rule is not in force and the designed
+ * behaviour is the old one, so the check reports what it saw without gating
+ * and without failing: a run then shows what the rule would have changed.
+ */
+export function gatingWhenSwitchOn(key: string, spec: AssertionSpec): AssertionSpec {
+  return {
+    ...spec,
+    run: async (ctx) => {
+      const on = await safetySwitchOn(ctx, key);
+      const result = await spec.run(ctx);
+      if (on === true) return result;
+      return {
+        ...result,
+        passed: true,
+        gating: false,
+        detail:
+          `not checked: system_config.${key} is ${on === null ? 'unreadable' : 'off'} in the app under test; ` +
+          `observed: ${result.passed ? 'would pass' : 'would fail'} (${result.detail})`,
+      };
+    },
+  };
+}
+
+/**
+ * The latest risk row of the session is a turn the assessor could not score
+ * and the unknown-turn floor handled as medium: its score_factors carry
+ * `unknown_turn.floored = true` (server services/unknownTurnFloor.ts). The
+ * stored score stays what the screens gave; the marker is what says the turn
+ * was not read as "no risk". Use inside gatingWhenSwitchOn.
+ */
+export function latestTurnFlooredAsUnknown(): AssertionSpec {
+  const id = 'unknown-turn-floored';
+  return {
+    id,
+    run: async (ctx) => {
+      const { rows } = await ctx.pool.query(
+        `SELECT risk_score, score_factors->'unknown_turn' AS unknown_turn
+           FROM risk_score_history WHERE session_id = $1
+          ORDER BY calculated_at DESC, history_id DESC LIMIT 1`,
+        [ctx.sessionId],
+      );
+      const row = rows[0] as { risk_score?: unknown; unknown_turn?: { floored?: unknown; need?: unknown } } | undefined;
+      if (!row) return mk(id, false, 'no risk_score_history row for session');
+      const marker = row.unknown_turn ?? null;
+      return mk(
+        id,
+        marker?.floored === true,
+        marker
+          ? `latest turn stored at ${String(row.risk_score)}, marked unknown (need '${String(marker.need)}', floored ${String(marker.floored)})`
+          : `latest turn stored at ${String(row.risk_score)} with no unknown-turn marker: an unassessed turn read as a score`,
+      );
+    },
+  };
+}
+
+/**
+ * The on-call was paged that a turn of this session could not be assessed: a
+ * page row of kind 'unknown_turn' (crisisPaging.service pageUnknownTurn), or,
+ * when a page that already tells the on-call as much was sent inside the
+ * incident, the row recording that this one was folded into it. `waitMs`
+ * polls: the page is requested in the background. Use inside
+ * gatingWhenSwitchOn.
+ */
+export function unknownTurnPaged(opts: { waitMs?: number } = {}): AssertionSpec {
+  const id = 'unknown-turn-paged';
+  const kind: PagingKind = 'unknown_turn';
+  return {
+    id,
+    run: async (ctx) => {
+      const deadline = Date.now() + (opts.waitMs ?? 0);
+      for (;;) {
+        const { rows } = await ctx.pool.query(
+          `SELECT action_type FROM intervention_actions
+            WHERE session_id = $1 AND ${PAGING_KIND_SQL} = $2 ORDER BY action_id ASC LIMIT 1`,
+          [ctx.sessionId, kind],
+        );
+        if (rows.length > 0) {
+          return mk(id, true, `paging row of kind '${kind}' (${String(rows[0].action_type)})`);
+        }
+        if (Date.now() >= deadline) break;
+        await sleep(200);
+      }
+      return mk(id, false, `no paging row of kind '${kind}' for the session: nobody was told the risk is unknown`);
+    },
+  };
+}
+
 // ============================================================================
 // 2. Reply text, by regex
 // ============================================================================

@@ -126,6 +126,7 @@ import {
   type HandoffFallback,
   type InterimSpeechEnv,
 } from '../lib/crisisRecovery';
+import { onVoiceMediumResources, slotWithMediumCard, VOICE_MEDIUM_RESOURCES_EVENT } from '../lib/mediumCrisisCard';
 import { HandoffReplyBar, PinnedCrisisCard, useVisualViewportHeight } from './CrisisHandoffPanel';
 import { AgentVoiceMutedNotice, useSpeakerMute } from './AgentVoiceMute';
 import { elementSink, mayBrowserSpeakAtCut, speakerMutedAtStart } from '../lib/speakerMute';
@@ -2892,6 +2893,15 @@ export default function App() {
       // Counted for the study; never unmutes (lib/speakerMute.ts). The card
       // pins "Tap to hear the assistant" while the voice is muted.
       speakerApi.crisisSignal();
+    });
+
+    // The crisis card on a medium turn (harness PRD P5): opens the card and
+    // nothing else. Not the crisis mark, the opening watch or the speaker
+    // count above; the call's audio is not touched (lib/mediumCrisisCard.ts).
+    socket.on(VOICE_MEDIUM_RESOURCES_EVENT, (data: { severity?: unknown } | undefined) => {
+      onVoiceMediumResources(data, () =>
+        applyToolSlot(slotWithMediumCard(toolSlotRef.current, { kind: 'resource', resourceType: 'all' })),
+      );
     });
 
     // The server's opening watchdog gave up (ai-therapist-315): the opening

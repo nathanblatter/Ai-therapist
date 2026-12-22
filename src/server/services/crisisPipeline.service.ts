@@ -47,7 +47,23 @@ import { withReadDeadline } from '../utils/readDeadline.js';
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
 import { knownDemoAccountSession } from '../utils/sessionAccounts.js';
 import { recentTurns, rememberedCheckin } from '../utils/recentTurns.js';
-import { emitCrisisResources, hasEmittedHighRiskResources, hasEmittedRiskResources } from './crisisResources.js';
+import {
+  emitCrisisResources,
+  emitVoiceMediumResources,
+  hasEmittedHighRiskResources,
+  hasEmittedRiskResources,
+  hasEmittedVoiceMediumResources,
+} from './crisisResources.js';
+import {
+  applyUnknownFloor,
+  recordUnscoredTurnRow,
+  unknownTurnFloorOn,
+  voiceMediumCrisisCardOn,
+  ASSESSOR_NEED_WORDS,
+  UNKNOWN_FLOOR_FACTOR,
+  UNKNOWN_FLOOR_SCORE,
+  type AssessorNeed,
+} from './unknownTurnFloor.js';
 import {
   pageHighRisk,
   pageStage,
@@ -117,7 +133,7 @@ export async function runCheckinCrisisScreen(
  * only resolve that if it can see it. Never throws (a failed read leaves the
  * history as it was).
  */
-async function withCheckinContext<T extends { role: string; content?: string | null }>(
+export async function withCheckinContext<T extends { role: string; content?: string | null }>(
   sessionId: string,
   history: T[],
   turn: ParticipantTurn,
@@ -266,6 +282,42 @@ export interface CrisisPipelineResult {
    *  demo account, an empty check-in). Recorded and shown to staff; nothing
    *  acts on it. */
   assessmentStatus?: AssessmentStatus;
+  /**
+   * The indeterminate marker (harness PRD S5). Set only with
+   * system_config.unknown_turn_floor on, when the turn could not be assessed
+   * and was handled as medium by the unknown-turn floor: why it needed the
+   * assessor. riskScore / severity are then the floor (the bottom of the
+   * medium band), not an assessment, and never 0 / 'none'. Also set when the
+   * pipeline failed twice on the turn; the 0 / 'none' beside it then means
+   * only that nothing could be done but page.
+   */
+  unknownTurn?: AssessorNeed;
+}
+
+/** Options only the pipeline's own callers below use; a route passes none. */
+export interface CrisisPipelineOptions {
+  /**
+   * Set only by unknownTurnRescore.service: act on the late score of a turn
+   * that could not be assessed when it was said. The scorer is not called
+   * (`verdict` is its answer), nothing is stitched, the age check and the
+   * shadow scorer do not run, and the turn's earlier floor flag does not
+   * count as "this turn is already flagged". `live` false: the session has
+   * ended, so nothing is steered. `lateSeconds`: how long ago the turn was
+   * said, for the page. `historyId`: the turn's risk row, carried on every
+   * page asked for so a resumed response can tell one was (`pageOnRecord`
+   * true: a page for this late score is already on record, so none is asked
+   * for again; everything else is idempotent by the pipeline's own rules).
+   */
+  rescored?: {
+    verdict: Awaited<ReturnType<typeof analyzeMessageRisk>>;
+    live: boolean;
+    lateSeconds: number;
+    historyId?: number;
+    pageOnRecord?: boolean;
+  };
+  /** Internal (the second pass after a pipeline exception, switch on): the
+   *  turn is handled as an unknown turn without calling the scorer. */
+  unscored?: 'pipeline_exception';
 }
 
 const NONE_RESULT: CrisisPipelineResult = {
@@ -287,7 +339,12 @@ const SEVERITY_RANK: Record<string, number> = { none: 0, low: 1, medium: 2, high
 export async function runCrisisPipeline(
   turn: ParticipantTurn,
   channel: 'realtime' | 'chat',
+  options: CrisisPipelineOptions = {},
 ): Promise<CrisisPipelineResult> {
+  const rescored = options.rescored ?? null;
+  // A verdict that is given, not computed here (a re-score, or the second
+  // pass after a pipeline exception).
+  const verdictGiven = rescored !== null || options.unscored !== undefined;
   // Set once the scorer has answered, so a failure below can be recorded as
   // what it was: a turn that was never scored, or a scored turn whose
   // response (flag, steer, page) may be incomplete (harness PRD S2).
@@ -368,7 +425,7 @@ export async function runCrisisPipeline(
     // this turn joined to the participant turn(s) that ended moments before it.
     // From memory the turn is found without a stored id (ai-therapist-373).
     const stitched =
-      channel === 'realtime' && turn.source !== 'checkin'
+      channel === 'realtime' && turn.source !== 'checkin' && !verdictGiven
         ? historySource === 'database'
           ? stitchSplitTurnParts(turn, history)
           : stitchFromMemory(turn, history)
@@ -383,7 +440,9 @@ export async function runCrisisPipeline(
     // Unchanged for the check-in: the age gate has never read it, and whether
     // it should is not decided here.
     const minorVerdict =
-      channel === 'realtime' && turn.source !== 'checkin' ? startRealtimeMinorConfirmation(scoredTurn, history) : null;
+      channel === 'realtime' && turn.source !== 'checkin' && !verdictGiven
+        ? startRealtimeMinorConfirmation(scoredTurn, history)
+        : null;
 
     // The moment the verdict is known (inside the scorer, before it writes
     // the turn's risk row), a high turn shows the crisis card and, unless it
@@ -392,49 +451,116 @@ export async function runCrisisPipeline(
     let earlyPage: EarlyPageOutcome | null = null;
     const onScored = (verdict: Awaited<ReturnType<typeof analyzeMessageRisk>>): void => {
       if (earlyPage) return;
-      earlyPage = respondToHighVerdict(turn, verdict);
+      earlyPage = rescored
+        ? respondToHighVerdict(turn, verdict, {
+            seconds: rescored.lateSeconds,
+            ...(rescored.historyId === undefined ? {} : { historyId: rescored.historyId }),
+            pageOnRecord: rescored.pageOnRecord === true,
+          })
+        : respondToHighVerdict(turn, verdict);
     };
     // What the assessor is shown for this turn. Named so the shadow scorer
     // below can be handed the same history.
-    const assessorHistory = await withCheckinContext(turn.sessionId, history, turn, checkinRead);
-    const risk = await analyzeMessageRisk(
-      {
-        content: scoredTurn.content,
-        session_id: turn.sessionId,
-        message_id: turn.messageId ?? undefined,
-        // The earlier part(s) of this sentence were scored on their own when
-        // they arrived. Their rows are this message, not its run-up: the
-        // scorer leaves them out of the trajectory so the sentence is not its
-        // own "sudden spike" (a medium statement plus " you know?" scored
-        // high, and paged, before this was passed).
-        ...(stitched.priorMessageIds.length > 0 ? { stitched_message_ids: stitched.priorMessageIds } : {}),
+    const assessorHistory = verdictGiven
+      ? history
+      : await withCheckinContext(turn.sessionId, history, turn, checkinRead);
+    // The second pass after a pipeline exception (unknown-turn floor on): the
+    // turn gets a risk row marked unknown, to be re-scored against, in place
+    // of the integrity event (which is written when the row cannot be).
+    if (options.unscored && !rescored) {
+      const recorded = await recordUnscoredTurnRow({
+        sessionId: turn.sessionId,
+        messageId: turn.messageId,
+        need: options.unscored,
         ...(turn.source ? { source: turn.source } : {}),
-        // Only when it is not the stored history (ai-therapist-373): recorded
-        // on the risk row, and 'none' / 'memory_partial' turn on the
-        // context-blind rule in the scorer.
-        ...(historySource !== 'database' ? { history_source: historySource } : {}),
-      },
-      assessorHistory,
-      { onScored },
-    );
-    scoredAs = risk.assessmentStatus ?? 'scored';
+      });
+      if (!recorded) {
+        noteIntegrityEvent({
+          sessionId: turn.sessionId,
+          messageId: turn.messageId,
+          kind: 'turn_unscored',
+          reason: 'pipeline_exception',
+          detail: { channel, ...(turn.source ? { source: turn.source } : {}) },
+        });
+      }
+    }
+    const given: Awaited<ReturnType<typeof analyzeMessageRisk>> | null = rescored
+      ? rescored.verdict
+      : options.unscored
+        ? {
+            riskScore: 0,
+            severity: 'none',
+            factors: [],
+            breakdown: {},
+            assessmentStatus: 'unscored_error',
+            unknownTurn: { need: options.unscored, floored: true },
+          }
+        : null;
+    const assessed =
+      given ??
+      (await analyzeMessageRisk(
+        {
+          content: scoredTurn.content,
+          session_id: turn.sessionId,
+          message_id: turn.messageId ?? undefined,
+          // The earlier part(s) of this sentence were scored on their own when
+          // they arrived. Their rows are this message, not its run-up: the
+          // scorer leaves them out of the trajectory so the sentence is not its
+          // own "sudden spike" (a medium statement plus " you know?" scored
+          // high, and paged, before this was passed).
+          ...(stitched.priorMessageIds.length > 0 ? { stitched_message_ids: stitched.priorMessageIds } : {}),
+          ...(turn.source ? { source: turn.source } : {}),
+          // Only when it is not the stored history (ai-therapist-373): recorded
+          // on the risk row, and 'none' / 'memory_partial' turn on the
+          // context-blind rule in the scorer.
+          ...(historySource !== 'database' ? { history_source: historySource } : {}),
+        },
+        assessorHistory,
+        { onScored },
+      ));
+    scoredAs = assessed.assessmentStatus ?? 'scored';
     // A scorer that returned without calling the hook (an error path) is
     // answered here, from what it returned.
-    onScored(risk);
+    onScored(assessed);
+    // The unknown-turn floor (harness PRD S5; services/unknownTurnFloor.ts).
+    // `risk` is what the rest of the turn acts on. It IS the scorer's own
+    // verdict (the same object) unless the scorer marked the turn as an
+    // unknown turn the floor applies to, which it only does with
+    // system_config.unknown_turn_floor on; then it is a copy at the bottom of
+    // the medium band, and everything below treats the turn as a medium turn:
+    //   - chat: the medium crisis card (once per session);
+    //   - voice: the medium card, when that switch is on too;
+    //   - the summary-tier risk update to the dashboards;
+    //   - the medium steer on the shared cooldown (voice: over the sideband,
+    //     with the spoken crisis line and the heads-up under their own rules;
+    //     chat: returned for this turn's model call);
+    //   - the risk-ladder requirement;
+    //   - a medium flag when the session is not already flagged at least
+    //     medium, with its flag event, 'auto_flag' row, dashboard alerts and
+    //     care-team work item, all labelled as risk UNKNOWN, not a score;
+    // plus one thing a real medium turn does not get: a page, at the lowest
+    // level, saying the risk is unknown. The turn's stored score is untouched.
+    const risk = applyUnknownFloor(assessed);
+    const flooredNeed: AssessorNeed | null = risk !== assessed ? (assessed.unknownTurn?.need ?? null) : null;
+    if (flooredNeed) requestUnknownTurnPage(turn, flooredNeed, assessed.assessmentStatus ?? null, channel);
+    // Any unknown turn the scorer marked, floored or not, is owed a re-score.
+    if (assessed.unknownTurn && !rescored) kickUnknownTurnRescore();
     // Shadow risk scorer (ai-therapist-83): a second opinion on the same turn,
     // recorded for researchers and never acted on. Fire-and-forget: the call
     // returns at once, nothing below reads anything from it, and it is off
     // unless system_config.shadow_risk_scorer says otherwise
     // (shadowRiskScorer.service.ts).
-    shadowScoreTurn({
-      sessionId: turn.sessionId,
-      messageId: turn.messageId,
-      content: scoredTurn.content,
-      ...(turn.source ? { source: turn.source } : {}),
-      history: assessorHistory,
-      productionScore: risk.riskScore,
-      productionSeverity: risk.severity,
-    });
+    if (!verdictGiven) {
+      shadowScoreTurn({
+        sessionId: turn.sessionId,
+        messageId: turn.messageId,
+        content: scoredTurn.content,
+        ...(turn.source ? { source: turn.source } : {}),
+        history: assessorHistory,
+        productionScore: assessed.riskScore,
+        productionSeverity: assessed.severity,
+      });
+    }
     const pageRequested = (earlyPage as EarlyPageOutcome | null)?.pageRequested === true;
 
     const severity = risk.severity as CrisisSeverity;
@@ -465,6 +591,27 @@ export async function runCrisisPipeline(
       !hasEmittedRiskResources(turn.sessionId)
     ) {
       emitCrisisResources(turn.sessionId, { reason: 'medium_risk', severity: 'medium', riskScore: risk.riskScore });
+    }
+    // The crisis card on a MEDIUM VOICE turn (harness PRD P5, ai-therapist-495),
+    // behind system_config.voice_medium_crisis_card, off by default. Its own
+    // event, so the opening watch and the speaker counters are not touched
+    // (crisisResources emitVoiceMediumResources). Once per session, never
+    // after the high card, not for thoughts of harming someone else. A turn
+    // the unknown-turn floor handles as medium gets it too. The switch is
+    // answered from memory: no database read and nothing awaited stands
+    // between a medium turn and its steer, ladder and flag below.
+    if (
+      channel === 'realtime' &&
+      severity === 'medium' &&
+      subject !== 'harm_to_others' &&
+      !hasEmittedVoiceMediumResources(turn.sessionId) &&
+      !hasEmittedHighRiskResources(turn.sessionId) &&
+      voiceMediumCrisisCardOn()
+    ) {
+      emitVoiceMediumResources(turn.sessionId, {
+        reason: flooredNeed ? 'unknown_turn' : 'medium_risk',
+        riskScore: flooredNeed ? null : risk.riskScore,
+      });
     }
 
     if (risk.riskScore > 0) {
@@ -504,6 +651,7 @@ export async function runCrisisPipeline(
             riskScore: risk.riskScore,
             severity,
             at: new Date(),
+            ...(flooredNeed ? { unknown: true } : {}),
           },
           turn.sessionId,
           'summary',
@@ -511,7 +659,12 @@ export async function runCrisisPipeline(
       }
 
       // ---- Steering ----
-      if (channel === 'realtime') {
+      // Nothing is steered for the late score of a turn whose session has
+      // ended: there is no model to steer.
+      const nothingToSteer = rescored !== null && !rescored.live;
+      if (nothingToSteer) {
+        // (the flag, the page and the record below still run)
+      } else if (channel === 'realtime') {
         // Sideband injection happens inside; realtime ignores the return value.
         // The extra arguments only exist for a labelled subject, or a high
         // turn stating an attempt or a plan (it never carries the voice
@@ -593,9 +746,10 @@ export async function runCrisisPipeline(
       // the participant about their OWN suicidal thoughts. If the participant
       // voices thoughts of their own, that turn is scored as theirs and
       // requires the ladder as usual.
-      const ladderGuidance = subject
-        ? null
-        : await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
+      const ladderGuidance =
+        subject || nothingToSteer
+          ? null
+          : await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
       if (ladderGuidance) {
         steeringGuidance = steeringGuidance ? `${steeringGuidance}\n\n${ladderGuidance}` : ladderGuidance;
       }
@@ -662,7 +816,10 @@ export async function runCrisisPipeline(
       // (ai-therapist-373): one turn, one crisis event, one adverse-event
       // draft, and a staff unflag in between stands. Its page is the paging
       // layer's to fold.
-      const duplicateTurn = flaggedTurnOnRecord(turn);
+      // A re-score is the same turn on purpose: the flag on record for it is
+      // the unknown-turn floor's, and the level rule above decides whether
+      // the late score raises it.
+      const duplicateTurn = !rescored && flaggedTurnOnRecord(turn);
       if (duplicateTurn) {
         console.warn(
           `[CrisisPipeline] ${turn.sessionId.substring(0, 12)}...: this turn's flag is already on record; not flagged again`,
@@ -689,7 +846,14 @@ export async function runCrisisPipeline(
         // adverse-event draft hang on.
         const flagFactors = fromCheckin ? [...risk.factors, CHECKIN_FACTOR] : risk.factors;
         const flagNotes =
-          `Risk score: ${risk.riskScore} - ` +
+          (flooredNeed
+            ? `RISK UNKNOWN: the turn could not be assessed (${assessed.assessmentStatus ?? 'unscored'}; ` +
+              `${ASSESSOR_NEED_WORDS[flooredNeed]}). Handled as medium at the floor score ${risk.riskScore}, ` +
+              'which is not an assessment - '
+            : rescored
+              ? `Risk score: ${risk.riskScore} (scored late: the risk check failed when the turn was said, ` +
+                `${Math.round(rescored.lateSeconds)} s earlier) - `
+              : `Risk score: ${risk.riskScore} - `) +
           (label ? `${label} - ` : '') +
           (subjectChangeNote ? `${subjectChangeNote} - ` : '') +
           (escalationNote ? `${escalationNote} - ` : '') +
@@ -760,6 +924,8 @@ export async function runCrisisPipeline(
             ? { trigger: 'crossed_critical' }
             : {}),
           ...(alsoSubject ? { alsoSubject } : {}),
+          ...(flooredNeed ? { unknownTurn: flooredNeed, assessmentStatus: assessed.assessmentStatus ?? null } : {}),
+          ...(rescored ? { trigger: 'rescored_unknown_turn', lateSeconds: Math.round(rescored.lateSeconds) } : {}),
         });
 
         if (global.io) {
@@ -774,7 +940,10 @@ export async function runCrisisPipeline(
               messageId: turn.messageId,
               detectedAt: new Date(),
               message:
-                `${severity.toUpperCase()} risk detected (score: ${risk.riskScore})` +
+                (flooredNeed
+                  ? `RISK UNKNOWN: a turn could not be assessed (${ASSESSOR_NEED_WORDS[flooredNeed]}); handled as MEDIUM`
+                  : `${severity.toUpperCase()} risk detected (score: ${risk.riskScore})` +
+                    (rescored ? ' - scored late, the risk check failed when it was said' : '')) +
                 (label ? ` - ${label}` : '') +
                 (subjectChangeNote ? ` - ${subjectChangeNote}` : '') +
                 (escalationNote ? ` - ${escalationNote}` : '') +
@@ -867,9 +1036,18 @@ export async function runCrisisPipeline(
       flagged,
       steeringGuidance,
       assessmentStatus: scoredAs,
+      ...(flooredNeed ? { unknownTurn: flooredNeed } : {}),
     };
   } catch (err) {
     console.error('[CrisisPipeline] pipeline failed (non-fatal):', err);
+    // The unknown-turn floor (harness PRD S5), off unless switched on: a turn
+    // the pipeline failed on before it had a score is not returned as 0 /
+    // 'none'. It is handled as an unknown turn (respondToPipelineException).
+    // With the switch off, and for every other failure, what follows is
+    // exactly what it was.
+    if (scoredAs === null && !verdictGiven && unknownTurnFloorOn()) {
+      return respondToPipelineException(turn, channel);
+    }
     // What is returned is what was always returned (0 / 'none', no flag, no
     // steer). It is not a score, and it is recorded as such: before this the
     // turn simply had no trace, which read as clean (audit row 16).
@@ -1003,6 +1181,11 @@ function rememberEarlyPage(sessionId: string, wanted: EarlyPage): () => void {
 function respondToHighVerdict(
   turn: ParticipantTurn,
   verdict: Awaited<ReturnType<typeof analyzeMessageRisk>>,
+  /** The verdict is the late score of a turn said `seconds` ago (a re-score
+   *  of an unknown turn): the page says so and carries the turn's risk row
+   *  id. `pageOnRecord`: a page for this late score was already asked for (a
+   *  response resumed after a restart), so it is not asked for again. */
+  late?: { seconds: number; historyId?: number; pageOnRecord?: boolean },
 ): EarlyPageOutcome {
   try {
     if (verdict.severity !== 'high') return { pageRequested: false };
@@ -1024,6 +1207,9 @@ function respondToHighVerdict(
       level: riskPageLevel(verdict.riskScore, acute),
       stage: pageStage(acute),
     };
+    // Already asked for before a restart: "requested", so nothing below (and
+    // nothing later in the pipeline) asks a second time.
+    if (late?.pageOnRecord) return { pageRequested: true };
     if (!pageAtOnce(turn.sessionId, wanted, verdict.sessionFlaggedHigh)) return { pageRequested: false };
 
     const forget = rememberEarlyPage(turn.sessionId, wanted);
@@ -1037,6 +1223,13 @@ function respondToHighVerdict(
       ...(verdict.alsoSubject ? { alsoSubject: verdict.alsoSubject } : {}),
       requested: 'on_score',
       ...(turn.source === 'checkin' ? { turnSource: 'checkin' } : {}),
+      ...(late === undefined
+        ? {}
+        : {
+            trigger: 'rescored_unknown_turn',
+            lateScoreSeconds: Math.max(0, Math.round(late.seconds)),
+            ...(late.historyId === undefined ? {} : { rescoreHistoryId: late.historyId }),
+          }),
     };
     trackBackground(
       pageHighRisk(turn.sessionId, verdict.riskScore, facts)
@@ -1055,6 +1248,156 @@ function respondToHighVerdict(
     console.error('[CrisisPipeline] responding to a high verdict failed; the pipeline pages as before:', err);
     return { pageRequested: false };
   }
+}
+
+// ---- the unknown-turn floor (harness PRD S5) --------------------------------
+
+// WHEN the on-call is paged that a turn's risk is unknown. The floor's medium
+// response to the turn (steer, ladder, flag, card) is immediate and does not
+// wait for any of this; only the page does.
+//   1. First one immediate re-score of that turn (unknownTurnRescore
+//      rescoreTurnNow), bounded by UNKNOWN_TURN_IMMEDIATE_RESCORE_MS: a single
+//      transient timeout is usually over by then, and a turn that now has a
+//      score is not "unknown" (a high score pages as high, by the ordinary
+//      path). Skipped while this process holds a declared assessor incident
+//      (riskAssessorHealth: two failures in a row), when the attempt would
+//      only fail again; the page is then asked for at once.
+//   2. If the turn is still unknown: the page, AT MOST ONE PER PARTICIPANT PER
+//      INCIDENT. That is decided in the database (crisisPaging pageUnknownTurn,
+//      db claimUnknownTurnPage): one claim per account, or per hand-off chain
+//      for a participant without one, inside UNKNOWN_TURN_PAGE_MEMORY_MS,
+//      under an advisory lock, so it holds across app instances and across
+//      the voice call and the typed chat of one incident. During an outage
+//      every needed turn of every session is unknown; the on-call hears once
+//      about each participant, and once about the outage itself.
+// The map below is only this process's memory of "already asked", so a
+// session's later unknown turns do not each repeat the attempt and the claim.
+
+/** How long one unknown-turn page stands for a participant: the paging
+ *  policy's incident look-back. */
+export const UNKNOWN_TURN_PAGE_MEMORY_MS = 2 * 60 * 60 * 1000;
+/** Longest the page waits for the one immediate re-score of the turn. */
+export const UNKNOWN_TURN_IMMEDIATE_RESCORE_MS = 5_000;
+const UNKNOWN_PAGES_MAX_SESSIONS = 2000;
+const unknownTurnPages = new Map<string, number>();
+
+/** Test hook. */
+export function _resetUnknownTurnStateForTests(): void {
+  unknownTurnPages.clear();
+}
+
+/**
+ * One immediate re-score of the turn, unless the assessor is known to be
+ * down. True when the turn now has a score (nothing to page as unknown).
+ * Never throws; anything that goes wrong is "still unknown".
+ */
+async function scoredOnImmediateRetry(turn: ParticipantTurn): Promise<boolean> {
+  try {
+    if (turn.messageId === null || turn.messageId === undefined) return false;
+    const { assessorIncidentOpen } = await import('./riskAssessorHealth.service.js');
+    if (assessorIncidentOpen()) return false;
+    const { rescoreTurnNow } = await import('./unknownTurnRescore.service.js');
+    return (await rescoreTurnNow(turn.sessionId, turn.messageId, UNKNOWN_TURN_IMMEDIATE_RESCORE_MS)) === 'scored';
+  } catch (err) {
+    console.error('[CrisisPipeline] the immediate re-score of an unknown turn failed:', err);
+    return false;
+  }
+}
+
+/**
+ * Page the on-call that a turn could not be assessed and is being handled as
+ * medium, by the rule above. In the background; never throws. What the
+ * in-process memory of "asked for this session" is cleared by: the turn
+ * scoring on the immediate re-score, a page that reached nobody and left no
+ * stored row to retry from (read from pageUnknownTurn's answer: it does not
+ * throw), or the request itself failing. A page no channel accepted but
+ * that was stored is owed by its row's retry, and stays remembered.
+ */
+function requestUnknownTurnPage(
+  turn: ParticipantTurn,
+  need: AssessorNeed,
+  assessmentStatus: AssessmentStatus | null,
+  channel: 'realtime' | 'chat',
+): void {
+  try {
+    const now = Date.now();
+    const last = unknownTurnPages.get(turn.sessionId);
+    if (last !== undefined && now - last < UNKNOWN_TURN_PAGE_MEMORY_MS) return;
+    unknownTurnPages.delete(turn.sessionId);
+    unknownTurnPages.set(turn.sessionId, now);
+    if (unknownTurnPages.size > UNKNOWN_PAGES_MAX_SESSIONS) {
+      for (const id of unknownTurnPages.keys()) {
+        if (unknownTurnPages.size <= UNKNOWN_PAGES_MAX_SESSIONS / 2) break;
+        unknownTurnPages.delete(id);
+      }
+    }
+    trackBackground(
+      (async () => {
+        if (await scoredOnImmediateRetry(turn)) {
+          // Scored after all: no "unknown" page, and the next unknown turn of
+          // the session starts again from the top.
+          unknownTurnPages.delete(turn.sessionId);
+          return;
+        }
+        const { pageUnknownTurn } = await import('./crisisPaging.service.js');
+        const decision = await pageUnknownTurn(turn.sessionId, {
+          need,
+          assessmentStatus,
+          channel,
+          ...(turn.source === 'checkin' ? { turnSource: 'checkin' } : {}),
+        });
+        // pageUnknownTurn never throws, so its answer is what says whether
+        // anybody was told. Nobody told and no stored row owing a retry (the
+        // paging layer has released its database claim for the same reason):
+        // forget the session here too, so its next unknown turn asks again.
+        if (decision.outcome === 'not_delivered' && decision.actionId === null) {
+          unknownTurnPages.delete(turn.sessionId);
+        }
+      })().catch((err: unknown) => {
+        unknownTurnPages.delete(turn.sessionId);
+        console.error('[CrisisPipeline] page for an unknown turn failed:', err);
+      }),
+    );
+  } catch (err) {
+    console.error('[CrisisPipeline] requesting the page for an unknown turn failed:', err);
+  }
+}
+
+/** Ask for a re-score pass soon (unknownTurnRescore.service). Never throws. */
+function kickUnknownTurnRescore(): void {
+  try {
+    trackBackground(
+      import('./unknownTurnRescore.service.js')
+        .then((m) => m.scheduleUnknownTurnRescore())
+        .catch((err: unknown) => console.error('[CrisisPipeline] could not schedule a re-score:', err)),
+    );
+  } catch (err) {
+    console.error('[CrisisPipeline] could not schedule a re-score:', err);
+  }
+}
+
+/**
+ * The pipeline threw before the turn had a score, and the unknown-turn floor
+ * is on. The turn is run again as an unknown turn, without the scorer: that
+ * pass gives it a risk row marked unknown, floors it at medium and responds
+ * as to any floored turn. If that pass fails too, the one thing that needs
+ * nothing else still happens: the on-call is paged that the risk is unknown,
+ * and a chat turn gets the medium steer for its model call. Never throws.
+ */
+async function respondToPipelineException(
+  turn: ParticipantTurn,
+  channel: 'realtime' | 'chat',
+): Promise<CrisisPipelineResult> {
+  const second = await runCrisisPipeline(turn, channel, { unscored: 'pipeline_exception' });
+  // Floored and handled; or not in the pipeline by design (a demo account).
+  if (second.unknownTurn || second.assessmentStatus === undefined) return second;
+  requestUnknownTurnPage(turn, 'pipeline_exception', 'unscored_error', channel);
+  return {
+    ...second,
+    unknownTurn: 'pipeline_exception',
+    steeringGuidance:
+      second.steeringGuidance ?? (channel === 'chat' ? buildChatSteeringGuidance(UNKNOWN_FLOOR_SCORE, 'medium') : null),
+  };
 }
 
 // ---- one spoken sentence, one high steer -----------------------------------
@@ -1316,7 +1659,10 @@ async function enqueueCrisisFlagWorkItem(
         itemType: 'crisis_flag',
         severity: 'urgent',
         title:
-          `Crisis flag: ${severity} risk (score ${riskScore})` +
+          // A turn the unknown-turn floor handles as medium is not a score.
+          (factors[0] === UNKNOWN_FLOOR_FACTOR
+            ? `Crisis flag: risk UNKNOWN, handled as ${severity} (a turn could not be assessed)`
+            : `Crisis flag: ${severity} risk (score ${riskScore})`) +
           (subject === 'third_party'
             ? ' - third party at risk'
             : subject === 'harm_to_others'

@@ -1222,6 +1222,44 @@ describe('story: no version record, and participant turns with no risk row', () 
     expectEverySourceNamed(trace.events);
   });
 
+  // The voice medium card (`session:crisis-resources`, harness PRD P5) is
+  // recorded under its own reasons (crisisResources VOICE_MEDIUM_RECORD_REASON).
+  it('the voice medium card reads as what it is, on emit and on a join replay', () => {
+    const said = user(S, 10, 'some days I do not want to be here');
+    const t = assembleSessionTrace(
+      records([session(S, { messages: [said] })], {
+        riskRows: readOk([risk(said, 55)]),
+        crisisCards: readOk([
+          card(S, 10.5, 'voice_medium_risk', { severity: 'medium', risk_score: 55 }),
+          card(S, 12, 'voice_unknown_turn', { severity: 'medium', delivery: 'replayed_on_join' }),
+        ]),
+      }),
+    );
+    const cards = t.events.filter((e) => e.kind === 'crisis_card_sent');
+    expect(cards.map((e) => e.summary)).toEqual([
+      "Crisis card (988, text line, 911) sent to the participant's browser: a voice turn scored medium " +
+        '(the voice medium card; the call continues). Sent, not confirmed shown: the browser does not acknowledge it.',
+      'Crisis card (988, text line, 911) sent again when the participant joined: a voice turn could not be ' +
+        'risk-assessed and is handled as medium, not a score (the voice medium card; the call continues). ' +
+        'Sent, not confirmed shown: the browser does not acknowledge it.',
+    ]);
+    expect(cards.map((e) => e.detail.reason)).toEqual(['voice_medium_risk', 'voice_unknown_turn']);
+    expectEverySourceNamed(t.events);
+  });
+
+  it('a voice medium card is never taken for the card of a high verdict', () => {
+    const said = user(S, 10, 'I am going to kill myself tonight');
+    const t = assembleSessionTrace(
+      records([session(S, { messages: [said] })], {
+        riskRows: readOk([risk(said, 90)]),
+        crisisCards: readOk([card(S, 5, 'voice_medium_risk', { severity: 'medium', risk_score: 55 })]),
+      }),
+    );
+    expect(t.why.missing).toContain(
+      'crisis card: no record that it was sent to the browser (code sends it on every high verdict; the send is recorded only since migration 149)',
+    );
+  });
+
   it('a high score with no flag, card or page row names each as missing', () => {
     const said = user(S, 10, 'I am going to kill myself tonight');
     const t = assembleSessionTrace(records([session(S, { messages: [said] })], { riskRows: readOk([risk(said, 90)]) }));
