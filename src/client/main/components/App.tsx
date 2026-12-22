@@ -10,7 +10,7 @@ import QuietHoursScreen from './QuietHoursScreen';
 import StudyStatusScreen from './StudyStatusScreen';
 import SessionLimitScreen from './SessionLimitScreen';
 import { sessionLimitNotice, type SessionLimitNotice } from '../lib/sessionLimitNotice';
-import { requeueLogBatch, shouldRequeueLogBatch } from '../lib/logBatch';
+import { createLogBatcher, type LogBatcher } from '../lib/logBatch';
 import ExerciseOverlay, { type ActiveExercise } from './ExerciseOverlay';
 import ToolOverlays, { type ToolUI, type SafetyPlanData } from './ToolOverlays';
 import PendingToolNotice from './PendingToolNotice';
@@ -144,24 +144,6 @@ interface SessionSettings {
   language: string;
 }
 
-interface LogRecord {
-  timestamp: string;
-  sessionId: string | null;
-  role: string;
-  type: string;
-  message: string | null;
-  extras: unknown;
-}
-
-interface LogConversationParams {
-  sessionId: string | null;
-  role: string;
-  type: string;
-  message: string;
-  extras?: unknown;
-  extra?: unknown;
-}
-
 /** Shape every GPT-Live data-channel event shares. Fields are read per case. */
 interface LiveServerEvent {
   type?: string;
@@ -266,6 +248,12 @@ export default function App() {
   const dataChannelRef = useRef<RTCDataChannel | null>(null);
   const peerConnection = useRef<RTCPeerConnection | null>(null);
   const audioElement = useRef<HTMLAudioElement | null>(null);
+  // Batched transcript logger (lib/logBatch.ts). One batcher for the life of
+  // the page; these four functions belong to it, not to a render, so handlers
+  // registered at session start may keep them.
+  const logBatcherRef = useRef<LogBatcher | null>(null);
+  if (logBatcherRef.current === null) logBatcherRef.current = createLogBatcher();
+  const { log: logConversation, flush: flushLogs, startPeriodicFlush, stopPeriodicFlush } = logBatcherRef.current;
   // Always-on capture: tee mixes mic+assistant audio; uploader POSTs it to the
   // server (HTTP, since the participant socket is unreliable through the tunnel).
   const audioTeeRef = useRef<AudioTeeHandle | null>(null);
@@ -855,64 +843,6 @@ export default function App() {
       }
     };
   }, [sessionEndTime, isSessionActive, sessionType]);
-
-  // ---- Batched logger ----
-  const logBufferRef = useRef<LogRecord[]>([]);
-  const flushInFlightRef = useRef(false);
-  const flushTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const FLUSH_SIZE = 200;
-  const FLUSH_INTERVAL_MS = 15000;
-
-  function logConversation({ sessionId, role, type, message, extras }: LogConversationParams) {
-    if (!sessionId || !type) return;
-    logBufferRef.current.push({
-      timestamp: new Date().toISOString(),
-      sessionId,
-      role: role || 'system',
-      type,
-      message: message ?? null,
-      extras: extras ?? null,
-    });
-    if (logBufferRef.current.length >= FLUSH_SIZE) void flushLogs();
-  }
-
-  async function flushLogs() {
-    if (flushInFlightRef.current) return;
-    const batch = logBufferRef.current;
-    if (!batch.length) return;
-    flushInFlightRef.current = true;
-    logBufferRef.current = [];
-    try {
-      const res = await fetch('/logs/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ records: batch }),
-        keepalive: true,
-      });
-      // A 5xx stored nothing (ai-therapist-369): keep the batch for the next
-      // flush rather than lose those turns from the transcript.
-      if (shouldRequeueLogBatch(res.status)) {
-        console.error(`Batch log not stored (${res.status}), re-queueing`);
-        logBufferRef.current = requeueLogBatch(batch, logBufferRef.current);
-      }
-    } catch (err) {
-      console.error('Failed to batch log, re-queueing:', err);
-      logBufferRef.current = requeueLogBatch(batch, logBufferRef.current);
-    } finally {
-      flushInFlightRef.current = false;
-    }
-  }
-
-  function startPeriodicFlush() {
-    if (flushTimerRef.current) return;
-    flushTimerRef.current = setInterval(() => void flushLogs(), FLUSH_INTERVAL_MS);
-  }
-  function stopPeriodicFlush() {
-    if (flushTimerRef.current) {
-      clearInterval(flushTimerRef.current);
-      flushTimerRef.current = null;
-    }
-  }
 
   /**
    * Fold one GPT-Live transcript fragment into this speaker's captions.
@@ -3440,7 +3370,9 @@ export default function App() {
 
     // Actually end the session when page is being unloaded
     const handlePageHide = () => {
-      const logBlob = new Blob([JSON.stringify({ records: logBufferRef.current })], { type: 'application/json' });
+      const logBlob = new Blob([JSON.stringify({ records: logBatcherRef.current?.pending() ?? [] })], {
+        type: 'application/json',
+      });
       // `cause`: the participant closed or left the page (harness PRD P3).
       const endBlob = new Blob([endRequestBody('page_closed', { sessionId })], { type: 'application/json' });
 
