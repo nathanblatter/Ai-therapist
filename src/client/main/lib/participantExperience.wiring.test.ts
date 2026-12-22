@@ -163,7 +163,7 @@ describe('the camera: one place, behind the server and the participant', () => {
     // pendingVideoRef is set only from the server's answer to the mint.
     const sets = code.match(/pendingVideoRef\.current =[^;]*;/g) ?? [];
     expect(sets.filter((s) => !/= null;$/.test(s))).toHaveLength(1);
-    expect(code).toMatch(/pendingVideoRef\.current =\s*videoTransceiver && data\.video_input === true\s*\?/);
+    expect(code).toMatch(/pendingVideoRef\.current =\s*videoTransceiver && answer\.videoInput\s*\?/);
     // Everywhere else the controller is reached through `?.`: null, so nothing.
     const uses = code.match(/videoGrantRef\.current\S*/g) ?? [];
     expect(uses.length).toBeGreaterThan(10);
@@ -203,24 +203,20 @@ describe('the camera: one place, behind the server and the participant', () => {
   });
 
   it('a start with video is tried again without it ONLY when the server said no vendor session exists', () => {
-    // The one retry, behind videoStartMayRetryAudioOnly (the explicit 409, or
-    // the server's "no vendor session" mark; shared/videoPrototype.test.ts).
+    // When the server's answer allows it is lib/liveStart.ts's to decide
+    // (liveStart.test.ts); here is that App.tsx retries on that answer alone,
+    // once, told whether this offer carried video.
+    expect(code).toMatch(/\{ videoOffered: videoTransceiver !== null \},/);
     expect(code).toMatch(
-      /if \(videoTransceiver && videoStartMayRetryAudioOnly\(response\.status, errorData\)\) \{[\s\S]{0,200}videoPrototypeRef\.current = false;\s*abortStart\(true\);\s*return startRealtimeSession\(checkin, recovery, resumeFromChat, true\);\s*\}/,
+      /if \(answer\.kind === 'retry_without_video'\) \{[\s\S]{0,200}videoPrototypeRef\.current = false;\s*abortStart\(true\);\s*return startRealtimeSession\(checkin, recovery, resumeFromChat, true\);\s*\}/,
     );
     expect(count('startRealtimeSession(checkin, recovery, resumeFromChat, true)')).toBe(1);
-    // No retry keyed on "any failure" is left.
-    expect(code).not.toMatch(/if \(!response\.ok && videoTransceiver\)/);
-    // It sits inside the failed-response branch, before the ordinary refusals
-    // and the ordinary start error, which every other failure falls through to.
-    const retryAt = code.indexOf('videoStartMayRetryAudioOnly(response.status, errorData)');
-    const failedAt = code.lastIndexOf('if (!response.ok) {', retryAt);
-    const classifyAt = code.indexOf('classifySessionStartRefusal(response.status, errorData)', retryAt);
-    const errorAt = code.indexOf('Live session request failed with status', retryAt);
-    expect(failedAt).toBeGreaterThan(-1);
-    expect(retryAt - failedAt).toBeLessThan(400);
-    expect(classifyAt).toBeGreaterThan(retryAt);
-    expect(errorAt).toBeGreaterThan(classifyAt);
+    expect(count('requestLiveSession(')).toBe(1);
+    // Every other failed start with video stops asking for video, and is then
+    // the ordinary start error.
+    expect(code).toMatch(
+      /if \(videoTransceiver && \(answer\.kind === 'refused' \|\| answer\.kind === 'failed'\)\) videoPrototypeRef\.current = false;\s*if \(answer\.kind === 'failed'\) throw answer\.error;/,
+    );
   });
 
   it('every release path is wired', () => {

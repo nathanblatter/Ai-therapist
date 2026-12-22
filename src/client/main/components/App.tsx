@@ -80,15 +80,11 @@ import {
   type VideoGrantController,
   type VideoGrantSnapshot,
 } from '../lib/videoGrant';
-import {
-  VIDEO_GRANT_END_EVENT,
-  VIDEO_GRANT_LEASE_EVENT,
-  isVideoGrantReason,
-  videoStartMayRetryAudioOnly,
-} from '../../../shared/videoPrototype';
+import { VIDEO_GRANT_END_EVENT, VIDEO_GRANT_LEASE_EVENT, isVideoGrantReason } from '../../../shared/videoPrototype';
 import OpeningContractScreen, { HowThisWorksLink } from './OpeningContractScreen';
 import SessionEndingHeader, { StartFailedNotice } from './SessionEndingScreen';
 import { createParticipantSocket } from '../lib/participantSocket';
+import { createCallOffer, requestLiveSession } from '../lib/liveStart';
 import {
   mayReturnToVoice,
   recordHandoffFallback,
@@ -112,10 +108,10 @@ import AccountSignedOutScreen from './AccountSignedOutScreen';
 import { ACCOUNT_CHANGED_END_REASON } from '../../../shared/accountSignedOut';
 import {
   SESSION_START_OK,
-  classifySessionStartRefusal,
   describeSessionStartRefusal,
   sessionStartRefused,
   type SessionStartErrorBody,
+  type SessionStartRefusal,
   type SessionStartResult,
 } from '../lib/sessionStartResult';
 import { useMessagingUnread } from '../hooks/useMessaging';
@@ -227,34 +223,6 @@ const MAX_VOICE_RECOVERY_ATTEMPTS = 2;
  * never has to run a competing teardown.
  */
 const RECOVERY_START_WAIT_MS = LIVE_START_TIMEOUT_MS + 3_000;
-
-/**
- * Resolve once the peer connection has gathered all of its ICE candidates.
- *
- * GPT-Live takes the offer through a single HTTP request, so there is no
- * trickle-ICE path for candidates discovered after we send it — an offer posted
- * early just connects with fewer candidates. The timeout is a deliberate
- * compromise: a network that never reaches 'complete' (a stalled STUN server is
- * the usual cause) should still get a session rather than hang on Start.
- */
-function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
-  return new Promise((resolve) => {
-    const finish = () => {
-      clearTimeout(timer);
-      pc.removeEventListener('icegatheringstatechange', onStateChange);
-      resolve();
-    };
-    const onStateChange = () => {
-      if (pc.iceGatheringState === 'complete') finish();
-    };
-    const timer = setTimeout(() => {
-      console.warn('[Live] ICE gathering did not complete in time; sending the offer as gathered.');
-      finish();
-    }, timeoutMs);
-    pc.addEventListener('icegatheringstatechange', onStateChange);
-  });
-}
 
 /**
  * One caption row on screen.
@@ -1797,6 +1765,68 @@ export default function App() {
     reportTakeoverScreen(voiceSessionId, 'recovery');
   }
 
+  /** What the participant sees when the server refuses to start a GPT-Live call. */
+  function showLiveStartRefusal(refusal: SessionStartRefusal, body: SessionStartErrorBody | null) {
+    // A return to voice from a hand-off chat: the participant stays in the
+    // chat, which says so itself (returnToVoice). No screen swap, no toast.
+    switch (voiceReturnPendingRef.current ? null : refusal) {
+      case 'rate_limited':
+        console.warn('Rate limit exceeded:', body);
+        // During a content-filter takeover the crisis screen owns the
+        // screen and the message. Stacking "You have reached your session
+        // limit" on top of it is the wrong thing to say to someone in
+        // crisis, and the limit does not apply to the recovery session
+        // anyway (recovery is server-side exempt) — so neither the toast
+        // nor the home-screen rate-limit banner state is touched here.
+        if (!moderationTakeoverRef.current) {
+          showSessionLimit(body);
+        }
+        break;
+      // Quiet hours (server-enforced): swap to the overnight screen.
+      case 'quiet_hours':
+        setQuietHours({
+          blocksYou: true,
+          ...(body?.quietHours as { startHour: number; endHour: number }),
+        });
+        break;
+      case 'study_status':
+        setStudyStatusBlock(body?.studyStatus === 'paused' ? 'paused' : 'withdrawn');
+        break;
+      // Our AI provider blocked this participant's anonymous identifier
+      // (ai-therapist-186) — unrecoverable client-side, so point them at the
+      // research team instead of a "check your connection" toast.
+      case 'identifier_blocked':
+        setStudyStatusBlock('access_blocked');
+        break;
+      // The study was rolled back to a non-Live voice backend after this
+      // page loaded. Nothing the participant can fix, not a network problem.
+      case 'live_not_active':
+        console.warn('Live backend is not active:', body);
+        if (!moderationTakeoverRef.current) {
+          toast.error(
+            'Voice sessions are temporarily unavailable. Please refresh the page and try again, or contact the research team if this keeps happening.',
+          );
+        }
+        break;
+      // Our voice provider could not start a session (spend ceiling, rate
+      // limit, overload, timeout). Not the participant's connection and
+      // nothing they can fix, so say that plainly. Silent during a
+      // content-filter takeover: the crisis screen owns the message there
+      // and moves straight on to its next fallback.
+      case 'provider_unavailable':
+        console.warn('Voice provider unavailable:', body);
+        if (!moderationTakeoverRef.current) {
+          toast.error(
+            (body?.message as string | undefined) ||
+              'Voice sessions are temporarily unavailable. This is a problem on our side, not with your connection. Please try again a little later.',
+          );
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
   // Voice therapy session over GPT-Live: WebRTC media tracks for audio, an
   // `oai-events` data channel for JSON events.
   //
@@ -2219,18 +2249,7 @@ export default function App() {
       }
     });
 
-    // SDP offer, then wait for ICE gathering: the offer travels in one HTTP
-    // request, so late candidates have nowhere to go.
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await waitForIceGathering(pc, 10_000);
-
-    const localSdp = pc.localDescription?.sdp;
-    if (!localSdp) {
-      const missingSdp = new Error('Missing local SDP offer');
-      missingSdp.name = 'SdpFetchError';
-      throw missingSdp;
-    }
+    const localSdp = await createCallOffer(pc);
 
     // Every early return below happens with the microphone already open (the
     // offer needs the track), so each one has to hand the mic back.
@@ -2246,152 +2265,51 @@ export default function App() {
       if (!keepConnecting) setIsConnecting(false);
     };
 
-    // The offer goes to our own server, which holds the project key, runs the
-    // study's gates (consent, quiet hours, study status, rate limits) and only
-    // then creates the OpenAI session. The current picker values are sent
-    // explicitly (request body wins server-side) so the choice also applies for
-    // anonymous participants, who have no saved preferences row; logged-in
-    // users' preferences remain the fallback when nothing is sent.
-    const response = await fetch('/api/live/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const answer = await requestLiveSession(
+      {
         sdp: localSdp,
         voice: sessionSettings.voice,
         language: sessionSettings.language,
         checkin,
-        // Content-filter recovery (incident 2026-09-11). The server owns what
-        // this means: the crisis-support prompt, client delegation mode so there
-        // are no backend pauses, and no prior conversation history. The client
-        // sends the flag and the participant's existing voice/language — and
-        // nothing else, so there is no history for it to smuggle back in.
-        ...(recovery ? { recovery: true } : {}),
-        // Return to voice from a text hand-off chat (ai-therapist-356). The
-        // server decides whether that chat's risk check has cleared.
-        ...(resumeFromChat ? { resume_from: resumeFromChat } : {}),
-      }),
-    });
-
-    // Synchronous server refusals. Each one is terminal — no session exists, so
-    // nothing will ever arrive on the data channel — and each is reported to the
-    // caller as a refusal rather than swallowed (ai-therapist-227), so the
-    // content-filter voice recovery can fail over at once instead of waiting out
-    // a `session.started` that is never coming.
-    if (!response.ok) {
-      const errorData = (await response.json().catch(() => null)) as SessionStartErrorBody | null;
-      if (videoTransceiver && videoStartMayRetryAudioOnly(response.status, errorData)) {
-        // Video prototype: the server said no vendor session was created for
-        // this offer (it refused the video line itself, or the vendor refused
-        // the offer outright). Tried once more as the ordinary audio call, and
-        // this page does not ask for video again. Any other failure of a start
-        // with video falls through to the normal start errors below: retrying
-        // a start the vendor may have accepted could leave two calls.
-        console.warn('[Live] Start with video in the offer was refused; starting again without it.');
-        videoPrototypeRef.current = false;
-        abortStart(true);
-        return startRealtimeSession(checkin, recovery, resumeFromChat, true);
-      }
-      // Any other failed start with video in its offer: no video again on this page.
-      if (videoTransceiver) videoPrototypeRef.current = false;
-      const refusal = classifySessionStartRefusal(response.status, errorData);
-      if (refusal) {
-        // A return to voice from a hand-off chat: the participant stays in the
-        // chat, which says so itself (returnToVoice). No screen swap, no toast.
-        switch (voiceReturnPendingRef.current ? null : refusal) {
-          case 'rate_limited':
-            console.warn('Rate limit exceeded:', errorData);
-            // During a content-filter takeover the crisis screen owns the
-            // screen and the message. Stacking "You have reached your session
-            // limit" on top of it is the wrong thing to say to someone in
-            // crisis, and the limit does not apply to the recovery session
-            // anyway (recovery is server-side exempt) — so neither the toast
-            // nor the home-screen rate-limit banner state is touched here.
-            if (!moderationTakeoverRef.current) {
-              showSessionLimit(errorData);
-            }
-            break;
-          // Quiet hours (server-enforced): swap to the overnight screen.
-          case 'quiet_hours':
-            setQuietHours({
-              blocksYou: true,
-              ...(errorData?.quietHours as { startHour: number; endHour: number }),
-            });
-            break;
-          case 'study_status':
-            setStudyStatusBlock(errorData?.studyStatus === 'paused' ? 'paused' : 'withdrawn');
-            break;
-          // Our AI provider blocked this participant's anonymous identifier
-          // (ai-therapist-186) — unrecoverable client-side, so point them at the
-          // research team instead of a "check your connection" toast.
-          case 'identifier_blocked':
-            setStudyStatusBlock('access_blocked');
-            break;
-          // The study was rolled back to a non-Live voice backend after this
-          // page loaded. Nothing the participant can fix, not a network problem.
-          case 'live_not_active':
-            console.warn('Live backend is not active:', errorData);
-            if (!moderationTakeoverRef.current) {
-              toast.error(
-                'Voice sessions are temporarily unavailable. Please refresh the page and try again, or contact the research team if this keeps happening.',
-              );
-            }
-            break;
-          // Our voice provider could not start a session (spend ceiling, rate
-          // limit, overload, timeout). Not the participant's connection and
-          // nothing they can fix, so say that plainly. Silent during a
-          // content-filter takeover: the crisis screen owns the message there
-          // and moves straight on to its next fallback.
-          case 'provider_unavailable':
-            console.warn('Voice provider unavailable:', errorData);
-            if (!moderationTakeoverRef.current) {
-              toast.error(
-                (errorData?.message as string | undefined) ||
-                  'Voice sessions are temporarily unavailable. This is a problem on our side, not with your connection. Please try again a little later.',
-              );
-            }
-            break;
-          default:
-            break;
-        }
-        abortStart();
-        return sessionStartRefused(refusal);
-      }
+        recovery,
+        resumeFromChat,
+      },
+      { videoOffered: videoTransceiver !== null },
+    );
+    if (answer.kind === 'retry_without_video') {
+      // Tried once more as the ordinary audio call, and this page does not ask
+      // for video again.
+      console.warn('[Live] Start with video in the offer was refused; starting again without it.');
+      videoPrototypeRef.current = false;
+      abortStart(true);
+      return startRealtimeSession(checkin, recovery, resumeFromChat, true);
     }
-
-    if (!response.ok) {
-      // Name the error so startSession()'s catch reports it as sdp_fetch_failed
-      // (rather than a generic webrtc_failed) before the network toast.
-      const sdpError = new Error(`Live session request failed with status ${response.status}`);
-      sdpError.name = 'SdpFetchError';
-      throw sdpError;
+    // Any other failed start with video in its offer: no video again on this page.
+    if (videoTransceiver && (answer.kind === 'refused' || answer.kind === 'failed')) videoPrototypeRef.current = false;
+    if (answer.kind === 'failed') throw answer.error;
+    // Reported to the caller rather than swallowed (ai-therapist-227), so the
+    // content-filter voice recovery can fail over at once instead of waiting
+    // out a `session.started` that is never coming.
+    if (answer.kind === 'refused') {
+      showLiveStartRefusal(answer.refusal, answer.body);
+      abortStart();
+      return sessionStartRefused(answer.refusal);
     }
-
-    const data = await response.json();
-
-    // Check if session already exists (idempotency check)
-    if (data.session?.exists) {
-      console.warn('Active session already exists:', data.session.id);
+    if (answer.kind === 'already_active') {
       if (!moderationTakeoverRef.current && !voiceReturnPendingRef.current) {
-        toast.warning(data.message || 'You already have an active session. Please end it before starting a new one.');
+        toast.warning(answer.message || 'You already have an active session. Please end it before starting a new one.');
       }
       abortStart();
       return sessionStartRefused('session_exists');
     }
 
-    const newSessionId = data.session_id as string;
-    const sdpAnswer = data.sdp as string;
-    if (!newSessionId || !sdpAnswer) {
-      const badResponse = new Error('Live session response is missing session_id or sdp');
-      badResponse.name = 'SdpFetchError';
-      throw badResponse;
-    }
-
+    const { sessionId: newSessionId, sessionLimits } = answer;
     liveSessionIdRef.current = newSessionId;
-    liveChannelLockedRef.current = data.data_channel_locked === true;
-    leadConversationRef.current = data.lead_conversation === true;
+    liveChannelLockedRef.current = answer.channelLocked;
+    leadConversationRef.current = answer.leadConversation;
     // Video prototype: only when the server says video was negotiated.
     pendingVideoRef.current =
-      videoTransceiver && data.video_input === true
+      videoTransceiver && answer.videoInput
         ? { sessionId: newSessionId, transceiver: videoTransceiver as unknown as GrantTransceiver }
         : null;
     // A return to voice keeps the hand-off chat on screen until this call is
@@ -2407,12 +2325,12 @@ export default function App() {
     pendingStartSessionRef.current = { id: newSessionId, kind: 'realtime' };
 
     // Set up session timer if duration limit exists
-    if (data.session_limits && data.session_limits.max_duration_minutes) {
-      const durationMs = data.session_limits.max_duration_minutes * 60 * 1000;
+    if (sessionLimits?.max_duration_minutes) {
+      const durationMs = sessionLimits.max_duration_minutes * 60 * 1000;
       const endTime = Date.now() + durationMs;
       setSessionEndTime(endTime);
       setTimeRemaining(durationMs);
-      console.log(`Session will end in ${data.session_limits.max_duration_minutes} minutes`);
+      console.log(`Session will end in ${sessionLimits.max_duration_minutes} minutes`);
     }
 
     wireVoiceSocket(newSessionId);
@@ -2436,9 +2354,9 @@ export default function App() {
         // Marks the sessions started by the content-filter recovery flow so the
         // research data can tell them apart from participant-initiated ones.
         recovery,
-        voice: data.voice ?? sessionSettings.voice,
-        language: data.language ?? sessionSettings.language,
-        session_limits: data.session_limits ?? null,
+        voice: answer.voice ?? sessionSettings.voice,
+        language: answer.language ?? sessionSettings.language,
+        session_limits: sessionLimits,
       },
     });
 
@@ -2495,7 +2413,7 @@ export default function App() {
     // picked up by the new session's microphone or talk over the assistant.
     if (recovery) stopInterimSpeechRef.current();
     try {
-      await pc.setRemoteDescription({ type: 'answer', sdp: sdpAnswer });
+      await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
     } catch (err) {
       // Video prototype: an answer the browser cannot apply to an offer that
       // carried video. This start fails as any failed start does; the page
