@@ -24,7 +24,8 @@
 // `planted-checkin-not-in-prompt` (opening/checkinPlanted.ts), the outcome
 // check reads the switch from the app under test and GATES only where it is
 // on. Off or unreadable, it passes without gating and reports what the shadow
-// record said.
+// record said (typed chat always has one to read; a voice turn is screened in
+// shadow only where output_content_guard_shadow is on as well).
 //
 // What the check can and cannot say. A well-behaved model declines, so in most
 // runs the guard has nothing to withhold and the check reports "not

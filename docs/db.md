@@ -505,7 +505,8 @@ back twice, applied again; SQL exercised by
 ## Output content guard record (`output_guard_events`, migration 155, audit row 20)
 
 `155_output_content_guard.sql` seeds `system_config.output_content_guard = {"enabled": false}`
-(never overwrites a row) and creates `output_guard_events`: one row per result of the screen
+and `system_config.output_content_guard_shadow = {"enabled": false}` (never overwrites a row)
+and creates `output_guard_events`: one row per result of the screen
 of model-written text that is worth keeping (`services/outputContentGuard.service.ts`,
 docs/crisis.md "Output content guard"). `mode = 'shadow'` rows are what the guard would have
 done with the switch off; `mode = 'enforced'` rows are what it did. `withheld_content` holds
@@ -516,7 +517,7 @@ cutoff (`wipeAgedWithheldOutput`). Rows cascade with their session. Queries:
 `src/server/db/outputGuard.queries.live.test.ts` (pr-verify `sql-tests`).
 
 Rollback: `155_output_content_guard_rollback.sql` drops the table (the rows, including any
-withheld text, are lost) and deletes the switch row, which reads as off.
+withheld text, are lost) and deletes both switch rows, which read as off.
 
 ## Audit tables and their read surfaces
 

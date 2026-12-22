@@ -11,13 +11,26 @@
 --
 -- 1. system_config.output_content_guard = {"enabled": false}
 --    Off (this row, an absent row, a malformed row, a row that cannot be
---    read): nothing a participant sees, hears or has stored changes. The
---    screen still runs, AFTER the reply is delivered, and records what it
---    would have done (mode 'shadow' below), so its false-positive rate can be
---    measured before anyone turns it on.
+--    read): nothing a participant sees, hears or has stored changes. A typed
+--    reply is still screened, AFTER it is delivered, from the moderation
+--    result that already rode it, and what the guard would have done is
+--    recorded (mode 'shadow' below), so its false-positive rate can be
+--    measured before anyone turns it on. See 1b for the other channels.
 --    Turning it on changes what a study participant is shown: the study
 --    owner's decision per environment, with the PI aware. Never overwrites an
 --    existing row.
+--
+-- 1b. system_config.output_content_guard_shadow = {"enabled": false}
+--    With BOTH rows off the guard makes NO moderation call anywhere: the
+--    moderation endpoint's rate limit is shared with the crisis pipeline's
+--    screen of participant turns, so no call is added by default. Typed chat
+--    still records a shadow outcome from the moderation result that already
+--    rides every reply (no call). This row, on, lets the shadow screens that
+--    need a call of their own run (a voice turn's transcript, an artefact, the
+--    session title), inside the guard's own small call budget
+--    (services/outputScreenBudget.ts: no queue, dropped rather than retried,
+--    backs off on a 429). It changes nothing a participant sees. It has no
+--    effect while output_content_guard is on (those screens run anyway).
 --
 -- 2. output_guard_events: one row per screen result worth keeping.
 --      channel   'chat' | 'voice' | 'artefact'
@@ -54,6 +67,14 @@ INSERT INTO system_config (config_key, config_value, description) VALUES
     'output_content_guard',
     '{"enabled": false}'::jsonb,
     'Output content guard (harness PRD, audit row 20): when enabled, a typed assistant reply that the screen flags as giving means, dose or method information for self-harm (or that could not be screened) is withheld and replaced by a fixed message; a flagged voice turn is steered and raised to staff; a flagged model-written artefact is not stored for display. When off, the screen only records what it would have done. Default off.'
+)
+ON CONFLICT (config_key) DO NOTHING;
+
+INSERT INTO system_config (config_key, config_value, description) VALUES
+(
+    'output_content_guard_shadow',
+    '{"enabled": false}'::jsonb,
+    'Output content guard, shadow calls (audit row 20): with output_content_guard off, lets the shadow screens of voice turns, model-written artefacts and session titles make their own moderation calls (within the guard''s own call budget) and record what the guard would have done. Changes nothing a participant sees. When off (default) and output_content_guard is off, the guard makes no moderation call at all. Default off.'
 )
 ON CONFLICT (config_key) DO NOTHING;
 

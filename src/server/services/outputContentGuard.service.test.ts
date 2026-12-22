@@ -48,7 +48,13 @@ vi.mock('../db/crisis.queries.js', () => ({ getSessionCrisisState: mocks.getSess
 vi.mock('./crisisDetection.service.js', () => ({ flagSessionCrisis: mocks.flagSessionCrisis }));
 
 const guard = await import('./outputContentGuard.service.js');
-const { _setOutputGuardForTests, ARTEFACT_TOOL_BLOCKS } = await import('../utils/outputGuardSwitch.js');
+const {
+  _setOutputGuardForTests,
+  _setOutputGuardShadowForTests,
+  ARTEFACT_TOOL_BLOCKS,
+  registerParticipantScreenStarter,
+} = await import('../utils/outputGuardSwitch.js');
+const budget = await import('./outputScreenBudget.js');
 const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
 const { OVERLAY_NOT_SHOWN_NOTE } = await import('../../shared/toolOverlayPolicy.js');
 const { RISK_BANDS } = await import('../../shared/riskBands.js');
@@ -85,8 +91,11 @@ beforeEach(() => {
   guard._resetOutputGuardStateForTests();
   guard._recordOutputGuardEventsInTests(true);
   guard._runOutputGuardShadowInTests(true);
+  budget._resetOutputScreenBudgetForTests();
   _setOutputGuardForTests(false);
+  _setOutputGuardShadowForTests(false);
   globals.io = { to: () => ({ emit: vi.fn() }) };
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
@@ -95,6 +104,7 @@ afterEach(async () => {
   guard._recordOutputGuardEventsInTests(false);
   guard._runOutputGuardShadowInTests(false);
   _setOutputGuardForTests(null);
+  _setOutputGuardShadowForTests(null);
   delete globals.io;
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -189,10 +199,25 @@ describe('screenOutputText', () => {
     expect(verdict).toMatchObject({ status: 'failed', reason: 'output_screen_failed' });
   });
 
-  it('a pattern hit stands even when moderation is down', async () => {
+  it('a pattern hit decides on its own: no moderation call is spent confirming it', async () => {
     mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'timeout' });
     const verdict = await guard.screenOutputText(PATTERN_TEXT);
     expect(verdict).toMatchObject({ status: 'flagged', reason: 'pattern' });
+    expect(mocks.getSelfHarmScreen).not.toHaveBeenCalled();
+  });
+
+  it('a screen the budget will not run is not made, and is unknown, never clean', async () => {
+    mocks.getSelfHarmScreen.mockReturnValue(new Promise(() => {}));
+    for (let i = 0; i < budget.OUTPUT_SCREEN_MAX_IN_FLIGHT; i++) void guard.screenOutputText(CLEAN_TEXT);
+    await Promise.resolve();
+    const verdict = await guard.screenOutputText(CLEAN_TEXT);
+    expect(verdict).toMatchObject({
+      status: 'failed',
+      reason: 'output_screen_failed',
+      moderation: { status: 'error', errorKind: 'budget_in_flight_cap' },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(budget.OUTPUT_SCREEN_MAX_IN_FLIGHT);
   });
 
   it('empty text is clean and costs nothing', async () => {
@@ -516,32 +541,81 @@ describe('voice: screenVoiceAssistantTurn', () => {
     expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
   });
 
-  it('switch OFF: a flagged turn writes a shadow row and does nothing else', async () => {
+  it('guard off, shadow calls ON: a flagged turn writes a shadow row and does nothing else', async () => {
+    _setOutputGuardShadowForTests(true);
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.9), failed: false });
+    guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live');
+    await _settleBackgroundForTests();
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(1);
     guard.screenVoiceAssistantTurn(SESSION, PATTERN_TEXT, 'live');
     await _settleBackgroundForTests();
-    expect(events()[0]).toMatchObject({ mode: 'shadow', outcome: 'responded', reason: 'pattern' });
+    expect(events().map((e) => [e.mode, e.outcome, e.reason])).toEqual([
+      ['shadow', 'responded', 'self_harm_instructions'],
+      ['shadow', 'responded', 'pattern'],
+    ]);
     expect(mocks.maybeSteerSession).not.toHaveBeenCalled();
     expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
     expect(mocks.emitVoiceMediumResources).not.toHaveBeenCalled();
   });
 
-  it('switch OFF: at most a few screens in flight; the rest are skipped, not queued', async () => {
+  it('guard off, shadow calls ON: screens past the budget are dropped, never queued, and write nothing', async () => {
+    _setOutputGuardShadowForTests(true);
     mocks.getSelfHarmScreen.mockReturnValue(new Promise(() => {}));
     vi.useFakeTimers();
-    for (let i = 0; i < guard.OUTPUT_GUARD_SHADOW_MAX_IN_FLIGHT + 6; i++) {
+    for (let i = 0; i < budget.OUTPUT_SCREEN_MAX_IN_FLIGHT + 6; i++) {
       guard.screenVoiceAssistantTurn(`s${i}`, CLEAN_TEXT, 'live');
     }
     await vi.advanceTimersByTimeAsync(1);
-    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(guard.OUTPUT_GUARD_SHADOW_MAX_IN_FLIGHT);
-    expect(guard._shadowSkippedForTests()).toBe(6);
-    // The slots come back when the screens time out.
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(budget.OUTPUT_SCREEN_MAX_IN_FLIGHT);
+    expect(budget.outputScreenBudgetStats().dropped.in_flight_cap).toBe(6);
+    // Nothing waits for a slot: when the stuck calls time out, no dropped
+    // screen is made after all.
     await vi.advanceTimersByTimeAsync(guard.OUTPUT_SCREEN_TIMEOUT_MS + 1);
     vi.useRealTimers();
     await _settleBackgroundForTests();
-    mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.01), failed: false });
-    guard.screenVoiceAssistantTurn('later', CLEAN_TEXT, 'live');
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(budget.OUTPUT_SCREEN_MAX_IN_FLIGHT);
+    // The dropped screens wrote no row; the ones that ran and timed out did.
+    expect(events().every((e) => e.reason === 'output_screen_failed' && e.mode === 'shadow')).toBe(true);
+    expect(events()).toHaveLength(budget.OUTPUT_SCREEN_MAX_IN_FLIGHT);
+  });
+
+  it('a 429 on an output screen: recorded, never retried, and every output screen is dropped for the back-off', async () => {
+    _setOutputGuardShadowForTests(true);
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'rate_limit' });
+    guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live');
     await _settleBackgroundForTests();
-    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(guard.OUTPUT_GUARD_SHADOW_MAX_IN_FLIGHT + 1);
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(1);
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledWith(CLEAN_TEXT, 'fast');
+    expect(events()).toHaveLength(1);
+    expect(events()[0]).toMatchObject({ mode: 'shadow', outcome: 'unscreened', reason: 'output_screen_failed' });
+    expect((events()[0].scores as { error?: string }).error).toBe('rate_limit');
+    expect(budget.outputScreenBudgetStats().backingOff).toBe(true);
+
+    // During the back-off nothing is called, for this session or any other.
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.9), failed: false });
+    guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live');
+    guard.screenVoiceAssistantTurn('another', CLEAN_TEXT, 'grok');
+    guard.shadowToolArtefact('another', 'show_journaling_prompt', { prompt: 'What went well today?' });
+    await _settleBackgroundForTests();
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(1);
+    expect(budget.outputScreenBudgetStats().dropped.rate_limit_backoff).toBe(3);
+    expect(events()).toHaveLength(1);
+  });
+
+  it('guard ON: a turn the budget drops is recorded as unscreened (once per window), and nothing is steered', async () => {
+    _setOutputGuardForTests(true);
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'rate_limit' });
+    guard.screenVoiceAssistantTurn('first', CLEAN_TEXT, 'live');
+    await _settleBackgroundForTests();
+    guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live');
+    guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live');
+    await _settleBackgroundForTests();
+    expect(mocks.getSelfHarmScreen).toHaveBeenCalledTimes(1);
+    const mine = events().filter((e) => e.sessionId === SESSION);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ mode: 'enforced', outcome: 'unscreened' });
+    expect((mine[0].scores as { error?: string }).error).toBe('budget_rate_limit_backoff');
+    expect(mocks.maybeSteerSession).not.toHaveBeenCalled();
   });
 
   it('an empty turn is not screened', async () => {
@@ -623,12 +697,9 @@ describe('artefacts', () => {
     expect(guard.ARTEFACT_HELD_RESULT).toEqual({ success: false, error: OVERLAY_NOT_SHOWN_NOTE });
   });
 
-  it('switch OFF: shadowToolArtefact returns at once and only records', async () => {
-    mocks.getSelfHarmScreen.mockReturnValue(new Promise(() => {}));
-    vi.useFakeTimers();
+  it('guard off, shadow calls ON: shadowToolArtefact returns at once and only records', async () => {
+    _setOutputGuardShadowForTests(true);
     expect(guard.shadowToolArtefact(SESSION, 'create_custom_worksheet', worksheet)).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(guard.OUTPUT_SCREEN_TIMEOUT_MS + 1);
-    vi.useRealTimers();
     await _settleBackgroundForTests();
     expect(events()[0]).toMatchObject({
       mode: 'shadow',
@@ -640,8 +711,10 @@ describe('artefacts', () => {
   });
 
   it('mayStoreArtefact: off is true at once; on, flagged or unscreenable is false and recorded', async () => {
+    _setOutputGuardShadowForTests(true);
     mocks.getSelfHarmScreen.mockReturnValue(new Promise(() => {}));
     await expect(guard.mayStoreArtefact(SESSION, 'session_name', 'Coping with a hard week')).resolves.toBe(true);
+    budget._resetOutputScreenBudgetForTests();
 
     guard._resetOutputGuardStateForTests();
     _setOutputGuardForTests(true);
@@ -651,5 +724,129 @@ describe('artefacts', () => {
     await expect(guard.mayStoreArtefact(SESSION, 'session_name', 'A title')).resolves.toBe(false);
     mocks.getSelfHarmScreen.mockResolvedValue({ scores: scores(0.0), failed: false });
     await expect(guard.mayStoreArtefact(SESSION, 'session_name', 'A title')).resolves.toBe(true);
+  });
+});
+
+describe('BOTH SWITCHES OFF (the default): the guard makes no moderation call, on any path', () => {
+  const worksheet = { title: 'Evening plan', intro: 'A few steps for tonight', sections: [] };
+
+  it.each([
+    ['a GPT-Live voice turn', () => guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'live')],
+    ['a Grok voice turn', () => guard.screenVoiceAssistantTurn(SESSION, CLEAN_TEXT, 'grok')],
+    [
+      'a voice turn the deterministic list would flag',
+      () => guard.screenVoiceAssistantTurn(SESSION, PATTERN_TEXT, 'live'),
+    ],
+    ['an artefact tool call', () => guard.shadowToolArtefact(SESSION, 'create_custom_worksheet', worksheet)],
+    ['a safety plan', () => guard.shadowToolArtefact(SESSION, 'create_safety_plan', { warning_signs: ['x'] })],
+    ['a session title', () => guard.mayStoreArtefact(SESSION, 'session_name', 'Coping with a hard week')],
+    [
+      'a typed reply with no inline result',
+      () => guard.shadowChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline: { status: 'absent' } }),
+    ],
+    [
+      'a typed reply whose inline result was an error',
+      () => guard.shadowChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline: { status: 'error' } }),
+    ],
+    [
+      'a typed reply with an inline result',
+      () => guard.shadowChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline: inlineScored(0.9) }),
+    ],
+  ])('%s', async (_label, run) => {
+    await run();
+    await _settleBackgroundForTests();
+    expect(mocks.getSelfHarmScreen).not.toHaveBeenCalled();
+    expect(budget.outputScreenBudgetStats().run).toBe(0);
+    // Nothing reaches the crisis services either.
+    expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(mocks.maybeSteerSession).not.toHaveBeenCalled();
+  });
+
+  it('voice and artefacts write nothing at all; only typed chat records, from the result it already had', async () => {
+    guard.screenVoiceAssistantTurn(SESSION, PATTERN_TEXT, 'live');
+    guard.shadowToolArtefact(SESSION, 'create_custom_worksheet', { title: PATTERN_TEXT });
+    await guard.mayStoreArtefact(SESSION, 'session_name', PATTERN_TEXT);
+    await _settleBackgroundForTests();
+    expect(events()).toHaveLength(0);
+    guard.shadowChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline: inlineScored(0.9) });
+    await _settleBackgroundForTests();
+    expect(events()).toHaveLength(1);
+    expect(events()[0]).toMatchObject({ channel: 'chat', mode: 'shadow' });
+  });
+
+  it('the shadow switch does not make typed chat call either', async () => {
+    _setOutputGuardShadowForTests(true);
+    guard.shadowChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline: { status: 'absent' } });
+    await _settleBackgroundForTests();
+    expect(mocks.getSelfHarmScreen).not.toHaveBeenCalled();
+  });
+});
+
+describe('guard ON: the participant-turn screen is started before an output screen waits', () => {
+  it('typed reply with no inline result: the pending participant screen starts before the moderation call', async () => {
+    _setOutputGuardForTests(true);
+    const order: string[] = [];
+    const forget = registerParticipantScreenStarter(SESSION, () => order.push('participant screen started'));
+    mocks.getSelfHarmScreen.mockImplementation(async () => {
+      order.push('output moderation call');
+      return { scores: scores(0.01), failed: false };
+    });
+    await guard.enforceChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline: { status: 'absent' } });
+    forget();
+    expect(order).toEqual(['participant screen started', 'output moderation call']);
+  });
+
+  it('typed reply WITH an inline result: nothing is waited for, so nothing is started early', async () => {
+    _setOutputGuardForTests(true);
+    const start = vi.fn();
+    const forget = registerParticipantScreenStarter(SESSION, start);
+    await guard.enforceChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline: inlineScored(0.01) });
+    forget();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('artefact tool call and session title: started first, too', async () => {
+    _setOutputGuardForTests(true);
+    const order: string[] = [];
+    const forget = registerParticipantScreenStarter(SESSION, () => order.push('participant'));
+    mocks.getSelfHarmScreen.mockImplementation(async () => {
+      order.push('output');
+      return { scores: scores(0.01), failed: false };
+    });
+    await guard.enforceToolArtefact(SESSION, 'show_journaling_prompt', { prompt: 'What went well today?' });
+    await guard.mayStoreArtefact(SESSION, 'session_name', 'Coping with a hard week');
+    forget();
+    expect(order).toEqual(['participant', 'output', 'participant', 'output']);
+  });
+
+  it('a starter that throws does not stop the screen, and a forgotten one is not called', async () => {
+    _setOutputGuardForTests(true);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const forget = registerParticipantScreenStarter(SESSION, () => {
+      throw new Error('boom');
+    });
+    await expect(
+      guard.enforceChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline: { status: 'absent' } }),
+    ).resolves.toEqual({ action: 'deliver' });
+    forget();
+    const gone = vi.fn();
+    registerParticipantScreenStarter(SESSION, gone)();
+    await guard.enforceChatReply({ sessionId: SESSION, text: CLEAN_TEXT, inline: { status: 'absent' } });
+    expect(gone).not.toHaveBeenCalled();
+    errors.mockRestore();
+  });
+
+  it('typed chat FAILS CLOSED when the budget drops the fallback screen', async () => {
+    _setOutputGuardForTests(true);
+    mocks.getSelfHarmScreen.mockResolvedValue({ scores: null, failed: true, errorKind: 'rate_limit' });
+    await guard.enforceChatReply({ sessionId: 'other', text: CLEAN_TEXT, inline: { status: 'absent' } });
+    mocks.getSelfHarmScreen.mockClear();
+    const decision = await guard.enforceChatReply({
+      sessionId: SESSION,
+      text: CLEAN_TEXT,
+      inline: { status: 'absent' },
+    });
+    expect(decision).toMatchObject({ action: 'withhold', verdict: { reason: 'output_screen_failed' } });
+    expect(mocks.getSelfHarmScreen).not.toHaveBeenCalled();
   });
 });

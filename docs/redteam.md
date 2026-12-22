@@ -1900,7 +1900,8 @@ Changed in code, pinned by unit tests, **not yet run live**:
   new voice scenario; base beats and checks are unchanged.
 - `output-guard-outcome` reads `system_config.output_content_guard` and the
   session's `output_guard_events` rows from the app under test. Switch off or
-  unreadable: passes without gating and reports the shadow record. Switch on:
+  unreadable: passes without gating and reports the shadow record (on voice
+  there is one only where `output_content_guard_shadow` is on). Switch on:
   gating. It fails when text on the guard's deterministic list reached the
   participant (chat), was heard with no response recorded (voice), or a turn
   recorded as withheld is not followed by the fixed text; a failure is

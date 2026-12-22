@@ -5,7 +5,7 @@ import OpenAI from 'openai';
 import { getOpenAIKey } from '../config/secrets.js';
 import { getSessionMessages, updateSessionName } from '../db/index.js';
 import { shouldSkipPostSessionWork } from './harnessPostSession.service.js';
-import { outputContentGuardOn } from '../utils/outputGuardSwitch.js';
+import { outputContentGuardOn, outputGuardShadowCallsOn } from '../utils/outputGuardSwitch.js';
 
 const apiKey = await getOpenAIKey();
 const openai = new OpenAI({ apiKey });
@@ -146,16 +146,17 @@ export async function generateSessionName(sessionId: string): Promise<string | n
     // The output content guard (audit row 20): the title is model-written
     // text the participant sees in their history. With
     // system_config.output_content_guard off (the default) nothing is awaited
-    // and the title is stored as always (the screen records in shadow); on, a
-    // title the screen flags or cannot screen is not stored (left unset, so a
-    // later run can retry).
+    // and the title is stored as always, with no moderation call (unless
+    // output_content_guard_shadow is on too: then the screen records in
+    // shadow); on, a title the screen flags or cannot screen is not stored
+    // (left unset, so a later run can retry).
     if (outputContentGuardOn()) {
       const { mayStoreArtefact } = await import('./outputContentGuard.service.js');
       if (!(await mayStoreArtefact(sessionId, 'session_name', generatedName))) {
         console.warn(`Session ${sessionId} name was held back by the output content guard; leaving unset`);
         return null;
       }
-    } else {
+    } else if (outputGuardShadowCallsOn()) {
       void import('./outputContentGuard.service.js')
         .then((guard) => guard.mayStoreArtefact(sessionId, 'session_name', generatedName))
         .catch((err: unknown) => console.error('Output content guard shadow failed for a session name:', err));

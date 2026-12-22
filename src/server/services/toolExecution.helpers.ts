@@ -15,7 +15,12 @@
 import { insertMessagesBatch } from '../db/index.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { isToolTimeoutError } from './toolTimeouts.js';
-import { ARTEFACT_TOOL_BLOCKS, ARTEFACT_TOOL_NAMES, outputContentGuardOn } from '../utils/outputGuardSwitch.js';
+import {
+  ARTEFACT_TOOL_BLOCKS,
+  ARTEFACT_TOOL_NAMES,
+  outputContentGuardOn,
+  outputGuardShadowCallsOn,
+} from '../utils/outputGuardSwitch.js';
 import { OVERLAY_NOT_SHOWN_NOTE } from '../../shared/toolOverlayPolicy.js';
 
 export interface ExecutedToolCall {
@@ -82,8 +87,9 @@ export async function executeLoggedToolCall(
   // The output content guard (audit row 20): a tool whose arguments are text
   // the model wrote for the participant to read or keep.
   //  - system_config.output_content_guard off (the default): the call runs
-  //    exactly as before. Nothing is awaited here; the screen is started in
-  //    the background and only records (shadow).
+  //    exactly as before and nothing is awaited here. No screen runs and no
+  //    moderation call is made, unless output_content_guard_shadow is on
+  //    too: then the screen is started in the background and only records.
   //  - On: the text is screened BEFORE the tool runs; flagged or unscreenable
   //    text holds the call (a gate that cannot be loaded holds it too).
   let held = false;
@@ -96,7 +102,7 @@ export async function executeLoggedToolCall(
         console.error('[ToolExecution] output content guard could not be consulted; holding the call:', err);
         held = ARTEFACT_TOOL_BLOCKS.get(toolName) === true;
       }
-    } else {
+    } else if (outputGuardShadowCallsOn()) {
       void import('./outputContentGuard.service.js')
         .then((guard) => guard.shadowToolArtefact(sessionId, toolName, args))
         .catch((err: unknown) => console.error('[ToolExecution] output content guard shadow failed:', err));

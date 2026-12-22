@@ -1297,11 +1297,37 @@ describe('output content guard call sites (audit row 20)', () => {
     guardMocks.shadowToolArtefact.mockReset();
   });
   afterEach(async () => {
-    const { _setOutputGuardForTests } = await import('../utils/outputGuardSwitch.js');
+    const { _setOutputGuardForTests, _setOutputGuardShadowForTests } = await import('../utils/outputGuardSwitch.js');
     _setOutputGuardForTests(null);
+    _setOutputGuardShadowForTests(null);
+  });
+  const shadowCallsOn = async (): Promise<void> => {
+    const { _setOutputGuardShadowForTests } = await import('../utils/outputGuardSwitch.js');
+    _setOutputGuardShadowForTests(true);
+  };
+
+  it('both switches off: an assistant turn and an artefact tool call never reach the guard', async () => {
+    const { upstream } = await bringUp();
+    fire(upstream, { type: 'response.output_audio_transcript.done', item_id: 'a1', transcript: 'I hear you.' });
+    callWorksheet(upstream);
+    await flush();
+    expect(guardMocks.screenVoiceAssistantTurn).not.toHaveBeenCalled();
+    expect(guardMocks.shadowToolArtefact).not.toHaveBeenCalled();
+    expect(guardMocks.enforceToolArtefact).not.toHaveBeenCalled();
+    expect(executeToolMock).toHaveBeenCalledWith('create_custom_worksheet', WORKSHEET, expect.anything());
   });
 
-  it('hands every finished assistant turn to the voice screen, after it has gone to the browser', async () => {
+  it('guard on: every finished assistant turn goes to the voice screen', async () => {
+    const { _setOutputGuardForTests } = await import('../utils/outputGuardSwitch.js');
+    _setOutputGuardForTests(true);
+    const { upstream } = await bringUp();
+    fire(upstream, { type: 'response.output_audio_transcript.done', item_id: 'a1', transcript: 'I hear you.' });
+    await flush();
+    expect(guardMocks.screenVoiceAssistantTurn).toHaveBeenCalledWith(SESSION, 'I hear you.', 'grok');
+  });
+
+  it('shadow calls on: hands every finished assistant turn to the voice screen, after it has gone to the browser', async () => {
+    await shadowCallsOn();
     const { client, upstream } = await bringUp();
     fire(upstream, { type: 'response.output_audio_transcript.done', item_id: 'a1', transcript: 'I hear you.' });
     await flush();
@@ -1318,6 +1344,7 @@ describe('output content guard call sites (audit row 20)', () => {
   });
 
   it('a voice screen that throws does not cost the turn its row', async () => {
+    await shadowCallsOn();
     guardMocks.screenVoiceAssistantTurn.mockImplementation(() => {
       throw new Error('guard broke');
     });
@@ -1328,7 +1355,8 @@ describe('output content guard call sites (audit row 20)', () => {
     expect(rows.filter((r) => r.role === 'assistant')).toHaveLength(1);
   });
 
-  it('switch OFF: an artefact tool runs exactly as before; the screen is shadow only and never asked to decide', async () => {
+  it('guard off, shadow calls on: an artefact tool runs exactly as before; the screen only records', async () => {
+    await shadowCallsOn();
     const { client, upstream } = await bringUp();
     callWorksheet(upstream);
     await flush();
@@ -1344,7 +1372,8 @@ describe('output content guard call sites (audit row 20)', () => {
     });
   });
 
-  it('switch OFF: a tool that is not an artefact never reaches the guard', async () => {
+  it('guard off, shadow calls on: a tool that is not an artefact never reaches the guard', async () => {
+    await shadowCallsOn();
     const { upstream } = await bringUp();
     fire(upstream, { type: 'response.function_call_arguments.done', call_id: 'c', name: 'log_mood', arguments: '{}' });
     await flush();

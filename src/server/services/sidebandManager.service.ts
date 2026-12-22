@@ -2757,7 +2757,9 @@ export class SidebandManager {
     // The output content guard (audit row 20): what the assistant just SAID is
     // screened in the background. It has already been heard, so this can only
     // respond (steer, mark, tell staff), and only with
-    // system_config.output_content_guard on; off, it records in shadow.
+    // system_config.output_content_guard on. With it off the call returns at
+    // once and makes no moderation call, unless output_content_guard_shadow
+    // is on (then it records in shadow, within the guard's own call budget).
     void import('./outputContentGuard.service.js')
       .then((guard) => guard.screenVoiceAssistantTurn(sessionId, text, 'live'))
       .catch((err: unknown) => console.error('[Live] output content guard could not be started:', err));

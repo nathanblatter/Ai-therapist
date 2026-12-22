@@ -26,7 +26,7 @@ vi.mock('./outputContentGuard.service.js', () => ({ mayStoreArtefact: mayStoreAr
 vi.mock('../db/config.queries.js', () => ({ getSystemConfigByKey: vi.fn() }));
 
 import { buildConversationText, isJunkSessionName, generateSessionName } from './sessionName.service.js';
-import { _setOutputGuardForTests } from '../utils/outputGuardSwitch.js';
+import { _setOutputGuardForTests, _setOutputGuardShadowForTests } from '../utils/outputGuardSwitch.js';
 
 beforeEach(() => {
   createMock.mockReset();
@@ -36,6 +36,7 @@ beforeEach(() => {
   updateSessionNameMock.mockResolvedValue({});
   mayStoreArtefactMock.mockReset().mockResolvedValue(true);
   _setOutputGuardForTests(null);
+  _setOutputGuardShadowForTests(null);
 });
 
 describe('buildConversationText', () => {
@@ -113,7 +114,16 @@ describe('generateSessionName and the output content guard (audit row 20)', () =
     createMock.mockResolvedValue({ choices: [{ message: { content: title } }] });
   };
 
-  it('switch off: the title is stored without waiting for the screen, whatever the screen would say', async () => {
+  it('both switches off: the title is stored and the guard is never touched (no moderation call)', async () => {
+    withTitle('Coping with work anxiety');
+    await expect(generateSessionName('s1')).resolves.toBe('Coping with work anxiety');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mayStoreArtefactMock).not.toHaveBeenCalled();
+    expect(updateSessionNameMock).toHaveBeenCalledWith('s1', 'Coping with work anxiety');
+  });
+
+  it('shadow calls on: the title is stored without waiting for the screen, whatever the screen would say', async () => {
+    _setOutputGuardShadowForTests(true);
     withTitle('Coping with work anxiety');
     // A screen that never answers: nothing on this path waits for it.
     mayStoreArtefactMock.mockReturnValue(new Promise(() => {}));

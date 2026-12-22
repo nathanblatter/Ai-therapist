@@ -145,6 +145,11 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
     what: 'assistant output screened for self-harm means, dose or method information: withheld (chat), steered (voice)',
   },
   {
+    key: 'output_content_guard_shadow',
+    field: 'enabled',
+    what: 'with the output guard off: shadow screens of voice turns and artefacts may make their own moderation calls',
+  },
+  {
     key: 'video_input_prototype',
     field: 'enabled',
     what: 'camera input prototype (stage only, demo and sandbox accounts; not part of the study)',

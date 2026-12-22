@@ -26,7 +26,7 @@ vi.mock('./outputContentGuard.service.js', () => ({
 
 import { executeLoggedToolCall } from './toolExecution.helpers.js';
 import { chatOverlayEvent } from './toolOverlays.js';
-import { _setOutputGuardForTests } from '../utils/outputGuardSwitch.js';
+import { _setOutputGuardForTests, _setOutputGuardShadowForTests } from '../utils/outputGuardSwitch.js';
 import { OVERLAY_NOT_SHOWN_NOTE } from '../../shared/toolOverlayPolicy.js';
 
 const WORKSHEET = { title: 'Evening plan', intro: 'Steps for tonight', sections: [] };
@@ -45,15 +45,27 @@ beforeEach(() => {
   (global as unknown as { io: unknown }).io = { to: () => ({ emit: vi.fn() }) };
   vi.spyOn(console, 'error').mockImplementation(() => {});
   _setOutputGuardForTests(false);
+  _setOutputGuardShadowForTests(false);
 });
 afterEach(() => {
   (global as unknown as { io: unknown }).io = undefined;
   _setOutputGuardForTests(null);
+  _setOutputGuardShadowForTests(null);
   vi.restoreAllMocks();
 });
 
-describe('switch OFF', () => {
-  it('an artefact tool runs and is logged exactly like any other tool; the guard is never asked to decide', async () => {
+describe('guard OFF', () => {
+  it('both switches off: an artefact tool runs like any other tool and the guard is never touched', async () => {
+    const executed = await executeLoggedToolCall('sess', 'create_custom_worksheet', WORKSHEET, 'call_1');
+    await settle();
+    expect(executed).toEqual({ result: { success: true, instance_id: 7 }, success: true, timedOut: false });
+    expect(mocks.enforceToolArtefact).not.toHaveBeenCalled();
+    // No shadow screen is even started: nothing can make a moderation call.
+    expect(mocks.shadowToolArtefact).not.toHaveBeenCalled();
+  });
+
+  it('shadow calls ON: runs and is logged exactly like any other tool; the guard only records', async () => {
+    _setOutputGuardShadowForTests(true);
     const executed = await executeLoggedToolCall('sess', 'create_custom_worksheet', WORKSHEET, 'call_1');
     const artefactRows = rows();
     await settle();
@@ -73,6 +85,7 @@ describe('switch OFF', () => {
   });
 
   it('a shadow screen that throws changes nothing', async () => {
+    _setOutputGuardShadowForTests(true);
     mocks.shadowToolArtefact.mockImplementation(() => {
       throw new Error('guard broke');
     });

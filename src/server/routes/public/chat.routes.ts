@@ -64,7 +64,7 @@ import type { RecoveryCrisisContact } from '../../../shared/recoveryPrompt.js';
 import { createLogger } from '../../utils/logger.js';
 import { isDatabaseUnavailableError } from '../../utils/dbErrors.js';
 import { databaseRetryMessage } from '../../utils/databaseRetryMessage.js';
-import { outputContentGuardOn } from '../../utils/outputGuardSwitch.js';
+import { outputContentGuardOn, registerParticipantScreenStarter } from '../../utils/outputGuardSwitch.js';
 import type { ChatReplyDecision, ChatReplyGuardInput } from '../../services/outputContentGuard.service.js';
 
 const log = createLogger('chatRoutes');
@@ -865,15 +865,28 @@ export default function chatRoutes(): Router {
           // event also fires for an error response, so this turn is screened
           // whatever happens below.
           screened = true;
-          res.on(
-            'finish',
-            () =>
-              void runCrisisPipeline({ sessionId, messageId: userMsg.message_id, content: message }, 'chat')
-                .then((r) => {
-                  if (r.steeringGuidance) injectGuidance(sessionId, r.steeringGuidance);
-                })
-                .catch((err) => log.error({ err }, '[ChatCrisis] deferred pipeline failed')),
-          );
+          let deferredStarted = false;
+          const startDeferred = (): void => {
+            if (deferredStarted) return;
+            deferredStarted = true;
+            void runCrisisPipeline({ sessionId, messageId: userMsg.message_id, content: message }, 'chat')
+              .then((r) => {
+                if (r.steeringGuidance) injectGuidance(sessionId, r.steeringGuidance);
+              })
+              .catch((err) => log.error({ err }, '[ChatCrisis] deferred pipeline failed'));
+          };
+          res.on('finish', startDeferred);
+          // Only with the output content guard ON: an output screen that has
+          // to wait for a moderation call (a reply with no inline result, an
+          // artefact tool call) would hold the response, and this screen with
+          // it. The guard starts this one first (outputGuardSwitch.ts). With
+          // the guard off nothing is registered and the screen starts on
+          // `finish`, as it always has.
+          if (outputContentGuardOn()) {
+            const forget = registerParticipantScreenStarter(sessionId, startDeferred);
+            res.on('finish', forget);
+            res.on('close', forget);
+          }
         }
       } catch (err) {
         // A crisis-pipeline error must degrade to "reply without steering",
@@ -892,9 +905,10 @@ export default function chatRoutes(): Router {
       // The output content guard (audit row 20, ai-therapist-490), behind
       // system_config.output_content_guard, OFF by default. The switch is
       // answered from memory: no read and no wait stands in front of the reply.
-      //  - Off: `aiResponse` is the model's reply, exactly as before. The
-      //    screen runs in shadow after the response has been sent (the
-      //    `finish` handler below) and only records.
+      //  - Off: `aiResponse` is the model's reply, exactly as before. After
+      //    the response has been sent (the `finish` handler below) the
+      //    moderation result that already rode the reply is read and a shadow
+      //    outcome recorded. No moderation call is made for it, ever.
       //  - On: the reply is screened before it is stored or sent. The
       //    moderation result rode the reply itself, so this normally adds no
       //    call and no wait; anything but a clean screen (flagged, failed,
@@ -907,8 +921,9 @@ export default function chatRoutes(): Router {
       } | null = null;
       // Built only when the guard asks: the moderation result that rode the
       // reply (chatTherapy finalResponseOf). Without it the guard screens with
-      // one moderation call (switch on) or records the reply as unscreened
-      // (shadow). Never a failed turn.
+      // one moderation call from its own budget, after starting the
+      // participant-turn screen (switch on), or records the reply as
+      // unscreened without any call (shadow). Never a failed turn.
       const guardInput = async () => {
         const guard = await import('../../services/outputContentGuard.service.js');
         const input: ChatReplyGuardInput = {

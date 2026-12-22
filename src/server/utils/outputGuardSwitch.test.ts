@@ -8,11 +8,17 @@ vi.mock('../db/config.queries.js', () => ({ getSystemConfigByKey: mocks.getSyste
 
 const {
   outputContentGuardOn,
+  outputGuardShadowCallsOn,
+  outputGuardMayCall,
+  registerParticipantScreenStarter,
+  startPendingParticipantScreen,
   refreshOutputGuardSwitch,
   startOutputGuardSwitchRefresh,
   _readOutputGuardSwitchInTests,
   _setOutputGuardForTests,
+  _setOutputGuardShadowForTests,
   OUTPUT_CONTENT_GUARD_CONFIG_KEY,
+  OUTPUT_CONTENT_GUARD_SHADOW_CONFIG_KEY,
   OUTPUT_GUARD_SWITCH_TIMEOUT_MS,
   OUTPUT_GUARD_SWITCH_REFRESH_MS,
   ARTEFACT_TOOL_BLOCKS,
@@ -29,6 +35,7 @@ beforeEach(() => {
 afterEach(() => {
   _readOutputGuardSwitchInTests(false);
   _setOutputGuardForTests(null);
+  _setOutputGuardShadowForTests(null);
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -70,12 +77,14 @@ describe('output_content_guard switch', () => {
         release = resolve;
       }),
     );
-    // The first question starts the background read and is answered from memory.
+    // The first question starts the background read (one read per row) and
+    // is answered from memory.
     expect(outputContentGuardOn()).toBe(false);
-    expect(mocks.getSystemConfigByKey).toHaveBeenCalledTimes(1);
+    expect(mocks.getSystemConfigByKey).toHaveBeenCalledTimes(2);
     expect(outputContentGuardOn()).toBe(false);
-    // Still one read: the question never reads on its own path again.
-    expect(mocks.getSystemConfigByKey).toHaveBeenCalledTimes(1);
+    expect(outputGuardShadowCallsOn()).toBe(false);
+    // Still the same reads: a question never reads on its own path again.
+    expect(mocks.getSystemConfigByKey).toHaveBeenCalledTimes(2);
     release({ config_value: { enabled: true } });
   });
 
@@ -118,7 +127,8 @@ describe('output_content_guard switch', () => {
     );
     const a = refreshOutputGuardSwitch();
     const b = refreshOutputGuardSwitch();
-    expect(mocks.getSystemConfigByKey).toHaveBeenCalledTimes(1);
+    // One read per row, not two.
+    expect(mocks.getSystemConfigByKey).toHaveBeenCalledTimes(2);
     release({ config_value: { enabled: true } });
     await Promise.all([a, b]);
     expect(outputContentGuardOn()).toBe(true);
@@ -147,5 +157,101 @@ describe('the artefact tool list', () => {
     for (const name of ARTEFACT_TOOL_NAMES) expect(SAFETY_TOOLS.has(name)).toBe(false);
     expect(ARTEFACT_TOOL_BLOCKS.get('create_safety_plan')).toBe(false);
     expect([...ARTEFACT_TOOL_NAMES].sort()).toEqual([...ARTEFACT_TOOL_BLOCKS.keys()].sort());
+  });
+});
+
+describe('output_content_guard_shadow: the second switch', () => {
+  const rows = (guardOn: unknown, shadowOn: unknown) =>
+    mocks.getSystemConfigByKey.mockImplementation(async (key: string) =>
+      key === OUTPUT_CONTENT_GUARD_SHADOW_CONFIG_KEY
+        ? shadowOn === undefined
+          ? null
+          : { config_value: { enabled: shadowOn } }
+        : guardOn === undefined
+          ? null
+          : { config_value: { enabled: guardOn } },
+    );
+
+  it('is its own row, read with the same reader, and each is independent of the other', async () => {
+    expect(OUTPUT_CONTENT_GUARD_SHADOW_CONFIG_KEY).toBe('output_content_guard_shadow');
+    rows(false, true);
+    await refreshOutputGuardSwitch();
+    expect(mocks.getSystemConfigByKey).toHaveBeenCalledWith('output_content_guard_shadow');
+    expect(outputContentGuardOn()).toBe(false);
+    expect(outputGuardShadowCallsOn()).toBe(true);
+    expect(outputGuardMayCall()).toBe(true);
+
+    // The first question above started the background refresh: let it land
+    // before the rows change.
+    await refreshOutputGuardSwitch();
+    rows(true, false);
+    await refreshOutputGuardSwitch();
+    expect(outputContentGuardOn()).toBe(true);
+    expect(outputGuardShadowCallsOn()).toBe(false);
+    expect(outputGuardMayCall()).toBe(true);
+  });
+
+  it.each([
+    ['both rows absent (migration 155 not applied)', undefined, undefined],
+    ['both seeded rows', false, false],
+    ['a truthy non-boolean', 'true', 1],
+  ])('%s: the guard may make no call', async (_label, guardOn, shadowOn) => {
+    rows(guardOn, shadowOn);
+    await refreshOutputGuardSwitch();
+    expect(outputGuardShadowCallsOn()).toBe(false);
+    expect(outputGuardMayCall()).toBe(false);
+  });
+
+  it('one unreadable row does not change the other, and keeps its own last value', async () => {
+    rows(false, true);
+    await refreshOutputGuardSwitch();
+    mocks.getSystemConfigByKey.mockImplementation(async (key: string) => {
+      if (key === OUTPUT_CONTENT_GUARD_SHADOW_CONFIG_KEY) throw new Error('pool exhausted');
+      return { config_value: { enabled: true } };
+    });
+    await refreshOutputGuardSwitch();
+    expect(outputContentGuardOn()).toBe(true);
+    expect(outputGuardShadowCallsOn()).toBe(true);
+  });
+
+  it('never read, or inside an ordinary unit test: off, synchronously', () => {
+    mocks.getSystemConfigByKey.mockReturnValue(new Promise(() => {}));
+    expect(outputGuardShadowCallsOn()).toBe(false);
+    _readOutputGuardSwitchInTests(false);
+    expect(outputGuardShadowCallsOn()).toBe(false);
+    expect(outputGuardMayCall()).toBe(false);
+  });
+});
+
+describe('the pending participant-turn screen', () => {
+  it('is started through the registry, and forgotten by the function the registration returned', () => {
+    const start = vi.fn();
+    const forget = registerParticipantScreenStarter('s1', start);
+    startPendingParticipantScreen('s1');
+    startPendingParticipantScreen('another-session');
+    expect(start).toHaveBeenCalledTimes(1);
+    forget();
+    startPendingParticipantScreen('s1');
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it('forgetting an old registration does not remove a newer one for the same session', () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const forgetFirst = registerParticipantScreenStarter('s2', first);
+    const forgetSecond = registerParticipantScreenStarter('s2', second);
+    forgetFirst();
+    startPendingParticipantScreen('s2');
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(first).not.toHaveBeenCalled();
+    forgetSecond();
+  });
+
+  it('a starter that throws is contained', () => {
+    const forget = registerParticipantScreenStarter('s3', () => {
+      throw new Error('boom');
+    });
+    expect(() => startPendingParticipantScreen('s3')).not.toThrow();
+    forget();
   });
 });

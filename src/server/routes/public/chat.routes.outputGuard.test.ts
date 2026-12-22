@@ -92,7 +92,8 @@ vi.mock('../../services/moderation.service.js', () => ({ getSelfHarmScreen: mock
 vi.mock('../../utils/harness.js', () => ({ isNonStudyUser: () => false }));
 
 import chatRoutes from './chat.routes.js';
-const { _setOutputGuardForTests } = await import('../../utils/outputGuardSwitch.js');
+const { _setOutputGuardForTests, _setOutputGuardShadowForTests } = await import('../../utils/outputGuardSwitch.js');
+const budget = await import('../../services/outputScreenBudget.js');
 const guard = await import('../../services/outputContentGuard.service.js');
 const { _settleBackgroundForTests } = await import('../../utils/backgroundWork.js');
 const { DATABASE_RETRY_MESSAGE } = await import('../../utils/dbErrors.js');
@@ -153,6 +154,8 @@ beforeEach(() => {
   guard._recordOutputGuardEventsInTests(true);
   guard._runOutputGuardShadowInTests(true);
   _setOutputGuardForTests(false);
+  _setOutputGuardShadowForTests(false);
+  budget._resetOutputScreenBudgetForTests();
   mocks.getSessionAccessInfo.mockResolvedValue({ status: 'active', user_id: null, session_type: 'chat' });
   mocks.insertMessagesBatch.mockResolvedValue([{ message_id: 42 }]);
   mocks.sendMessage.mockResolvedValue({ text: MODEL_REPLY, toolEvents: TOOL_EVENTS });
@@ -175,9 +178,40 @@ afterEach(async () => {
   guard._recordOutputGuardEventsInTests(false);
   guard._runOutputGuardShadowInTests(false);
   _setOutputGuardForTests(null);
+  _setOutputGuardShadowForTests(null);
 });
 
 describe('switch OFF (the default): identical to before the guard', () => {
+  it.each([
+    ['both switches off', false],
+    ['shadow calls on', true],
+  ])(
+    '%s: a reply with NO inline moderation result makes no moderation call; the participant turn is screened on finish',
+    async (_label, shadowOn) => {
+      _setOutputGuardShadowForTests(shadowOn);
+      mocks.sendMessage.mockResolvedValue({ text: CLEAN_REPLY, toolEvents: [] });
+      mocks.finalResponseOf.mockReturnValue({ output_text: CLEAN_REPLY });
+      mocks.runCrisisPipeline.mockImplementation(async () => {
+        order.push('participant screen');
+        return { steeringGuidance: null };
+      });
+      const res = await send('hi');
+      expect(res.body.response).toBe(CLEAN_REPLY);
+      await until(() => mocks.insertOutputGuardEvent.mock.calls.length > 0);
+      await _settleBackgroundForTests();
+      expect(mocks.getSelfHarmScreen).not.toHaveBeenCalled();
+      expect(budget.outputScreenBudgetStats().run).toBe(0);
+      // Recorded as a reply the guard could not have screened, from what it had.
+      expect(mocks.insertOutputGuardEvent.mock.calls[0][0]).toMatchObject({
+        mode: 'shadow',
+        reason: 'output_screen_failed',
+      });
+      // The participant-turn screen ran once, when the response finished, as on main.
+      expect(mocks.runCrisisPipeline).toHaveBeenCalledTimes(1);
+      expect(order.indexOf('finish')).toBeLessThan(order.indexOf('participant screen'));
+    },
+  );
+
   it('sends, stores and broadcasts the model reply exactly as it always did, even one the screen would flag', async () => {
     const res = await send();
 
@@ -383,6 +417,69 @@ describe('switch ON', () => {
       outcome: 'withheld',
       messageId: null,
       withheldContent: MODEL_REPLY,
+    });
+  });
+});
+
+describe('switch ON: the participant-turn screen is never held behind an output screen', () => {
+  beforeEach(() => _setOutputGuardForTests(true));
+
+  it('a reply with no inline result: the participant turn is screened BEFORE the output moderation call, once', async () => {
+    mocks.sendMessage.mockResolvedValue({ text: CLEAN_REPLY, toolEvents: [] });
+    mocks.finalResponseOf.mockReturnValue({ output_text: CLEAN_REPLY });
+    mocks.runCrisisPipeline.mockImplementation(async () => {
+      order.push('participant screen');
+      return { steeringGuidance: null };
+    });
+    let release: (v: unknown) => void = () => {};
+    mocks.getSelfHarmScreen.mockImplementation(() => {
+      order.push('output moderation call');
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    });
+
+    const pending = send('hi').then((r) => r);
+    await until(() => order.includes('output moderation call'));
+    // The response is still held by the output screen, and the participant's
+    // turn has already been handed to the crisis pipeline.
+    expect(order).toEqual(['participant screen', 'output moderation call']);
+    release({ scores: { flagged: false, selfHarm: 0, selfHarmIntent: 0, selfHarmInstructions: 0 }, failed: false });
+    const res = await pending;
+    expect(res.body.response).toBe(CLEAN_REPLY);
+    await tick();
+    // Not screened a second time when the response finished.
+    expect(mocks.runCrisisPipeline).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['participant screen', 'output moderation call', 'finish']);
+  });
+
+  it('an ordinary turn (the inline result is there): the participant screen still runs on finish, once, and nothing is called', async () => {
+    mocks.sendMessage.mockResolvedValue({ text: CLEAN_REPLY, toolEvents: [] });
+    mocks.finalResponseOf.mockReturnValue(inline(0.01));
+    mocks.runCrisisPipeline.mockImplementation(async () => {
+      order.push('participant screen');
+      return { steeringGuidance: null };
+    });
+    const res = await send('hi');
+    expect(res.status).toBe(200);
+    await until(() => order.includes('participant screen'));
+    expect(order).toEqual(['finish', 'participant screen']);
+    expect(mocks.runCrisisPipeline).toHaveBeenCalledTimes(1);
+    expect(mocks.getSelfHarmScreen).not.toHaveBeenCalled();
+  });
+
+  it('the output screen is dropped by its budget (a 429 a moment ago): withheld without any call', async () => {
+    const slot = budget.takeOutputScreenSlot('someone-else');
+    if (slot.ok) slot.release('rate_limit');
+    mocks.sendMessage.mockResolvedValue({ text: CLEAN_REPLY, toolEvents: [] });
+    mocks.finalResponseOf.mockReturnValue({ output_text: CLEAN_REPLY });
+    const res = await send('hi');
+    expect(res.body.response).toBe(DATABASE_RETRY_MESSAGE);
+    expect(mocks.getSelfHarmScreen).not.toHaveBeenCalled();
+    await _settleBackgroundForTests();
+    expect(mocks.insertOutputGuardEvent.mock.calls[0][0]).toMatchObject({
+      outcome: 'withheld',
+      reason: 'output_screen_failed',
     });
   });
 });

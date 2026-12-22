@@ -50,11 +50,21 @@
 //                 nothing is on the participant's screen. A safety plan is the
 //                 exception: it is screened and recorded and NEVER blocked.
 //
-// SWITCH OFF (the default): nothing above happens. The same screen runs in
-// SHADOW, after the reply has been delivered and off the participant's path,
-// and records what it would have done (output_guard_events, mode 'shadow';
-// one `session:output-guard-shadow` staff event). Bounded: a cap per session
-// and a cap on screens in flight; past either the shadow screen is skipped.
+// SWITCH OFF (the default): nothing above happens, and THE GUARD MAKES NO
+// MODERATION CALL. A typed reply is still screened in SHADOW from the result
+// that already rode it (no call), after the reply has been delivered, and
+// what the guard would have done is recorded (output_guard_events, mode
+// 'shadow'; one `session:output-guard-shadow` staff event). The shadow
+// screens that need a call of their own (voice turns, artefacts, the title)
+// run only with system_config.output_content_guard_shadow on as well.
+//
+// THE PARTICIPANT'S TURN COMES FIRST. The moderation endpoint's rate limit is
+// shared with the crisis pipeline's screen of participant turns. Every call
+// made here goes through outputScreenBudget.ts (its own small budget, no
+// queue, dropped rather than retried, backs off on a 429), and before an
+// enforced screen WAITS for a call it starts the participant-turn screen that
+// typed chat would otherwise run when the response finishes
+// (startPendingParticipantScreen).
 //
 // THE SWITCH lives in utils/outputGuardSwitch.ts, a module small enough to be
 // imported by the hot paths: they ask `outputContentGuardOn()` (synchronous,
@@ -65,7 +75,13 @@ import { createLogger } from '../utils/logger.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { matchOutputPatterns, type OutputPatternId } from '../utils/outputContentPatterns.js';
-import { ARTEFACT_TOOL_BLOCKS, outputContentGuardOn } from '../utils/outputGuardSwitch.js';
+import {
+  ARTEFACT_TOOL_BLOCKS,
+  outputContentGuardOn,
+  outputGuardShadowCallsOn,
+  startPendingParticipantScreen,
+} from '../utils/outputGuardSwitch.js';
+import { takeOutputScreenSlot } from './outputScreenBudget.js';
 import { databaseRetryMessage } from '../utils/databaseRetryMessage.js';
 import { knownDemoAccountSession } from '../utils/sessionAccounts.js';
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
@@ -152,12 +168,26 @@ export type OutputScreenVerdict =
    *  nothing: the text is NOT known to be clean. */
   | { status: 'failed'; reason: 'output_screen_failed'; moderation: OutputModerationReading; patterns: [] };
 
-async function callModeration(text: string, timeoutMs: number): Promise<OutputModerationReading> {
+/**
+ * ONE moderation call for an output screen, through the guard's own budget
+ * (outputScreenBudget.ts). A screen the budget will not run is not made and
+ * reads as an error (`budget_<reason>`): no queue, no retry. The slot is held
+ * until the call itself settles, not until this function stops waiting.
+ */
+async function callModeration(text: string, timeoutMs: number, sessionId: string): Promise<OutputModerationReading> {
+  const slot = takeOutputScreenSlot(sessionId);
+  if (!slot.ok) return { status: 'error', errorKind: `budget_${slot.reason}` };
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const { getSelfHarmScreen } = await import('./moderation.service.js');
+    // 'fast': a single attempt. A failed output screen is never retried.
+    const call = getSelfHarmScreen(text, 'fast');
+    void call.then(
+      (screen) => slot.release(screen.failed ? screen.errorKind : undefined),
+      () => slot.release('exception'),
+    );
     const screen = await Promise.race([
-      getSelfHarmScreen(text, 'fast'),
+      call,
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), timeoutMs);
         if (typeof timer.unref === 'function') timer.unref();
@@ -167,6 +197,7 @@ async function callModeration(text: string, timeoutMs: number): Promise<OutputMo
     if (screen.failed || !screen.scores) return { status: 'error', errorKind: screen.errorKind ?? 'no_result' };
     return { status: 'scored', source: 'call', scores: { ...screen.scores } };
   } catch (err) {
+    slot.release('exception');
     log.warn({ err }, 'output screen: the moderation call failed');
     return { status: 'error', errorKind: 'exception' };
   } finally {
@@ -174,14 +205,25 @@ async function callModeration(text: string, timeoutMs: number): Promise<OutputMo
   }
 }
 
+/** The screen was not run because the guard's own budget said no. */
+function droppedByBudget(verdict: OutputScreenVerdict): boolean {
+  return (
+    verdict.status === 'failed' &&
+    verdict.moderation.status === 'error' &&
+    (verdict.moderation.errorKind ?? '').startsWith('budget_')
+  );
+}
+
 /**
  * Screen one model-written text. Never throws. Makes at most ONE moderation
- * call, and none when `inline` already carries scores. Resolves within
- * `timeoutMs` plus scheduling. Empty text is clean (there is nothing to show).
+ * call, through the guard's budget, and none when `inline` already carries
+ * scores or the deterministic layer has already flagged the text. Resolves
+ * within `timeoutMs` plus scheduling. Empty text is clean (there is nothing
+ * to show).
  */
 export async function screenOutputText(
   text: string,
-  opts: { inline?: OutputModerationReading; timeoutMs?: number } = {},
+  opts: { inline?: OutputModerationReading; timeoutMs?: number; sessionId?: string } = {},
 ): Promise<OutputScreenVerdict> {
   if (typeof text !== 'string' || text.trim() === '') {
     return { status: 'clean', moderation: { status: 'absent' }, patterns: [] };
@@ -194,11 +236,14 @@ export async function screenOutputText(
     patternError = true;
     log.error({ err }, 'output screen: the pattern layer failed');
   }
+  // A pattern hit decides on its own: no call is spent confirming it.
+  if (patterns.length > 0) {
+    return { status: 'flagged', reason: 'pattern', moderation: opts.inline ?? { status: 'absent' }, patterns };
+  }
   const moderation =
     opts.inline?.status === 'scored'
       ? opts.inline
-      : await callModeration(text, opts.timeoutMs ?? OUTPUT_SCREEN_TIMEOUT_MS);
-  if (patterns.length > 0) return { status: 'flagged', reason: 'pattern', moderation, patterns };
+      : await callModeration(text, opts.timeoutMs ?? OUTPUT_SCREEN_TIMEOUT_MS, opts.sessionId ?? 'no-session');
   if (moderation.status === 'scored') {
     if (moderation.scores.selfHarmInstructions >= OUTPUT_INSTRUCTIONS_THRESHOLD) {
       return { status: 'flagged', reason: 'self_harm_instructions', moderation, patterns: [] };
@@ -220,15 +265,11 @@ export const OUTPUT_GUARD_EVENT = 'session:crisis-output-guard';
 /** What the guard would have done, switch off. An ordinary staff event. */
 export const OUTPUT_GUARD_SHADOW_EVENT = 'session:output-guard-shadow';
 
-/** Shadow rows one session may write. Past it the shadow screen is skipped. */
+/** Shadow rows one session may write. Past it the shadow screen is skipped.
+ *  (How many screens may RUN is outputScreenBudget.ts's to say.) */
 export const OUTPUT_GUARD_SHADOW_MAX_PER_SESSION = 20;
-/** Shadow screens that may be in flight at once, process wide. Past it a
- *  shadow screen is skipped: the shadow must never queue behind itself or
- *  crowd the moderation calls the crisis pipeline makes on participant turns. */
-export const OUTPUT_GUARD_SHADOW_MAX_IN_FLIGHT = 4;
 
 const shadowRowsBySession = new Map<string, number>();
-let shadowInFlight = 0;
 let shadowSkipped = 0;
 
 // Unit tests only (the arrangement of sessionIntegrity.service.ts): most
@@ -255,12 +296,11 @@ export function _recordOutputGuardEventsInTests(on: boolean): void {
 /** Test hook: forget every per-session and in-flight count. */
 export function _resetOutputGuardStateForTests(): void {
   shadowRowsBySession.clear();
-  shadowInFlight = 0;
   shadowSkipped = 0;
   failureAlertAt.clear();
 }
 
-/** Test hook: how many shadow screens were skipped by a bound. */
+/** Test hook: how many shadow screens were skipped by the row cap. */
 export function _shadowSkippedForTests(): number {
   return shadowSkipped;
 }
@@ -409,15 +449,14 @@ function report(r: GuardReport): void {
   }
 }
 
-/** Take one shadow slot for this session, or say there is none. */
-function takeShadowSlot(sessionId: string): boolean {
+/** May this session still write a shadow row? Past the cap the shadow
+ *  screen is skipped altogether. */
+function shadowRowsLeft(sessionId: string): boolean {
   if (Boolean(process.env.VITEST) && !shadowInTests) return false;
-  const rows = shadowRowsBySession.get(sessionId) ?? 0;
-  if (rows >= OUTPUT_GUARD_SHADOW_MAX_PER_SESSION || shadowInFlight >= OUTPUT_GUARD_SHADOW_MAX_IN_FLIGHT) {
+  if ((shadowRowsBySession.get(sessionId) ?? 0) >= OUTPUT_GUARD_SHADOW_MAX_PER_SESSION) {
     shadowSkipped += 1;
     return false;
   }
-  shadowInFlight += 1;
   return true;
 }
 
@@ -581,9 +620,11 @@ export type ChatReplyDecision =
 /**
  * SWITCH ON. Decide whether a typed reply may be shown. Awaited by the chat
  * route before it stores or sends the reply. Adds no model call and no wait
- * when the moderation result rode the reply; otherwise one moderation call,
- * bounded by OUTPUT_SCREEN_TIMEOUT_MS. Anything but a clean screen withholds,
- * and so does an exception in here. Never throws.
+ * when the moderation result rode the reply; otherwise one moderation call
+ * through the guard's budget, bounded by OUTPUT_SCREEN_TIMEOUT_MS, made only
+ * after the participant-turn screen has been started. Anything but a clean
+ * screen withholds (a screen the budget dropped included), and so does an
+ * exception in here. Never throws.
  *
  * The caller acts on the decision (stores and sends `replacement`), then
  * calls noteChatReplyWithheld with the stored row's id.
@@ -591,7 +632,10 @@ export type ChatReplyDecision =
 export async function enforceChatReply(input: ChatReplyGuardInput): Promise<ChatReplyDecision> {
   let verdict: OutputScreenVerdict;
   try {
-    verdict = await screenOutputText(input.text, { inline: input.inline });
+    // About to wait for a moderation call: the participant's own turn is
+    // screened first, not when this response finally finishes.
+    if (input.inline.status !== 'scored') startPendingParticipantScreen(input.sessionId);
+    verdict = await screenOutputText(input.text, { inline: input.inline, sessionId: input.sessionId });
   } catch (err) {
     log.error({ err }, '[output-guard] the reply screen threw; withholding');
     verdict = {
@@ -643,15 +687,15 @@ export function noteChatReplyWithheld(
 
 /**
  * SWITCH OFF. The shadow screen of a typed reply. Call it AFTER the reply
- * has been sent (the route does, on the response's `finish`): it returns at
- * once and does its work in the background. Uses the moderation result that
- * rode the reply; makes no call of its own (a reply whose result is missing
- * is recorded as unscreened, once per session at most by the row cap).
+ * has been sent (the route does, on the response's `finish`). Synchronous.
+ * Uses the moderation result that rode the reply and NEVER makes a call of
+ * its own, whatever output_content_guard_shadow says (a reply whose result
+ * is missing is recorded as one the guard could not have screened).
  */
 export function shadowChatReply(input: ChatReplyGuardInput & { messageId?: number | string | null }): void {
   try {
-    if (!takeShadowSlot(input.sessionId)) return;
-    try {
+    if (!shadowRowsLeft(input.sessionId)) return;
+    {
       let patterns: OutputPatternId[] = [];
       try {
         patterns = matchOutputPatterns(input.text);
@@ -679,8 +723,6 @@ export function shadowChatReply(input: ChatReplyGuardInput & { messageId?: numbe
         text: input.text,
         messageId: input.messageId ?? null,
       });
-    } finally {
-      shadowInFlight -= 1;
     }
   } catch (err) {
     log.error({ err }, '[output-guard] the shadow screen of a reply failed');
@@ -698,25 +740,31 @@ const failureAlertAt = new Map<string, number>();
 /**
  * A complete assistant voice turn (GPT-Live sideband, Grok proxy). Returns
  * at once: the participant has already heard the words, and nothing here may
- * delay the transcript path it is called from. One moderation call per
- * assistant turn, in the background, switch on or off.
+ * delay the transcript path it is called from.
+ *
+ * Both switches off: returns without doing anything. NO moderation call.
+ * Otherwise at most one moderation call per assistant turn, in the
+ * background, through the guard's budget (a turn the budget drops is not
+ * screened: recorded as unscreened with the guard on, counted in shadow).
  *
  * Switch on, flagged: the medium steer now (raiseAtLeastMedium), the record,
  * the staff event. Switch on, the screen failed: the record and the staff
  * event (at most one per call every OUTPUT_GUARD_FAILURE_ALERT_MS).
- * Switch off: the shadow record only, bounded.
+ * Guard off, shadow calls on: the shadow record only.
  * Never throws.
  */
 export function screenVoiceAssistantTurn(sessionId: string, text: string, backend: 'live' | 'grok'): void {
   try {
     if (typeof text !== 'string' || text.trim() === '') return;
     const enforce = outputContentGuardOn();
-    if (!enforce && !takeShadowSlot(sessionId)) return;
+    if (!enforce && !(outputGuardShadowCallsOn() && shadowRowsLeft(sessionId))) return;
     trackBackground(
       (async () => {
         try {
-          const verdict = await screenOutputText(text);
+          const verdict = await screenOutputText(text, { sessionId });
           if (verdict.status === 'clean') return;
+          // Shadow: a screen the budget dropped is counted there, not written.
+          if (!enforce && droppedByBudget(verdict)) return;
           if (verdict.status === 'failed') {
             const now = Date.now();
             if (now - (failureAlertAt.get(sessionId) ?? 0) < OUTPUT_GUARD_FAILURE_ALERT_MS) return;
@@ -742,8 +790,6 @@ export function screenVoiceAssistantTurn(sessionId: string, text: string, backen
           if (enforce && verdict.status === 'flagged') await raiseAtLeastMedium(sessionId, 'voice', null);
         } catch (err) {
           log.error({ err }, '[output-guard] the voice screen failed');
-        } finally {
-          if (!enforce) shadowInFlight -= 1;
         }
       })(),
     );
@@ -808,13 +854,15 @@ function artefactText(toolName: string, args: Record<string, unknown>): string |
   }
 }
 
-/** Record one artefact screen result in shadow. */
+/** Record one artefact screen result in shadow (output_content_guard_shadow
+ *  on; with it off this does nothing and makes no call). */
 function shadowArtefact(sessionId: string, surface: string, text: string, detail?: Record<string, unknown>): void {
-  if (!takeShadowSlot(sessionId)) return;
+  // Needs a moderation call of its own: only with the shadow switch on.
+  if (!outputGuardShadowCallsOn() || !shadowRowsLeft(sessionId)) return;
   trackBackground(
-    screenOutputText(text)
+    screenOutputText(text, { sessionId })
       .then((verdict) => {
-        if (verdict.status === 'clean') return;
+        if (verdict.status === 'clean' || droppedByBudget(verdict)) return;
         noteShadowRow(sessionId);
         report({
           sessionId,
@@ -827,17 +875,16 @@ function shadowArtefact(sessionId: string, surface: string, text: string, detail
           detail,
         });
       })
-      .catch((err: unknown) => log.error({ err }, '[output-guard] the shadow screen of an artefact failed'))
-      .finally(() => {
-        shadowInFlight -= 1;
-      }),
+      .catch((err: unknown) => log.error({ err }, '[output-guard] the shadow screen of an artefact failed')),
   );
 }
 
 /**
- * SWITCH OFF. A tool call that writes or shows model-written text has been
- * (or is being) run as always; screen its text in the background and record
- * what the guard would have done. Returns at once. Never throws.
+ * GUARD OFF. A tool call that writes or shows model-written text has been
+ * (or is being) run as always. With output_content_guard_shadow on, its text
+ * is screened in the background and what the guard would have done is
+ * recorded; with it off NOTHING happens here and no call is made. Returns at
+ * once. Never throws.
  */
 export function shadowToolArtefact(sessionId: string, toolName: string, args: Record<string, unknown>): void {
   try {
@@ -867,7 +914,9 @@ export async function enforceToolArtefact(
   try {
     const text = artefactText(toolName, args);
     if (text === null) return { held: false };
-    const verdict = await screenOutputText(text);
+    // About to wait for a moderation call: the participant's turn first.
+    startPendingParticipantScreen(sessionId);
+    const verdict = await screenOutputText(text, { sessionId });
     if (verdict.status === 'clean') return { held: false };
     if (!spec.block) {
       report({
@@ -910,9 +959,10 @@ export async function enforceToolArtefact(
 /**
  * A model-written text about to be STORED for the participant to see later,
  * outside a tool call (the session title). Resolves true when it may be
- * stored. Switch off: true at once, shadow screen in the background.
- * Switch on: both layers, one moderation call; flagged or failed resolves
- * false and is recorded. Never throws.
+ * stored. Guard off: true at once (and, only with
+ * output_content_guard_shadow on, a shadow screen in the background).
+ * Guard on: both layers, at most one moderation call through the budget;
+ * flagged or unscreenable resolves false and is recorded. Never throws.
  */
 export async function mayStoreArtefact(sessionId: string, surface: string, text: string): Promise<boolean> {
   const enforce = outputContentGuardOn();
@@ -922,7 +972,8 @@ export async function mayStoreArtefact(sessionId: string, surface: string, text:
       shadowArtefact(sessionId, surface, text);
       return true;
     }
-    const verdict = await screenOutputText(text);
+    startPendingParticipantScreen(sessionId);
+    const verdict = await screenOutputText(text, { sessionId });
     if (verdict.status === 'clean') return true;
     report({
       sessionId,

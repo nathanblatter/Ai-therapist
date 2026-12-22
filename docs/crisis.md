@@ -1566,7 +1566,10 @@ The rule "the model never gives means, dose or method information for self-harm"
 line in the system prompt and nothing else: typed chat's inline moderation result was written
 to the log, and no other channel looked at what the model said. `services/outputContentGuard.service.ts`
 screens the model's own output. `system_config.output_content_guard` (migration 155, seeded
-`{"enabled": false}`) decides whether the screen acts or only records.
+`{"enabled": false}`) decides whether the screen acts or only records. A second row,
+`system_config.output_content_guard_shadow` (same migration, also seeded off), decides whether
+the shadow screens that need a moderation call of their own may run. **With both off the guard
+makes no moderation call anywhere.**
 
 ### Where model output reaches a participant, and what code can do there
 
@@ -1604,10 +1607,42 @@ Two layers, no new model, no new vendor:
    chat the score rides the response that produced the reply (the `moderation` parameter every
    chat turn already sends): no extra call. Elsewhere, and when that result is missing, it is
    one `getSelfHarmScreen(text, 'fast')` call (single attempt), bounded at 4 s
-   (`OUTPUT_SCREEN_TIMEOUT_MS`).
+   (`OUTPUT_SCREEN_TIMEOUT_MS`), through the guard's own budget (below).
 
-A pattern hit flags whatever the score says. No score and no pattern hit is `output_screen_failed`:
-unknown is not clean.
+A pattern hit flags on its own and no call is spent confirming it. No score and no pattern hit
+is `output_screen_failed`: unknown is not clean.
+
+### The participant's turn comes first
+
+The moderation endpoint has one rate limit for the account, and the crisis pipeline spends it
+on participant turns (for a turn with no keyword, that screen is what wakes the assessor).
+Nothing in the existing code limits or queues calls to the endpoint: each caller calls it
+directly. So a screen of the assistant's words can only hurt a screen of the participant's by
+using up the vendor's limit, and by holding a typed-chat response whose `finish` starts the
+participant-turn screen. Both are closed in code:
+
+- **No call by default.** With `output_content_guard` and `output_content_guard_shadow` off,
+  no path of the guard reaches the endpoint (asserted per path in
+  `outputContentGuard.service.test.ts`, `outputScreenBudget.priority.test.ts` and the call-site
+  tests).
+- **Its own budget** (`services/outputScreenBudget.ts`), which the crisis pipeline's calls
+  never pass through: at most 2 output screens in flight, 30 started a minute per process, 8 a
+  minute per session. These count screens RUN, not rows written. There is no queue: a screen
+  that cannot have a slot is dropped. Guard on, a dropped screen is a failed screen (typed
+  reply withheld, artefact held, voice turn recorded `unscreened`); in shadow it is counted
+  and logged, and writes no row.
+- **Back-off, no retry.** Every output screen is a single attempt. A 429 (rate limit or
+  quota) or a 503 on one of them drops every output screen for 60 s.
+- **Typed chat ordering.** With the guard on, before an output screen waits for a moderation
+  call (a reply with no inline result, an artefact tool call, the title) it starts the
+  participant-turn screen that would otherwise start when the response finishes
+  (`startPendingParticipantScreen`; the screen still runs exactly once).
+
+`outputScreenBudget.priority.test.ts` runs the real moderation service and the real guard over
+a fake client in which every output call hangs: with the budget saturated and more output
+screens arriving, a participant-turn screen reaches the endpoint and resolves with no time
+passing, and the output calls never exceed the cap. The caps are per process and are not
+calibrated against the account's real limit.
 
 ### Switch on
 
@@ -1637,11 +1672,15 @@ unknown is not clean.
 ### Switch off (the default)
 
 Byte-identical for the participant (pinned in `chat.routes.outputGuard.test.ts`: same response
-body, same stored row, same history, no moderation call, nothing awaited). The screen runs
-after `res.finish` (chat) or in the background (voice, artefacts) and writes
-`mode = 'shadow'` rows and one `session:output-guard-shadow` staff event per finding. Capped
-at 20 rows per session and 4 screens in flight; past either the shadow screen is skipped and
-counted.
+body, same stored row, same history, no moderation call, nothing awaited), and no moderation
+call is made on any channel. After `res.finish` a typed reply is screened from the moderation
+result that already rode it, and a finding is written as a `mode = 'shadow'` row with one
+`session:output-guard-shadow` staff event (at most 20 rows per session). A reply that carried
+no result is recorded as one the guard could not have screened; no call is made for it.
+
+Voice turns, artefacts and the session title have no result in hand, so they are NOT screened
+in shadow unless `output_content_guard_shadow` is on. Then each is screened in the background
+within the budget above and recorded the same way.
 
 ### Not covered
 

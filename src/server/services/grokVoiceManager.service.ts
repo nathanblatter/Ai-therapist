@@ -60,7 +60,13 @@ import { pool } from '../config/db.js';
 import { insertMessagesBatch } from '../db/index.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { SAFETY_TOOLS } from './toolSafety.js';
-import { ARTEFACT_TOOL_BLOCKS, ARTEFACT_TOOL_NAMES, outputContentGuardOn } from '../utils/outputGuardSwitch.js';
+import {
+  ARTEFACT_TOOL_BLOCKS,
+  ARTEFACT_TOOL_NAMES,
+  outputContentGuardOn,
+  outputGuardMayCall,
+  outputGuardShadowCallsOn,
+} from '../utils/outputGuardSwitch.js';
 import { OVERLAY_NOT_SHOWN_NOTE } from '../../shared/toolOverlayPolicy.js';
 import { isToolTimeoutError } from './toolTimeouts.js';
 import { reportVoiceToolOutcome, voiceOverlayEvent, withScreenNote } from './toolOverlays.js';
@@ -959,10 +965,14 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
 
     // The output content guard (audit row 20): as on the GPT-Live sideband,
     // the words have already been sent to the browser, so this responds
-    // (switch on) or records in shadow (switch off), in the background.
-    void import('./outputContentGuard.service.js')
-      .then((guard) => guard.screenVoiceAssistantTurn(sessionId, text, 'grok'))
-      .catch((err: unknown) => console.error('[Grok] output content guard could not be started:', err));
+    // (guard on) or records in shadow (output_content_guard_shadow on), in
+    // the background. With both off (the default) nothing is started and no
+    // moderation call is made.
+    if (outputGuardMayCall()) {
+      void import('./outputContentGuard.service.js')
+        .then((guard) => guard.screenVoiceAssistantTurn(sessionId, text, 'grok'))
+        .catch((err: unknown) => console.error('[Grok] output content guard could not be started:', err));
+    }
 
     // Only a turn the model actually finished says anything about a refusal
     // loop; a turn cut short by barge-in or teardown is truncated by us.
@@ -1171,8 +1181,9 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
     let timedOut = false;
     // The output content guard (audit row 20): a tool whose arguments are
     // text the model wrote for the participant. Off (the default): nothing is
-    // awaited and the call runs as before; the screen records in shadow. On:
-    // screened before it runs; a flagged or unscreenable call is not run.
+    // awaited, the call runs as before and no moderation call is made (with
+    // output_content_guard_shadow on as well, the screen records in shadow).
+    // On: screened before it runs; a flagged or unscreenable call is not run.
     let heldByGuard = false;
     if (!failure && ARTEFACT_TOOL_NAMES.has(call.name)) {
       if (guardGated) {
@@ -1184,7 +1195,7 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
           heldByGuard = ARTEFACT_TOOL_BLOCKS.get(call.name) === true;
         }
         if (heldByGuard) result = { success: false, error: OVERLAY_NOT_SHOWN_NOTE };
-      } else {
+      } else if (outputGuardShadowCallsOn()) {
         void import('./outputContentGuard.service.js')
           .then((guard) => guard.shadowToolArtefact(sessionId, call.name, args))
           .catch((err: unknown) => console.error('[Grok] output content guard shadow failed:', err));

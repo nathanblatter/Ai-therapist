@@ -58,10 +58,15 @@ describe.skipIf(!LIVE)('output_guard_events in Postgres (migration 155)', () => 
     await pool.end();
   });
 
-  it('the switch is seeded OFF, with the exact shape the reader expects', async () => {
-    const r = await q(`SELECT config_value FROM system_config WHERE config_key = 'output_content_guard'`);
-    expect(r.rows).toHaveLength(1);
-    expect(r.rows[0].config_value).toEqual({ enabled: false });
+  it('both switches are seeded OFF, with the exact shape the reader expects', async () => {
+    const r = await q(
+      `SELECT config_key, config_value FROM system_config
+        WHERE config_key IN ('output_content_guard', 'output_content_guard_shadow') ORDER BY config_key`,
+    );
+    expect(r.rows).toEqual([
+      { config_key: 'output_content_guard', config_value: { enabled: false } },
+      { config_key: 'output_content_guard_shadow', config_value: { enabled: false } },
+    ]);
   });
 
   it('writes an enforced withhold and reads it back WITHOUT the withheld text', async () => {
