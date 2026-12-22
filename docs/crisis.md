@@ -1364,7 +1364,9 @@ server all read `unknown`. The strip is a reading; it changes no participant-fac
 
 One snapshot, `getHarnessHealth()` in `src/server/services/harnessHealth.service.ts`, served
 at `GET /admin/api/health` (therapist, researcher, caseworker) and as the `health` block of
-`GET /health/deep`. On the deep check it is a reading only: it changes neither the HTTP code
+`GET /health/deep`. The deep check is public, so its block carries only `component`, `status`
+and `since` for each component: no `detail`, no `source`, no error class (a public
+"paging: no_channel_configured" would say the on-call cannot be reached). There it is a reading only: it changes neither the HTTP code
 nor the top-level `status` (a 503 rolls back a deploy and pages through the uptime check), and
 it is bounded at 1.5 s (late = `unknown`). Each entry is
 `{ component, status, since, detail, source }`; `detail` is a short error or state class,

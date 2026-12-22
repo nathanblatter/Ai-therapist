@@ -34,6 +34,12 @@ const HARNESS_OK = {
     source: 'process',
   })),
 };
+/** What the public route may show of a snapshot: component, status, since. */
+const publicView = (h: { status: string; checkedAt: string; components: Array<Record<string, unknown>> }) => ({
+  status: h.status,
+  checkedAt: h.checkedAt,
+  components: h.components.map((c) => ({ component: c.component, status: c.status, since: c.since })),
+});
 const REDACTION_FAILING = {
   status: 'degraded',
   consecutiveFailures: 49,
@@ -110,7 +116,7 @@ describe('health routes', () => {
     pingMock.mockResolvedValue(true);
     const res = await request(app()).get('/health/deep');
     expect(res.status).toBe(200);
-    expect(res.body.health).toEqual(HARNESS_OK);
+    expect(res.body.health).toEqual(publicView(HARNESS_OK));
   });
 
   it('/health/deep stays 200 with status ok when paging, vendor or the assessor is degraded or unknown', async () => {
@@ -131,7 +137,49 @@ describe('health routes', () => {
     const res = await request(app()).get('/health/deep');
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('ok');
-    expect(res.body.health).toEqual(degraded);
+    expect(res.body.health).toEqual(publicView(degraded));
+  });
+
+  it('/health/deep is public: no detail, no source and no error class from the health block', async () => {
+    // "paging: no_channel_configured" on an unauthenticated route would tell
+    // anyone the on-call cannot be reached. Admins read it at /admin/api/health.
+    pingMock.mockResolvedValue(true);
+    harnessMock.mockResolvedValue({
+      status: 'degraded',
+      checkedAt: '2026-12-22T18:00:00.000Z',
+      somethingAddedLater: 'must not leak',
+      components: [
+        {
+          component: 'risk_assessor',
+          status: 'degraded',
+          since: 'a',
+          detail: 'quota:insufficient_quota',
+          source: 'process',
+        },
+        { component: 'redaction', status: 'degraded', since: 'b', detail: 'other:model_not_found', source: 'process' },
+        {
+          component: 'paging',
+          status: 'degraded',
+          since: 'c',
+          detail: 'not_delivered: imessage:http_502',
+          source: 'database',
+          addedLater: 'must not leak',
+        },
+        { component: 'vendor', status: 'degraded', since: 'd', detail: 'mint:http_401', source: 'process' },
+      ],
+    });
+    const res = await request(app()).get('/health/deep');
+    expect(res.status).toBe(200);
+    expect(Object.keys(res.body.health).sort()).toEqual(['checkedAt', 'components', 'status']);
+    expect(res.body.health.components).toHaveLength(4);
+    for (const c of res.body.health.components) {
+      expect(Object.keys(c).sort()).toEqual(['component', 'since', 'status']);
+      expect(c).not.toHaveProperty('detail');
+      expect(c).not.toHaveProperty('source');
+    }
+    expect(JSON.stringify(res.body.health)).not.toMatch(
+      /quota|model_not_found|not_delivered|imessage|http_|mint|database|process|leak/,
+    );
   });
 
   it('/health/deep answers 200 with an unknown block when the health reading throws or hangs', async () => {
@@ -153,6 +201,6 @@ describe('health routes', () => {
     pingMock.mockResolvedValue(false);
     const res = await request(app()).get('/health/deep');
     expect(res.status).toBe(503);
-    expect(res.body.health).toEqual(HARNESS_OK);
+    expect(res.body.health).toEqual(publicView(HARNESS_OK));
   });
 });

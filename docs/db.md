@@ -368,7 +368,8 @@ settings with defaults (`.env.example`, "Pool bounds"); 0 disables a timeout.
   (`src/server/db/redactionBacklog.queries.ts`). Live check of that count:
   `REDACTION_SQL_DATABASE_URL=... npx vitest run src/server/db/redactionBacklog.live.test.ts`.
 - It also carries `health` (PRD S3): the admin health strip's four readings (risk assessor,
-  redaction, paging, voice vendor), each `ok`, `degraded` or `unknown` with since when. A
+  redaction, paging, voice vendor), each `ok`, `degraded` or `unknown` with since when, and nothing else (no detail or error
+  class: the route is public; the full reading is `GET /admin/api/health`). A
   reading only: it changes neither the HTTP code nor the top-level `status`. See "Health
   strip" in `docs/crisis.md`.
 - `pg_stat_activity.application_name` is `ai-therapist/<script>@<host>`, so

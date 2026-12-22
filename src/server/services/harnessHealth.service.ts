@@ -23,8 +23,9 @@
 // unknown reading is the process start, which says so.
 //
 // Carries component, status, since and an error class. Nothing about any
-// participant or session, so the same block is safe on the public deep health
-// check.
+// participant or session. The public deep health check carries component,
+// status and since only: the error class stays behind the admin role gate
+// (a public "paging: no_channel_configured" says the on-call is unreachable).
 import { createLogger } from '../utils/logger.js';
 import { assessorHealthSnapshot } from './riskAssessorHealth.service.js';
 import { redactionHealthSnapshot, SUSTAINED_FAILED_SESSIONS } from './redactionHealth.service.js';

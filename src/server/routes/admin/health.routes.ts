@@ -4,8 +4,9 @@
 //
 // Read-only, for every staff role that loads the admin app: the reading
 // carries a component name, a status, a time and an error class, and nothing
-// about any participant or session (the same block is on the public deep
-// health check). Demo accounts are left out: their admin API is fixtures.
+// about any participant or session. The error class is served here only: the
+// public deep health check carries component, status and since, no detail.
+// Demo accounts are left out: their admin API is fixtures.
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
 import { getHarnessHealth } from '../../services/harnessHealth.service.js';
