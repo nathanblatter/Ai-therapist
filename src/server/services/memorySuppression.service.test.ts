@@ -16,7 +16,16 @@ const db = vi.hoisted(() => ({
 vi.mock('../db/index.js', () => db);
 vi.mock('../config/secrets.js', () => ({ getOpenAIKey: vi.fn().mockResolvedValue('test-key') }));
 
-const { applyForgetRequests, summaryMemoryText, suppressionTopics } = await import('./memorySuppression.service.js');
+const {
+  applyForgetRequests,
+  checkInBatches,
+  summaryMemoryText,
+  suppressionTopics,
+  FORGET_CHECK_BATCH,
+  FORGET_CHECK_MAX_FACTS,
+  FORGET_CHECK_SUMMARIES,
+  MAX_TOPICS,
+} = await import('./memorySuppression.service.js');
 
 const at = new Date('2026-11-19T10:00:00Z');
 const suppression = (over: Record<string, unknown> = {}) => ({
@@ -159,5 +168,139 @@ describe('applyForgetRequests', () => {
     expect(out.summary.memory_excluded).toBeUndefined();
     expect(out.caseProfile).toEqual({ values: ['family'] });
     expect(db.getUserMemoriesWithDates).not.toHaveBeenCalled();
+  });
+});
+
+// ai-therapist-492: the check used to read the newest 50 facts and then mark
+// the request applied, while vector recall reads every fact.
+describe('applyForgetRequests: every fact is checked before a request is applied', () => {
+  const base = { userId: 42, sessionId: 's1', participantText: '', summary: { headline: 'Work' }, caseProfile: null };
+  const facts = (n: number) =>
+    // Newest first, as the query returns them: memory_id n is the newest.
+    Array.from({ length: n }, (_, i) => ({
+      memory_id: n - i,
+      fact: n - i === 1 ? 'They cheated on a test.' : `Unrelated fact ${n - i}.`,
+      session_id: null,
+      created_at: at,
+    }));
+
+  it('a fact older than the newest 50 is read by the check and suppressed', async () => {
+    db.getUserMemorySuppressions.mockResolvedValue([suppression()]);
+    db.getUserMemoriesWithDates.mockResolvedValue(facts(120));
+    const check = vi.fn(async (_s: string, _t: string[], items: Array<{ id: string; text: string }>) => {
+      return new Set(items.filter((i) => /cheated/.test(i.text)).map((i) => i.id));
+    });
+
+    const out = await applyForgetRequests(base, check);
+
+    // Asked for every fact, not a window of them.
+    expect(db.getUserMemoriesWithDates).toHaveBeenCalledWith(42, FORGET_CHECK_MAX_FACTS + 1);
+    expect(db.getRecentUserSummaries).toHaveBeenCalledWith(42, FORGET_CHECK_SUMMARIES);
+    // 1 new summary + 120 facts, in batches of FORGET_CHECK_BATCH.
+    const sent = check.mock.calls.flatMap((c) => c[2].map((i) => i.id));
+    expect(sent).toHaveLength(121);
+    expect(new Set(sent).size).toBe(121);
+    expect(sent).toContain('fact:1');
+    expect(check).toHaveBeenCalledTimes(Math.ceil(121 / FORGET_CHECK_BATCH));
+    for (const call of check.mock.calls) expect(call[2].length).toBeLessThanOrEqual(FORGET_CHECK_BATCH);
+
+    await out.finalize();
+    expect(db.markMemorySuppressionsApplied).toHaveBeenCalledWith(42, [3], [1]);
+  });
+
+  it('one batch that cannot be checked fails the whole check closed: nothing is applied', async () => {
+    db.getUserMemorySuppressions.mockResolvedValue([suppression()]);
+    db.getUserMemoriesWithDates.mockResolvedValue(facts(120));
+    const check = vi
+      .fn()
+      .mockResolvedValueOnce(new Set<string>())
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(new Set<string>());
+
+    const out = await applyForgetRequests(base, check);
+
+    expect(out.summary.memory_excluded).toBe(true);
+    // Stopped at the failed batch: no further paid calls.
+    expect(check).toHaveBeenCalledTimes(2);
+    await out.finalize();
+    expect(db.markMemorySuppressionsApplied).not.toHaveBeenCalled();
+    expect(db.excludeSummariesFromMemory).not.toHaveBeenCalled();
+  });
+
+  it('more facts than one run may check: none are checked and the request stays unapplied (older memory stays hidden)', async () => {
+    db.getUserMemorySuppressions.mockResolvedValue([suppression()]);
+    db.getUserMemoriesWithDates.mockResolvedValue(facts(FORGET_CHECK_MAX_FACTS + 1));
+    const check = vi.fn().mockResolvedValue(new Set<string>());
+
+    const out = await applyForgetRequests(base, check);
+
+    // Bounded spend: only this session's summary is checked.
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(check.mock.calls[0][2].map((i: { id: string }) => i.id)).toEqual(['new_summary']);
+    expect(out.summary.memory_excluded).toBeUndefined();
+    await out.finalize();
+    expect(db.markMemorySuppressionsApplied).not.toHaveBeenCalled();
+  });
+
+  it('exactly the limit is still checked in full and applied', async () => {
+    db.getUserMemorySuppressions.mockResolvedValue([suppression()]);
+    db.getUserMemoriesWithDates.mockResolvedValue(facts(FORGET_CHECK_MAX_FACTS));
+    const check = vi.fn().mockResolvedValue(new Set<string>());
+    const out = await applyForgetRequests(base, check);
+    expect(check.mock.calls.flatMap((c) => c[2])).toHaveLength(FORGET_CHECK_MAX_FACTS + 1);
+    expect(check).toHaveBeenCalledTimes(Math.ceil((FORGET_CHECK_MAX_FACTS + 1) / FORGET_CHECK_BATCH));
+    await out.finalize();
+    expect(db.markMemorySuppressionsApplied).toHaveBeenCalledWith(42, [3], []);
+  });
+
+  it('a fact with no id cannot be suppressed, so the request is not marked applied', async () => {
+    db.getUserMemorySuppressions.mockResolvedValue([suppression()]);
+    db.getUserMemoriesWithDates.mockResolvedValue([
+      { fact: 'They cheated on a test.', session_id: null, created_at: at },
+    ]);
+    const out = await applyForgetRequests(base, vi.fn().mockResolvedValue(new Set<string>()));
+    await out.finalize();
+    expect(db.markMemorySuppressionsApplied).not.toHaveBeenCalled();
+  });
+
+  it('every topic is sent, beyond the old limit of 20', async () => {
+    const many = Array.from({ length: 30 }, (_, i) =>
+      suppression({ suppression_id: i + 1, topic: `topic ${i + 1}`, applied_at: at }),
+    );
+    db.getUserMemorySuppressions.mockResolvedValue(many);
+    const check = vi.fn().mockResolvedValue(new Set<string>());
+    await applyForgetRequests(base, check);
+    expect(check.mock.calls[0][1]).toHaveLength(30);
+    expect(check.mock.calls[0][1]).toContain('topic 30');
+    expect(suppressionTopics(many)).toHaveLength(30);
+  });
+
+  it('more topics than one check may carry: treated as a check that could not be made', async () => {
+    db.getUserMemorySuppressions.mockResolvedValue(
+      Array.from({ length: MAX_TOPICS + 1 }, (_, i) => suppression({ suppression_id: i + 1, topic: `topic ${i + 1}` })),
+    );
+    const check = vi.fn().mockResolvedValue(new Set<string>());
+    const out = await applyForgetRequests(base, check);
+    expect(check).not.toHaveBeenCalled();
+    expect(out.summary.memory_excluded).toBe(true);
+    await out.finalize();
+    expect(db.markMemorySuppressionsApplied).not.toHaveBeenCalled();
+  });
+});
+
+describe('checkInBatches', () => {
+  const items = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `fact:${i}`, text: 't' }));
+
+  it('makes no call for no items', async () => {
+    const check = vi.fn();
+    expect(await checkInBatches(check, 's1', ['t'], [])).toEqual(new Set());
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it('unions the batches', async () => {
+    const check = vi.fn(async (_s: string, _t: string[], batch: Array<{ id: string }>) => new Set([batch[0].id]));
+    const flagged = await checkInBatches(check, 's1', ['t'], items(FORGET_CHECK_BATCH * 2 + 1));
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(flagged).toEqual(new Set(['fact:0', `fact:${FORGET_CHECK_BATCH}`, `fact:${FORGET_CHECK_BATCH * 2}`]));
   });
 });

@@ -3,8 +3,14 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 const { queryMock } = vi.hoisted(() => ({ queryMock: vi.fn() }));
 vi.mock('../config/db.js', () => ({ pool: { query: queryMock } }));
 
-const { getLastSessionSafetySignal, getUserMemorySuppressions, insertMemorySuppression, excludeSummariesFromMemory } =
-  await import('./memorySuppressions.queries.js');
+const {
+  getLastSessionSafetySignal,
+  getUserMemorySuppressions,
+  insertMemorySuppression,
+  excludeSummariesFromMemory,
+  sessionHasForgetRequest,
+  getSessionParticipantTexts,
+} = await import('./memorySuppressions.queries.js');
 
 const missingTable = Object.assign(new Error('relation "memory_suppressions" does not exist'), { code: '42P01' });
 
@@ -108,5 +114,49 @@ describe('getLastSessionSafetySignal', () => {
     await expect(getLastSessionSafetySignal(42, null, 30)).resolves.toBeNull();
     queryMock.mockResolvedValue({ rows: [row({ crisis_unflagged_at: new Date('2026-11-15T00:00:00Z') })] });
     await expect(getLastSessionSafetySignal(42, null, 30)).resolves.not.toBeNull();
+  });
+});
+
+// ai-therapist-492: the read used to stop at the newest 20 requests.
+describe('getUserMemorySuppressions reads every request', () => {
+  it('has no LIMIT: the 21st and later rows are returned', async () => {
+    const rows = Array.from({ length: 35 }, (_, i) => ({ suppression_id: i + 1, suppressed_memory_ids: [i] }));
+    queryMock.mockResolvedValue({ rows });
+    const out = await getUserMemorySuppressions(42);
+    expect(out).toHaveLength(35);
+    const [sql, params] = queryMock.mock.calls[0];
+    expect(sql).not.toMatch(/\bLIMIT\b/i);
+    expect(sql).toContain('ORDER BY created_at DESC');
+    expect(params).toEqual([42]);
+  });
+});
+
+describe("the recap's in-session forget reads", () => {
+  it('sessionHasForgetRequest: true when a request was recorded in the session', async () => {
+    queryMock.mockResolvedValue({ rows: [{}], rowCount: 1 });
+    await expect(sessionHasForgetRequest('s1')).resolves.toBe(true);
+    const [sql, params] = queryMock.mock.calls[0];
+    expect(sql).toContain('FROM memory_suppressions WHERE session_id = $1');
+    expect(params).toEqual(['s1']);
+  });
+
+  it('sessionHasForgetRequest: false when there is none, or the table does not exist yet', async () => {
+    queryMock.mockResolvedValue({ rows: [], rowCount: 0 });
+    await expect(sessionHasForgetRequest('s1')).resolves.toBe(false);
+    queryMock.mockRejectedValue(missingTable);
+    await expect(sessionHasForgetRequest('s1')).resolves.toBe(false);
+  });
+
+  it('sessionHasForgetRequest: any other error is thrown, so the caller can fail closed', async () => {
+    queryMock.mockRejectedValue(new Error('connection refused'));
+    await expect(sessionHasForgetRequest('s1')).rejects.toThrow('connection refused');
+  });
+
+  it("getSessionParticipantTexts: the participant's own turns only, oldest first", async () => {
+    queryMock.mockResolvedValue({ rows: [{ content: 'one' }, { content: null }, { content: 'two' }] });
+    await expect(getSessionParticipantTexts('s1')).resolves.toEqual(['one', 'two']);
+    const [sql] = queryMock.mock.calls[0];
+    expect(sql).toContain("role = 'user'");
+    expect(sql).toContain('ORDER BY created_at ASC');
   });
 });

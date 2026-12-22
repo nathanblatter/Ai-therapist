@@ -3707,6 +3707,15 @@ export class SidebandManager {
     );
     if (rows.rows.length === 0) return;
 
+    // "Forget that" (ai-therapist-492): once the participant has asked in this
+    // session for something to be forgotten, no recap is written from the
+    // transcript that still holds it. Decided in code, before the paid call.
+    const { forgetRequestedInSession, screenRecap } = await import('./regroundingRecap.js');
+    if (await forgetRequestedInSession(sessionId)) {
+      console.log(`[Live] Re-grounding withheld for ${sessionId.substring(0, 12)}...: forget request in this session`);
+      return;
+    }
+
     const transcript = rows.rows.map((r) => `${r.role}: ${r.content}`).join('\n');
 
     const { getOpenAIKey } = await import('../config/secrets.js');
@@ -3737,7 +3746,17 @@ export class SidebandManager {
       result.usage?.output_tokens ?? null,
     );
 
-    await this.appendThinking(sessionId, `Recap of the session so far: ${text}`);
+    // The recap is a model's reading of what was said: data, not
+    // instructions (ai-therapist-489). One shaped like a permission or an
+    // instruction to the assistant is not appended, and staff are told.
+    const screened = screenRecap(text);
+    if (!screened.ok) {
+      const { reportInputScreened } = await import('./inputScreen.service.js');
+      reportInputScreened(sessionId, 'regrounding_recap', [{ field: 'recap', reason: screened.reason }]);
+      return;
+    }
+
+    await this.appendThinking(sessionId, `Recap of the session so far: ${screened.text}`);
     console.log(`[Live] Re-grounding context injected for ${sessionId.substring(0, 12)}...`);
   }
 
