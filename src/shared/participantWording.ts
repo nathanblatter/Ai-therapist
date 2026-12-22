@@ -329,10 +329,57 @@ export function endingScreenWording(category: EndCategory, reason: EndReason, fa
 }
 
 // ---------------------------------------------------------------------------
+// Video prototype (stage only, not study wording)
+// ---------------------------------------------------------------------------
+//
+// The camera's own state lines ("Camera on. The assistant can see you.") are
+// the P2 perception labels above, reused as they are.
+//
+// NOT part of the study and NOT in listParticipantWording(): no study
+// participant can be shown any of this (shared/videoPrototype.ts, three locks
+// decided on the server). It lives in this file so that every string a
+// person using the participant app can read is in one place. Listed by
+// listVideoPrototypeWording().
+//
+// What the lines may say, and why:
+//  - the assistant sees whatever the camera sees, the room included;
+//  - this app records and saves no picture. The live picture does go to the
+//    AI service that runs the assistant, as the voice does, and the line says
+//    so rather than "nothing leaves your device";
+//  - no is the default, stopping is always possible, and the exercise is the
+//    same without the camera.
+
+export const VIDEO_PROTOTYPE_WORDING = {
+  askTitle: 'Share your camera for this exercise?',
+  askSees:
+    'For this grounding exercise only, the assistant can look through your camera while you talk. It sees whatever your camera sees: you and the room around you.',
+  askNotStored:
+    'This app does not record or save any picture or video. The live picture goes to the AI service that runs the assistant, the same way your voice does.',
+  askChoice:
+    'You can say no, and you can turn the camera off at any time. The exercise works the same without it. The camera turns off by itself when the exercise ends.',
+  askNo: 'No, keep the camera off',
+  askYes: 'Yes, share my camera',
+  requesting: 'Your browser is asking for permission to use the camera.',
+  turnOff: 'Turn camera off',
+  failedNotice: 'The camera could not be turned on. The exercise continues without it.',
+  regionLabel: 'Camera sharing for this exercise',
+  dismissNotice: 'Dismiss',
+} as const;
+
+/** Every video-prototype string. Stage only; not study wording, not for the IRB list. */
+export function listVideoPrototypeWording(): { group: string; strings: string[] } {
+  return {
+    group: 'Video prototype (stage only, not study wording)',
+    strings: Object.values(VIDEO_PROTOTYPE_WORDING),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // The list
 // ---------------------------------------------------------------------------
 
-/** Every string in this file, grouped, for review and the IRB attachment. */
+/** Every study string in this file, grouped, for review and the IRB attachment
+ *  (the video prototype's strings are not study wording and are not in it). */
 export function listParticipantWording(): Array<{ group: string; strings: string[] }> {
   return [
     {

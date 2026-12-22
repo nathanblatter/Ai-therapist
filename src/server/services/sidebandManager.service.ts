@@ -50,6 +50,7 @@ import { getSessionOfferedToolNames, insertMessagesBatch, markMessageUnverifiedS
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { emitCrisisResources, hasEmittedHighRiskResources } from './crisisResources.js';
+import { noteClinicalSteer } from './videoPrototype.service.js';
 import type { CrisisStateSource } from './crisisPaging.service.js';
 import { SAFETY_TOOLS } from './toolSafety.js';
 import { withReadDeadline } from '../utils/readDeadline.js';
@@ -3160,12 +3161,20 @@ export class SidebandManager {
     const clinical = content.startsWith(CLINICAL_STEER_MARKER);
     const sent = truncateForAppend(content, clinical ? CLINICAL_STEER_MAX_CHARS : LIVE_APPEND_MAX_CHARS);
     const eventId = clientEventId('instr');
-    this.sendEvent(sessionId, {
-      type: 'session.instructions.append',
-      event_id: eventId,
-      delegation_id: delegationId,
-      content: sent,
-    });
+    try {
+      this.sendEvent(sessionId, {
+        type: 'session.instructions.append',
+        event_id: eventId,
+        delegation_id: delegationId,
+        content: sent,
+      });
+    } finally {
+      // Video prototype (stage only): a clinical steer ends a camera grant on
+      // this call, whether or not the steer could be sent. After the send,
+      // synchronous, never throws; a Map lookup that misses on every call
+      // outside the prototype.
+      if (clinical) noteClinicalSteer(sessionId);
+    }
     if (clinical && sent.length > LIVE_APPEND_MAX_CHARS) {
       const now = Date.now();
       for (const [id, entry] of this.oversizeSteers) {

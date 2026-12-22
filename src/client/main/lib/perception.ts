@@ -24,11 +24,13 @@
 // platform promises) the answer is `unknown` or `reconnecting`, which the
 // indicator words as "not confirmed, treat it as on".
 //
-// Camera: there is no camera code path in the app and this file adds none
-// (no getUserMedia here at all). `deriveCamera` and the tracker's
-// `cameraTrack` input exist so a later, stage-only video prototype can drive
-// the same indicator; while no caller passes a camera track the camera state
-// is `null` and nothing is rendered for it.
+// Camera: this file opens no media (no getUserMedia here at all). The one
+// camera code path in the app is the stage-only video prototype
+// (lib/videoGrant.ts, shared/videoPrototype.ts), which passes its camera
+// track to the tracker's `cameraTrack` input so the same indicator says
+// "Camera on" / "Camera off" from the real track. While no caller passes a
+// camera track (every call outside the prototype) the camera state is `null`
+// and nothing is rendered for it.
 import type { PerceptionLabelKey } from '../../../shared/participantWording';
 
 /** The parts of a MediaStreamTrack this reads. A real track satisfies it. */
@@ -64,7 +66,8 @@ export type CameraPerception = 'on' | 'off' | 'unknown';
 
 export interface PerceptionSnapshot {
   mic: MicPerception;
-  /** Null while no camera is in play (always, today): nothing is rendered. */
+  /** Null while no camera is in play (every call outside the stage-only video
+   *  prototype): nothing is rendered. */
   camera: CameraPerception | null;
 }
 
@@ -132,7 +135,7 @@ export function deriveMic(input: {
   return 'unknown';
 }
 
-/** The camera state for a camera track. Pure. Not reachable in the app today. */
+/** The camera state for a camera track. Pure. Reached only by the stage-only video prototype. */
 export function deriveCamera(track: PerceptionTrack | null | undefined): CameraPerception | null {
   if (track === undefined) return null;
   if (track === null) return 'off';
@@ -172,7 +175,8 @@ export interface PerceptionInputs {
   micTrack: PerceptionTrack | null;
   connection: PerceptionConnection;
   permission?: MicPermission;
-  /** Leave undefined: no camera exists. A video prototype passes its track. */
+  /** Undefined everywhere but the stage-only video prototype, which passes its
+   *  track (or null: the call can carry video and no camera is open). */
   cameraTrack?: PerceptionTrack | null;
 }
 

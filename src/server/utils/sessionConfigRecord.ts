@@ -133,6 +133,11 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
     field: 'enabled',
     what: "check-in block framed as the participant's words, not instructions",
   },
+  {
+    key: 'video_input_prototype',
+    field: 'enabled',
+    what: 'camera input prototype (stage only, demo and sandbox accounts; not part of the study)',
+  },
   { key: 'content_retention', field: 'enabled', what: 'raw transcript wipe after the retention window' },
   { key: 'data_retention', field: 'enabled', what: 'scheduled deletion of data past its retention period' },
 ];

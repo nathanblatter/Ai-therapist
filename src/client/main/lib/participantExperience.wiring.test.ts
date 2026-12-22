@@ -81,7 +81,15 @@ describe('App.tsx reads the switches only through participantSurfaces()', () => 
   });
 });
 
-describe('no camera', () => {
+// Changed on purpose by the video prototype (stage only, not part of the
+// study; shared/videoPrototype.ts). This block used to pin "nothing in the
+// participant app asks the browser for video". There is now exactly one place
+// that does, lib/videoGrant.ts openCameraTrack(), and it can only run after
+// the server said every lock holds and the participant said yes in the app.
+// What is pinned now: it is the ONLY place, and App.tsx reaches it only
+// through the grant controller, which exists only on a call the server said
+// had video negotiated.
+describe('the camera: one place, behind the server and the participant', () => {
   function sources(dir: string): string[] {
     return readdirSync(dir).flatMap((name) => {
       const path = join(dir, name);
@@ -89,21 +97,141 @@ describe('no camera', () => {
       return /\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$/.test(name) ? [path] : [];
     });
   }
+  const strip = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  const GRANT = join(mainDir, 'lib', 'videoGrant.ts');
 
-  it('nothing in the participant app asks the browser for video', () => {
+  it('nothing in the participant app asks the browser for video, except openCameraTrack in lib/videoGrant.ts', () => {
     for (const file of sources(mainDir)) {
       const text = readFileSync(file, 'utf8');
-      for (const call of text.match(/getUserMedia\(\s*\{[\s\S]{0,400}?\}\s*\)/g) ?? []) {
-        expect(call, file).not.toMatch(/\bvideo\s*:\s*(?!false)/);
-      }
       expect(text, file).not.toMatch(/getDisplayMedia\(/);
+      const calls = text.match(/getUserMedia\(\s*\{[\s\S]{0,400}?\}\s*\)/g) ?? [];
+      if (file === GRANT) continue;
+      for (const call of calls) expect(call, file).not.toMatch(/\bvideo\s*:\s*(?!false)/);
     }
+    const grant = strip(readFileSync(GRANT, 'utf8'));
+    expect(grant.match(/getUserMedia\(/g)?.length).toBe(1);
+    // Video only: the call already has the microphone.
+    expect(grant).toMatch(
+      /getUserMedia\(\{\s*video: \{[^}]*\{[^}]*\}[^}]*\{[^}]*\}[^}]*\{[^}]*\}[^}]*\},\s*audio: false,\s*\}\)/,
+    );
+    expect(grant).toMatch(/export async function openCameraTrack\(\)/);
   });
 
   it('the perception code opens no media at all', () => {
-    for (const name of ['lib/perception.ts', 'components/PerceptionIndicator.tsx']) {
+    for (const name of ['lib/perception.ts', 'components/PerceptionIndicator.tsx', 'components/VideoGrantPanel.tsx']) {
       const text = readFileSync(join(mainDir, name), 'utf8').replace(/\/\/.*$/gm, '');
       expect(text).not.toMatch(/getUserMedia|enumerateDevices/);
     }
+  });
+
+  it('App.tsx never opens the camera itself: openCameraTrack is only handed to the controller', () => {
+    expect(count('openCameraTrack')).toBe(2); // the import and the controller's dependency
+    expect(code).toMatch(/createVideoGrantController\(\{\s*openCamera: openCameraTrack,/);
+    expect(count('createVideoGrantController(')).toBe(1);
+  });
+
+  it('the controller exists only for a call the server said had video negotiated, and whose answer accepted it', () => {
+    // Created in one place: at session.started, from pendingVideoRef, when the
+    // transceiver's own direction says the vendor accepted video.
+    expect(code).toMatch(
+      /if \(pendingVideo && pendingVideo\.transceiver\.currentDirection === 'sendonly'\) \{\s*videoGrantRef\.current \?\?= createVideoGrantController\(/,
+    );
+    // pendingVideoRef is set only from the server's answer to the mint.
+    const sets = code.match(/pendingVideoRef\.current =[^;]*;/g) ?? [];
+    expect(sets.filter((s) => !/= null;$/.test(s))).toHaveLength(1);
+    expect(code).toMatch(/pendingVideoRef\.current =\s*videoTransceiver && data\.video_input === true\s*\?/);
+    // Everywhere else the controller is reached through `?.`: null, so nothing.
+    const uses = code.match(/videoGrantRef\.current\S*/g) ?? [];
+    expect(uses.length).toBeGreaterThan(10);
+    for (const use of uses) {
+      expect(use, use).toMatch(/^videoGrantRef\.current(\?\.|\.attach\(| \?\?=|$)/);
+    }
+  });
+
+  it('the video line is added to the offer only when the server said the prototype is open for this page', () => {
+    expect(count('addTransceiver(')).toBe(1);
+    expect(code).toMatch(
+      /const videoTransceiver = shouldNegotiateVideo\(\{\s*serverSaidOpen: videoPrototypeRef\.current,\s*perceptionIndicator: surfacesRef\.current\.perceptionIndicator,\s*recovery,\s*resumeFromChat: resumeFromChat !== null,\s*withoutVideo,\s*\}\)\s*\? pc\.addTransceiver\('video', \{ direction: 'sendonly' \}\)\s*: null;/,
+    );
+    // What the server said: read once, from the participant-experience answer
+    // the page already fetched; after that it can only be withdrawn.
+    const writes = code.match(/videoPrototypeRef\.current = [^;]*;/g) ?? [];
+    expect(writes.sort()).toEqual([
+      'videoPrototypeRef.current = false;',
+      'videoPrototypeRef.current = false;',
+      'videoPrototypeRef.current = videoPrototype;',
+    ]);
+    expect(code).toMatch(/useRef\(false\);\s*const videoGrantRef/);
+    // No request is added to learn it.
+    expect(count("fetch('/api/config/participant-experience'")).toBe(0);
+    expect(count('fetchParticipantExperience(')).toBe(1);
+    expect(code).not.toMatch(/video-grant|video-prototype/);
+  });
+
+  it('a start that fails with video in the offer is tried once more without it', () => {
+    expect(code).toMatch(
+      /if \(!response\.ok && videoTransceiver\) \{[\s\S]{0,200}videoPrototypeRef\.current = false;\s*abortStart\(true\);\s*return startRealtimeSession\(checkin, recovery, resumeFromChat, true\);\s*\}/,
+    );
+  });
+
+  it('every release path is wired', () => {
+    const wired: Array<[string, RegExp]> = [
+      [
+        'exercise end, any way the overlay closes',
+        /if \(!groundingOpen\) videoGrantRef\.current\?\.release\('exercise_end'\);/,
+      ],
+      ['decline', /onDecline=\{\(\) => videoGrantRef\.current\?\.decline\(\)\}/],
+      ['Turn camera off', /onTurnOff=\{\(\) => videoGrantRef\.current\?\.release\('participant_stopped'\)\}/],
+      ['hand-off to typed chat', /if \(sessionType === 'chat'\) videoGrantRef\.current\?\.release\('handoff'\);/],
+      [
+        'crisis signal (high, medium, vendor stop)',
+        /socket\.on\('session:crisis-emergency', \(data[^)]*\) => \{\s*videoGrantRef\.current\?\.release\('safety'\);/,
+      ],
+      [
+        'the server ends the grant (a clinical steer)',
+        /socket\.on\(VIDEO_GRANT_END_EVENT, \(\) => \{\s*videoGrantRef\.current\?\.release\('safety'\);/,
+      ],
+      [
+        'vendor cut (takeover)',
+        /moderationHandledRef\.current = true;\s*videoGrantRef\.current\?\.release\('vendor_cut'\);/,
+      ],
+      [
+        'vendor close',
+        /case 'session\.closed': \{\s*videoGrantRef\.current\?\.release\(event\.reason === 'content' \? 'vendor_cut' : 'call_end'\);/,
+      ],
+      ['vendor error (a stopped reply)', /case 'error': \{\s*videoGrantRef\.current\?\.release\('vendor_cut'\);/],
+      [
+        'call end',
+        /videoGrantRef\.current\?\.detach\('call_end'\);\s*pendingVideoRef\.current = null;\s*isTearingDownRef\.current = true;/,
+      ],
+      ['a new call', /voiceBackendRef\.current = 'live';\s*videoGrantRef\.current\?\.detach\('call_end'\);/],
+      ['tab hidden', /videoGrantRef\.current\?\.setHidden\(document\.visibilityState === 'hidden'\)/],
+      ['page going away', /const onPageHide = \(\) => videoGrantRef\.current\?\.release\('tab_hidden'\);/],
+      [
+        'reconnect',
+        /pc\.addEventListener\('connectionstatechange', \(\) => \{\s*if \(peerConnection\.current === pc\) videoGrantRef\.current\?\.connectionChanged\(pc\.connectionState\);/,
+      ],
+    ];
+    for (const [name, pattern] of wired) expect(code, name).toMatch(pattern);
+  });
+
+  it('the safety releases come first in their handlers: the camera goes off before anything else is done', () => {
+    // In each of these handlers the release is the first statement.
+    expect(code).toMatch(/socket\.on\('session:crisis-emergency', \(data[^)]*\) => \{\s*videoGrantRef/);
+    expect(code).toMatch(/case 'error': \{\s*videoGrantRef/);
+    expect(code).toMatch(/case 'session\.closed': \{\s*videoGrantRef/);
+  });
+
+  it('a grant is offered only from the grounding exercise, and not while a crisis signal is up', () => {
+    expect(count('.offer()')).toBe(1);
+    expect(code).toMatch(
+      /start_grounding_exercise: async \(\) => \{\s*setActiveExercise\(\{ type: 'grounding' \}\);\s*if \(!crisisActiveRef\.current && !openingCrisisRef\.current\) void videoGrantRef\.current\?\.offer\(\);/,
+    );
+  });
+
+  it('the indicator is given a camera track only on a call that had video negotiated', () => {
+    expect(code).toMatch(/cameraTrack: videoGrant\?\.attached \? videoGrant\.track : undefined,/);
+    expect(count('<VideoGrantPanel')).toBe(1);
+    expect(code).toMatch(/<VideoGrantPanel\s*grant=\{videoGrant\}\s*camera=\{perception\?\.camera \?\? null\}/);
   });
 });

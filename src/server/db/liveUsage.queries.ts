@@ -22,9 +22,12 @@ import { pool } from '../config/db.js';
 export const LIVE_RATES_PER_MINUTE: Record<string, number> = {
   // gpt-live-1.2 is published at the same active audio rate as gpt-live-1.1
   // and gpt-live-1 (pricing page read 2026-12-21). Its "active audio and
-  // video" rate is $0.07/min, charged only while a caller shares video; this
-  // app never offers a video track, so only the audio rate applies. Older
-  // sessions keep the id they ran on.
+  // video" rate is $0.07/min, charged only while a caller shares video. No
+  // study session offers a video track, so only the audio rate applies there.
+  // The stage-only video prototype (docs/gpt-live.md, "Video input
+  // prototype") can share video on a test account's call: this table still
+  // prices those seconds at the audio rate, so its figure for such a call is
+  // low by the difference. Older sessions keep the id they ran on.
   'gpt-live-1.2': 0.05,
   'gpt-live-1.1': 0.05,
   'gpt-live-1': 0.05,

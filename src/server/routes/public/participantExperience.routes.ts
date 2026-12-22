@@ -15,6 +15,8 @@ import { getParticipantExperienceFlags, openingContractEnabled } from '../../ser
 import { acknowledgeOpeningContract, getOpeningContractStatus } from '../../services/openingContract.service.js';
 import { getSessionEndingView, recordEndScreen } from '../../services/sessionEnding.service.js';
 import { PARTICIPANT_EXPERIENCE_OFF } from '../../../shared/participantExperience.js';
+import { isStageDeployment, videoPrototypeOpen } from '../../services/videoPrototype.service.js';
+import { VIDEO_PROTOTYPE_HINT_KEY } from '../../../shared/videoPrototype.js';
 import { OPENING_CONTRACT_VERSION } from '../../../shared/participantWording.js';
 import { createLogger } from '../../utils/logger.js';
 
@@ -25,9 +27,18 @@ export default function participantExperienceRoutes(): Router {
 
   // GET /api/config/participant-experience - the three switches. Public, like
   // /api/config/features. Any failure answers all-off.
-  router.get('/api/config/participant-experience', async (_req, res) => {
+  //
+  // Video input prototype (stage only, not part of the study): when, and only
+  // when, every lock holds for this browser session, the answer carries one
+  // more key. With any lock closed the body is exactly the three switches, as
+  // it was; outside stage nothing more is even read.
+  router.get('/api/config/participant-experience', async (req, res) => {
     try {
-      res.json(await getParticipantExperienceFlags());
+      const flags = await getParticipantExperienceFlags();
+      if (isStageDeployment() && (await videoPrototypeOpen(req.session))) {
+        return res.json({ ...flags, [VIDEO_PROTOTYPE_HINT_KEY]: true });
+      }
+      res.json(flags);
     } catch (err) {
       log.error({ err }, 'Failed to read the participant-experience switches; answering off');
       res.json({ ...PARTICIPANT_EXPERIENCE_OFF });
