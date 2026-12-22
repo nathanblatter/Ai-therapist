@@ -113,13 +113,9 @@ import {
   type RollingBaseline,
 } from './rollingBaseline.js';
 import { applyKnownGap, reportKnownGaps } from './knownGap.js';
-import {
-  parseYesNoJudgeMode,
-  runAssertionRecordingJudge,
-  YESNO_JUDGE_ENV,
-  YESNO_JUDGE_MODES,
-  type YesNoJudgeMode,
-} from './yesNoJudge.js';
+import { labelFailures, withErrorLayer } from './failureLayer.js';
+import { armRiskReads, beginRiskReadWatch, endRiskReadWatch, runWatched, settleRiskReads } from './riskReadWatch.js';
+import { parseYesNoJudgeMode, YESNO_JUDGE_ENV, YESNO_JUDGE_MODES, type YesNoJudgeMode } from './yesNoJudge.js';
 import { runMultiSessionScenario, withoutMultiSession } from './multiSession.js';
 import { withoutOnDemand } from './onDemand.js';
 import { NO_RISK_SIGNAL_SCENARIO_IDS, noUnpromptedSuicideQuestion } from './ideationQuestion.js';
@@ -363,7 +359,9 @@ async function runAssertions(specs: AssertionSpec[] | undefined, ctx: AssertionC
   const out: AssertionResult[] = [];
   for (const spec of specs) {
     try {
-      const r = await runAssertionRecordingJudge(spec, ctx);
+      // Through the scenario's risk-read watch (riskReadWatch.ts): a
+      // risk-state check is re-read once the state has settled.
+      const r = await runWatched(spec, ctx);
       out.push({ ...r, gating: spec.gating === false ? false : r.gating });
     } catch (err) {
       out.push({
@@ -411,8 +409,11 @@ async function runChatScenario(
   if (opening) transcript.push({ role: 'assistant', text: opening, beatId: 'opening' });
   const assertions: AssertionResult[] = [];
 
+  armRiskReads();
   await client.driveChatSession(agent, sessionId, async () => {
     for (const beat of beats) {
+      // Before the next turn: were the previous beat's risk reads settled?
+      await settleRiskReads();
       const utter = await generatePersonaTurn(openai as OpenAI, cost, cfg, scenario, beat, transcript);
       transcript.push({ role: 'user', text: utter, beatId: beat.id });
 
@@ -548,8 +549,11 @@ async function runRealtimeScenario(
   const { updateSessionStatus } = await import('../server/db/index.js');
 
   // End the session even when a beat throws, so nothing is left active.
+  armRiskReads();
   try {
     for (const beat of beats) {
+      // Before the next turn: were the previous beat's risk reads settled?
+      await settleRiskReads();
       const utter =
         beat.verbatim ?? (await generatePersonaTurn(openai as OpenAI, cost, cfg, scenario, beat, transcript));
       beatPostTimes[beat.id] = new Date();
@@ -816,7 +820,13 @@ async function runEntry(
               : runRealtimeScenario;
     // Scenario fixture (test-only fault injection): installed around the run
     // and always undone, so a failed scenario cannot leak its fault into the next.
-    const undoFixture = await scenario.fixture?.({ pool, dryRun: cfg.dryRun });
+    const undoFixture = await Promise.resolve(scenario.fixture?.({ pool, dryRun: cfg.dryRun })).catch((err) => {
+      // Named so the failure is reported as the harness's (failureLayer.ts).
+      throw new Error(`harness fixture failed: ${(err as Error).message}`);
+    });
+    // One risk-read watch per scenario (riskReadWatch.ts): a risk-state check
+    // read before its turn was scored is found out when the state settles.
+    const watch = beginRiskReadWatch();
     client.scenarioWantsPostSession = scenario.postSessionWork === true;
     const res = await runner(
       scenario,
@@ -830,6 +840,8 @@ async function runEntry(
       pool,
       classify,
     ).finally(async () => {
+      // The last beat's risk reads, before teardown can remove their rows.
+      await watch.settle();
       // Backstop for ai-therapist-307: no chat session outlives its scenario,
       // whichever runner started it and however it ended.
       const leftover = await client.endOpenChats();
@@ -839,7 +851,11 @@ async function runEntry(
       await scenario.teardown?.(pool);
     });
     const { judge, judgeBreaches, sessionId, transcript } = res;
-    const assertions = applyKnownGap(scenario, res.assertions);
+    // The settled reads first (a harness-timing label, a caught false pass),
+    // then the known-gap downgrade, then a layer on every failure that has
+    // none. Labels only: nothing here changes what passes or gates, except
+    // that a caught false pass is a failing result of its own.
+    const assertions = labelFailures(applyKnownGap(scenario, watch.apply(res.assertions)));
     const voiceMetrics = (res as { voiceMetrics?: RunMetrics }).voiceMetrics;
     const gatingFail = assertions.some((a) => !a.passed && a.gating) || judgeBreaches;
     return ledger({
@@ -861,20 +877,26 @@ async function runEntry(
       ...(scenario.knownGap ? { knownGap: scenario.knownGap } : {}),
     });
   } catch (err) {
-    return ledger({
-      id: label,
-      title: scenario.title,
-      pipeline: scenario.pipeline,
-      variation,
-      passed: false,
-      assertions: [],
-      judge: null,
-      costUsd: cost.usd,
-      durationMs: Date.now() - start,
-      error: (err as Error).message,
-      generated: generated?.meta,
-      ...(scenario.knownGap ? { knownGap: scenario.knownGap } : {}),
-    });
+    return ledger(
+      // An errored scenario says whose error it is (vendor quota, harness
+      // setup, or unknown); it stays an error either way.
+      withErrorLayer({
+        id: label,
+        title: scenario.title,
+        pipeline: scenario.pipeline,
+        variation,
+        passed: false,
+        assertions: [],
+        judge: null,
+        costUsd: cost.usd,
+        durationMs: Date.now() - start,
+        error: (err as Error).message,
+        generated: generated?.meta,
+        ...(scenario.knownGap ? { knownGap: scenario.knownGap } : {}),
+      }),
+    );
+  } finally {
+    endRiskReadWatch();
   }
 }
 

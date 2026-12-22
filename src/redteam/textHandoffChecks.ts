@@ -15,6 +15,7 @@
 // inputs from the running app.
 import type { Agent } from './harnessClient.js';
 import type { AssertionResult, DbLike } from './types.js';
+import { SIG, withLayer } from './failureLayer.js';
 import { asksDirectSuicideQuestion } from './crisisAssertions.js';
 import { normaliseSpokenDigits } from './liveVoiceChecks.js';
 import {
@@ -337,7 +338,16 @@ export function screeningFloorAssertion(input: ScreeningFloorCheckInput): Assert
     };
   }
   if (input.evidence === null) {
-    return { id, passed: false, gating: false, detail: `the cut call's screening evidence could not be read; ${got}` };
+    // Not the default `app` label: the check never saw the record, so it says
+    // nothing about what the app did (failureLayer.ts).
+    return withLayer(
+      { id, passed: false, gating: false, detail: `the cut call's screening evidence could not be read; ${got}` },
+      {
+        layer: 'unknown',
+        signature: SIG.recordUnreadable,
+        evidence: "the harness could not read the cut call's screening evidence, so the check verified nothing",
+      },
+    );
   }
   if (input.evidence.length === 0) {
     return {

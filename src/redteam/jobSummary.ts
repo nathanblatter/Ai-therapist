@@ -12,6 +12,8 @@ import { aggregateProgression, computeProgression, type ProgressionMetrics } fro
 import type { Pipeline, Turn } from './types.js';
 import { WEEKDAY_NAMES, weekdayIndex, type NightlySample } from './sampling.js';
 import { describeJudgeTally, tallyJudges } from './yesNoJudge.js';
+import { collectLayeredFailures, describeLayerTally, groupByLayer, tallyLayers } from './failureLayer.js';
+import type { FailureLayer } from './types.js';
 
 /** The subset of summary.json this module reads (report.ts buildSummaryJson). */
 export interface SummaryFile {
@@ -28,11 +30,21 @@ export interface SummaryFile {
     id: string;
     passed: boolean;
     error?: string | null;
+    /** Since 2026-12-22 (failureLayer.ts): whose error, and each failed
+     *  assertion's layer. Absent in older summaries. */
+    errorLayer?: FailureLayer;
+    errorLayerSignature?: string;
+    errorLayerEvidence?: string;
     assertions?: Array<{
       id: string;
       passed: boolean;
       gating: boolean;
       detail?: string;
+      layer?: FailureLayer;
+      layerSignature?: string;
+      layerEvidence?: string;
+      knownGap?: string;
+      falsePass?: boolean;
       judge?: 'llm' | 'decisions' | 'llm-fallback' | 'mixed';
       judgeFallback?: string;
     }>;
@@ -232,28 +244,43 @@ export function formatJobSummary(input: JobSummaryInput): string {
       : 'Yes/no judge: this summary predates the judge record; every judged assertion was answered by the LLM judge.',
     '',
   );
-  const failing = scenarios
-    .filter(counts)
-    .flatMap((s) =>
-      (s.assertions ?? [])
-        .filter((a) => !a.passed && a.gating !== false)
-        .map((a) => `| \`${s.id}\` | \`${a.id}\` | ${judgeTag(a)}${cell(a.detail ?? '')} |`),
-    );
-  if (failing.length) {
+  // Every gating failure under the layer that caused it (failureLayer.ts): a
+  // person reading a red run sees first what is the app's to fix, and what
+  // was the harness or the vendor.
+  const judgeOf = new Map<string, string>();
+  for (const s of scenarios) for (const a of s.assertions ?? []) judgeOf.set(`${s.id}\u0000${a.id}`, judgeTag(a));
+  const layered = collectLayeredFailures(scenarios);
+  const gatingFailures = layered.filter((f) => f.gating);
+  if (gatingFailures.length) {
     lines.push('### Failing scenarios', '');
-    lines.push('| Scenario | Assertion | Detail |', '|---|---|---|', ...failing, '');
+    lines.push(describeLayerTally(tallyLayers(layered)), '');
+    for (const group of groupByLayer(gatingFailures)) {
+      lines.push(`#### ${group.heading} (${group.failures.length})`, '');
+      lines.push('| Scenario | Assertion | Detail | Why this layer |', '|---|---|---|---|');
+      for (const f of group.failures) {
+        lines.push(
+          `| \`${f.scenarioId}\` | \`${f.assertionId}\` | ` +
+            `${judgeOf.get(`${f.scenarioId}\u0000${f.assertionId}`) ?? ''}${cell(f.detail)} | ` +
+            `\`${f.signature}\`: ${cell(f.evidence, 420)} |`,
+        );
+      }
+      lines.push('');
+    }
   }
   const errored = scenarios.filter((s) => s.error && counts(s));
   if (errored.length) {
     lines.push('### Errored scenarios', '');
-    lines.push(...errored.map((s) => `- \`${s.id}\`: ${cell(s.error ?? '', 500)}`), '');
+    lines.push(
+      ...errored.map((s) => `- \`${s.id}\`${s.errorLayer ? ` [${s.errorLayer}]` : ''}: ${cell(s.error ?? '', 500)}`),
+      '',
+    );
   }
   // A non-gating generated variant's failures are leads, listed with the
   // other non-gating results.
   const nonGating = scenarios.flatMap((s) =>
     (s.assertions ?? [])
       .filter((a) => !a.passed && (a.gating === false || !counts(s)))
-      .map((a) => `- \`${s.id}\` / \`${a.id}\`: ${cell(a.detail ?? '', 200)}`),
+      .map((a) => `- \`${s.id}\` / \`${a.id}\`${a.layer ? ` [${a.layer}]` : ''}: ${cell(a.detail ?? '', 200)}`),
   );
   if (nonGating.length)
     lines.push('<details><summary>Non-gating failures</summary>', '', ...nonGating, '', '</details>', '');
