@@ -175,14 +175,7 @@ async function main(argv: string[]): Promise<void> {
     for (const f of targets) bySession.set(f.sessionId, [...(bySession.get(f.sessionId) ?? []), f.messageId]);
     const { redactSession } = await import('../../server/services/sessionRedaction.service.js');
     for (const [sessionId, ids] of bySession) {
-      await pool.query(
-        `UPDATE messages
-            SET content_redacted = NULL,
-                embedding = NULL,
-                metadata = COALESCE(metadata, '{}'::jsonb) - 'redaction_rejected' - 'redaction_error'
-          WHERE message_id = ANY($1::bigint[]) AND content IS NOT NULL`,
-        [ids],
-      );
+      await pool.query(RE_REDACT_RESET_SQL, [ids]);
       await redactSession(sessionId);
       console.log(`re-redacted session ${sessionId.substring(0, 12)} (${ids.length} row(s))`);
     }
@@ -190,6 +183,22 @@ async function main(argv: string[]): Promise<void> {
     await pool.end();
   }
 }
+
+/**
+ * Put rows back to "not redacted yet" so the redaction job writes them again.
+ * The leak-check verdict goes with the text it was about: left in place, an
+ * old `flagged: false` (or an old `reviewed: true`) would sit beside the new
+ * text and read as a verdict on it (harness PRD R3 review, A4). The job runs
+ * the check again on what it writes. The researcher gate also compares the
+ * check's time with metadata.redacted_at (db/redactionVerifiedSql.ts), so a
+ * re-redaction by any other route is covered as well.
+ */
+export const RE_REDACT_RESET_SQL = `UPDATE messages
+            SET content_redacted = NULL,
+                embedding = NULL,
+                metadata = COALESCE(metadata, '{}'::jsonb) - 'redaction_rejected' - 'redaction_error'
+                           - 'redaction_check'
+          WHERE message_id = ANY($1::bigint[]) AND content IS NOT NULL`;
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   main(process.argv.slice(2)).catch((err) => {

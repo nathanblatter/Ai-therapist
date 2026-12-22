@@ -25,6 +25,7 @@ name: PR verify
 #     src/server/services/harnessRunner.schedule.live.test.ts HARNESS_SQL_DATABASE_URL
 #     src/server/db/safetyToolAnomaly.live.test.ts            PAGING_SQL_DATABASE_URL
 #     src/server/db/orgScope.live.test.ts                     ORG_SCOPE_SQL_DATABASE_URL
+#     src/server/db/redactionGate.live.test.ts                REDACTION_GATE_SQL_DATABASE_URL
 #     src/server/db/sessionTrace.queries.live.test.ts         SESSION_TRACE_SQL_DATABASE_URL
 #   To add another file that follows the same pattern (skipped unless its
 #   *_DATABASE_URL variable names a throwaway database, no model call): add
@@ -179,6 +180,7 @@ jobs:
           REDACTION_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           HARNESS_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           ORG_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          REDACTION_GATE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           SESSION_TRACE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           # db.pool.live.test.ts refuses any database not named rt_dbpool_*;
           # the step makes this one as a copy of the migrated rt_sql_tests.
@@ -197,6 +199,7 @@ jobs:
             src/server/services/harnessRunner.schedule.live.test.ts
             src/server/db/safetyToolAnomaly.live.test.ts
             src/server/db/orgScope.live.test.ts
+            src/server/db/redactionGate.live.test.ts
             src/server/db/sessionTrace.queries.live.test.ts
         run: |
           set -o pipefail

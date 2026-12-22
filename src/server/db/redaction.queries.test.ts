@@ -17,7 +17,12 @@ vi.mock('../config/db.js', () => ({
   pool: { query: queryMock, connect: connectMock, on: vi.fn() },
 }));
 
-import { updateRedactedContent, recordRedactionApproval, listRedactionReviewLog } from './redaction.queries.js';
+import {
+  updateRedactedContent,
+  recordRedactionApproval,
+  approveRedaction,
+  listRedactionReviewLog,
+} from './redaction.queries.js';
 
 beforeEach(() => {
   queryMock.mockReset();
@@ -79,12 +84,49 @@ describe('recordRedactionApproval', () => {
     queryMock.mockResolvedValueOnce({ rowCount: 1, rows: [{ review_id: 1 }] });
     await expect(recordRedactionApproval('42', 7)).resolves.toBe(true);
     expect(queryMock.mock.calls[0][0]).toMatch(/INSERT INTO redaction_review_log/);
-    expect(queryMock.mock.calls[0][1]).toEqual(['42', 7]);
+    expect(queryMock.mock.calls[0][1]).toEqual(['42', 7, null]);
   });
 
   it('returns false when the message does not exist', async () => {
-    queryMock.mockResolvedValueOnce({ rowCount: 0, rows: [] });
+    queryMock.mockResolvedValueOnce({ rowCount: 0, rows: [] }).mockResolvedValueOnce({ rows: [] });
     await expect(recordRedactionApproval('999', 7)).resolves.toBe(false);
+  });
+});
+
+// Harness PRD R3 review, A5: an approval is of text that exists and that the
+// reviewer was shown.
+describe('approveRedaction', () => {
+  it('writes the approval only for a row that has redacted text with the fingerprint shown', async () => {
+    queryMock.mockResolvedValueOnce({ rowCount: 1, rows: [{ review_id: 1 }] }).mockResolvedValueOnce({ rowCount: 1 });
+    const sha = 'a'.repeat(64);
+    await expect(approveRedaction('42', 7, sha)).resolves.toBe('recorded');
+    const [sql, params] = queryMock.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain('content_redacted IS NOT NULL');
+    expect(sql).toContain("encode(sha256(convert_to(content_redacted, 'UTF8')), 'hex') = $3::text");
+    expect(params).toEqual(['42', 7, sha]);
+  });
+
+  it('refuses a row with no redacted text, and marks nothing reviewed', async () => {
+    queryMock.mockResolvedValueOnce({ rowCount: 0, rows: [] }).mockResolvedValueOnce({ rows: [{ has_text: false }] });
+    await expect(approveRedaction('42', 7, null)).resolves.toBe('not_redacted');
+    expect(queryMock).toHaveBeenCalledTimes(2);
+    expect(queryMock.mock.calls.map((c) => c[0] as string).join(' ')).not.toMatch(/jsonb_set/);
+  });
+
+  it('refuses text that is not the text shown, and says a missing message is missing', async () => {
+    queryMock.mockResolvedValueOnce({ rowCount: 0, rows: [] }).mockResolvedValueOnce({ rows: [{ has_text: true }] });
+    await expect(approveRedaction('42', 7, 'b'.repeat(64))).resolves.toBe('text_changed');
+    queryMock.mockResolvedValueOnce({ rowCount: 0, rows: [] }).mockResolvedValueOnce({ rows: [] });
+    await expect(approveRedaction('999', 7, 'b'.repeat(64))).resolves.toBe('not_found');
+  });
+
+  it('the review queue sends the fingerprint with each row', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    const { getRandomRedactedMessages } = await import('./redaction.queries.js');
+    await getRandomRedactedMessages(2);
+    expect(queryMock.mock.calls[0][0]).toContain(
+      "encode(sha256(convert_to(content_redacted, 'UTF8')), 'hex') AS redacted_sha256",
+    );
   });
 });
 

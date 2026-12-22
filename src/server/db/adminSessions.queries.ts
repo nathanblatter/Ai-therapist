@@ -4,6 +4,7 @@
 import { pool } from '../config/db.js';
 import { REDACTABLE_ROWS_SQL } from './redactionScope.js';
 import { projectRowsMetadata } from './metadataProjection.js';
+import { redactionHoldReasonSql, verifiedRedactedTextSql } from './redactionVerifiedSql.js';
 import { ownerOrgScopeSql } from './organizations.queries.js';
 import {
   integrityFilterSql,
@@ -365,18 +366,43 @@ export async function getSessionWithUser(sessionId: string): Promise<AdminSessio
  * (ai-therapist-234: "(No message content)" bubbles in the profile view).
  * Fall back to the redacted copy; the row also reports `content_wiped` so the
  * UI can say which copy it is showing. The redacted tier is unchanged.
+ *
+ * `verifiedOnly` (researcher redaction gate, harness PRD R3) applies to the
+ * redacted column only: the text is selected only where redaction succeeded
+ * and was checked (db/redactionVerifiedSql.ts), NULL otherwise. It is false
+ * everywhere the gate is off, and the SQL is then exactly what it was.
  */
-export function messageTextSql(contentColumn: MessageContentColumn, alias = ''): string {
+export function messageTextSql(contentColumn: MessageContentColumn, alias = '', verifiedOnly = false): string {
   const q = alias ? `${alias}.` : '';
-  return contentColumn === 'content' ? `COALESCE(${q}content, ${q}content_redacted)` : `${q}content_redacted`;
+  if (contentColumn === 'content') return `COALESCE(${q}content, ${q}content_redacted)`;
+  return verifiedOnly ? verifiedRedactedTextSql(alias || undefined) : `${q}content_redacted`;
+}
+
+/**
+ * The extra select item a gated redacted read carries beside the text: why
+ * the row's text is withheld (a RedactionHoldReason), NULL when it is served.
+ * Empty (no column at all) for every other read, so their rows are unchanged.
+ */
+export function redactionHoldSelectSql(contentColumn: MessageContentColumn, alias = '', verifiedOnly = false): string {
+  if (contentColumn === 'content' || !verifiedOnly) return '';
+  return `${redactionHoldReasonSql(alias || undefined)} as redaction_hold,`;
+}
+
+/** Options for the reads that serve the redacted column. */
+export interface RedactedReadOptions {
+  /** Researcher redaction gate: serve only verified redacted text, and say
+   *  why each other row is withheld (`redaction_hold`). Default false. */
+  verifiedOnly?: boolean;
 }
 
 /** A session's messages in order, exposing the role-appropriate content column. */
 export async function getAdminSessionMessages(
   sessionId: string,
   contentColumn: MessageContentColumn,
+  opts: RedactedReadOptions = {},
 ): Promise<AdminSessionRow[]> {
   const contentWipedSql = contentColumn === 'content' ? '(content IS NULL AND content_redacted IS NOT NULL)' : 'FALSE';
+  const verifiedOnly = opts.verifiedOnly === true;
   const result = await pool.query(
     `
     SELECT
@@ -384,7 +410,8 @@ export async function getAdminSessionMessages(
       session_id,
       role,
       message_type,
-      ${messageTextSql(contentColumn)} as message,
+      ${messageTextSql(contentColumn, '', verifiedOnly)} as message,
+      ${redactionHoldSelectSql(contentColumn, '', verifiedOnly)}
       ${contentWipedSql} as content_wiped,
       metadata as extras,
       created_at

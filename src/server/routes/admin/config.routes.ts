@@ -12,11 +12,21 @@ import {
   upsertFeaturesKeepingGuardedFlags,
   setGuardedFeatureFlagAudited,
   ASSISTANT_AGENTS_API_FLAG,
+  logDataAccess,
+  getLastConfigChanges,
+  type ConfigLastChange,
   type VoiceOption,
   type LanguageOption,
 } from '../../db/index.js';
 import { getSystemPrompt, invalidateConfigCache, DEFAULT_MODALITY_PRESETS } from '../../utils/sessionHelpers.js';
 
+import { broadcastSystemAlert } from '../../utils/researcherRooms.js';
+import { canonicalJson } from '../../utils/evaluatedConfig.js';
+import {
+  configValueFingerprint,
+  maskConfigChangeForAudit,
+  maskConfigValueForAudit,
+} from '../../utils/configAuditMask.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('adminConfigRoutes');
@@ -66,6 +76,37 @@ export const UPSERTABLE_CONFIG_KEYS: Readonly<Record<string, string>> = {
   grok_refusal_guard: 'Grok Voice refusal-loop breaker',
 };
 
+/** Largest value an audit row carries whole; beyond it, its size and hash. */
+const AUDIT_VALUE_MAX_BYTES = 100_000;
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return canonicalJson(a) === canonicalJson(b);
+}
+
+/**
+ * The old and new value of a key as the audit row stores them: masked
+ * (utils/configAuditMask.ts: contact details and anything that looks like a
+ * credential are recorded as changed / unchanged plus a fingerprint, never
+ * copied), and a side too large to store is its size and fingerprint.
+ * `oldRead` false: the old value could not be read before the write.
+ */
+export function auditValues(
+  key: string,
+  oldRead: boolean,
+  oldValue: unknown,
+  newValue: unknown,
+): { old: unknown; new: unknown } {
+  const masked = oldRead
+    ? maskConfigChangeForAudit(key, oldValue ?? null, newValue ?? null)
+    : { old: { not_read: true }, new: maskConfigValueForAudit(key, newValue ?? null) };
+  const capped = (shown: unknown, real: unknown): unknown => {
+    const bytes = Buffer.byteLength(JSON.stringify(shown ?? null));
+    if (bytes <= AUDIT_VALUE_MAX_BYTES) return shown ?? null;
+    return { truncated: true, bytes, fp: configValueFingerprint(real ?? null) };
+  };
+  return { old: oldRead ? capped(masked.old, oldValue) : masked.old, new: capped(masked.new, newValue) };
+}
+
 export default function adminConfigRoutes(): Router {
   const router = Router();
 
@@ -104,6 +145,15 @@ export default function adminConfigRoutes(): Router {
   router.get('/admin/api/config', requireRole('therapist', 'researcher'), async (_req, res) => {
     try {
       const rows = await getAllSystemConfig();
+      // Who last changed each key, from the audit (updated_by only says who
+      // saved last, and the page saves every section at once). Best-effort:
+      // without it the page shows the save stamp alone.
+      let lastChanges: Record<string, ConfigLastChange> = {};
+      try {
+        lastChanges = (await getLastConfigChanges()) ?? {};
+      } catch (err) {
+        log.error({ err }, 'Could not read the configuration change audit');
+      }
       const config: Record<string, unknown> = {};
       rows.forEach((row) => {
         config[row.config_key] = {
@@ -111,6 +161,7 @@ export default function adminConfigRoutes(): Router {
           description: row.description,
           updated_at: row.updated_at,
           updated_by: row.updated_by,
+          ...(lastChanges[row.config_key] ? { last_change: lastChanges[row.config_key] } : {}),
         };
       });
       // deployment_mode (migration 060) always appears in the response, even
@@ -316,6 +367,15 @@ export default function adminConfigRoutes(): Router {
       // `features` goes through a save that keeps guarded flags as stored: the
       // screen sends the whole object as it was when the tab loaded, and a
       // stale tab must not switch the assistant backend flag back on (or off).
+      // What the row held before this save, for the audit row below. A read
+      // that fails does not stop the save: the audit then says the old value
+      // was not read, which is different from "there was none".
+      let previous: { read: boolean; value: unknown } = { read: false, value: null };
+      try {
+        previous = { read: true, value: (await getSystemConfigByKey(key))?.config_value ?? null };
+      } catch (err) {
+        log.error({ err }, `Could not read ${key} before changing it; the audit row will not carry the old value`);
+      }
       const updated =
         key === 'features'
           ? await upsertFeaturesKeepingGuardedFlags(value, req.session.username, UPSERTABLE_CONFIG_KEYS.features)
@@ -330,6 +390,48 @@ export default function adminConfigRoutes(): Router {
       invalidateConfigCache();
 
       log.info(`Config updated: ${key} by ${req.session.username}`);
+
+      // Every change to system_config is recorded (harness PRD R3 review):
+      // who, which key, the old and the new value, when (the row's
+      // created_at). Same log and action as the guarded-flag change above,
+      // so the Data Access screen and the IRB packet show both. Until this,
+      // the only trace of a researcher switching a safety or privacy switch
+      // was updated_by, overwritten by the next save. Best-effort like every
+      // logDataAccess row: a failed insert is logged and the save stands.
+      //
+      // A save that altered nothing writes no row and is not announced: the
+      // System Config page saves all its sections at once, and ten rows per
+      // click, nine of them saying "no change", would bury the one that
+      // matters. When the old value could not be read the row IS written
+      // (changed: null), because a change cannot be ruled out.
+      const changed = previous.read ? !sameJson(previous.value, updated.config_value) : null;
+      if (changed !== false) {
+        void logDataAccess({
+          accessedBy: req.session.userId ?? null,
+          role: req.session.userRole ?? null,
+          action: 'config_flag_change',
+          detail: {
+            key,
+            ...auditValues(key, previous.read, previous.value, updated.config_value),
+            changed,
+            actor_username: req.session.username ?? null,
+            scope: 'all organisations',
+          },
+        });
+        // And shown live to every researcher who is signed in: the key and who
+        // changed it, never the value.
+        try {
+          if (global.io) {
+            broadcastSystemAlert(global.io, 'system:config-changed', {
+              key,
+              changedBy: req.session.username ?? null,
+              changedAt: updated.updated_at,
+            });
+          }
+        } catch (err) {
+          log.error({ err }, 'Failed to announce the configuration change');
+        }
+      }
 
       res.json({
         success: true,

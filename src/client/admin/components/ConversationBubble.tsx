@@ -1,5 +1,6 @@
 import { Tool, Inbox, MicOff } from 'react-feather';
 import { formatDateTime } from '../../shared/format';
+import { RedactionHoldNote } from './RedactionWithheld';
 
 interface MessageData {
   message_id?: string;
@@ -9,6 +10,9 @@ interface MessageData {
   message?: string;
   /** Raw content was nulled by the retention wipe; `message` is the redacted copy. */
   content_wiped?: boolean;
+  /** Researcher redaction gate: why this row's text is withheld (absent or
+   *  null when it is shown, and always absent with the gate off). */
+  redaction_hold?: string | null;
   metadata?: {
     tool_name?: string;
     status?: string;
@@ -105,7 +109,9 @@ export default function ConversationBubble({
                 <Inbox size={14} aria-hidden="true" /> Tool Response
               </div>
             )}
-            {userRole === 'researcher' && !message.message ? (
+            {message.redaction_hold ? (
+              <RedactionHoldNote reason={message.redaction_hold} />
+            ) : userRole === 'researcher' && !message.message ? (
               <div className="text-gray-400 italic flex items-center">
                 <svg className="animate-spin inline w-4 h-4 mr-2" viewBox="0 0 24 24" fill="none">
                   <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />

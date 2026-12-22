@@ -44,6 +44,7 @@ import { getSurveyResponsesExport, getSurveyAnswersForExport } from '../db/qualt
 import { scoreInstruments, weeklyMetrics, surveyParadata } from './qualtricsScoring.service.js';
 import { withLongQueries } from '../config/dbLongQueries.js';
 import { SESSION_CONFIG_FILES } from './sessionConfigExport.js';
+import { RAW_DERIVED_WITHHELD_REASON, REDACTION_HOLD_REASONS } from '../../shared/researcherRedactionGate.js';
 
 export interface DatasetColumn {
   name: string;
@@ -67,6 +68,10 @@ export interface BuiltFile {
 
 export interface BuildOptions {
   includeTranscripts?: boolean;
+  /** Researcher redaction gate (harness PRD R3): the opt-in transcript files
+   *  carry text only where it was redacted and checked, with a marker column
+   *  on every other row (GATED_TRANSCRIPT_FILES). Default false. */
+  verifiedOnly?: boolean;
   /** Overridable so tests (and the determinism guarantee) can pin the header timestamp. */
   generatedAt?: string;
 }
@@ -1211,6 +1216,68 @@ export const TRANSCRIPT_FILES: DatasetFileSpec[] = [
   },
 ];
 
+// The same two files when the researcher redaction gate is on (harness PRD
+// R3, system_config.researcher_redaction_gate): text only where redaction
+// succeeded and was checked, and a marker column saying why every other row
+// has none. A separate registry, so the files and codebook of an export made
+// with the gate off are exactly what they were.
+export const GATED_TRANSCRIPT_FILES: DatasetFileSpec[] = [
+  {
+    file: 'transcripts.csv',
+    description:
+      'REDACTED AND VERIFIED turn text only. Original content is NEVER exported. A row carries text only when redaction succeeded AND the leak check ran on that text and did not flag it, or a researcher reviewed it in Redaction Review. Every other row is exported with empty text and the reason in redaction_hold, so turn_index stays stable and a missing text is never mistaken for an empty turn.',
+    fetch: (asOf) => getTranscriptsExport(asOf, { verifiedOnly: true }),
+    columns: [
+      { name: 'session_pseudo_id', type: 'string', source: 'research_pseudonyms' },
+      { name: 'turn_index', type: 'int', source: 'ROW_NUMBER() per session by created_at' },
+      { name: 'role', type: 'string', source: 'messages.role', values: 'user, assistant' },
+      { name: 'message_type', type: 'string', source: 'messages.message_type' },
+      {
+        name: 'content_redacted',
+        type: 'string',
+        source: 'messages.content_redacted, only when verified (db/redactionVerifiedSql.ts)',
+        notes: 'Empty when redaction_hold is set. An empty cell with an empty redaction_hold is a turn with no text.',
+      },
+      { name: 'redaction_pending', type: 'bool', source: 'messages.content_redacted IS NULL' },
+      {
+        name: 'redaction_hold',
+        type: 'string',
+        source: 'db/redactionVerifiedSql.ts redactionHoldReasonSql',
+        values: REDACTION_HOLD_REASONS.join(', '),
+        notes:
+          'Why the text of this row is withheld; empty when the text is exported. redaction_failed: redaction was attempted and failed or was rejected. redaction_pending: not redacted yet. leak_check_pending: redacted, but the leak check has not run on this text (never checked, or edited since its last check). leak_check_errored: the check could not run. leak_flagged: the check says an identifier may remain and nobody has reviewed it. legacy_unverified: text stored in the redacted column without redaction or a check. not_redacted: a notable-moment note with no redacted copy (only where such rows are exported). Unknown is never exported as clean.',
+      },
+      {
+        name: 'unverified_speech',
+        type: 'bool',
+        source: "messages.metadata->>'unverified_speech'",
+        notes:
+          'True for a participant voice turn the voice vendor transcribed while the microphone was muted: nobody said it. The row is kept so turn_index stays stable; leave it out of any analysis of what participants said. Only marked from 2026-11-27 on.',
+      },
+      { name: 'created_at', type: 'timestamp', source: 'messages.created_at' },
+    ],
+  },
+  {
+    file: 'feedback_comments.csv',
+    description:
+      'Participant feedback comments, WITHHELD: a comment is participant-authored free text with no redacted copy and no leak check, so under the researcher redaction gate its text is not exported. One row per comment that exists, so the file says which sessions have one.',
+    fetch: (asOf) => getFeedbackCommentsExport(asOf, { verifiedOnly: true }),
+    columns: [
+      { name: 'participant_id', type: 'string', source: 'research_pseudonyms', notes: 'Empty for anonymous sessions.' },
+      { name: 'session_pseudo_id', type: 'string', source: 'research_pseudonyms' },
+      { name: 'comments', type: 'string', source: 'withheld', notes: 'Always empty in this export.' },
+      {
+        name: 'comments_withheld',
+        type: 'string',
+        source: 'constant',
+        values: RAW_DERIVED_WITHHELD_REASON,
+        notes: 'Why the comment text is not here: it was never redacted. The comment exists in the study database.',
+      },
+      { name: 'submitted_at', type: 'timestamp', source: 'session_feedback.created_at' },
+    ],
+  },
+];
+
 // ---------------------------------------------------------------------------
 // Codebook renderer — driven by the SAME registry that builds the CSVs.
 // ---------------------------------------------------------------------------
@@ -1325,7 +1392,8 @@ async function buildDatasetUnbounded(asOf: string, opts: BuildOptions): Promise<
   let transcripts: BuiltFile[] | null = null;
   if (opts.includeTranscripts) {
     transcripts = [];
-    for (const spec of TRANSCRIPT_FILES) {
+    const transcriptFiles = opts.verifiedOnly ? GATED_TRANSCRIPT_FILES : TRANSCRIPT_FILES;
+    for (const spec of transcriptFiles) {
       const rows = await spec.fetch(asOf);
       rowCounts[spec.file] = rows.length;
       transcripts.push({ name: spec.file, content: toCsv(spec.columns, rows) });
@@ -1334,16 +1402,25 @@ async function buildDatasetUnbounded(asOf: string, opts: BuildOptions): Promise<
       name: 'codebook.md',
       content: renderCodebook(
         'AI-Therapist OPT-IN transcript artifact',
-        TRANSCRIPT_FILES,
+        transcriptFiles,
         rowCounts,
         { asOf, generatedAt, gitSha: sha },
-        [
-          '## Sensitivity warning',
-          '',
-          'transcripts.csv contains REDACTED text only (content_redacted). feedback_comments.csv contains',
-          'VERBATIM participant free text with no redaction applied — treat it as identifiable data and',
-          'store/share accordingly.',
-        ],
+        opts.verifiedOnly
+          ? [
+              '## Redaction gate',
+              '',
+              'This export was made with the researcher redaction gate ON. transcripts.csv carries text only',
+              'where redaction succeeded and was checked; every other row has empty text and a reason in',
+              'redaction_hold. feedback_comments.csv carries no comment text at all (comments are never',
+              'redacted): each row says a comment exists and why its text is withheld.',
+            ]
+          : [
+              '## Sensitivity warning',
+              '',
+              'transcripts.csv contains REDACTED text only (content_redacted). feedback_comments.csv contains',
+              'VERBATIM participant free text with no redaction applied — treat it as identifiable data and',
+              'store/share accordingly.',
+            ],
       ),
     });
   }

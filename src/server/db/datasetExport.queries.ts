@@ -9,6 +9,8 @@
 // data. Given the same `asOf` and unchanged source rows, output is byte-stable.
 //
 // The research_pseudonyms table itself is NEVER selected into any artifact.
+import { redactionHoldReasonSql, verifiedRedactedTextSql } from './redactionVerifiedSql.js';
+import { RAW_DERIVED_WITHHELD_REASON } from '../../shared/researcherRedactionGate.js';
 import { pool } from '../config/db.js';
 import { notUnverifiedSpeechSql } from './unverifiedSpeech.js';
 import { studyWeekSql } from './qualtricsResponses.queries.js';
@@ -491,7 +493,15 @@ export async function getCrisisEventsExport(asOf: string): Promise<DatasetRow[]>
  * `content` column: only `content_redacted`. Rows whose redaction has not run
  * yet export empty text with redaction_pending=true.
  */
-export async function getTranscriptsExport(asOf: string): Promise<DatasetRow[]> {
+export async function getTranscriptsExport(asOf: string, opts: { verifiedOnly?: boolean } = {}): Promise<DatasetRow[]> {
+  // Researcher redaction gate (harness PRD R3): with verifiedOnly the text is
+  // exported only where redaction succeeded and was checked
+  // (db/redactionVerifiedSql.ts), and every other row carries the reason in
+  // redaction_hold. Without it the query is what it always was.
+  const textSql = opts.verifiedOnly
+    ? `COALESCE(${verifiedRedactedTextSql('m')}, '')`
+    : `COALESCE(m.content_redacted, '')`;
+  const holdSql = opts.verifiedOnly ? `COALESCE(${redactionHoldReasonSql('m')}, '') AS redaction_hold,` : '';
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
@@ -504,8 +514,9 @@ export async function getTranscriptsExport(asOf: string): Promise<DatasetRow[]> 
        ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.created_at, m.message_id) AS turn_index,
        m.role AS role,
        m.message_type AS message_type,
-       COALESCE(m.content_redacted, '') AS content_redacted,
+       ${textSql} AS content_redacted,
        (m.content_redacted IS NULL) AS redaction_pending,
+       ${holdSql}
        (NOT ${notUnverifiedSpeechSql('m')}) AS unverified_speech,
        ${tsUtc('m.created_at')} AS created_at
      FROM messages m
@@ -521,7 +532,17 @@ export async function getTranscriptsExport(asOf: string): Promise<DatasetRow[]> 
  * feedback_comments.csv (OPT-IN) — participant-authored free text, verbatim.
  * Bundled only with the transcript artifact, with a codebook warning.
  */
-export async function getFeedbackCommentsExport(asOf: string): Promise<DatasetRow[]> {
+export async function getFeedbackCommentsExport(
+  asOf: string,
+  opts: { verifiedOnly?: boolean } = {},
+): Promise<DatasetRow[]> {
+  // Researcher redaction gate (harness PRD R3): a feedback comment has no
+  // redacted copy and no leak check, so with verifiedOnly the row is exported
+  // (the comment exists) with an empty text and the reason beside it.
+  const commentsSql = opts.verifiedOnly
+    ? `'' AS comments,
+       '${RAW_DERIVED_WITHHELD_REASON}' AS comments_withheld`
+    : `sf.comments AS comments`;
   const { rows } = await pool.query(
     `WITH sess AS (
        SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
@@ -532,7 +553,7 @@ export async function getFeedbackCommentsExport(asOf: string): Promise<DatasetRo
      SELECT
        COALESCE(pp.pseudonym, '') AS participant_id,
        sess.session_pseudo_id AS session_pseudo_id,
-       sf.comments AS comments,
+       ${commentsSql},
        ${tsUtc('sf.created_at')} AS submitted_at
      FROM session_feedback sf
      JOIN sess ON sess.session_id = sf.session_id

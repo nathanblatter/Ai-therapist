@@ -20,7 +20,24 @@ UPDATE` for the keys in `UPSERTABLE_CONFIG_KEYS` (the allowlist at the top of
 that file: every key marked "UI" or "generic PUT only" below, except
 `crisis_alert`), so a missing row is created on first save; every other key is
 still a plain UPDATE that 404s when the row is absent, so the UI cannot create
-arbitrary keys. Only `voices` and `languages` are schema-validated. So
+arbitrary keys. Only `voices` and `languages` are schema-validated.
+
+Every change through the PUT is audited (harness PRD R3 review): a
+`config_flag_change` row in `data_access_log` with who, the key, the old and
+the new value, shown on the Data Access screen to every organisation. The row
+never copies contact details or secrets: phone numbers, addresses, URLs with
+credentials, tokens, and every leaf under a key matching
+`/phone|number|email|contact|recipient|token|secret|key|password/i` (so the
+on-call number in `crisis_alert`, all of `crisis_contact` and
+`notification_email_recipients`) are stored as `changed` / `unchanged` plus a
+12-character keyed fingerprint, and only booleans, numbers and plain strings
+are kept whole (`src/server/utils/configAuditMask.ts`,
+`docs/data-access-boundary.md` section 8.6). Also `system:config-changed` (key and who,
+never the value) is emitted to signed-in researchers; and the System Config
+page lists who last changed each key, read from those rows
+(`system_config.updated_by` only names who pressed Save last, and the page
+saves every section at once). A save that alters nothing writes no row. Any
+researcher can still change any key: no finer role exists. So
 "admin-editable" below distinguishes keys the admin UI
 (`src/client/admin/components/SystemConfig.tsx`) exposes from keys that are
 only reachable through the generic PUT or psql.
@@ -67,6 +84,7 @@ section at the end is the part most likely to go stale.
 | `video_input_prototype` | `{enabled?: boolean}`; only an explicit `true` turns it on (absent, malformed, unreadable or slower than 1 s = off). **Stage only, not part of the study.** One of three locks on the camera-input prototype (harness PRD "Video" step 1, `docs/gpt-live.md` "Video input prototype"): it opens nothing unless the server also runs with `DEMO_SITE=true` (stage's compose file pins it; `docker-compose.prod.yml` pins `'false'`, whatever prod's `.env` says) and the account is a signed-in demo or sandbox account, so turning it on in prod has no effect. When all three hold (and `perception_indicator` is on and `ai_model` is `gpt-live-1.2`), a grounding exercise in a voice call may ask to use the camera as input for the assistant, for that exercise only; nothing from the camera is stored by this app (what the vendor keeps: `docs/gpt-live.md`, "What the vendor keeps"), a grant lives only while the server renews a 10 s lease over the page's socket, and each grant step is a `client_events` row (`video_grant_*`). Read through a 10 s cache, so a change takes up to 10 s to apply. | 150 (`{enabled: false}`) | `videoPrototype.service.videoSwitchEnabled` (from `participantExperience.routes`, `liveSession.routes` only for an offer that carries video, `videoPrototype.routes`) | generic PUT only |
 | `alliance_markers` | `{enabled?: boolean}`; only an explicit `true` turns it on (absent, malformed or unreadable = off). Gates the automatic Task / Bond / Goal rating of each finished session of an enrolled participant from its redacted transcript, after redaction and its leak check, and again when the transcript changes or a leak review completes (ai-therapist-173, `docs/alliance-markers-2026-11-26.md`). The backfill script `src/database/scripts/rateAllianceMarkers.ts --rate` does not consult it. | 134 (`{enabled: false}`) | `allianceRating.service.getAllianceMarkersConfig` | generic PUT only |
 | `session_features` | `{enabled?: boolean}`; only an explicit `true` turns it on (absent, malformed or unreadable = off). Gates the automatic coding of each finished session of an enrolled participant on the session-features codebook (topics, coping, help-seeking, follow-through, rupture and repair, reported change) from its redacted transcript, after redaction and its leak check, and again when the transcript changes or a leak review completes (ai-therapist-172, `docs/session-features-2026-11-27.md`). The backfill script `src/database/scripts/extractSessionFeatures.ts --extract` does not consult it. | 135 (`{enabled: false}`) | `sessionFeatures.service.getSessionFeaturesConfig` | generic PUT only |
+| `researcher_redaction_gate` | `{enabled?: boolean}`; only an explicit `true` turns it on (absent or malformed = off, every researcher surface as it was). Read through a 5 s per-process cache; a read that fails or is slower than 1 s keeps the last value read, so once read as on it stays on, and a process that never read it treats it as off. **Changes what researchers are served; turning it on is the study owner's decision, per environment.** When on, a researcher gets redacted text only where redaction succeeded and was checked (never-checked, errored, flagged and legacy rows are withheld with a reason), raw-derived free text (crisis notes, assessor reasoning, judge rationales, ladder answers, feedback comments) only as a structured projection with a `redaction_withheld` marker, and raw live content only while on declared safety-monitoring duty, for a crisis-flagged session, or for an active session with a high risk score or crisis event in the last 30 minutes; exports gain a `redaction_hold` column. Therapists and caseworkers are unaffected (harness PRD R3, ai-therapist-491, `docs/data-access-boundary.md` section 8). | 148 (`{enabled: false}`) | `researcherRedactionGate.service.researcherRedactionGateEnabled` | generic PUT only |
 | `attention_ranking` | partial override of `DEFAULT_ATTENTION_RANKING` (`practice_overdue`, `inactivity_days`, `low_mood_threshold`, ...) | 110 (full default object) | `caseworkerDashboard.routes.loadRankingConfig` | generic PUT only |
 | `email_notifications` | bare boolean or `{enabled: boolean}`; absent = enabled | 110 (`{enabled: true}`) | `emailer.service.emailNotificationsEnabled` | generic PUT only |
 | `notification_email_recipients` | `{enabled: boolean, allowed_domains: string[]}`; absent or malformed = disabled (fail closed) | 111 (`{enabled: false, allowed_domains: []}`) | `notification.service.loadNotificationEmailGate` (immediate sends and the digest sweep) | generic PUT only |
