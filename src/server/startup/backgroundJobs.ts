@@ -139,6 +139,16 @@ export async function startBackgroundJobs(): Promise<void> {
   // triggers redaction so they don't sit "active" forever.
   startAbandonedSessionSweeper();
 
+  // Sideband gap watch (harness PRD row 18): this instance beats for the
+  // voice sessions whose monitoring connection it holds, retries and closes
+  // owed safety steers, and declares a risk session nobody is monitoring.
+  // Harness children skip it (shared-DB guard; their pager is neutered).
+  if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+    import('../services/sidebandGapWatch.service.js')
+      .then((m) => m.startSidebandGapWatch())
+      .catch((err) => log.error({ err }, 'Failed to start the sideband gap watch'));
+  }
+
   // Re-attach sidebands orphaned by a blue-green cutover: the old container
   // dies with every in-memory sideband WS, which silently kills tool
   // execution + crisis steering for sessions that stay live through the

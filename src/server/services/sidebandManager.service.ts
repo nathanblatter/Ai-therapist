@@ -2187,10 +2187,42 @@ export class SidebandManager {
       await this.armReconnectGapWatch(sessionId);
       await this.schedulePhaseNudges(sessionId);
       await this.scheduleRegrounding(sessionId);
+      this.deliverOwedSteersOnAttach(sessionId, opened?.openingAttach === true);
       console.log(`[Live] Sideband established for ${sessionId.substring(0, 12)}...`);
     } catch (err) {
       console.error('[Live] handleOpen failed:', err);
     }
+  }
+
+  /**
+   * A sideband for this session is open in this process (the opening attach,
+   * a reconnect, a re-attach after a restart): beat for it, and deliver any
+   * safety steer the session is still owed (harness PRD row 18a;
+   * owedSteers.service). The steer may have been owed by another app
+   * instance, or by a process that no longer exists. In the background;
+   * never throws.
+   */
+  private deliverOwedSteersOnAttach(sessionId: string, opening: boolean): void {
+    try {
+      void import('./sidebandGapWatch.service.js')
+        .then((m) => m.noteSidebandAttached(sessionId))
+        .catch((err: unknown) => console.error('[Live] Could not beat for the attached sideband:', err));
+      void import('./crisisIntervention.service.js')
+        .then((m) => m.deliverPendingSteer(sessionId, opening ? 'socket_ready' : 'reconnect'))
+        .catch((err: unknown) => console.error('[Live] Delivering the owed safety steer failed:', err));
+    } catch (err) {
+      console.error('[Live] Could not start delivering the owed safety steer:', err);
+    }
+  }
+
+  /**
+   * End a session that the gap watch has declared unmonitored
+   * (sidebandGapWatch.service, only with system_config.sideband_gap_enforcement
+   * on): the same fail-closed path a sideband that cannot be re-attached
+   * takes. Never throws.
+   */
+  async endUnmonitoredSession(sessionId: string, reason: string): Promise<void> {
+    await this.failClosedUnmonitored(sessionId, reason);
   }
 
   private startKeepalive(sessionId: string): void {

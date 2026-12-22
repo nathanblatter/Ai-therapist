@@ -484,6 +484,34 @@ the column; the recorded statuses and events are lost, nothing else).
 Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
 (`INTEGRITY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
 
+## Owed safety steers and the sideband watch (migration 154, harness PRD rows 18 and 19)
+
+- **`owed_safety_steers`**: `owed_id` BIGSERIAL, `session_id` (FK, ON DELETE CASCADE),
+  `kind` (CHECK: `safety_protocol`, `risk_steering`, `risk_check_required`),
+  `turn_message_id` (FK to `messages`, ON DELETE SET NULL: the newest participant turn stored
+  when the steer was asked for), `steer_text` (the instruction as the code composed it; no
+  participant text), `detail` JSONB (score, severity, channel), `state` (CHECK: `owed`,
+  `injected`, `dropped`), `outcome_reason` (CHECK: `call_ended`, `expired`, `superseded`),
+  `attempts`, `last_attempt_at`, `claimed_until`, `claimed_by`, `requested_at`, `resolved_at`.
+  A CHECK ties the three together: an open row has no outcome, an injected row has a time, a
+  dropped row has a time and a reason. Unique partial index on `(session_id, kind) WHERE
+  state = 'owed'`; indexes on `session_id` and `turn_message_id`.
+- **`sideband_watch`**: `session_id` PK (FK, ON DELETE CASCADE), `seen_at` (the last
+  heartbeat from any app instance holding the session's sideband), `seen_by`,
+  `unmonitored_at`, `unmonitored_gap_ms`, `unmonitored_basis`, `enforced`, `recovered_at`,
+  `last_gap_ms`. Indexed on `seen_at` and on `unmonitored_at` where set.
+- Two `system_config` rows seeded `{"enabled": false}`: `sideband_gap_enforcement`,
+  `ladder_completion_enforced`.
+
+All access is in `src/server/db/harnessState.queries.ts`. Before the migration is applied
+writes are dropped with a loud `NOT RECORDED: migration 154` log and reads answer "not
+recorded"; the code keeps its in-memory behaviour. Rollback:
+`154_owed_safety_steers_and_sideband_watch_rollback.sql` drops both tables and the two switch
+rows (open debts and the gap history are lost, nothing else).
+
+Tested against a real Postgres by `src/server/db/harnessState.queries.live.test.ts`
+(`HARNESS_STATE_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
+
 ## Crisis card record (`crisis_resource_emits`, migration 149, harness PRD S1)
 
 One row per crisis resource card sent to a participant's browser: `emit_id` BIGSERIAL,

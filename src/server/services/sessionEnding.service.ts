@@ -61,6 +61,8 @@ import {
   type SessionEndingView,
 } from '../../shared/sessionEnding.js';
 
+import { closeOutSafetyDebts } from './sessionSafetyDebts.service.js';
+
 const log = createLogger('sessionEnding');
 
 /** Longest a write or a read here may hold up its caller. */
@@ -206,6 +208,11 @@ async function store(
     const evidence = await readEvidence(sessionId);
     const incidentHigh = await readIncidentHigh(sessionId, evidence);
     const classified = classifyEnding({ reported, source, evidence, incidentHigh });
+    // What the session still owed when it ended (harness PRD rows 18 and 19):
+    // a required risk ladder that is not complete, safety steers that never
+    // reached the model. Adds keys only when there is something to say;
+    // bounded, never throws (sessionSafetyDebts.service).
+    const debts = await closeOutSafetyDebts(sessionId);
     await bounded(
       upsertSessionEnding({
         sessionId,
@@ -213,7 +220,7 @@ async function store(
         reason: classified.reason,
         source: classified.source,
         safetyPath: classified.safetyPath,
-        detail,
+        detail: { ...detail, ...debts },
       }),
       'ending write',
     );

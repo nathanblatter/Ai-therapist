@@ -98,6 +98,7 @@ import sandboxInvitesRoutes from './routes/admin/sandboxInvites.routes.js';
 import { restrictParticipantsToUs } from './middleware/ipFilter.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
 import { startSafetySwitchRefresh } from './services/unknownTurnFloor.js';
+import { startHarnessStateSwitchRefresh } from './services/harnessStateSwitches.js';
 import { registerSocketHandlers } from './sockets/socketHandlers.js';
 
 import { createLogger } from './utils/logger.js';
@@ -768,6 +769,8 @@ if (isEntrypoint) {
   // turn (services/unknownTurnFloor.ts): their first read happens here, before
   // the server takes a request, and a background refresh keeps them current.
   startSafetySwitchRefresh();
+  // The same for the two switches of rows 18 and 19 (services/harnessStateSwitches.ts).
+  startHarnessStateSwitchRefresh();
 
   httpServer.listen(port, async () => {
     log.info(`Express server running on http://localhost:${port}`);

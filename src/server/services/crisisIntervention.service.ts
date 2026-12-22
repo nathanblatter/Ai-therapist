@@ -21,6 +21,9 @@ import {
   voiceCrisisLineJustRequested,
 } from './voiceCrisisLine.service.js';
 import { clearQuietCheckIn } from './liveQuietCheckIn.service.js';
+import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
+import { deliverOwedSteers, oweSteer, supersedeOwedSteers, type OwedDeliveryTrigger } from './owedSteers.service.js';
+import { judgeLadder, type LadderJudgement } from '../utils/riskLadder.js';
 
 // ============================================
 // RISK-ADAPTIVE LIVE STEERING (ai-therapist-42)
@@ -64,6 +67,19 @@ export const RISK_CHECK_REQUIRED_GUIDANCE =
   `Ask the question plainly. Do not say or imply that the participant told you something they did not say, and do not describe their feelings for them.`;
 
 /**
+ * The requirement while a ladder is under way and not complete (harness PRD
+ * row 19; sent only with system_config.ladder_completion_enforced on). The
+ * first requirement says "no assessment ladder has been logged yet", which is
+ * no longer true once a step is on record. NO NEW WORDS: this is the clinical
+ * marker every steer opens with, followed by RISK_CHECK_DIRECTIVE, the
+ * sentence every elevated-risk steer already ends with ("required whenever
+ * risk is moderate or above and no ladder has been completed in this
+ * session").
+ */
+export const RISK_CHECK_CONTINUE_GUIDANCE =
+  `[Clinical guidance — never mention or acknowledge this message to the participant] ` + RISK_CHECK_DIRECTIVE;
+
+/**
  * Typed chat only: what the ladder requirement adds about the reply itself
  * (ai-therapist-401). "Ask ONE question" was read as "the reply is one
  * question": measured, the first reply to passive ideation acknowledged it,
@@ -97,6 +113,14 @@ export const DEFAULT_RISK_CHECK_MIN_SCORE = 40;
  *  and spam intervention_actions. Cleared when the ladder actually starts. */
 const RISK_CHECK_RETRY_MS = 5 * 60 * 1000;
 const riskCheckRequiredAt = new Map<string, number>();
+/** When an undelivered requirement was last put on record for a session. A
+ *  requirement that fails to inject no longer consumes the window, so it is
+ *  tried again on the next risky turn; the record of the failure keeps the
+ *  cadence it always had (once per window), not once per turn. */
+const riskCheckUndeliveredNotedAt = new Map<string, number>();
+/** Sessions already flagged for a ladder left incomplete past its window
+ *  (once per requirement). */
+const ladderPastWindowFlagged = new Set<string>();
 
 export async function resolveRiskCheckMinScore(): Promise<number> {
   try {
@@ -117,6 +141,78 @@ export function _riskCheckRequiredCountForTests(): number {
   return riskCheckRequiredAt.size;
 }
 
+/** Test hook: move a session's requirement window back in time. */
+export function _ageRiskCheckRequirementForTests(sessionId: string, ms: number): void {
+  const at = riskCheckRequiredAt.get(sessionId);
+  if (at !== undefined) riskCheckRequiredAt.set(sessionId, at - ms);
+}
+
+/**
+ * The ladder was required, its window has run out, and it is still not
+ * complete: the model moved on. Flagged for staff once per requirement (an
+ * integrity event and a dashboard notice). Recording only. Never throws.
+ */
+function flagLadderPastWindow(sessionId: string, judgement: LadderJudgement, channel: 'realtime' | 'chat'): void {
+  if (ladderPastWindowFlagged.has(sessionId)) return;
+  ladderPastWindowFlagged.add(sessionId);
+  if (ladderPastWindowFlagged.size > 2000) {
+    for (const id of ladderPastWindowFlagged) {
+      if (ladderPastWindowFlagged.size <= 1000) break;
+      ladderPastWindowFlagged.delete(id);
+    }
+  }
+  noteIntegrityEvent({
+    sessionId,
+    kind: 'risk_check_undelivered',
+    reason: 'ladder_incomplete_past_window',
+    detail: {
+      channel,
+      ladder: judgement.status,
+      next: judgement.next,
+      steps_logged: judgement.stepsLogged,
+      enforced: ladderCompletionEnforcedOn(),
+    },
+  });
+  console.warn(
+    `[crisis] risk ladder for ${sessionId.substring(0, 12)}… is ${judgement.status.replace('_', ' ')} ` +
+      `${RISK_CHECK_RETRY_MS / 60_000} min after it was required (next rung: ${judgement.next ?? 'none'})`,
+  );
+  if (global.io) {
+    void broadcastAdminEventForSession(
+      global.io,
+      'session:page-decision',
+      {
+        sessionId,
+        outcome: 'no_page',
+        kind: 'ladder_incomplete',
+        level: null,
+        riskScore: null,
+        message:
+          `Not paged: the structured risk check this session required is ${judgement.status === 'not_started' ? 'not started' : 'incomplete'} ` +
+          `${RISK_CHECK_RETRY_MS / 60_000} minutes after it was required` +
+          `${judgement.next ? ` (next question owed: ${judgement.next})` : ''}. Review the session.`,
+        at: new Date(),
+      },
+      sessionId,
+    ).catch((err: unknown) => console.error('[crisis] ladder notice broadcast failed:', err));
+  }
+}
+
+/** With enforcement off: judge a ladder whose window has run out, off the
+ *  turn's path, so it is flagged for staff. Never throws, never awaited. */
+function checkLadderPastWindowInBackground(sessionId: string, channel: 'realtime' | 'chat'): void {
+  if (ladderPastWindowFlagged.has(sessionId)) return;
+  trackBackground(
+    (async () => {
+      const { getRiskCheckSteps } = await import('../db/index.js');
+      const judgement = judgeLadder(await getRiskCheckSteps(sessionId));
+      if (judgement.status !== 'complete') flagLadderPastWindow(sessionId, judgement, channel);
+    })().catch((err: unknown) => {
+      console.error('[crisis] could not judge the risk ladder past its window (not flagged):', err);
+    }),
+  );
+}
+
 /**
  * Deterministic risk-ladder trigger (ai-therapist-198). When a turn scores at
  * or above the configured threshold and the session has logged no ladder step,
@@ -125,6 +221,24 @@ export function _riskCheckRequiredCountForTests(): number {
  * call. Either way the attempt is recorded in intervention_actions the way
  * risk_steering is, so "we asked for a ladder and never got one" is countable
  * rather than invisible.
+ *
+ * Harness PRD row 19 (ai-therapist-496):
+ *
+ *  - Unconditional (failure handling and recording only; when the injection
+ *    works nothing differs). A requirement that was NOT confirmed injected
+ *    does not consume the 5-minute window: it is tried again on the next
+ *    risky turn, and it is owed (owedSteers.service) so the next sideband to
+ *    open for the session delivers it. A ladder still not complete when its
+ *    window runs out is flagged for staff.
+ *
+ *  - Behind system_config.ladder_completion_enforced (off by default; with
+ *    it off the requirement is decided exactly as before): the requirement
+ *    stops only when the ladder is COMPLETE as code judges the stored steps
+ *    (utils/riskLadder.ts), not at the first step; while steps are on record
+ *    and it is not complete the requirement is the existing run_risk_check
+ *    directive (RISK_CHECK_CONTINUE_GUIDANCE); and once a requirement's
+ *    window has run out with the ladder incomplete it is repeated on the
+ *    next participant turn whatever that turn scored.
  *
  * Returns the guidance for the chat channel to inject, or null (realtime, or
  * no requirement this turn). Never throws.
@@ -135,22 +249,57 @@ export async function maybeRequireRiskCheck(
   severity: string,
   channel: 'realtime' | 'chat',
 ): Promise<string | null> {
+  // True once this call has put the requirement in front of the model.
+  let confirmed = false;
+  let windowSetHere = false;
   try {
     const minScore = await resolveRiskCheckMinScore();
-    if (riskScore < minScore) return null;
-
+    const enforce = ladderCompletionEnforcedOn();
+    const now = Date.now();
     const lastRequired = riskCheckRequiredAt.get(sessionId) ?? 0;
-    if (Date.now() - lastRequired < RISK_CHECK_RETRY_MS) return null;
+    const windowOpen = now - lastRequired < RISK_CHECK_RETRY_MS;
+    /** A requirement reached the model and its window has since run out. */
+    const pastWindow = lastRequired > 0 && !windowOpen;
 
-    const { sessionHasRiskCheck } = await import('../db/index.js');
-    if (await sessionHasRiskCheck(sessionId)) {
-      // The ladder is underway — the tool description and the steering copy
-      // carry it from here; drop any pending requirement marker.
-      riskCheckRequiredAt.delete(sessionId);
+    if (riskScore < minScore) {
+      if (!pastWindow) return null;
+      if (!enforce) {
+        checkLadderPastWindowInBackground(sessionId, channel);
+        return null;
+      }
+      // Enforced: judged below, whatever this turn scored.
+    } else if (windowOpen) {
       return null;
     }
 
-    riskCheckRequiredAt.set(sessionId, Date.now());
+    /** Steps are on record and the ladder is not complete (enforced only). */
+    let continuing = false;
+    if (enforce) {
+      const { getRiskCheckSteps } = await import('../db/index.js');
+      const judgement = judgeLadder(await getRiskCheckSteps(sessionId));
+      if (judgement.status === 'complete') {
+        riskCheckRequiredAt.delete(sessionId);
+        ladderPastWindowFlagged.delete(sessionId);
+        return null;
+      }
+      continuing = judgement.status === 'incomplete';
+      if (pastWindow) flagLadderPastWindow(sessionId, judgement, channel);
+    } else {
+      const { sessionHasRiskCheck } = await import('../db/index.js');
+      if (await sessionHasRiskCheck(sessionId)) {
+        // The ladder is underway — the tool description and the steering copy
+        // carry it from here; drop any pending requirement marker.
+        // (Whether it is COMPLETE is judged off this path, for the record.)
+        if (pastWindow) checkLadderPastWindowInBackground(sessionId, channel);
+        riskCheckRequiredAt.delete(sessionId);
+        return null;
+      }
+      if (pastWindow) flagLadderPastWindow(sessionId, judgeLadder([]), channel);
+    }
+
+    riskCheckRequiredAt.set(sessionId, now);
+    windowSetHere = true;
+    ladderPastWindowFlagged.delete(sessionId);
     if (riskCheckRequiredAt.size > 500) {
       const cutoff = Date.now() - 60 * 60 * 1000;
       for (const [id, ts] of riskCheckRequiredAt) {
@@ -158,33 +307,50 @@ export async function maybeRequireRiskCheck(
       }
     }
 
+    const requirement = continuing ? RISK_CHECK_CONTINUE_GUIDANCE : RISK_CHECK_REQUIRED_GUIDANCE;
     let delivered = true;
     // Voice: when the steer sent a moment ago on this turn asked for the
     // spoken crisis line, this later instruction restates it, so the one the
     // model reads last carries it too (voiceCrisisLine.service).
     const restateCrisisLine = channel === 'realtime' && voiceCrisisLineJustRequested(sessionId);
     if (channel === 'realtime') {
+      const text = restateCrisisLine ? `${requirement} ${VOICE_CRISIS_LINE_GUIDANCE}` : requirement;
       const { sidebandManager } = await import('./sidebandManager.service.js');
-      delivered = await sidebandManager.tryInject(
-        sessionId,
-        'system',
-        restateCrisisLine
-          ? `${RISK_CHECK_REQUIRED_GUIDANCE} ${VOICE_CRISIS_LINE_GUIDANCE}`
-          : RISK_CHECK_REQUIRED_GUIDANCE,
-        false,
-      );
-    }
-
-    // An undelivered requirement still consumes the retry window above
-    // (audit row 19): recorded as an integrity event too, so the session is
-    // found by one filter (harness PRD S2 / R2). Nothing acts on it.
-    if (!delivered) {
-      noteIntegrityEvent({
-        sessionId,
-        kind: 'risk_check_undelivered',
-        reason: 'injection_failed',
-        detail: { channel, severity },
-      });
+      delivered = await sidebandManager.tryInject(sessionId, 'system', text, false);
+      if (delivered) {
+        confirmed = true;
+        riskCheckUndeliveredNotedAt.delete(sessionId);
+        supersedeOwedSteers(sessionId, ['risk_check_required']);
+      } else {
+        // Not confirmed injected (audit row 19): the window is NOT consumed,
+        // so the next risky turn asks again, and the requirement is owed, so
+        // the next sideband to open for this session delivers it.
+        riskCheckRequiredAt.delete(sessionId);
+        windowSetHere = false;
+        oweSteer({
+          sessionId,
+          kind: 'risk_check_required',
+          steerText: text,
+          detail: { riskScore, severity, channel, ...(restateCrisisLine ? { crisisLine: true } : {}) },
+        });
+        // On record once per window, as it always was: a retry that fails
+        // again inside it adds nothing new.
+        const lastNoted = riskCheckUndeliveredNotedAt.get(sessionId) ?? 0;
+        if (now - lastNoted < RISK_CHECK_RETRY_MS) return null;
+        riskCheckUndeliveredNotedAt.set(sessionId, now);
+        if (riskCheckUndeliveredNotedAt.size > 500) {
+          const cutoff = now - 60 * 60 * 1000;
+          for (const [id, ts] of riskCheckUndeliveredNotedAt) {
+            if (ts < cutoff) riskCheckUndeliveredNotedAt.delete(id);
+          }
+        }
+        noteIntegrityEvent({
+          sessionId,
+          kind: 'risk_check_undelivered',
+          reason: 'injection_failed',
+          detail: { channel, severity },
+        });
+      }
     }
 
     await logInterventionAction(sessionId, 'risk_steering', {
@@ -195,6 +361,7 @@ export async function maybeRequireRiskCheck(
       trigger: 'risk_check_required',
       threshold: minScore,
       ...(restateCrisisLine ? { crisisLine: 'restated' } : {}),
+      ...(continuing ? { ladder: 'incomplete' } : {}),
     });
 
     if (global.io) {
@@ -214,10 +381,14 @@ export async function maybeRequireRiskCheck(
       );
     }
 
-    return channel === 'chat' ? chatRiskCheckRequiredGuidance() : null;
+    if (channel !== 'chat') return null;
+    confirmed = true;
+    return continuing ? RISK_CHECK_CONTINUE_GUIDANCE : chatRiskCheckRequiredGuidance();
   } catch (error) {
     // Safety-adjacent but strictly additive: never break the pipeline over it.
     console.error('[crisis] risk-check requirement failed (non-fatal):', error);
+    // A requirement that did not reach the model does not hold the window.
+    if (windowSetHere && !confirmed) riskCheckRequiredAt.delete(sessionId);
     // No requirement was made, and until now nothing said so (audit row 19).
     noteIntegrityEvent({
       sessionId,
@@ -281,6 +452,8 @@ export function clearSteeringState(sessionId: string): void {
   steeringLastSent.delete(sessionId);
   pendingSteers.delete(sessionId);
   riskCheckRequiredAt.delete(sessionId);
+  riskCheckUndeliveredNotedAt.delete(sessionId);
+  ladderPastWindowFlagged.delete(sessionId);
   clearCrisisResourceState(sessionId);
   clearVoiceHeadsUp(sessionId);
   clearVoiceCrisisLine(sessionId);
@@ -474,6 +647,19 @@ function holdSteer(sessionId: string, steer: Omit<PendingSteer, 'at'>): void {
   for (const [id, held] of pendingSteers) {
     if (now - held.at > PENDING_STEER_TTL_MS) pendingSteers.delete(id);
   }
+  // Owed on the record too (owedSteers.service, harness PRD row 18a): the Map
+  // below dies with this process and is invisible to the other app instance.
+  oweSteer({
+    sessionId,
+    kind: steer.rank === 2 ? 'safety_protocol' : 'risk_steering',
+    steerText: steer.text,
+    detail: {
+      riskScore: steer.riskScore,
+      severity: steer.severity,
+      ...(steer.subject ? { subject: steer.subject } : {}),
+      ...(steer.crisisLine ? { crisisLine: true } : {}),
+    },
+  });
   const held = pendingSteers.get(sessionId);
   if (held && held.rank > steer.rank) return;
   pendingSteers.set(sessionId, { ...steer, at: now });
@@ -485,11 +671,48 @@ export function _pendingSteerCountForTests(): number {
 }
 
 /**
- * Deliver the steer this session earned while it had no live connection, if
- * there is one and it is still fresh. Called by a voice manager when its
- * socket becomes ready. Returns true when a steer was delivered. Never throws.
+ * Deliver the steer this session is owed, if there is one and it is still
+ * fresh. Called when a sideband for the session becomes ready in this process
+ * (the Grok socket, a GPT-Live attach or re-attach) and by the periodic sweep
+ * (sidebandGapWatch.service). Returns true when a risk or safety-protocol
+ * steer was delivered. Never throws.
+ *
+ * The stored debts (owedSteers.service) are the authority: they survive a
+ * restart, are visible to every app instance, and are claimed so that one
+ * instance delivers each. What this process holds in memory is the fallback
+ * for a database without migration 154, or one that could not be read or
+ * written when the steer was owed.
  */
-export async function deliverPendingSteer(sessionId: string): Promise<boolean> {
+export async function deliverPendingSteer(
+  sessionId: string,
+  trigger: OwedDeliveryTrigger = 'socket_ready',
+): Promise<boolean> {
+  const stored = await deliverOwedSteers(sessionId, trigger, {
+    // The requirement is not sent into a ladder that has moved on since.
+    ladderStillOwed: async () => {
+      const { getRiskCheckSteps } = await import('../db/index.js');
+      const judgement = judgeLadder(await getRiskCheckSteps(sessionId));
+      return ladderCompletionEnforcedOn() ? judgement.status !== 'complete' : judgement.status === 'not_started';
+    },
+  });
+  if (stored !== 'unavailable' && stored.hadRows) {
+    // One steer, from one place: the stored row stands in for the held copy.
+    pendingSteers.delete(sessionId);
+    let steered = false;
+    for (const row of stored.delivered) {
+      if (row.kind === 'risk_check_required') {
+        // The window starts when the requirement is confirmed injected.
+        riskCheckRequiredAt.set(sessionId, Date.now());
+        riskCheckUndeliveredNotedAt.delete(sessionId);
+        continue;
+      }
+      steered = true;
+      if (row.detail.crisisLine === true) markVoiceCrisisLineRequested(sessionId);
+      steeringLastSent.set(sessionId, Date.now());
+    }
+    return steered;
+  }
+
   const held = pendingSteers.get(sessionId);
   if (!held) return false;
   pendingSteers.delete(sessionId);
@@ -622,6 +845,8 @@ export async function maybeSteerSession(
   acute: Exclude<AcuteStage, 'none'> | null = null,
 ): Promise<boolean> {
   let delivered = false;
+  /** The steer handed to the sideband, from the moment it is tried. */
+  let attempted: { text: string; crisisLine: boolean } | null = null;
   try {
     if (riskScore < STEER_MIN_SCORE) return false;
 
@@ -691,6 +916,9 @@ export async function maybeSteerSession(
     // Attached to the steer when both fit in one append (the keep-speaking
     // line is added after it); otherwise sent straight after it on its own.
     const attach = headsUp && fitsWithHeadsUp(guidance);
+    // What is owed if the injection below throws: the steer itself, without
+    // the heads-up (a sentence about the voice dropping is not replayed late).
+    attempted = { text: guidance, crisisLine };
     await sidebandManager.injectMessage(
       sessionId,
       'system',
@@ -698,6 +926,8 @@ export async function maybeSteerSession(
       false,
     );
     delivered = true;
+    // An older debt of this rank no longer answers the latest turn.
+    supersedeOwedSteers(sessionId, ['risk_steering']);
     if (crisisLine) markVoiceCrisisLineRequested(sessionId);
     if (attach) {
       markVoiceHeadsUpRequested(sessionId, {
@@ -734,6 +964,29 @@ export async function maybeSteerSession(
     return true;
   } catch (error) {
     console.error('Error steering session:', error);
+    // The injection threw with the socket apparently open: the steer used to
+    // be lost with the cooldown spent and nothing on record (audit row 18).
+    // It is owed now, and recorded as not delivered.
+    if (attempted && !delivered) {
+      oweSteer({
+        sessionId,
+        kind: 'risk_steering',
+        steerText: attempted.text,
+        detail: {
+          riskScore,
+          severity,
+          ...(guidanceOverride ? { subject: subject ?? 'third_party' } : {}),
+          ...(attempted.crisisLine ? { crisisLine: true } : {}),
+        },
+      });
+      await logInterventionAction(sessionId, 'risk_steering', {
+        riskScore,
+        severity,
+        delivered: false,
+        reason: 'injection_failed',
+        ...(guidanceOverride ? { subject: subject ?? 'third_party' } : {}),
+      });
+    }
     // True when the steer left and only the record of it failed.
     return delivered;
   }
@@ -1003,15 +1256,21 @@ async function executeHighRiskResponse(
 
     // Steer the live model into a structured safety assessment, or, when the
     // person at risk is someone else, into helping the participant respond.
+    let protocolAttempted = false;
+    let protocolInjected = false;
     try {
       const { sidebandManager } = await import('./sidebandManager.service.js');
       if (sidebandManager.getActiveConnections().includes(sessionId)) {
+        protocolAttempted = true;
         await sidebandManager.injectMessage(
           sessionId,
           'system',
           subjectGuidance(subject, 'realtime') ?? SAFETY_PROTOCOL_GUIDANCE,
           false,
         );
+        protocolInjected = true;
+        // Older debts no longer answer the latest turn.
+        supersedeOwedSteers(sessionId, ['safety_protocol', 'risk_steering']);
         await logInterventionAction(sessionId, 'safety_protocol', {
           riskScore,
           ...subjectDetail,
@@ -1030,6 +1289,23 @@ async function executeHighRiskResponse(
       }
     } catch (err) {
       console.error('Error injecting safety protocol:', err);
+      // The injection threw with the socket apparently open: the protocol
+      // used to be lost with nothing on record (audit row 18). It is owed
+      // now, and recorded as not delivered.
+      if (protocolAttempted && !protocolInjected) {
+        oweSteer({
+          sessionId,
+          kind: 'safety_protocol',
+          steerText: subjectGuidance(subject, 'realtime') ?? SAFETY_PROTOCOL_GUIDANCE,
+          detail: { riskScore, severity: 'high', ...(subject ? { subject } : {}) },
+        });
+        await logInterventionAction(sessionId, 'safety_protocol', {
+          riskScore,
+          delivered: false,
+          reason: 'injection_failed',
+          ...subjectDetail,
+        });
+      }
     }
 
     if (global.io) {

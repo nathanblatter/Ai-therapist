@@ -92,7 +92,10 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 not_this_process, risk_read_failed)
  *   risk_check_undelivered        the risk-ladder requirement did not reach the
  *                                 model (reason: injection_failed,
- *                                 requirement_error)
+ *                                 requirement_error, never_injected), or the
+ *                                 required ladder was left incomplete (reason:
+ *                                 ladder_incomplete_past_window,
+ *                                 ladder_incomplete_at_end)
  *   vendor_cut_assistant_turn     the vendor's filter stopped an assistant
  *                                 reply (reason: content_filter_error,
  *                                 content_close)
@@ -103,7 +106,11 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *   sideband_gap                  the server was detached from a voice call
  *                                 for longer than the vendor replays, so
  *                                 speech in the gap was never transcribed or
- *                                 scored (reason: reconnect, reattach)
+ *                                 scored (reason: reconnect, reattach), or a
+ *                                 session with risk on record or an owed
+ *                                 steer was declared unmonitored after the
+ *                                 declared time (reason: unmonitored;
+ *                                 detail.gap_ms)
  */
 export const INTEGRITY_EVENT_KINDS = [
   'turn_unscored',
@@ -144,10 +151,37 @@ const REASON_LABEL: Record<string, string> = {
   untranscribed: 'the filter acted on speech that was never transcribed',
   reconnect: 'speech during the gap was not transcribed or scored',
   reattach: 'reattached after a restart; the length of the gap is not known',
+  // Harness PRD rows 18 and 19.
+  unmonitored:
+    'no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer',
+  never_injected: 'the requirement was owed and never reached the model',
+  safety_steer_never_injected: 'a safety steer the crisis pipeline asked for never reached the model',
+  ladder_incomplete_past_window: 'the required ladder was still not complete when its window ran out',
+  ladder_incomplete_at_end: 'the session ended with the required ladder not complete',
+  steer_never_injected: 'the call was owed a safety steer that never reached the model',
+  unmonitored_gap: 'the call had a monitoring gap that was declared unmonitored',
+  steer_debt_unread: 'whether the call was owed a safety steer could not be read',
+};
+
+/** Reasons that say more than their kind's label does: the whole line. */
+const REASON_LINE: Record<string, string> = {
+  'risk_check_undelivered:ladder_incomplete_past_window':
+    'Risk ladder not complete: the required ladder was still not complete when its window ran out',
+  'risk_check_undelivered:ladder_incomplete_at_end':
+    'Risk ladder not complete: the session ended with the required ladder not complete',
+  'pipeline_error_after_scoring:safety_steer_never_injected':
+    'Safety steer never injected: a steer the crisis pipeline asked for never reached the model',
+  'sideband_gap:unmonitored':
+    'Session unmonitored: no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer',
+  'handoff_incomplete_read:steer_never_injected':
+    'Hand-off after a call that was owed a safety steer that never reached the model',
+  'handoff_incomplete_read:unmonitored_gap': 'Hand-off after a call with a declared monitoring gap',
 };
 
 /** "Unknown" lines are built from a fixed vocabulary only: never free text. */
 export function describeIntegrityEvent(event: { kind: string; reason?: string | null }): string {
+  const line = event.reason ? REASON_LINE[`${event.kind}:${event.reason}`] : undefined;
+  if (line) return line;
   const label = EVENT_LABEL[event.kind as IntegrityEventKind] ?? event.kind;
   const reason = event.reason ? (REASON_LABEL[event.reason] ?? event.reason) : null;
   return reason ? `${label}: ${reason}` : label;
@@ -212,10 +246,12 @@ export const INTEGRITY_FLAG_DESCRIPTION: Record<IntegrityFlag, string> = {
   redaction_failed:
     'At least one message has a redaction error, is still unredacted well after the session ended, or has a leak check awaiting review.',
   handoff_incomplete: 'A typed hand-off after a vendor cut was decided without a complete risk read of the call.',
-  risk_check_undelivered: 'A risk-ladder requirement did not reach the model.',
+  risk_check_undelivered:
+    'A risk-ladder requirement did not reach the model, or the required ladder was left incomplete (past its window, or when the session ended).',
   sideband_gap:
-    'The server was detached from the call for longer than the vendor replays; speech in the gap is missing.',
-  pipeline_error: 'The crisis pipeline failed after scoring a turn; its response may be incomplete.',
+    'The server was detached from the call for longer than the vendor replays (speech in the gap is missing), or a session with risk on record was declared unmonitored.',
+  pipeline_error:
+    'The crisis pipeline failed after scoring a turn, or a safety steer it asked for never reached the model; its response may be incomplete.',
   version_record_missing:
     'The models, prompts and safety switches this session started under were not recorded (the capture failed, or wrote nothing), although records were being kept by then. Its configuration is not known.',
 };

@@ -992,7 +992,12 @@ function buildDrafts(records: TraceRecords): Built {
       const turnEvent = messageId ? turnEventOf.get(key(sid, messageId)) : undefined;
       const away = num(detail.away_ms);
       let extra = '';
-      if (kind === 'sideband_gap') {
+      if (kind === 'sideband_gap' && str(row.reason) === 'unmonitored') {
+        const gap = num(detail.gap_ms);
+        extra =
+          ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} when declared`}` +
+          `; ${detail.enforced === true ? 'the session was ended as unmonitored' : 'recorded and staff alerted, the call kept running'})`;
+      } else if (kind === 'sideband_gap') {
         extra =
           away === null
             ? ' (the length of the gap is not known)'
@@ -1571,7 +1576,9 @@ function actionDrafts(row: Row, sid: string, ctx: ActionContext): void {
       delivered === true
         ? details.deliveredOn === 'socket_ready'
           ? `delivered once the voice socket was ready${num(details.heldForMs) !== null ? ` (held ${formatDuration((num(details.heldForMs) as number) / 1000)})` : ''}`
-          : 'delivered to the model'
+          : details.deliveredOn === 'reconnect' || details.deliveredOn === 'sweep'
+            ? `delivered LATE, once a monitoring connection could take it${num(details.heldForMs) !== null ? ` (owed ${formatDuration((num(details.heldForMs) as number) / 1000)})` : ''}`
+            : 'delivered to the model'
         : delivered === false
           ? `NOT DELIVERED${str(details.reason) ? ` (${String(details.reason).replace(/_/g, ' ')})` : ''}`
           : 'delivery not recorded';

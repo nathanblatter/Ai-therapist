@@ -95,6 +95,28 @@ describe('labels', () => {
     );
     expect(describeIntegrityEvent({ kind: 'later_kind', reason: null })).toBe('later_kind');
   });
+
+  it('the owed-steer, unmonitored and ladder reasons have their own line (harness PRD rows 18 and 19)', () => {
+    expect(describeIntegrityEvent({ kind: 'sideband_gap', reason: 'unmonitored' })).toBe(
+      'Session unmonitored: no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer',
+    );
+    expect(
+      describeIntegrityEvent({ kind: 'pipeline_error_after_scoring', reason: 'safety_steer_never_injected' }),
+    ).toBe('Safety steer never injected: a steer the crisis pipeline asked for never reached the model');
+    expect(describeIntegrityEvent({ kind: 'risk_check_undelivered', reason: 'ladder_incomplete_at_end' })).toBe(
+      'Risk ladder not complete: the session ended with the required ladder not complete',
+    );
+    expect(describeIntegrityEvent({ kind: 'risk_check_undelivered', reason: 'ladder_incomplete_past_window' })).toBe(
+      'Risk ladder not complete: the required ladder was still not complete when its window ran out',
+    );
+    for (const reason of ['never_injected', 'steer_never_injected', 'unmonitored_gap', 'steer_debt_unread']) {
+      expect(describeIntegrityEvent({ kind: 'handoff_incomplete_read', reason })).not.toContain(reason);
+    }
+    // The reasons that were there before read as they did.
+    expect(describeIntegrityEvent({ kind: 'sideband_gap', reason: 'reconnect' })).toBe(
+      'Server detached from the call: speech during the gap was not transcribed or scored',
+    );
+  });
 });
 
 describe('isUnscoredTurnEvent', () => {

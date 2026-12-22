@@ -140,6 +140,16 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
   },
   { key: 'voice_medium_crisis_card', field: 'enabled', what: 'crisis card on a medium voice turn (P5)' },
   {
+    key: 'sideband_gap_enforcement',
+    field: 'enabled',
+    what: 'a sustained monitoring gap on a risk session ends the call; a never-injected steer makes a hand-off risk unknown (row 18)',
+  },
+  {
+    key: 'ladder_completion_enforced',
+    field: 'enabled',
+    what: 'the risk ladder must be on record in order: requirement repeats, end_session refused while incomplete (row 19)',
+  },
+  {
     key: 'video_input_prototype',
     field: 'enabled',
     what: 'camera input prototype (stage only, demo and sandbox accounts; not part of the study)',

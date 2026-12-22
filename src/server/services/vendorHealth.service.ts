@@ -13,6 +13,16 @@
 //             (sidebandManager.service). A failure is a socket error or a
 //             refused upgrade; a success is a socket that opened.
 //
+// A third reading, from the database and so the same in every app instance
+// (harness PRD row 18, services/sidebandGapWatch.service.ts):
+//
+//   gap       live voice sessions with risk on record, or a safety steer still
+//             owed, that NO app instance has held a monitoring connection to
+//             for longer than the declared time. While there is one the
+//             component reads 'degraded' with how many and the longest gap in
+//             seconds (`sideband_gap:<n>_unmonitored:<s>s`), and ONE staff
+//             alert is raised.
+//
 // SUSTAINED_VENDOR_FAILURES failures in a row on one signal, with no success
 // on that signal between them, is an incident: the component reads 'degraded'
 // and ONE staff alert is raised (healthAlert.service). The next success on
@@ -65,6 +75,8 @@ const fresh = (): SignalState => ({
 let startedAt = Date.now();
 let okSince: number | null = null;
 const state: Record<VendorSignal, SignalState> = { mint: fresh(), sideband: fresh() };
+/** Sessions declared unmonitored right now, as the gap watch last read them. */
+let gap: { sessions: number; longestGapMs: number; since: number } | null = null;
 
 /** Test hook: forget all state. */
 export function _resetVendorHealthForTests(): void {
@@ -72,6 +84,7 @@ export function _resetVendorHealthForTests(): void {
   okSince = null;
   state.mint = fresh();
   state.sideband = fresh();
+  gap = null;
 }
 
 function failing(signal: VendorSignal): boolean {
@@ -100,12 +113,15 @@ export function vendorHealthSnapshot(): VendorHealthSnapshot {
     },
   };
   const down = (['mint', 'sideband'] as const).filter(failing);
-  if (down.length > 0) {
-    const since = Math.min(...down.map((s) => state[s].firstFailureAt ?? Date.now()));
+  if (down.length > 0 || gap !== null) {
+    const since = Math.min(...down.map((s) => state[s].firstFailureAt ?? Date.now()), ...(gap ? [gap.since] : []));
     return {
       status: 'degraded',
       since: new Date(since).toISOString(),
-      detail: down.map((s) => `${s}:${state[s].lastError ?? 'error'}`).join(', '),
+      detail: [
+        ...down.map((s) => `${s}:${state[s].lastError ?? 'error'}`),
+        ...(gap ? [`sideband_gap:${gap.sessions}_unmonitored:${Math.round(gap.longestGapMs / 1000)}s`] : []),
+      ].join(', '),
       signals,
     };
   }
@@ -116,13 +132,13 @@ export function vendorHealthSnapshot(): VendorHealthSnapshot {
 /** A mint or a sideband attach worked. Never throws. */
 export function noteVendorSuccess(signal: VendorSignal): void {
   try {
-    const wasDegraded = failing('mint') || failing('sideband');
+    const wasDegraded = failing('mint') || failing('sideband') || gap !== null;
     const s = state[signal];
     s.lastSuccessAt = Date.now();
     s.consecutiveFailures = 0;
     s.firstFailureAt = null;
     s.lastError = null;
-    const stillDegraded = failing('mint') || failing('sideband');
+    const stillDegraded = failing('mint') || failing('sideband') || gap !== null;
     if (stillDegraded) return;
     if (wasDegraded || okSince === null) okSince = Date.now();
     if (wasDegraded) clearComponentDegraded('vendor');
@@ -152,5 +168,45 @@ export function noteVendorFailure(signal: VendorSignal, error: string): void {
     });
   } catch (err) {
     log.error({ err }, '[vendor] failed to record a vendor failure');
+  }
+}
+
+/**
+ * The gap watch's reading: how many live sessions with risk on record (or an
+ * owed safety steer) have no monitoring connection in any app instance, and
+ * the longest such gap. Zero sessions closes it. Raises ONE staff alert when
+ * the first session is declared and one restored notice when none is left
+ * (healthAlert.service: a log line and a dashboard event, never a page).
+ * Never throws.
+ */
+export function noteSidebandGapSessions(reading: { sessions: number; longestGapMs: number; since: Date | null }): void {
+  try {
+    if (reading.sessions <= 0) {
+      if (gap === null) return;
+      gap = null;
+      if (failing('mint') || failing('sideband')) return;
+      if (okSince === null && (state.mint.lastSuccessAt !== null || state.sideband.lastSuccessAt !== null)) {
+        okSince = Date.now();
+      }
+      clearComponentDegraded('vendor');
+      return;
+    }
+    const opened = gap === null;
+    gap = {
+      sessions: reading.sessions,
+      longestGapMs: Math.max(0, reading.longestGapMs),
+      since: gap?.since ?? reading.since?.getTime() ?? Date.now(),
+    };
+    if (!opened) return;
+    const snapshot = vendorHealthSnapshot();
+    raiseComponentDegraded('vendor', {
+      since: snapshot.since,
+      detail: snapshot.detail,
+      message:
+        `${reading.sessions} live voice session(s) with risk on record have had no monitoring connection for ` +
+        `${Math.round(gap.longestGapMs / 1000)} s: the server cannot steer the model or run its tools there`,
+    });
+  } catch (err) {
+    log.error({ err }, '[vendor] failed to record the sideband gap reading');
   }
 }

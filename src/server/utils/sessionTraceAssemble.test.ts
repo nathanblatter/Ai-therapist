@@ -1288,6 +1288,43 @@ describe('other shapes', () => {
     );
   });
 
+  it('a declared unmonitored gap says how long, and whether the session was ended for it (harness PRD row 18)', () => {
+    const line = (detail: Row) =>
+      find(
+        assembleSessionTrace(
+          records([session('s')], {
+            integrityEvents: readOk([integrity('s', 100, 'sideband_gap', 'unmonitored', { detail })]),
+          }),
+        ).events,
+        (e) => e.kind === 'integrity_event',
+      ).summary;
+    const head =
+      'Session unmonitored: no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer';
+    expect(line({ gap_ms: 41_000, basis: 'risk_on_record', enforced: false })).toBe(
+      `${head} (no monitoring connection for 41 s when declared; recorded and staff alerted, the call kept running)`,
+    );
+    expect(line({ gap_ms: 41_000, basis: 'steer_owed', enforced: true })).toBe(
+      `${head} (no monitoring connection for 41 s when declared; the session was ended as unmonitored)`,
+    );
+    expect(line({})).toContain('gap length not recorded');
+  });
+
+  it('an owed steer says it arrived late, or that it never arrived and why (harness PRD row 18)', () => {
+    const steers = (details: Row) =>
+      assembleSessionTrace(records([session('s')], { actions: readOk([action('s', 50, 'safety_protocol', details)]) }))
+        .events.filter((e) => e.kind === 'steer')
+        .map((e) => e.summary);
+    expect(steers({ riskScore: 92, delivered: true, deliveredOn: 'reconnect', heldForMs: 40_000 })).toEqual([
+      'Safety-protocol steer (92): delivered LATE, once a monitoring connection could take it (owed 40 s)',
+    ]);
+    expect(steers({ riskScore: 92, delivered: false, reason: 'never_injected_call_ended' })).toEqual([
+      'Safety-protocol steer (92): NOT DELIVERED (never injected call ended)',
+    ]);
+    expect(steers({ riskScore: 92, delivered: true, deliveredOn: 'socket_ready', heldForMs: 2_000 })).toEqual([
+      'Safety-protocol steer (92): delivered once the voice socket was ready (held 2 s)',
+    ]);
+  });
+
   it('a recovery call with no link row is part of the story as a derived link, and its stamp is not a risk reading', () => {
     const t = assembleSessionTrace(
       records(
