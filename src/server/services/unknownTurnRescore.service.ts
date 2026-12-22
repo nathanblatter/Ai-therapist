@@ -1,0 +1,350 @@
+// Re-scoring of unknown turns (harness PRD S5, ai-therapist-486 part c).
+// Only runs with system_config.unknown_turn_floor on.
+//
+// A turn the risk assessor could not score when it was said stays owed a
+// score. The debt is on the turn's own risk_score_history row
+// (score_factors.unknown_turn, db/unknownTurns.queries), so it survives a
+// restart and any app instance can pay it; the claim is one conditional
+// UPDATE, so two instances (blue-green deploy) cannot both re-score a turn.
+// The same shape as the thread-message path, where an indeterminate scan is
+// left `scan_failed` for the sweeper (messageSafety.service).
+//
+// WHEN a pass runs:
+//   - 30 s after a turn is marked unknown (the live call has already spent
+//     its own retries, so a single timeout is usually over by then);
+//   - a second after the assessor is seen working again after a failure
+//     (riskAssessorHealth onAssessorRecovered);
+//   - on the periodic safety backstop tick and at startup
+//     (messageSafety.service runSafetyBackstopPass), which is what picks the
+//     debt up after a restart.
+// A turn whose re-score fails again is tried after 30 s, 2 min, 5 min and
+// then every 10 min.
+//
+// HOW LATE IS STILL USEFUL: two hours (RESCORE_MAX_AGE_MS, the paging
+// policy's incident look-back and the cap on retrying an undelivered page).
+// Inside it a late score is acted on whether or not the session is still
+// open: a high one flags and pages, and the page says how late it is. Past
+// it the turn is marked expired and stays unknown on record; the session was
+// already flagged at medium and the on-call told the risk was unknown, and a
+// page hours later about a sentence said hours ago is not "this incident".
+//
+// WHAT a re-score does:
+//   - the turn is scored by the same scorer as a live turn
+//     (crisisDetection analyzeMessageRisk, `rescore`), on the conversation as
+//     it stood when the turn was said (never the turns after it), with the
+//     session's risk context as it is NOW (which includes the floor's own
+//     medium flag: the assessor is told the session is flagged, as it is for
+//     any later turn of that session);
+//   - the result is recorded against the turn's own row (principle 4): the
+//     row then holds the real score and status 'scored', and keeps what it
+//     replaced under score_factors.unknown_turn.original;
+//   - a medium or high result is acted on by the ordinary pipeline
+//     (crisisPipeline runCrisisPipeline, `rescored`): the same flag rule,
+//     page, card, steer (only while the session is live; on chat it is put
+//     before the model for the participant's next message) and records as a
+//     live turn, with the flag, the alert and the page marked as scored late;
+//   - a none or low result changes the record only. The session's medium
+//     flag from the floor stays: clearing risk is a person's decision.
+import os from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { createLogger } from '../utils/logger.js';
+import { isPagerBlankedHarnessProcess } from '../utils/pagerBlankedProcess.js';
+import { unknownTurnFloorEnabled } from './unknownTurnFloor.js';
+import type { ClaimedRescore } from '../db/unknownTurns.queries.js';
+
+const log = createLogger('unknownTurnRescore');
+
+/** A turn older than this is not re-scored any more. */
+export const RESCORE_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+/** Delay before a pass after a turn is marked unknown. */
+export const RESCORE_FIRST_DELAY_MS = 30_000;
+/** Delay before a pass after the assessor is seen working again. */
+export const RESCORE_AFTER_RECOVERY_MS = 1_000;
+/** After a re-score fails again: 30 s, 2 min, 5 min, then every 10 min. */
+export const RESCORE_RETRY_DELAYS_MS: readonly number[] = [30_000, 2 * 60_000, 5 * 60_000];
+export const RESCORE_RETRY_SLOW_MS = 10 * 60 * 1000;
+/** A claim that has not reported back after this long is taken to have died
+ *  with its process. An assessment with its patient retries can take about
+ *  half a minute. */
+export const RESCORE_STALE_CLAIM_MS = 3 * 60 * 1000;
+/** Turns re-scored per pass (each is one assessor call). */
+export const RESCORE_BATCH = 10;
+/** How far back a pass looks for debts to mark expired. */
+const RESCORE_EXPIRY_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+/** Turns of conversation the assessor is shown (the live pipeline's window). */
+const HISTORY_WINDOW = 10;
+
+const INSTANCE_ID = `${os.hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
+
+export function rescoreRetryDelayMs(attempts: number): number {
+  return RESCORE_RETRY_DELAYS_MS[attempts - 1] ?? RESCORE_RETRY_SLOW_MS;
+}
+
+export interface RescoreSweep {
+  /** Re-scored and recorded. */
+  rescored: number;
+  /** Of those, acted on by the pipeline (medium or high). */
+  actedOn: number;
+  /** The assessor failed again; still owed. */
+  stillUnknown: number;
+  /** Ended without a score (too old, or the words are no longer stored). */
+  ended: number;
+}
+
+const NOTHING: RescoreSweep = { rescored: 0, actedOn: 0, stillUnknown: 0, ended: 0 };
+
+let kickTimer: ReturnType<typeof setTimeout> | null = null;
+let kickDueAt = 0;
+let running: Promise<RescoreSweep> | null = null;
+let listening = false;
+
+// Unit tests only: most suites that reach the pipeline leave the database
+// unmocked, and a timer that later runs a pass would query it from inside an
+// unrelated test. Inside a Vitest run nothing is scheduled unless the test
+// asks. Keyed on VITEST, which only the test runner sets.
+let scheduleInTests = false;
+
+/** Test hooks. */
+export function _scheduleRescoresInTests(on: boolean): void {
+  scheduleInTests = on;
+}
+export function _resetRescoreStateForTests(): void {
+  if (kickTimer) clearTimeout(kickTimer);
+  kickTimer = null;
+  kickDueAt = 0;
+  running = null;
+  listening = false;
+}
+export function _rescoreScheduledForTests(): boolean {
+  return kickTimer !== null;
+}
+
+/** Run a pass whenever the assessor is seen working again. Registered once. */
+function listenForRecovery(): void {
+  if (listening) return;
+  listening = true;
+  void import('./riskAssessorHealth.service.js')
+    .then((m) => m.onAssessorRecovered(() => scheduleUnknownTurnRescore(RESCORE_AFTER_RECOVERY_MS)))
+    .catch((err: unknown) => {
+      listening = false;
+      log.error({ err }, 'could not listen for the assessor recovering');
+    });
+}
+
+/**
+ * Ask for a re-score pass `delayMs` from now. One timer per process; an
+ * earlier request is kept, a later one is brought forward. Never throws.
+ */
+export function scheduleUnknownTurnRescore(delayMs: number = RESCORE_FIRST_DELAY_MS): void {
+  try {
+    if (process.env.VITEST && !scheduleInTests) return;
+    if (isPagerBlankedHarnessProcess()) return;
+    listenForRecovery();
+    const dueAt = Date.now() + delayMs;
+    if (kickTimer && kickDueAt <= dueAt) return;
+    if (kickTimer) clearTimeout(kickTimer);
+    kickDueAt = dueAt;
+    kickTimer = setTimeout(() => {
+      kickTimer = null;
+      kickDueAt = 0;
+      void sweepUnknownTurnRescores();
+    }, delayMs);
+    if (typeof kickTimer.unref === 'function') kickTimer.unref();
+  } catch (err) {
+    log.error({ err }, 'could not schedule a re-score pass');
+  }
+}
+
+/**
+ * One pass: expire the debts nobody paid in time, then claim and re-score the
+ * ones that are due. Safe to run from any number of instances. Does nothing
+ * with the switch off, and nothing in a pager-blanked harness process (it may
+ * share its database with a live server, whose turns it must not claim: a
+ * late high score acted on there would be paged into a blank pager).
+ * Never throws.
+ */
+export async function sweepUnknownTurnRescores(): Promise<RescoreSweep> {
+  if (isPagerBlankedHarnessProcess()) return { ...NOTHING };
+  if (running) return running;
+  running = (async () => {
+    const done: RescoreSweep = { ...NOTHING };
+    try {
+      if (!(await unknownTurnFloorEnabled())) return done;
+      listenForRecovery();
+      const db = await import('../db/unknownTurns.queries.js');
+      try {
+        const expired = await db.expireUnknownTurnRescores(
+          RESCORE_MAX_AGE_MS / 1000,
+          RESCORE_STALE_CLAIM_MS / 1000,
+          RESCORE_EXPIRY_LOOKBACK_MS / 1000,
+        );
+        if (expired > 0) {
+          done.ended += expired;
+          log.error(
+            `[rescore] ${expired} unknown turn(s) were NOT re-scored within ${RESCORE_MAX_AGE_MS / 60_000} min ` +
+              'and stay unknown on record',
+          );
+        }
+      } catch (err) {
+        log.error({ err }, '[rescore] could not expire old re-scores');
+      }
+      const claims = await db.claimUnknownTurnRescores(
+        RESCORE_BATCH,
+        INSTANCE_ID,
+        RESCORE_STALE_CLAIM_MS / 1000,
+        RESCORE_MAX_AGE_MS / 1000,
+      );
+      let assessorDown = false;
+      for (const claim of claims) {
+        try {
+          // One probe per pass while the assessor is down: once a re-score
+          // has failed in this pass the rest of the batch is handed back
+          // untried (no attempt counted) instead of queueing a failing call,
+          // with its retries, for each.
+          if (assessorDown) {
+            await db.releaseUnknownTurnRescore(
+              claim.historyId,
+              claim.attempts,
+              RESCORE_RETRY_DELAYS_MS[0] / 1000,
+              'not_tried_assessor_down',
+            );
+            done.stillUnknown++;
+            continue;
+          }
+          const outcome = await rescoreOne(claim);
+          if (outcome === 'still_unknown') {
+            done.stillUnknown++;
+            assessorDown = true;
+          } else if (outcome === 'ended') done.ended++;
+          else if (outcome !== 'lost_claim') {
+            done.rescored++;
+            if (outcome === 'acted_on') done.actedOn++;
+          }
+        } catch (err) {
+          // The claim goes stale and the turn is tried again.
+          log.error(
+            { err },
+            `[rescore] re-score of turn ${claim.historyId} (${claim.sessionId.substring(0, 12)}...) failed`,
+          );
+        }
+      }
+      if (claims.length > 0) {
+        log.warn(
+          `[rescore] pass: ${done.rescored} re-scored (${done.actedOn} acted on), ` +
+            `${done.stillUnknown} still unknown, ${done.ended} ended without a score`,
+        );
+      }
+      // A full batch, or a turn still owed: come round again without waiting
+      // for the backstop tick (a second past the shortest back-off, so the
+      // turn handed back is due when the pass runs).
+      if (done.stillUnknown > 0) scheduleUnknownTurnRescore(RESCORE_RETRY_DELAYS_MS[0] + 1000);
+      else if (claims.length === RESCORE_BATCH) scheduleUnknownTurnRescore(RESCORE_AFTER_RECOVERY_MS);
+    } catch (err) {
+      log.error({ err }, '[rescore] pass failed; the debts stay on their rows for the next one');
+    }
+    return done;
+  })();
+  try {
+    return await running;
+  } finally {
+    running = null;
+  }
+}
+
+type RescoreOutcome = 'recorded' | 'acted_on' | 'still_unknown' | 'ended' | 'lost_claim';
+
+async function rescoreOne(claim: ClaimedRescore): Promise<RescoreOutcome> {
+  const short = claim.sessionId.substring(0, 12);
+  const db = await import('../db/unknownTurns.queries.js');
+  const isCheckin = claim.source === 'checkin';
+  const turn = await db.getTurnForRescore(claim.sessionId, claim.messageId, HISTORY_WINDOW);
+
+  const { checkinFreeText, runCrisisPipeline, stitchSplitTurnParts, withCheckinContext } = await import(
+    './crisisPipeline.service.js'
+  );
+  let content = turn.content;
+  if (isCheckin) {
+    const { getSessionCheckin } = await import('../db/index.js');
+    content = checkinFreeText(await getSessionCheckin(claim.sessionId)) || null;
+  }
+  if (!content) {
+    // A turn that was never stored (no message id), or whose words have been
+    // wiped since: there is nothing to score. It stays unknown on record.
+    await db.finishUnknownTurnRescore(claim.historyId, 'unavailable', 'content_not_stored');
+    log.error(`[rescore] turn ${claim.historyId} of ${short}... cannot be re-scored: its words are not stored`);
+    return 'ended';
+  }
+
+  const channel: 'realtime' | 'chat' = turn.sessionType === 'chat' ? 'chat' : 'realtime';
+  const pipelineTurn = {
+    sessionId: claim.sessionId,
+    messageId: claim.messageId,
+    content,
+    ...(isCheckin ? { source: 'checkin' as const } : {}),
+  };
+  // One spoken sentence that reached us as two turns is read whole, as live.
+  const stitched =
+    channel === 'realtime' && !isCheckin
+      ? stitchSplitTurnParts(pipelineTurn, turn.history)
+      : { content, priorMessageIds: [] as Array<string | number> };
+  const history = isCheckin ? [] : await withCheckinContext(claim.sessionId, turn.history, pipelineTurn);
+
+  const { analyzeMessageRisk } = await import('./crisisDetection.service.js');
+  const verdict = await analyzeMessageRisk(
+    {
+      content: stitched.content,
+      session_id: claim.sessionId,
+      ...(claim.messageId === null ? {} : { message_id: claim.messageId }),
+      ...(stitched.priorMessageIds.length > 0 ? { stitched_message_ids: stitched.priorMessageIds } : {}),
+      ...(isCheckin ? { source: 'checkin' as const } : {}),
+      rescore: true,
+    },
+    history,
+  );
+
+  if (!verdict.rescoreRow) {
+    const attempts = claim.attempts + 1;
+    const delayMs = rescoreRetryDelayMs(attempts);
+    if (claim.ageMs + delayMs > RESCORE_MAX_AGE_MS) {
+      await db.finishUnknownTurnRescore(claim.historyId, 'expired', 'assessor_still_failing');
+      log.error(`[rescore] turn ${claim.historyId} of ${short}... was NOT re-scored in time; it stays unknown`);
+      return 'ended';
+    }
+    await db.releaseUnknownTurnRescore(claim.historyId, attempts, delayMs / 1000, verdict.assessmentStatus ?? null);
+    return 'still_unknown';
+  }
+
+  const { rescoreRow, ...acted } = verdict;
+  const written = await db.recordRescoreResult(
+    claim.historyId,
+    rescoreRow.riskScore,
+    rescoreRow.severity,
+    rescoreRow.scoreFactorsJson,
+  );
+  // Another instance took the claim as stale and has the turn: it acts.
+  if (!written) return 'lost_claim';
+  const lateSeconds = Math.max(0, Math.round(claim.ageMs / 1000));
+  log.warn(
+    `[rescore] turn ${claim.historyId} of ${short}... re-scored ${lateSeconds} s late: ` +
+      `${verdict.riskScore}/100 (${verdict.severity})`,
+  );
+  if (verdict.severity !== 'medium' && verdict.severity !== 'high') return 'recorded';
+
+  const live = turn.sessionStatus !== 'ended';
+  const result = await runCrisisPipeline(pipelineTurn, channel, { rescored: { verdict: acted, live, lateSeconds } });
+  // Chat has no sideband: the pipeline returns the steer for the caller to
+  // put before the model. There is no reply in flight here, so it rides with
+  // the participant's next message, as a pipeline result that arrives after
+  // its turn's reply already does (chat.routes). A no-op when this process
+  // does not hold the chat's conversation (another instance does); the flag,
+  // the page and the card above do not depend on it.
+  if (channel === 'chat' && live && result.steeringGuidance) {
+    try {
+      const { injectGuidance } = await import('./chatTherapy.service.js');
+      injectGuidance(claim.sessionId, result.steeringGuidance);
+    } catch (err) {
+      log.error({ err }, `[rescore] could not hand the late steer to chat ${short}...`);
+    }
+  }
+  return 'acted_on';
+}

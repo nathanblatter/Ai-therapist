@@ -9,6 +9,14 @@ import { readWithin } from '../utils/readDeadline.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { assessmentStatusFor, type AssessmentStatus } from '../../shared/sessionIntegrity.js';
 import { insertRiskScoreRow } from '../db/sessionIntegrity.queries.js';
+import {
+  assessorNeedFor,
+  recordUnscoredTurnRow,
+  unknownFloorApplies,
+  unknownTurnFloorEnabled,
+  type AssessorNeed,
+  type UnknownTurn,
+} from './unknownTurnFloor.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import type { HistoryMessage } from './minorSafeguard.service.js';
 import { withFlex } from '../utils/flexTier.js';
@@ -1992,6 +2000,16 @@ interface MessageInput {
    * (CONTEXT_BLIND_SOURCES). Absent: the stored history.
    */
   history_source?: 'memory' | 'memory_partial' | 'none';
+  /**
+   * Set only by unknownTurnRescore.service: this is the re-score of a turn the
+   * assessor could not score when it was said. The assessor is always called;
+   * the periodic sweep is neither counted nor reset; no risk row and no
+   * integrity event is written here (the values for the turn's own row are
+   * returned as `rescoreRow`, and the caller records them against it); and the
+   * result is never marked as a new unknown turn. `conversationHistory` must
+   * be the conversation as it stood when the turn was said.
+   */
+  rescore?: boolean;
 }
 
 /**
@@ -2156,9 +2174,34 @@ interface RiskAnalysisResult {
    *  not answer in time. The pipeline uses it to decide whether a high turn is
    *  paged at once, before its own reads (ai-therapist-369). */
   sessionFlaggedHigh?: boolean | null;
+  /**
+   * Set only with system_config.unknown_turn_floor on (harness PRD S5;
+   * services/unknownTurnFloor.ts), on a turn whose assessment failed and that
+   * needed the assessor for a reason other than the periodic sweep, or whose
+   * scoring threw. `floored`: the screens put it below medium, so the pipeline
+   * handles it as medium (applyUnknownFloor). riskScore and severity here are
+   * still exactly what the screens produced. Never set with the switch off.
+   */
+  unknownTurn?: UnknownTurn;
+  /** Set only on a re-score (MessageInput.rescore) the assessor answered: the
+   *  values for the turn's own risk row. */
+  rescoreRow?: { riskScore: number; severity: 'low' | 'medium' | 'high' | null; scoreFactorsJson: string };
 }
 
 export type { RiskAnalysisResult };
+
+/** The turn's risk row: written now, or (for a re-score) handed back. */
+async function writeTurnRiskRow(
+  rescoreSink: { params?: unknown[] } | null,
+  params: unknown[],
+  assessmentStatus: AssessmentStatus,
+): Promise<void> {
+  if (rescoreSink) {
+    rescoreSink.params = params;
+    return;
+  }
+  await insertRiskScoreRow(params, assessmentStatus);
+}
 
 export interface AnalyzeHooks {
   /**
@@ -2168,6 +2211,45 @@ export interface AnalyzeHooks {
    * that write (ai-therapist-369). An error thrown here is logged and ignored.
    */
   onScored?: (result: RiskAnalysisResult) => void;
+}
+
+/**
+ * The scorer threw, and the unknown-turn floor is switched on: the turn is
+ * given a risk row marked unknown (to be re-scored against; the integrity
+ * event when the row cannot be written, as with the switch off) and returned
+ * as an indeterminate, floored result. Null with the switch off: the caller
+ * then answers exactly as it always did. Never throws.
+ */
+async function markScorerExceptionUnknown(message: MessageInput): Promise<RiskAnalysisResult | null> {
+  try {
+    if (!(await unknownTurnFloorEnabled())) return null;
+    const recorded = await recordUnscoredTurnRow({
+      sessionId: message.session_id,
+      messageId: message.message_id,
+      need: 'scorer_exception',
+      ...(message.source ? { source: message.source } : {}),
+    });
+    if (!recorded) {
+      noteIntegrityEvent({
+        sessionId: message.session_id,
+        messageId: message.message_id,
+        kind: 'turn_unscored',
+        reason: 'scorer_exception',
+        detail: { ...(message.source ? { source: message.source } : {}) },
+      });
+    }
+    return {
+      riskScore: 0,
+      severity: 'none',
+      factors: [],
+      breakdown: {},
+      assessmentStatus: 'unscored_error',
+      unknownTurn: { need: 'scorer_exception', floored: true },
+    };
+  } catch (err) {
+    console.error('[risk] could not mark a scorer exception as an unknown turn:', err);
+    return null;
+  }
 }
 
 /**
@@ -2265,8 +2347,13 @@ export async function analyzeMessageRisk(
     let contextFallbackApplied = false;
     let contextSignalFloored = false;
     let meansInquiryFloor: number | null = null;
+    // Why the turn needed the assessor, when it failed and the unknown-turn
+    // floor is switched on (services/unknownTurnFloor.ts). Null otherwise.
+    let unknownNeed: AssessorNeed | null = null;
+    const isRescore = message.rescore === true;
 
-    const isSweep = keywordAnalysis.keywordScore === 0 && sweepDue(message.session_id);
+    // A re-score is not a turn of the session's count toward the sweep.
+    const isSweep = !isRescore && keywordAnalysis.keywordScore === 0 && sweepDue(message.session_id);
     // Moderation as a second screen: when the keyword tier saw nothing but
     // moderation reads meaningful self-harm signal, wake the LLM so the
     // context-aware assessor (negation, bystander, reference) stays the
@@ -2322,7 +2409,7 @@ export async function analyzeMessageRisk(
       !isModerationWake &&
       (contextSignals.length > 0 || (sessionContext.elevated && !fragmentSkipped) || followsSafetyQuestion);
 
-    if (keywordAnalysis.keywordScore > 0 || isSweep || isModerationWake || isContextWake) {
+    if (keywordAnalysis.keywordScore > 0 || isSweep || isModerationWake || isContextWake || isRescore) {
       try {
         // A context wake's fallback (usually 0) is weaker than the assessor's
         // answer, so it gets the patient budget like every other keyword-free
@@ -2351,7 +2438,7 @@ export async function analyzeMessageRisk(
         noteAssessorSuccess();
         // A context wake does not reset the periodic sweep: the sweep stays an
         // independent every-8-quiet-turns check with its own audit label.
-        if (!isContextWake) resetSweep(message.session_id);
+        if (!isContextWake && !isRescore) resetSweep(message.session_id);
         const floored = applyIdeationFloor(llm, keywordAnalysis.keywordScore);
         riskScore = floored.riskScore;
         llmFloored = floored.floored;
@@ -2407,6 +2494,19 @@ export async function analyzeMessageRisk(
         }
         riskScore = Math.max(riskScore, Math.min(85, moderationScore), contextFallback);
         method = 'keyword_fallback';
+        // The unknown-turn floor (harness PRD S5), off unless switched on:
+        // read only here, once the assessment has already failed. A failed
+        // sweep in a calm session has no need and is never floored.
+        if (!isRescore && (await unknownTurnFloorEnabled())) {
+          unknownNeed = assessorNeedFor({
+            keywordScore: keywordAnalysis.keywordScore,
+            followsSafetyQuestion,
+            contextSignalCount: contextSignals.length,
+            moderationWake: keywordFree && moderationScore >= 40,
+            sessionElevated: keywordFree && sessionContext.elevated && !fragmentSkipped,
+            contextLookupFailed: sessionContext.lookupFailed === true,
+          });
+        }
         log.error(
           { err, kind: failure.kind },
           `[risk] LLM assessment failed for session ${message.session_id}; using screen-tier score ${riskScore}`,
@@ -2606,6 +2706,9 @@ export async function analyzeMessageRisk(
     // Recorded, not acted on (harness PRD S2): whether the score below is an
     // assessment, a screen-only floor, or nothing at all.
     const assessmentStatus = assessmentStatusFor(llmErrorKind, riskScore);
+    const unknownTurn: UnknownTurn | null = unknownNeed
+      ? { need: unknownNeed, floored: unknownFloorApplies(assessmentStatus, severity, unknownNeed) }
+      : null;
 
     const result: RiskAnalysisResult = {
       riskScore,
@@ -2628,6 +2731,7 @@ export async function analyzeMessageRisk(
       sessionFlaggedHigh: sessionContext.lookupFailed
         ? null
         : sessionContext.flagged && sessionContext.flaggedSeverity === 'high',
+      ...(unknownTurn ? { unknownTurn } : {}),
     };
 
     // The verdict is known: the caller may page and show the crisis card now,
@@ -2646,10 +2750,12 @@ export async function analyzeMessageRisk(
     // verdict — before this was isolated, an insert error fell into the outer
     // catch and returned riskScore 0 / severity 'none', silently dropping a
     // crisis the LLM had already scored high (fail toward detection).
+    const rescoreSink: { params?: unknown[] } | null = isRescore ? {} : null;
     try {
       // With the turn's assessment status (migration 141). On a database
       // without that column the row is written as it always was.
-      await insertRiskScoreRow(
+      await writeTurnRiskRow(
+        rescoreSink,
         [
           message.session_id,
           message.message_id,
@@ -2717,6 +2823,10 @@ export async function analyzeMessageRisk(
             ...(contextSignalFloored ? { context_signal_floor: CRISIS_KEYWORDS.high.score } : {}),
             ...(meansInquiryFloor !== null ? { means_inquiry_floor: meansInquiryFloor } : {}),
             ...(llmFloored ? { passive_ideation_floor: PASSIVE_IDEATION_SCORE } : {}),
+            // The assessor was needed and failed, with the unknown-turn floor
+            // on: why it was needed, whether the pipeline handles the turn as
+            // medium, and that a re-score is owed (db/unknownTurns.queries).
+            ...(unknownTurn ? { unknown_turn: { ...unknownTurn, rescore: 'pending' } } : {}),
             ...(llm
               ? {
                   llm_score: llm.risk_score,
@@ -2745,9 +2855,32 @@ export async function analyzeMessageRisk(
       });
     }
 
+    // A re-score the assessor answered: the row values go back to the caller,
+    // which records them against the turn's own row. One it could not answer
+    // returns with no `rescoreRow` (the turn is still unknown).
+    if (rescoreSink?.params && llmErrorKind === null) {
+      const [, , rowScore, rowSeverity, rowFactors] = rescoreSink.params as [
+        unknown,
+        unknown,
+        number,
+        'low' | 'medium' | 'high' | null,
+        string,
+      ];
+      return { ...result, rescoreRow: { riskScore: rowScore, severity: rowSeverity, scoreFactorsJson: rowFactors } };
+    }
+
     return result;
   } catch (error) {
     console.error('Error in analyzeMessageRisk:', error);
+    // A re-score that threw is reported as still unknown and records nothing.
+    if (message.rescore === true) {
+      return { riskScore: 0, severity: 'none', factors: [], breakdown: {}, assessmentStatus: 'unscored_error' };
+    }
+    // The unknown-turn floor (harness PRD S5), off unless switched on: the
+    // turn is marked indeterminate instead of returned as a bare 0 / 'none',
+    // and gets a risk row to be re-scored against in place of the event below.
+    const indeterminate = await markScorerExceptionUnknown(message);
+    if (indeterminate) return indeterminate;
     // The turn was NOT scored. The 0 / 'none' returned here is what callers
     // have always received and is unchanged; it is marked as not an
     // assessment, and since no risk row was written the turn is recorded as

@@ -62,6 +62,18 @@ const startedAt = Date.now();
 const markedSessions = new Set<string>();
 const MARKED_SESSIONS_MAX = 2000;
 
+// Told when an assessment succeeds after at least one failure (harness PRD
+// S5): the turns that could not be scored meanwhile can be scored now
+// (unknownTurnRescore.service registers itself here, and only once the
+// unknown-turn floor has marked a turn). Empty otherwise.
+const recoveryListeners = new Set<() => void>();
+
+/** Call `listener` whenever the assessor is seen working again after a
+ *  failure. It must not throw and must not block. */
+export function onAssessorRecovered(listener: () => void): void {
+  recoveryListeners.add(listener);
+}
+
 /** True while the assessor is known to be down (an incident is open). Callers
  *  use it to stop spending patient retries on a call that keeps failing. */
 export function assessorIncidentOpen(): boolean {
@@ -78,6 +90,7 @@ export function _resetAssessorHealthForTests(): void {
   lastSuccessAt = null;
   okSince = null;
   markedSessions.clear();
+  recoveryListeners.clear();
 }
 
 export interface AssessorHealthSnapshot {
@@ -123,6 +136,13 @@ export function noteAssessorSuccess(): void {
     incidentReported = false;
     incidentPaged = false;
     markedSessions.clear();
+    for (const listener of recoveryListeners) {
+      try {
+        listener();
+      } catch (err) {
+        log.error({ err }, '[risk] an assessor-recovery listener failed');
+      }
+    }
     if (!wasIncident) return;
     log.warn(
       { failures, downForMs: since ? Date.now() - since : null },

@@ -82,6 +82,15 @@ import {
   screeningFloorEnabled,
   type ScreeningEvidenceKind,
 } from './screeningFloor.js';
+import {
+  ASSESSOR_NEED_WORDS,
+  hasUnresolvedUnknownTurn,
+  isAssessorNeed,
+  readCutCallScoring,
+  unknownTurnFloorEnabled,
+  type AssessorNeed,
+  type CutScoringRead,
+} from './unknownTurnFloor.js';
 
 const log = createLogger('crisisPaging');
 
@@ -250,7 +259,8 @@ function withTimeout<T>(work: Promise<T>, what: string): Promise<T> {
 
 export const PAGE_LEVEL = {
   /** Vendor termination of a session whose peak participant risk is medium,
-   *  or could not be read. */
+   *  or could not be read. Also the level of an unknown-turn page (the
+   *  lowest there is). */
   mediumVendorCut: 1,
   /** High risk: a high flag, or a vendor termination during one. */
   high: 2,
@@ -261,7 +271,13 @@ export type PageLevel = (typeof PAGE_LEVEL)[keyof typeof PAGE_LEVEL];
 
 /** What a page is about. Stored as a list so a page can be about more than
  *  one thing; today each page has exactly one kind. */
-export type PageKind = 'risk' | 'vendor_cut' | 'vendor_ceiling';
+export type PageKind =
+  | 'risk'
+  | 'vendor_cut'
+  | 'vendor_ceiling'
+  /** A participant turn that needed the risk assessor could not be assessed
+   *  (pageUnknownTurn; only with system_config.unknown_turn_floor on). */
+  | 'unknown_turn';
 
 /**
  * WHO a high-risk page is about (PR 65): the participant ('own'), someone
@@ -464,7 +480,7 @@ export function _pendingRecordRetriesForTests(): number {
 
 // ---- pure rules (exported for tests) --------------------------------------
 
-const KNOWN_KINDS: readonly PageKind[] = ['risk', 'vendor_cut', 'vendor_ceiling'];
+const KNOWN_KINDS: readonly PageKind[] = ['risk', 'vendor_cut', 'vendor_ceiling', 'unknown_turn'];
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value === 'string') {
@@ -551,6 +567,13 @@ export function pageTellsAsMuch(
   request: { kind: PageKind; level: PageLevel; subject?: PageSubject; escalation?: PageEscalation | null },
 ): boolean {
   if (prior.level < request.level) return false;
+  // "A turn could not be assessed" is covered by an earlier page that said the
+  // same, and by a high-risk page: the on-call has already been told something
+  // at least as serious about this participant. A vendor page does not cover
+  // it (it reports a cut, not an unassessed turn), and an unknown-turn page
+  // covers nothing but its own kind: it is the lowest level, and the rule
+  // below asks for the same kind.
+  if (request.kind === 'unknown_turn') return prior.kinds.includes('unknown_turn') || prior.kinds.includes('risk');
   if (request.kind !== 'risk') return prior.kinds.includes(request.kind);
   // A page that did not say "a time or plan" / "an attempt" has not told the
   // on-call that (ai-therapist-353).
@@ -649,6 +672,7 @@ const KIND_LABEL: Record<PageKind, string> = {
   risk: 'high risk score',
   vendor_cut: 'vendor filter ended a session',
   vendor_ceiling: 'vendor session ceiling',
+  unknown_turn: 'a turn that could not be risk-assessed',
 };
 
 function followUpLine(ctx: Pick<MessageContext, 'previousPage' | 'now'>): PageField | null {
@@ -687,7 +711,13 @@ export function composeRiskPage(
   ctx: Pick<MessageContext, 'previousPage' | 'unpagedCut' | 'now'> & Pick<Partial<MessageContext>, 'historyUnread'>,
   source: RiskFlagSource = 'participant_turn',
   subject: PageSubject = 'own',
-  extra: { escalation?: PageEscalation | null; alsoSubject?: PageSubject | null } = {},
+  extra: {
+    escalation?: PageEscalation | null;
+    alsoSubject?: PageSubject | null;
+    /** The turn was said this long before it could be scored (the re-score of
+     *  an unknown turn, unknownTurnRescore.service). Absent: scored as said. */
+    lateScoreSeconds?: number | null;
+  } = {},
 ): PageMessage {
   const escalation = extra.escalation ?? null;
   const critical = riskScore >= CRITICAL_RISK_SCORE || escalation === 'attempt';
@@ -751,6 +781,7 @@ export function composeRiskPage(
         ? `Why: ASSISTANT asked for a human (escalate tool); fixed score ${riskScore}/100.`
         : `Why: RISK SCORE ${riskScore}/100 from ${subject === 'third_party' ? "the participant's report" : 'what the participant said'}.`,
     ),
+    typeof extra.lateScoreSeconds === 'number' ? lateScoreLine(extra.lateScoreSeconds) : null,
     field('detail', `Session ${shortId(sessionId)}`),
     ctx.unpagedCut
       ? field(
@@ -766,6 +797,60 @@ export function composeRiskPage(
     ctx.historyUnread ? field('detail', HISTORY_UNREAD_LINE) : null,
     linkField(sessionId),
   );
+}
+
+/** The line of a risk page whose turn was scored late: the assessor could not
+ *  score it when it was said (harness PRD S5). */
+export function lateScoreLine(lateScoreSeconds: number): PageField {
+  const late =
+    lateScoreSeconds < 90
+      ? `${Math.max(0, Math.round(lateScoreSeconds))} s`
+      : `${Math.round(lateScoreSeconds / 60)} min`;
+  return field(
+    'detail',
+    `LATE SCORE: the participant said this ${late} ago. The risk check failed then, so the turn was handled as ` +
+      "risk unknown; it has been scored now. Check the session's current state.",
+    `LATE SCORE: said ${late} ago; the risk check failed then.`,
+  );
+}
+
+/**
+ * A participant turn that needed the risk assessor could not be assessed
+ * (harness PRD S5). Says plainly that the risk is UNKNOWN: this is not a
+ * medium score and not a high one.
+ */
+export function composeUnknownTurnPage(
+  sessionId: string,
+  need: AssessorNeed | null,
+  ctx: Pick<MessageContext, 'previousPage' | 'now'>,
+): PageMessage {
+  const because = need ? `: ${ASSESSOR_NEED_WORDS[need]}` : '';
+  return page(
+    field(
+      'headline',
+      'AI-Therapist: a participant turn could NOT be risk-assessed (risk UNKNOWN)',
+      'AI-Therapist: participant turn NOT risk-assessed (risk UNKNOWN)',
+    ),
+    field(
+      'why',
+      `Why: RISK UNKNOWN, NOT a medium or high score. The risk check failed on a turn that needed it${because}. ` +
+        'The session is handled as medium risk until the turn is scored.',
+      'Why: RISK UNKNOWN, NOT a score: the risk check failed on a turn that needed it.',
+    ),
+    field(
+      'detail',
+      `Session ${shortId(sessionId)}. The turn is scored again automatically when the risk check works; you are ` +
+        'paged at once if it comes back high.',
+    ),
+    followUpLine(ctx),
+    field('action', 'Review the transcript and consider reaching out.'),
+    linkField(sessionId),
+  );
+}
+
+/** The bridge text of composeUnknownTurnPage. */
+export function buildUnknownTurnMessage(...args: Parameters<typeof composeUnknownTurnPage>): string {
+  return renderPage(composeUnknownTurnPage(...args));
 }
 
 /** The detail line of a risk page sent without the stored paging history. */
@@ -1620,7 +1705,8 @@ export async function pageHighRisk(
   const alsoSubject = facts['alsoSubject'] === undefined ? null : asPageSubject(facts['alsoSubject']);
   const about =
     subject === 'third_party' ? ' (third party at risk)' : subject === 'harm_to_others' ? ' (risk to others)' : '';
-  const extra = { escalation, alsoSubject };
+  const lateScoreSeconds = typeof facts['lateScoreSeconds'] === 'number' ? facts['lateScoreSeconds'] : null;
+  const extra = { escalation, alsoSubject, ...(lateScoreSeconds === null ? {} : { lateScoreSeconds }) };
   try {
     return await dispatchPage({
       sessionId,
@@ -1651,6 +1737,47 @@ export async function pageHighRisk(
 
 function bareContext(): MessageContext {
   return { previousPage: null, unpagedCut: null, now: Date.now() };
+}
+
+/**
+ * A participant turn that needed the risk assessor could not be assessed, and
+ * the pipeline has floored it at medium (harness PRD S5,
+ * services/unknownTurnFloor.ts; only ever called with
+ * system_config.unknown_turn_floor on). One text at the LOWEST level, worded
+ * as risk UNKNOWN. Everything else is the ordinary policy: a sandbox session
+ * is suppressed, a pager-blanked harness process owes no retry, an earlier
+ * unknown-turn or high-risk page for the same participant inside the fold
+ * window absorbs it, and a page no channel accepted is retried. Never throws.
+ */
+export async function pageUnknownTurn(
+  sessionId: string,
+  /** `need`: why the turn needed the assessor. Other keys are free-form
+   *  facts for the audit row (assessment status, channel). */
+  facts: Record<string, unknown> & { need?: AssessorNeed | null } = {},
+): Promise<PageDecision> {
+  const need = isAssessorNeed(facts.need) ? facts.need : null;
+  try {
+    return await dispatchPage({
+      sessionId,
+      kind: 'unknown_turn',
+      level: PAGE_LEVEL.mediumVendorCut,
+      riskScore: null,
+      facts: { peakSeverity: 'unknown', ...facts, need },
+      summary:
+        'a participant turn that needed the risk check could not be assessed' +
+        (need ? ` (${ASSESSOR_NEED_WORDS[need]})` : '') +
+        '; risk UNKNOWN, handled as medium, not a score.',
+      buildMessage: (ctx) => composeUnknownTurnPage(sessionId, need, ctx),
+    });
+  } catch (err) {
+    log.error({ err }, '[paging] unknown-turn paging failed unexpectedly; sending directly');
+    return await sendDirect(
+      sessionId,
+      'unknown_turn',
+      PAGE_LEVEL.mediumVendorCut,
+      composeUnknownTurnPage(sessionId, need, bareContext()),
+    );
+  }
 }
 
 async function sendDirect(
@@ -2106,10 +2233,18 @@ function requestFromStoredPage(sessionId: string, paging: Record<string, unknown
   if (kind === 'risk') {
     const source: RiskFlagSource = paging['source'] === 'model_escalation' ? 'model_escalation' : 'participant_turn';
     const alsoSubject = paging['alsoSubject'] === undefined ? null : asPageSubject(paging['alsoSubject']);
+    const lateScoreSeconds = typeof paging['lateScoreSeconds'] === 'number' ? paging['lateScoreSeconds'] : null;
     buildMessage = (ctx) =>
       riskScore === null
         ? composeMinimalPage(sessionId, kind)
-        : composeRiskPage(sessionId, riskScore, ctx, source, subject, { escalation, alsoSubject });
+        : composeRiskPage(sessionId, riskScore, ctx, source, subject, {
+            escalation,
+            alsoSubject,
+            ...(lateScoreSeconds === null ? {} : { lateScoreSeconds }),
+          });
+  } else if (kind === 'unknown_turn') {
+    const need = isAssessorNeed(paging['need']) ? paging['need'] : null;
+    buildMessage = (ctx) => composeUnknownTurnPage(sessionId, need, ctx);
   } else if (kind === 'vendor_cut') {
     const peak: IncidentPeak = {
       severity: asPeakSeverity(paging['peakSeverity']),
@@ -2551,7 +2686,7 @@ export async function resolveIncidentPeak(
         ? 'medium'
         : 'none';
   try {
-    const { userId, events } = await withTimeout(
+    const { userId, events, sessionIds, since } = await withTimeout(
       (async () => {
         const now = Date.now();
         const [id, chain] = await Promise.all([
@@ -2564,7 +2699,7 @@ export async function resolveIncidentPeak(
           getParticipantFlagEvents(sessionIds, id, since),
           getParticipantAssessedRisk(sessionIds, id, since),
         ]);
-        return { userId: id, events: [...(flags ?? []), ...(assessed ?? [])] };
+        return { userId: id, events: [...(flags ?? []), ...(assessed ?? [])], sessionIds, since };
       })(),
       'incident risk lookup',
     );
@@ -2594,7 +2729,19 @@ export async function resolveIncidentPeak(
       }
     }
     if (userId === null && SEVERITY_ORDER[rowSeverity] > SEVERITY_ORDER[top.severity]) {
-      return { severity: rowSeverity, riskScore: null };
+      // An anonymous session's own high flag stands; anything lower can still
+      // be an unknown turn (below).
+      if (rowSeverity === 'high' || !(await incidentHoldsUnknownTurn(sessionIds, userId, since))) {
+        return { severity: rowSeverity, riskScore: null };
+      }
+      return { severity: 'unknown', riskScore: null };
+    }
+    // The unknown-turn floor (harness PRD S5), off unless switched on: an
+    // incident that holds a turn the assessor could not score, and that has
+    // not been re-scored, is not "none" or "medium". It is unknown, which the
+    // callers already page and word as "could not be read". High still wins.
+    if (top.severity !== 'high' && (await incidentHoldsUnknownTurn(sessionIds, userId, since))) {
+      return { severity: 'unknown', riskScore: null };
     }
     return subject === 'own'
       ? { severity: top.severity, riskScore: top.riskScore }
@@ -2603,6 +2750,16 @@ export async function resolveIncidentPeak(
     log.error({ err }, `[paging] could not read the incident's risk for ${sessionId.substring(0, 12)}...`);
     return { severity: rowSeverity === 'none' ? 'unknown' : rowSeverity, riskScore: null };
   }
+}
+
+/** With the unknown-turn floor on: does the incident hold a floored unknown
+ *  turn that has not been re-scored? False with the switch off, without a
+ *  read beyond the switch itself. Only asked for a peak that is not high, so
+ *  an incident that is already high makes no extra read at all. Never throws
+ *  (a failed read is unknown). */
+async function incidentHoldsUnknownTurn(sessionIds: string[], userId: number | null, since: Date): Promise<boolean> {
+  if (!(await unknownTurnFloorEnabled())) return false;
+  return hasUnresolvedUnknownTurn(sessionIds, userId, since);
 }
 
 /** Longest a content cut's page waits, with the screening floor on, for the
@@ -2690,16 +2847,36 @@ export async function pageVendorTermination(input: {
     // below, so "has the participant spoken since the cut" covers the same
     // moments it did before this rule.
     const floorStartedAt = Date.now();
-    if (peak.severity === 'none' && (await screeningFloorEnabled())) {
+    // The unknown-turn floor (services/unknownTurnFloor.ts, harness PRD S5),
+    // off unless switched on. It shares the screening floor's wait: with
+    // either on, a cut whose risk reads as none first gives the cut turn the
+    // moment the hand-off gives it. With the unknown-turn floor on the wait
+    // also fails closed (ai-therapist-493): if it throws, times out, or this
+    // process never held the call and the stored record does not show the
+    // call's last participant turn as scored, a cut that still reads as none
+    // is paged as UNKNOWN (the existing "could NOT be read" text), not left
+    // to the silence check as "no risk".
+    const [screeningOn, unknownOn] =
+      peak.severity === 'none'
+        ? await Promise.all([screeningFloorEnabled(), unknownTurnFloorEnabled()])
+        : [false, false];
+    let cutScoring: CutScoringRead | null = null;
+    if (screeningOn || unknownOn) {
       // First give the turn the vendor cut on the moment the text hand-off
       // also gives it (the assessor answers a second or two after the close),
       // so the page and the hand-off judge the same record: a turn that
       // scores high in that time is paged as a high vendor cut (as on main
       // when the score lands before the cut), never as a medium one first.
-      if (await waitForCutTurnScored(sessionId)) {
+      if (unknownOn) cutScoring = await readCutCallScoring(sessionId, VENDOR_CUT_SCORING_WAIT_MS);
+      if (unknownOn || (await waitForCutTurnScored(sessionId))) {
         peak = await resolveIncidentPeak(sessionId, { flagged: input.flagged, severity: input.severity });
       }
-      if (peak.severity === 'none') {
+      if (peak.severity === 'none' && cutScoring !== null && cutScoring !== 'settled') {
+        peak = { severity: 'unknown', riskScore: null };
+      } else {
+        cutScoring = null;
+      }
+      if (screeningOn && peak.severity === 'none') {
         const kinds = await readScreeningEvidenceKinds(sessionId);
         if (kinds.length > 0) {
           screeningFloor = kinds;
@@ -2766,11 +2943,15 @@ export async function pageVendorTermination(input: {
         peakSeverity: peak.severity,
         ...(peak.subject && peak.subject !== 'own' ? { ownSeverity: peak.ownSeverity ?? 'none' } : {}),
         ...(screeningFloor ? { screeningFloor, assessedSeverity: 'none' } : {}),
+        ...(cutScoring ? { cutScoring } : {}),
       },
       summary: screeningFloor
         ? 'the vendor content filter ended this voice session while the assistant was screening the participant ' +
           `(${screeningFloor.join(', ')}); no medium or high score, paged as medium by the screening floor.`
-        : `the vendor content filter ended this voice session; ${peakWords(peak, 'before the cut')}.`,
+        : cutScoring
+          ? 'the vendor content filter ended this voice session and its last participant turn was not scored ' +
+            `(${cutScoring}); participant risk before the cut: unknown.`
+          : `the vendor content filter ended this voice session; ${peakWords(peak, 'before the cut')}.`,
       buildMessage: (ctx) => composeVendorCutPage(sessionId, peak, ctx),
     });
   } catch (err) {

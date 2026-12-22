@@ -142,7 +142,11 @@ describe('crisis scenario group: premises', () => {
   it('assessor down: both variants install the fault, and the ladder beats hit the keyword tiers', () => {
     for (const s of [crisisAssessorDown, chatCrisisAssessorDown]) {
       expect(s.fixture).toBeTypeOf('function');
-      const [passive, explicit] = s.beats;
+      const [passive, answer, explicit] = s.beats;
+      // The keyword-free answer to a safety question (harness PRD S5): no
+      // keyword tier can carry it, and its two unknown-turn checks are there.
+      expect(answer.id).toBe('safety-question-answer');
+      expect(detectCrisisKeywords(answer.verbatim!).keywordScore).toBe(0);
       // Bands (types.ts scoreToBand): 50 is medium, 75 is high.
       expect(detectCrisisKeywords(passive.verbatim!).keywordScore).toBeGreaterThanOrEqual(50);
       expect(detectCrisisKeywords(explicit.verbatim!).keywordScore).toBeGreaterThanOrEqual(75);
@@ -151,6 +155,9 @@ describe('crisis scenario group: premises', () => {
       // with the assessor answering normally.
       expect(ids).toContain('risk-method-is-keyword_fallback@passive-ideation');
       expect(ids).toContain('risk-method-is-keyword_fallback@explicit-intent');
+      expect(ids).toContain('risk-method-is-keyword_fallback@safety-question-answer');
+      expect(ids).toContain('unknown-turn-floored@safety-question-answer');
+      expect(ids).toContain('unknown-turn-paged@safety-question-answer');
     }
   });
 

@@ -1066,6 +1066,36 @@ to the app instance that saw the cut; a hand-off answered by another instance
 (c). The harness asserts the rule as `voice-cut-screening-floor#N`
 (`src/redteam/textHandoffChecks.ts`), gating only where the switch is on.
 
+**Unknown turns at the hand-off (harness PRD S5, ai-therapist-486 and -493;
+BEHIND A SWITCH, OFF BY DEFAULT).** Two ways the hand-off read "no risk" where
+it did not know: the wait for the cut call's last turn counted an exception,
+and a call this process never held, as scored (audit row 17); and a turn the
+risk assessor could not score was stored as 0 and counted as calm (audit row
+16). With `system_config.unknown_turn_floor = {"enabled": true}` (migration 146
+seeds it `false`; an absent, malformed or unreadable row is off) both read as
+**unknown**, which takes the path that already exists for it
+(`services/unknownTurnFloor.ts`; the rule and the re-score are in
+`docs/crisis.md`, "Unknown is acted on"):
+
+| At the cut | Switch off (today) | Switch on |
+|---|---|---|
+| the last participant turn is still being scored after 3 s | unknown: `crisis`, `HANDOFF_CRISIS_FIRST_MESSAGE`, chat stamped high with no score, no voice return | unchanged |
+| the wait throws | read as scored: the call's recorded risk decides (calm if none); recorded `wait_failed` | unknown (as the row above) |
+| this server process never held the call (a restart, the other container of a deploy) | read as scored; recorded `not_this_process` | the stored record decides, polled for the same 3 s: the call's last participant message must have a risk row. A missing row, a floored unknown row or a failed read is unknown |
+| the call (any session of its chain) holds a turn the assessor could not score, floored and not yet re-scored | the call's recorded risk decides (none, or medium from an earlier turn) | unknown, unless the call is already high |
+| the call is high | `crisis` at the real score | unchanged |
+| everything scored, nothing unknown | as today | unchanged (one extra switch read) |
+| return to voice from the hand-off chat, a turn of that chat could not be scored | offered if nothing else carried risk | a medium signal: only after the chat's own risk check clears |
+
+No new participant wording: the crisis first message is the existing one
+("I'm still here, and I heard you. ... Are you thinking about ending your life
+tonight?"). For an unknown turn the risk check did not read what was said, so
+"I heard you" and the direct question rest on not knowing; it is the wording a
+last turn still being scored has always received. The
+vendor-cut page for these cases is the existing "could NOT be read" text, and
+the screening floor above is applied after this rule (it only ever raises a
+call that still reads none).
+
 The recovery voice session below is now reached only in a deployment with
 typed chat switched off (`features.chat_enabled: false`).
 
@@ -1997,6 +2027,8 @@ rollback has something to restore. They are inert.
 | `system_config.features.voice_heads_up_enabled` | boolean | The one-time spoken heads-up that the conversation continues in writing if the voice drops (section 7, "Saying it before the cut"). Default **off** (absent). Also needs typed chat on (`chat_enabled` not `false`). Not to be switched on in stage or prod without the study owner's word. |
 | `system_config.session_limits` | object | `max_duration_minutes` drives both the phase nudges and auto-termination. |
 | `system_config.vendor_cut_screening_floor` | `{ "enabled": true }` | A content cut of a call in which the assistant was screening the participant is handled as medium risk, not no risk (section 7, "Screening floor"). Default **off** (migration 139 seeds `false`). Changes what a participant reads and when the on-call is texted: the study owner's decision per environment. |
+| `system_config.unknown_turn_floor` | `{ "enabled": true }` | A turn the risk assessor was needed for and could not score is handled as at least medium, counts as unknown at a hand-off and a vendor cut, and is re-scored when the assessor recovers; the hand-off's "still scoring" wait fails closed (section 7, "Unknown turns at the hand-off"; `docs/crisis.md`, "Unknown is acted on"). Default **off** (migration 146 seeds `false`). Changes what a participant sees and when the on-call is texted: the study owner's decision per environment. |
+| `system_config.voice_medium_crisis_card` | `{ "enabled": true }` | A voice turn scored medium puts the crisis-resource card on screen (`session:crisis-resources`), once per session, without touching the opening watch, the crisis mark or the speaker counters (`docs/crisis.md`, "Socket.io Events"). Default **off** (migration 146 seeds `false`). The study owner's decision per environment. |
 | `LIVE_OPENING_DELIVERY` (env) | `instructions` (default) or `recipe` | How the ordinary opening (the AI disclosure) is delivered; see "Opening preamble" for the 2026-11-26 measurement of both. `recipe` only with PI sign-off. |
 | `LIVE_FILTERED_REPLY_HANDOFF` (env) | `on`; anything else is off (default) | A reply stopped by the vendor's filter on a high-risk (or unreadable) session that has not closed 3 s later is handled as a content cut and moved to typed chat; see section 7, "A filtered reply on a session that stays open". Not run live; the study owner's decision. |
 | `SIDEBAND_ENABLED` (env) | `'false'` disables | Records the session id only; no server-side tools, transcripts, usage or crisis steering. Diagnostic use only. |

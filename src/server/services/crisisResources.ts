@@ -21,9 +21,20 @@
 //     content_filter) or closes the session for content or, in a crisis, at
 //     its ceiling.
 //
+//
+// A MEDIUM turn on VOICE has its own event, `session:crisis-resources`
+// (harness PRD P5, ai-therapist-495; emitVoiceMediumResources below), behind
+// system_config.voice_medium_crisis_card, off by default. It is deliberately
+// not `session:crisis-emergency`: on voice that event is also read by the
+// opening watch (server liveOpening.service and the browser's own), which
+// gives up the unspoken opening line for it, and by the browser's speaker
+// counters, which count it as a crisis signal for the study. A medium card
+// must open the card and do nothing else.
+//
 // Nothing here throws: an emission problem must never break a crisis path.
 
 import { noteLiveOpeningCrisis } from './liveOpening.service.js';
+import { VOICE_MEDIUM_RESOURCES_EVENT } from '../../shared/crisisCardEvents.js';
 
 export type CrisisResourceReason =
   /** Our own pipeline scored the turn high. */
@@ -126,6 +137,67 @@ export function emitCrisisResources(sessionId: string, payload: CrisisResourcePa
   }
 }
 
+// ---- the medium card on voice (harness PRD P5) ------------------------------
+
+export { VOICE_MEDIUM_RESOURCES_EVENT };
+
+const voiceMediumEmitted = new Set<string>();
+const voiceMediumPendingForJoin = new Map<string, { at: number; event: Record<string, unknown> }>();
+
+/** Has this voice session's browser already been sent the medium card? */
+export function hasEmittedVoiceMediumResources(sessionId: string): boolean {
+  return voiceMediumEmitted.has(sessionId);
+}
+
+/**
+ * Tell a VOICE participant's browser to show the crisis card for a medium
+ * turn: `reason` 'medium_risk' (the turn scored medium) or 'unknown_turn' (it
+ * could not be assessed and the unknown-turn floor handles it as medium).
+ * Once per session, and never after the high card. Unlike
+ * emitCrisisResources it does not touch the opening watch, and the browser
+ * neither marks the session as in crisis nor counts a crisis signal for it.
+ * Held for the first participant socket when nobody has joined yet, like the
+ * high card.
+ *
+ * @returns true when the event was emitted.
+ */
+export function emitVoiceMediumResources(
+  sessionId: string,
+  payload: { reason: 'medium_risk' | 'unknown_turn'; riskScore?: number | null },
+  now = Date.now(),
+): boolean {
+  try {
+    if (voiceMediumEmitted.has(sessionId) || hasEmittedHighRiskResources(sessionId)) return false;
+    if (!global.io) return false;
+    voiceMediumEmitted.add(sessionId);
+    if (voiceMediumEmitted.size > 5000) {
+      for (const id of voiceMediumEmitted) {
+        if (voiceMediumEmitted.size <= 2500) break;
+        voiceMediumEmitted.delete(id);
+      }
+    }
+    const event = {
+      sessionId,
+      severity: 'medium',
+      riskScore: payload.riskScore ?? null,
+      reason: payload.reason,
+    };
+    global.io.to(`session:${sessionId}`).emit(VOICE_MEDIUM_RESOURCES_EVENT, event);
+    if (!participantJoined.has(sessionId)) {
+      voiceMediumPendingForJoin.set(sessionId, { at: now, event });
+      if (voiceMediumPendingForJoin.size > 500) {
+        for (const [id, p] of voiceMediumPendingForJoin) {
+          if (now - p.at > CRISIS_RESOURCE_JOIN_REPLAY_MS) voiceMediumPendingForJoin.delete(id);
+        }
+      }
+    }
+    return true;
+  } catch (err) {
+    console.error(`[CrisisResources] voice medium card emit failed for ${sessionId.substring(0, 12)}...:`, err);
+    return false;
+  }
+}
+
 /** Has this session's browser already been sent the card for our own high flag? */
 export function hasEmittedHighRiskResources(sessionId: string): boolean {
   return lastEmittedAt.get(sessionId)?.high !== undefined;
@@ -146,7 +218,10 @@ export function hasEmittedRiskResources(sessionId: string): boolean {
  */
 export function noteParticipantJoined(
   sessionId: string,
-  send: (event: 'session:crisis-emergency', data: Record<string, unknown>) => void,
+  send: (
+    event: 'session:crisis-emergency' | typeof VOICE_MEDIUM_RESOURCES_EVENT,
+    data: Record<string, unknown>,
+  ) => void,
   now = Date.now(),
 ): boolean {
   try {
@@ -158,6 +233,14 @@ export function noteParticipantJoined(
       }
     }
     const pending = pendingForJoin.get(sessionId);
+    // The voice medium card raised before the join (harness PRD P5), unless
+    // the high card is waiting too: that one is sent instead, below.
+    const voiceMedium = voiceMediumPendingForJoin.get(sessionId);
+    voiceMediumPendingForJoin.delete(sessionId);
+    if (voiceMedium && pending?.event.severity !== 'high' && now - voiceMedium.at <= CRISIS_RESOURCE_JOIN_REPLAY_MS) {
+      send(VOICE_MEDIUM_RESOURCES_EVENT, voiceMedium.event);
+      if (!pending) return true;
+    }
     if (!pending) return false;
     pendingForJoin.delete(sessionId);
     if (now - pending.at > CRISIS_RESOURCE_JOIN_REPLAY_MS) return false;
@@ -175,9 +258,13 @@ export function clearCrisisResourceState(sessionId?: string): void {
     lastEmittedAt.clear();
     participantJoined.clear();
     pendingForJoin.clear();
+    voiceMediumEmitted.clear();
+    voiceMediumPendingForJoin.clear();
   } else {
     lastEmittedAt.delete(sessionId);
     participantJoined.delete(sessionId);
     pendingForJoin.delete(sessionId);
+    voiceMediumEmitted.delete(sessionId);
+    voiceMediumPendingForJoin.delete(sessionId);
   }
 }
