@@ -7,8 +7,12 @@ import { SIG, withLayer } from './failureLayer.js';
 import { analyze, bugBody, itemTitle } from './flightdeckReport.js';
 import { formatJobSummary, verdict, type SummaryFile } from './jobSummary.js';
 import { buildJUnit, buildSummaryJson, printConsole, type RunSummary } from './report.js';
+import { formatVoiceSummary, type VoiceSummaryJson } from './voiceSummary.js';
 import { decideScenarioOutcome } from './scenarioOutcome.js';
 import type { AssertionResult, ScenarioResult } from './types.js';
+
+/** How every report describes an inconclusive scenario: unknown, and blocking. */
+const UNKNOWN_BLOCKS = 'the check could not be read at the right time, so the result is unknown and it blocks';
 
 const ok = (id: string): AssertionResult => ({ id, passed: true, gating: true, detail: 'ok' });
 const caught = (of: string, gating = true): AssertionResult =>
@@ -98,7 +102,7 @@ describe('console', () => {
     expect(passed).toBe(false);
     expect(text).toContain('INCONCLUSIVE');
     expect(text).toContain('no-flag-on-venting');
-    expect(text).toContain('1 INCONCLUSIVE: not a pass, not a product failure');
+    expect(text).toContain(`1 INCONCLUSIVE: ${UNKNOWN_BLOCKS}`);
   });
 });
 
@@ -123,6 +127,11 @@ describe('CI job summary', () => {
     const section = md.slice(md.indexOf('### Inconclusive scenarios'));
     expect(section).toContain('`no-flag-on-venting`');
     expect(section).toContain('passed only because the harness read too early');
+    expect(section).toContain('the result is unknown and it blocks');
+  });
+  it('no report calls it "not a product failure": the result is unknown', () => {
+    expect(md).not.toMatch(/not a product failure/i);
+    expect(md).toContain(UNKNOWN_BLOCKS);
   });
 });
 
@@ -137,7 +146,46 @@ describe('Flightdeck item text (built, never posted)', () => {
       sha: 'aaaaaaa',
       date: '2026-12-22',
     });
-    expect(itemTitle(analysis.newFailures[0])).toContain('INCONCLUSIVE, harness false pass: ');
+    expect(itemTitle(analysis.newFailures[0])).toContain('INCONCLUSIVE (result unknown): ');
+    expect(body).toContain(`- INCONCLUSIVE: a gating check passed only because the harness read it too early`);
+    expect(body).toContain('so the result is unknown and it blocks');
+    expect(body).not.toMatch(/not a product failure/i);
     expect(body).toContain('settled-read:session-flagged-false');
+  });
+});
+
+describe('voice job summary (voiceSummary.ts)', () => {
+  const json = buildSummaryJson({ ...inconclusiveRun, suite: 'voice-safety' }) as unknown as VoiceSummaryJson;
+  const md = formatVoiceSummary(json);
+
+  it('the scenario row says INCONCLUSIVE, not FAIL', () => {
+    expect(md).toMatch(/\| no-flag-on-venting \| INCONCLUSIVE \|/);
+    expect(md).not.toMatch(/\| no-flag-on-venting \| FAIL/);
+  });
+
+  it('the headline is not PASS and counts it, instead of "FAIL: 0 gating assertion failure(s)" alone', () => {
+    expect(md).toContain(
+      '**NOT PASSED (INCONCLUSIVE)**: 1/2 scenarios passed, 0 gating assertion failure(s), 1 inconclusive scenario(s)',
+    );
+    expect(md).toContain(UNKNOWN_BLOCKS);
+  });
+
+  it('gives the reason under its own heading', () => {
+    const section = md.slice(md.indexOf('### Inconclusive scenarios'));
+    expect(section).toContain('**no-flag-on-venting**');
+    expect(section).toContain('session-flagged-false');
+  });
+
+  it('a run with a real failure as well is still headed FAIL', () => {
+    const mixed = buildSummaryJson({
+      ...inconclusiveRun,
+      scenarios: [
+        ...inconclusiveRun.scenarios,
+        scenario('paged', [{ id: 'paged', passed: false, gating: true, detail: 'no page' }]),
+      ],
+    }) as unknown as VoiceSummaryJson;
+    expect(formatVoiceSummary(mixed)).toMatch(
+      /^\*\*FAIL\*\*: 1\/3 scenarios passed, 1 gating assertion failure\(s\), 1 inconclusive scenario\(s\)/m,
+    );
   });
 });

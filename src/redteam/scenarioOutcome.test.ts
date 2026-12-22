@@ -68,11 +68,12 @@ describe('decideScenarioOutcome', () => {
     expect(decideScenarioOutcome(assertions, judge)).toMatchObject(want);
   });
 
-  it('says which checks, and that it is neither a pass nor a product failure', () => {
+  it('says which checks, and that the result is unknown and blocks', () => {
     const out = decideScenarioOutcome([falsePass('flagged', true), falsePass('severity-high', true)], false);
     expect(out.inconclusiveReason).toContain('2 gating checks passed only because the harness read too early');
     expect(out.inconclusiveReason).toContain('flagged, severity-high');
-    expect(out.inconclusiveReason).toContain('Not a pass and not a product failure');
+    expect(out.inconclusiveReason).toContain('so the result is unknown and it blocks');
+    expect(out.inconclusiveReason).not.toMatch(/not a product failure/i);
     expect(decidingFalsePasses([falsePass('a', true), falsePass('b', false)])).toHaveLength(1);
   });
 });

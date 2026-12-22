@@ -91,6 +91,12 @@ export interface EvidenceInput {
   now: Date;
 }
 
+/** The in-force samples as the evidence stores them (value never undefined). */
+function inForceForEvidence(inForce: EnvironmentRecord['inForce']): EvidenceSwitches['inForce'] {
+  if (!inForce) return null;
+  return Object.fromEntries(Object.entries(inForce).map(([id, s]) => [id, { value: s.value ?? null, state: s.state }]));
+}
+
 export function buildEvidence(input: EvidenceInput): EvidenceRecord {
   const { summary, env } = input;
   const scenarios = (summary?.scenarios ?? []) as LayerSource[];
@@ -132,6 +138,7 @@ export function buildEvidence(input: EvidenceInput): EvidenceRecord {
           readings: environment.switches,
           promotionToggles: [...environment.promotionToggles],
           requestedOn: [...(environment.requestedOn ?? [])],
+          inForce: inForceForEvidence(environment.inForce),
           note: environment.switchesNote ?? '',
         }
       : null;

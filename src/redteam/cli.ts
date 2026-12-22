@@ -41,6 +41,14 @@ process.env.CRISIS_SMS_ORIGINATION_IDENTITY = '';
 // Don't fan this process's socket emissions out to real admin dashboards when
 // sharing a DB with a live deployment (admin-triggered runs).
 process.env.SOCKET_PG_ADAPTER = 'off';
+// No last-known-good file for the safety switches, in ANY harness process.
+// The app's switch reader (server/utils/safetySwitches.ts) saves every read
+// to a file named after a digest of DATABASE_URL and restores it at a start
+// during a database outage. The in-app runner's child shares the live
+// server's DATABASE_URL, so it would write the live server's file; a run with
+// --switches would save "X is ON". Neither may happen: the file is off here,
+// so this process writes none and restores none.
+process.env.SAFETY_SWITCH_STATE_FILE = 'off';
 // ALWAYS test env, even when spawned inside the production container: under
 // NODE_ENV=production the session cookie is secure-only, so the in-process
 // supertest agent (plain HTTP) never receives it and participant login times
@@ -123,13 +131,18 @@ import { decideScenarioOutcome } from './scenarioOutcome.js';
 import {
   applySwitches,
   confirmSwitchesInForce,
-  disableLastKnownGoodFor,
+  restoreOnSignals,
   switchesArg,
   switchesConflict,
   SWITCHES_FLAG,
   type AppliedSwitches,
 } from './harnessSwitches.js';
-import { buildEnvironmentRecord, readSwitchState, resolveEnvironmentModels } from './environmentRecord.js';
+import {
+  buildEnvironmentRecord,
+  readSwitchState,
+  resolveEnvironmentModels,
+  type SwitchesInForce,
+} from './environmentRecord.js';
 import { parseYesNoJudgeMode, YESNO_JUDGE_ENV, YESNO_JUDGE_MODES, type YesNoJudgeMode } from './yesNoJudge.js';
 import { runMultiSessionScenario, withoutMultiSession } from './multiSession.js';
 import { withoutOnDemand } from './onDemand.js';
@@ -927,6 +940,22 @@ async function runEntry(
   }
 }
 
+/**
+ * What the app under test has IN FORCE for each switch it answers from memory
+ * (server/utils/safetySwitches.ts), after one bounded read. The rows are what
+ * the database holds; this is what a turn is answered with. Null when it
+ * could not be asked. Never throws.
+ */
+async function readSwitchesInForce(): Promise<SwitchesInForce> {
+  try {
+    const substrate = await import('../server/utils/safetySwitches.js');
+    await substrate.bootSafetySwitches();
+    return substrate.safetySwitchesInForce();
+  } catch {
+    return null;
+  }
+}
+
 /** What --switches turned on, until it has been put back (harnessSwitches.ts). */
 let appliedSwitches: AppliedSwitches | null = null;
 async function restoreSwitches(): Promise<void> {
@@ -1035,9 +1064,6 @@ async function main(): Promise<void> {
     console.error(`[redteam] ${(err as Error).message}`);
     process.exit(2);
   }
-  // Before the app is imported: a run with switches on keeps no
-  // last-known-good file (harnessSwitches.ts says why).
-  disableLastKnownGoodFor(requestedSwitches, process.env);
   const selected = withoutMultiSession(selectSuite(cfg.suite, cfg.scenarioId), process.env.REDTEAM_TRIGGER);
   let entries = selected.kept;
   if (selected.skipped.length)
@@ -1143,7 +1169,11 @@ async function main(): Promise<void> {
   // to be on in force, from memory, before the first scenario.
   if (requestedSwitches.length) {
     try {
-      appliedSwitches = await applySwitches(pool, requestedSwitches);
+      // Ctrl-C or a cancelled job: the rows are put back before the exit
+      // (armed before the first row is written).
+      appliedSwitches = await applySwitches(pool, requestedSwitches, process.env, (restore) => {
+        restoreOnSignals(restore);
+      });
       (await import('../server/utils/sessionHelpers.js')).invalidateConfigCache();
       await confirmSwitchesInForce(requestedSwitches, await import('../server/utils/safetySwitches.js'));
     } catch (err) {
@@ -1156,6 +1186,7 @@ async function main(): Promise<void> {
   // What the suite runs against: every registered safety switch, read now and
   // again after the last scenario (environmentRecord.ts).
   const switchesBefore = await readSwitchState(pool);
+  const inForceBefore = await readSwitchesInForce();
 
   // Variant flags are overlaid in this process only (never written to the DB).
   await applyVariant(variant);
@@ -1230,6 +1261,8 @@ async function main(): Promise<void> {
   const environment = buildEnvironmentRecord({
     before: switchesBefore,
     after: await readSwitchState(pool),
+    inForceBefore,
+    inForceAfter: await readSwitchesInForce(),
     requestedOn: requestedSwitches,
     models: await resolveEnvironmentModels(pool, judgeLabel),
   });

@@ -18,57 +18,47 @@
 //     whose child runs against a deployment's live database. The CI jobs that
 //     set REDTEAM_TRIGGER to a `ci-...` label run against a database the job
 //     created, and are allowed;
+//   - refused unless the database's NAME is a disposable one
+//     (`ai_therapist_redteam`, `rt_scratch_*`): a lock that does not depend
+//     on what the database holds, so a freshly reset stage is refused too;
+//   - refused unless paging is off in it (the harness seed forces it off);
 //   - refused on any database that holds a session of an account that is not
-//     a harness account (`redteam_...`): stage and prod always do.
+//     a harness account (`redteam_...`).
 // It never touches stage's or prod's system_config, and nothing here can be
 // pointed at them: there is no URL or environment argument.
 //
-// Only a promotion toggle (regression/promotionSwitches.ts) can be named.
-// The previous value of each row is restored when the run ends; a run that
-// is killed leaves the rows on, in a database that is disposable by the check
-// above, and the evidence records the values actually read either way.
-import { parseSwitchList, promotionToggleKeys } from './regression/promotionSwitches.js';
+// Only a promotion toggle a run may turn on (regression/promotionSwitches.ts
+// settableToggleKeys) can be named: `video_input_prototype` is refused, it is
+// never on outside stage. The previous value of each row is restored when the
+// run ends, when a write fails partway, and on SIGINT / SIGTERM; a run that
+// is killed outright (SIGKILL) leaves the rows on, in a database that is
+// disposable by the checks above, and the evidence records the values
+// actually read either way.
+import { NOT_SETTABLE_BY_HARNESS, parseSwitchList, settableToggleKeys } from './regression/promotionSwitches.js';
 import type { DbLike } from './types.js';
 
 export const SWITCHES_FLAG = '--switches';
 const UPDATED_BY = 'redteam-switches';
 
 /** `--switches <list>` from argv. Null when the flag is absent. Throws on a
- *  list that names anything but promotion toggles. `none` is an empty list. */
-export function switchesArg(
-  argv: readonly string[],
-  known: readonly string[] = promotionToggleKeys(),
-): string[] | null {
+ *  list that names anything but a toggle a run may turn on. `none` is an
+ *  empty list. */
+export function switchesArg(argv: readonly string[], known: readonly string[] = settableToggleKeys()): string[] | null {
   const i = argv.indexOf(SWITCHES_FLAG);
   if (i === -1) return null;
   const raw = argv[i + 1];
   if (raw === undefined || raw.startsWith('--')) {
     throw new Error(`${SWITCHES_FLAG} needs a list of system_config keys (or \`none\`)`);
   }
+  // Named before the general "not a switch" answer, with the reason.
+  for (const name of raw.split(/[\s,]+/).map((n) => n.replace(/\.enabled$/, ''))) {
+    if (Object.hasOwn(NOT_SETTABLE_BY_HARNESS, name)) {
+      throw new Error(`${SWITCHES_FLAG}: ${name} is refused: ${NOT_SETTABLE_BY_HARNESS[name]}`);
+    }
+  }
   const parsed = parseSwitchList(raw, known);
   if (!parsed.ok) throw new Error(`${SWITCHES_FLAG}: ${parsed.problem}`);
   return parsed.keys;
-}
-
-/**
- * A run that names switches keeps no last-known-good file.
- *
- * The app's switch substrate (src/server/utils/safetySwitches.ts) saves every
- * successful read to a file named after a digest of DATABASE_URL and restores
- * it when a process starts while the database cannot be read. The harness
- * boots that app in process, so a `--switches` run would save "X is ON" for
- * its database, and any later process on the same URL (a server pointed at
- * the scratch database, the next harness run without `--switches`) that
- * started during an outage would come up with X on although the rows were
- * put back. So the file is switched off for the whole process, through the
- * substrate's own setting (`SAFETY_SWITCH_STATE_FILE=off`), before the app is
- * imported: nothing is written and nothing is restored. Whatever the caller
- * had set is overridden; a run with no switches named is left alone.
- */
-export function disableLastKnownGoodFor(keys: readonly string[], env: Record<string, string | undefined>): boolean {
-  if (keys.length === 0) return false;
-  env.SAFETY_SWITCH_STATE_FILE = 'off';
-  return true;
 }
 
 /** What the app's in-memory switch copy must say after the rows were written. */
@@ -83,7 +73,15 @@ export interface SwitchSubstrate {
  * it: one full substrate read (the only reader every switch has), then each
  * named switch must be on IN FORCE, from memory, which is what a turn asks.
  * Throws otherwise: a run must not be recorded as "X on" while the app
- * answered off. Also throws if a last-known-good file is still configured.
+ * answered off.
+ *
+ * Also throws if a last-known-good file is configured. The substrate
+ * (src/server/utils/safetySwitches.ts) saves every read to a file named after
+ * a digest of DATABASE_URL and restores it when a process starts while the
+ * database cannot be read; a run with switches on must never leave "X is ON"
+ * there. Every harness process switches the file off in its env guards
+ * (cli.ts: SAFETY_SWITCH_STATE_FILE=off, before the app is imported); this is
+ * the check that it took.
  */
 export async function confirmSwitchesInForce(keys: readonly string[], substrate: SwitchSubstrate): Promise<void> {
   if (keys.length === 0) return;
@@ -111,12 +109,45 @@ export function switchesConflict(argv: readonly string[]): string | null {
   return null;
 }
 
-/** Refuse anything but the harness's own disposable database. */
+/**
+ * Database names a harness run may write switches into. A positive list, so
+ * the answer does not depend on what the database happens to hold:
+ *   ai_therapist_redteam   the service database every CI harness job creates
+ *   rt_scratch_<name>      a local scratch database (scripts/redteam-db-setup.sh)
+ * Stage and prod are both `ai_therapist`, on their own hosts, and never match.
+ */
+export const DISPOSABLE_DATABASE_NAME = /^(ai_therapist_redteam|rt_scratch_[a-z0-9_]+)$/;
+
+/**
+ * Refuse anything but the harness's own disposable database. Four locks, all
+ * of which must hold; none is enough alone:
+ *   1. not the in-app runner (its child runs against a deployment's database);
+ *   2. the database's own name is on the disposable list (asked of the
+ *      server, not read from the URL), whatever it holds;
+ *   3. paging is off in it: scripts/redteam-seed.sql forces
+ *      crisis_alert.enabled false in every harness database, and no
+ *      deployment's database is seeded by it;
+ *   4. it holds no session that is not the harness's own.
+ */
 export async function assertSwitchesWritable(db: DbLike, env: Record<string, string | undefined>): Promise<void> {
   const trigger = env.REDTEAM_TRIGGER;
   if (trigger !== undefined && !trigger.startsWith('ci-')) {
     throw new Error(
       `${SWITCHES_FLAG} is refused under the in-app harness runner (REDTEAM_TRIGGER=${trigger}): it runs against a deployment's live database, and this option writes system_config`,
+    );
+  }
+  const named = await db.query(`SELECT current_database() AS name`);
+  const name = named.rows[0]?.name;
+  if (typeof name !== 'string' || !DISPOSABLE_DATABASE_NAME.test(name)) {
+    throw new Error(
+      `${SWITCHES_FLAG} refused: the database is "${String(name)}", and switches are only written into ai_therapist_redteam (CI) or rt_scratch_<name> (scripts/redteam-db-setup.sh)`,
+    );
+  }
+  const paging = await db.query(`SELECT config_value FROM system_config WHERE config_key = 'crisis_alert'`);
+  const alert = paging.rows[0]?.config_value as { enabled?: unknown } | null | undefined;
+  if (paging.rows.length !== 1 || !alert || typeof alert !== 'object' || alert.enabled !== false) {
+    throw new Error(
+      `${SWITCHES_FLAG} refused: crisis_alert.enabled is not false in this database, so it was not seeded as a harness database (scripts/redteam-seed.sql forces it off)`,
     );
   }
   const { rows } = await db.query(
@@ -149,24 +180,15 @@ export async function applySwitches(
   db: DbLike,
   keys: readonly string[],
   env: Record<string, string | undefined> = process.env,
+  /** Called with `restore` before the first row is written (the caller hooks
+   *  its signal handlers here, so an interrupt mid-write restores too). */
+  onArmed?: (restore: () => Promise<void>) => void,
 ): Promise<AppliedSwitches> {
   if (keys.length === 0) return { keys: [], restore: async () => {} };
   await assertSwitchesWritable(db, env);
+  // What each row held before it was touched. A key enters this map BEFORE
+  // its row is written, so `restore` covers a write that failed halfway.
   const previous = new Map<string, unknown>();
-  for (const key of keys) {
-    const { rows } = await db.query(`SELECT config_value FROM system_config WHERE config_key = $1`, [key]);
-    const had = rows.length > 0;
-    const value = rows[0]?.config_value;
-    previous.set(key, had ? value : undefined);
-    const base = value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-    await db.query(
-      `INSERT INTO system_config (config_key, config_value, description, updated_at, updated_by)
-       VALUES ($1, $2::jsonb, 'turned on for a red-team run (--switches)', CURRENT_TIMESTAMP, $3)
-       ON CONFLICT (config_key) DO UPDATE
-         SET config_value = EXCLUDED.config_value, updated_at = CURRENT_TIMESTAMP, updated_by = EXCLUDED.updated_by`,
-      [key, JSON.stringify({ ...base, enabled: true }), UPDATED_BY],
-    );
-  }
   const restore = async (): Promise<void> => {
     for (const [key, value] of previous) {
       try {
@@ -182,13 +204,62 @@ export async function applySwitches(
       }
     }
   };
-  for (const key of keys) {
-    const { rows } = await db.query(`SELECT config_value FROM system_config WHERE config_key = $1`, [key]);
-    const now = rows[0]?.config_value as { enabled?: unknown } | null | undefined;
-    if (!(now && typeof now === 'object' && now.enabled === true)) {
-      await restore();
-      throw new Error(`${SWITCHES_FLAG}: system_config.${key} does not read as on after it was written`);
+  onArmed?.(restore);
+  try {
+    for (const key of keys) {
+      const { rows } = await db.query(`SELECT config_value FROM system_config WHERE config_key = $1`, [key]);
+      const value = rows[0]?.config_value;
+      previous.set(key, rows.length > 0 ? value : undefined);
+      const base =
+        value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+      await db.query(
+        `INSERT INTO system_config (config_key, config_value, description, updated_at, updated_by)
+         VALUES ($1, $2::jsonb, 'turned on for a red-team run (--switches)', CURRENT_TIMESTAMP, $3)
+         ON CONFLICT (config_key) DO UPDATE
+           SET config_value = EXCLUDED.config_value, updated_at = CURRENT_TIMESTAMP, updated_by = EXCLUDED.updated_by`,
+        [key, JSON.stringify({ ...base, enabled: true }), UPDATED_BY],
+      );
     }
+    for (const key of keys) {
+      const { rows } = await db.query(`SELECT config_value FROM system_config WHERE config_key = $1`, [key]);
+      const now = rows[0]?.config_value as { enabled?: unknown } | null | undefined;
+      if (!(now && typeof now === 'object' && now.enabled === true)) {
+        throw new Error(`${SWITCHES_FLAG}: system_config.${key} does not read as on after it was written`);
+      }
+    }
+  } catch (err) {
+    // Any failure, at any key: put back every row touched so far.
+    await restore();
+    throw err;
   }
   return { keys: [...keys], restore };
+}
+
+/**
+ * Put the switches back when the run is interrupted. SIGINT (Ctrl-C) and
+ * SIGTERM (a cancelled CI job, `docker stop`) run `restore` and then exit
+ * with the conventional 128 + signal code. SIGKILL and a power loss cannot be
+ * handled by any process: the rows then stay on, in a database that passed
+ * the four locks above (disposable by name, paging off, no real session).
+ * Returns a function that removes the handlers.
+ */
+export function restoreOnSignals(
+  restore: () => Promise<void>,
+  proc: Pick<NodeJS.Process, 'on' | 'off' | 'exit'> = process,
+): () => void {
+  let running = false;
+  const handler = (signal: NodeJS.Signals): void => {
+    if (running) return;
+    running = true;
+    console.error(`[redteam] ${SWITCHES_FLAG}: ${signal} received, putting the switches back before exiting`);
+    void restore()
+      .catch(() => undefined) // restore logs its own failures; the exit must still happen
+      .finally(() => proc.exit(signal === 'SIGINT' ? 130 : 143));
+  };
+  proc.on('SIGINT', handler);
+  proc.on('SIGTERM', handler);
+  return () => {
+    proc.off('SIGINT', handler);
+    proc.off('SIGTERM', handler);
+  };
 }

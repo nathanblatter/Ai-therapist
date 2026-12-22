@@ -656,7 +656,7 @@ export function describeLayerTally(t: LayerTally): string {
   const falsePasses =
     t.falsePasses === 0
       ? 'none caught (only risk-state reads are re-read on the settled state; other passes are not re-checked)'
-      : `${t.falsePasses} caught (passed when first read, fails on the settled state; a scenario whose gating check this happened to is INCONCLUSIVE: not a pass, not a product failure)`;
+      : `${t.falsePasses} caught (passed when first read, fails on the settled state; a scenario whose gating check this happened to is INCONCLUSIVE: the check could not be read at the right time, so the result is unknown and it blocks)`;
   const unknown =
     t.unknown === 0 ? '' : ` Not attributed: ${t.unknown}, shown as unknown and not counted as app or harness.`;
   return (

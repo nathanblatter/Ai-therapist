@@ -7,6 +7,8 @@ import { SAFETY_SWITCHES, SWITCH_DECLARATIONS, undeclaredSwitches } from '../../
 import { CONFIG_SWITCHES } from '../../server/utils/sessionConfigRecord.js';
 import {
   NOT_PROMOTION_TOGGLES,
+  NOT_SETTABLE_BY_HARNESS,
+  settableToggleKeys,
   parseSwitchList,
   promotionToggleKeys,
   registeredSwitchIds,
@@ -64,6 +66,19 @@ describe('promotion toggles', () => {
       expect(Object.hasOwn(SWITCH_DECLARATIONS, toggleId(key)), `${key} has no declaration`).toBe(true);
       expect(tracked.has(toggleId(key)), `${key} is not tracked by the substrate`).toBe(true);
     }
+  });
+
+  it('the video prototype is compared at the gate and can never be turned on by a run', () => {
+    expect(promotionToggleKeys()).toContain('video_input_prototype');
+    expect(settableToggleKeys()).not.toContain('video_input_prototype');
+    // Everything not settable is still a compared toggle (no stale entry), with a reason.
+    for (const [key, reason] of Object.entries(NOT_SETTABLE_BY_HARNESS)) {
+      expect(promotionToggleKeys()).toContain(key);
+      expect(reason.length).toBeGreaterThan(20);
+    }
+    expect(settableToggleKeys().length).toBe(
+      promotionToggleKeys().length - Object.keys(NOT_SETTABLE_BY_HARNESS).length,
+    );
   });
 
   it('each toggle has a recorded reading id among the registered switch ids', () => {

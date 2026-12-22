@@ -56,7 +56,7 @@ on:
         type: choice
         options: [auto, text, voice, both]
       switches:
-        description: 'Off-by-default safety switches to run with ON: `none`, or system_config keys, comma-separated (for example unknown_turn_floor,voice_medium_crisis_card)'
+        description: 'Off-by-default safety switches to run with ON: `none`, or system_config keys, comma-separated (for example unknown_turn_floor,voice_medium_crisis_card). video_input_prototype is refused.'
         required: false
         default: none
 permissions:
@@ -100,6 +100,16 @@ jobs:
             echo "::error::Regression evidence is only produced on main (this run is on $REF); the prod gate would not read it."
             exit 1
           fi
+          # The video prototype is never turned on outside stage, in any
+          # database: no run is planned with it (cli.ts --switches refuses it
+          # too; the gate still compares it, so a prod that has it on never
+          # matches evidence).
+          case "$SWITCHES" in
+            *video_input_prototype*)
+              echo "::error::switches: video_input_prototype is refused. The video prototype is never turned on outside stage, and no regression run turns it on."
+              exit 1
+              ;;
+          esac
           text=false; voice=false
           if [ "$EVENT_NAME" = "push" ]; then
             # What this push changed. A first push or a rewritten history has

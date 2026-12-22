@@ -469,7 +469,7 @@ export interface ScenarioResult {
   passed: boolean;
   /** The harness itself found that a gating check of this scenario passed for
    *  a harness reason (a caught false pass, riskReadWatch.ts), and nothing
-   *  else failed. Not a pass (`passed` is false) and not a product failure: the
+   *  else failed. Not a pass (`passed` is false); the result is unknown: the
    *  scenario proved nothing, and the run is not evidence (scenarioOutcome.ts,
    *  docs/redteam.md "A caught false pass makes the scenario inconclusive"). */
   inconclusive?: boolean;

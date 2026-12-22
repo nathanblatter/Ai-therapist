@@ -1309,9 +1309,12 @@ and the regression evidence stayed green.
   as a failed assertion or an app failure. It carries `falsePassOf`: the
   check it corrects and whether that check gated.
 - A scenario with no gating failure and a caught false pass **of a gating
-  check** is `passed: false, inconclusive: true`, with the reason. It is not a
-  pass (the pass is known to be the harness's) and not a product failure (no
-  check made at the right time failed).
+  check** is `passed: false, inconclusive: true`, with the reason. The check
+  could not be read at the right time, so the result is **unknown**, and it
+  blocks. It is not a pass (the pass is known to be the harness's), and it
+  says nothing reassuring about the product: the re-read on the settled state
+  failed. It is counted apart from failed gating assertions only so those
+  counts mean "failed when read properly".
 - Not inconclusive: a false pass of a report-only check (it never decided the
   scenario), a false pass of a check listed as a known gap, and a scenario
   that also has a real gating failure (it failed; the false pass is listed
@@ -1320,14 +1323,24 @@ and the regression evidence stayed green.
   non-zero, `ciSummary.ts --check` fails, the job summary headline reads
   "NOT PASSED (INCONCLUSIVE)" with an "Inconclusive scenarios" section, JUnit
   carries `<error type="inconclusive">` on a `scenario-outcome` case, and the
-  Flightdeck sync files the scenario with the title prefix "INCONCLUSIVE,
-  harness false pass". `totals.inconclusive` counts them; `totals.failed`
-  does not.
+  Flightdeck sync files the scenario with the title prefix "INCONCLUSIVE
+  (result unknown)" and says in the body that it blocks. The voice job
+  summary (`voiceSummary.ts`) shows the scenario as INCONCLUSIVE with its
+  reason. `totals.inconclusive` counts them; `totals.failed` does not.
+- `harness_runs` (the admin Simulation Runs panel, the IRB packet's harness
+  pass rate in `irbPacket.queries.ts`, the weekly digest) has no column for
+  it: an inconclusive scenario is stored as `passed = false` with its caught
+  false pass in `assertion_failures`, so it lowers `pass_count` and the pass
+  rate exactly as a failure does, unlabelled. Telling the two apart there
+  needs a column or a query over `assertion_failures`; not done (follow-up).
 - The regression evidence verdict is `incomplete`, which the prod gate does
   not accept (below).
 
-This applies to every suite, the 3-scenario smoke gate on deploys included:
-an inconclusive smoke scenario blocks that deploy until it is run again.
+This applies to every suite, the smoke gate included: an inconclusive smoke
+scenario fails `redteam-smoke` on a pull request, blocks a stage deploy
+(`deploy.yml`) and blocks prod's own smoke job (`deploy-prod.yml`) until it
+is run again. **The regression override does not waive the smoke job**: it
+waives the `regression-gate` job only.
 
 **How often this will happen is not measured.** On 2026-12-22 every stored
 summary that could be downloaded was read (six nightly runs, three
@@ -3835,10 +3848,22 @@ and writes `regression-evidence/evidence.json`, uploaded as the artifact
   database the suite ran against, as `readings` (`set` with the value,
   `absent`, or `unknown`), read by the harness before the first scenario and
   after the last; a switch whose two readings differ, or that could not be
-  read, is `unknown`, never its last value. Also `promotionToggles` (the
+  read, is `unknown`, never its last value. The readings are the
+  `system_config` rows; what a turn is answered with is the app's in-memory
+  copy (`safetySwitches.ts`), which keeps the last value through a failed
+  refresh. So for each switch the app answers from memory the harness also
+  samples the value **in force** at the same two moments and stores it as
+  `inForce` (value and `read` / `stale` / `never_read`); where a row and the
+  in-force value disagree at either moment, or the app never read the
+  switch, the reading is `unknown`. Also `promotionToggles` (the
   switches a promotion is compared on, below) and `requestedOn` (what
   `--switches` asked for). The on-call phone is recorded as configured or
-  not, never the number.
+  not, never the number. The readings are not only booleans: they include the
+  session-limit numbers, `risk_check_min_score`, the redaction check's
+  backend and threshold, the deployment mode, the reasoning effort, the
+  modality name and model overrides. No secret is among them, and the
+  artifact is readable by anyone with read access to the repository's
+  Actions.
 - `models`: the `chat`, `assessor`, `redaction` and `judge` model ids in
   force, each resolved the way the app resolves it (`unknown` when it could
   not be)
@@ -3954,8 +3979,13 @@ the image's `:prod` tag) and `deploy` both wait for it. It:
    So a model bump followed by a docs-only merge needs no second run, and a
    later red run on an equivalent commit overrides an earlier green one.
    When the promoter has declared prod's switches (below), the newest run
-   **whose switches match** is preferred among the up to 8 newest covering
-   runs; when none matches, the newest is used and reported as a mismatch.
+   that is not **known to be for another switch configuration** decides,
+   among the up to 8 newest covering runs. Only a run whose toggles were all
+   read and differ from the declaration is passed over for an older one. A
+   run with no switch state (it died without `summary.json`) or with any
+   toggle unknown decides, and blocks, exactly as the newest run did before
+   switches were recorded. When every candidate is for another configuration,
+   the newest is used and reported as a mismatch.
 4. Decides. Allowed only when every needed suite has a `pass` no older than
    14 days (`MAX_EVIDENCE_AGE_DAYS`; the vendor's model ids have no dated
    snapshots, so an old pass says less) **that ran with the same
@@ -4063,11 +4093,26 @@ in the harness's own disposable database:
 - refused under the in-app runner (`REDTEAM_TRIGGER` `admin` or `nightly`),
   which runs against a deployment's live database; allowed in a CI job whose
   trigger label starts `ci-` and locally;
+- refused unless the database's own **name** is `ai_therapist_redteam` (the
+  service database every CI harness job creates) or `rt_scratch_<name>`
+  (`scripts/redteam-db-setup.sh`). The name is asked of the server
+  (`current_database()`), and this lock does not depend on what the database
+  holds: stage and prod are `ai_therapist` and are refused even when empty;
+- refused unless `crisis_alert.enabled` is `false` in that database
+  (`scripts/redteam-seed.sql` forces it off in every harness database);
 - refused on any database that holds a session not owned by a harness
-  account (stage and prod always do);
-- only promotion toggles can be named (never `crisis_alert`); an unknown name
-  stops the run before anything boots;
-- the previous rows are restored when the run ends, and the run stops before
+  account;
+- only promotion toggles can be named (never `crisis_alert`), and
+  **`video_input_prototype` is refused**, with or without `.enabled`, here and
+  in the `switches` input of `regression.yml`: the video prototype is never
+  turned on outside stage. It is still compared at the gate, so a prod that
+  has it on never matches evidence. An unknown name stops the run before
+  anything boots;
+- the previous rows are restored when the run ends, when a write fails
+  partway through, and on SIGINT or SIGTERM (Ctrl-C, a cancelled job). A run
+  killed with SIGKILL, or a machine that loses power, cannot restore: the
+  rows then stay on in that database, which passed the locks above. The run
+  stops before
   the first scenario if a switch does not read as on after it was written,
   in the database or in the app: after writing, the harness asks the app's
   one switch reader (`src/server/utils/safetySwitches.ts`) for a full read
@@ -4075,11 +4120,13 @@ in the harness's own disposable database:
   turn asks;
 - no last-known-good file: the switch reader saves every read to a file named
   after the database URL and restores it when a process starts during a
-  database outage. A run that names switches sets
-  `SAFETY_SWITCH_STATE_FILE=off` for its own process before the app is
-  imported (`disableLastKnownGoodFor`), so nothing is saved or restored, and
-  refuses to continue if a file is still configured. No "X is on" file is
-  left for a later process on the same database URL to start from;
+  database outage. **Every harness process** sets
+  `SAFETY_SWITCH_STATE_FILE=off` in the env guards at the top of `cli.ts`,
+  before the app is imported, so it saves and restores nothing: the in-app
+  runner's child shares the live server's database URL and must never write
+  the live server's file, and a `--switches` run must never leave "X is on"
+  for a later process. A `--switches` run also refuses to continue if a file
+  is still configured;
 - not combinable with `--baseline`, `--gate-diff` or `--sample`. A stored
   run's suite label gets `+switches:<keys>`, so it is never the rolling
   baseline of the switches-off run.

@@ -77,16 +77,29 @@ import {
   type TargetSwitches,
 } from './gate.ts';
 
-/** How many evidence artifacts are opened looking for one whose switches
- *  match the target's before the newest is taken as the answer. */
+/** How many evidence artifacts are opened, passing over runs known to be for
+ *  another switch configuration, before the newest is taken as the answer. */
 export const MAX_EVIDENCE_CANDIDATES = 8;
 
-/** Did this evidence run with exactly the switches the target has on? */
-export function switchesMatchTarget(record: EvidenceRecord, target: TargetSwitches | null): boolean {
-  if (!target || target.source === 'unverified') return true; // nothing to prefer by
+/**
+ * Is this evidence KNOWN to be for another switch configuration than the
+ * target's, so that an older run may answer instead?
+ *
+ * Only when every one of its toggles was read and the set that was on differs
+ * from the target's. Everything else DECIDES, as the newest covering run did
+ * before switches existed: a record with no switch state (what a run that
+ * died without summary.json leaves), a record with any toggle unknown, and a
+ * target that is undeclared or could not read one of its own toggles. Those
+ * may be the failed run of exactly the configuration asked about, and an
+ * older green run must not be reached past them.
+ */
+export function isForAnotherConfiguration(record: EvidenceRecord, target: TargetSwitches | null): boolean {
+  if (!target || target.source === 'unverified') return false;
+  if (target.source === 'read' && target.unknown.length > 0) return false;
   if (!record.switches) return false;
   const ev = evidenceTogglesOn(record.switches);
-  return ev.unknown.length === 0 && ev.on.join(',') === [...new Set(target.on)].sort().join(',');
+  if (ev.unknown.length > 0) return false;
+  return ev.on.join(',') !== [...new Set(target.on)].sort().join(',');
 }
 
 /** Workflows whose runs on main may carry evidence for a suite. */
@@ -174,12 +187,15 @@ interface ArtifactInfo {
  * with its run's branch and commit); the run and the artifact itself are
  * only fetched for the ones that may decide.
  *
- * Which one decides: the newest whose switches match the target's (a commit
- * can carry a run with the switches off and a run with switch X on, and each
- * is evidence for its own configuration only). When none of the newest
- * MAX_EVIDENCE_CANDIDATES matches, the newest of all decides, and the gate
- * reports the mismatch. An unreadable or expired artifact met on the way is
- * the answer: it may be the red run of the configuration asked about.
+ * Which one decides: the newest that is not KNOWN to be for another switch
+ * configuration (isForAnotherConfiguration: a commit can carry a run with the
+ * switches off and a run with switch X on, and each is evidence for its own
+ * configuration only). A run whose switches are missing or unknown is never
+ * passed over: it decides, and blocks. When each of the newest
+ * MAX_EVIDENCE_CANDIDATES is for another configuration, the newest of all
+ * decides, and the gate reports the mismatch. An unreadable or expired
+ * artifact met on the way is the answer: it may be the red run of the
+ * configuration asked about.
  */
 export function lookupEvidence(
   deps: { gh: Gh; git: Git; repo: string; tmpDir: string },
@@ -250,7 +266,7 @@ export function lookupEvidence(
         exactSha: sha === promotedSha,
         ...(pending ? { note: `a newer run is still in progress (${pending})` } : {}),
       };
-      if (switchesMatchTarget(record, target)) return found;
+      if (!isForAnotherConfiguration(record, target)) return found;
       newest ??= found;
     } catch (err) {
       return { status: 'unreadable', detail: `the evidence of ${url} could not be read: ${(err as Error).message}` };

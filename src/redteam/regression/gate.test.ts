@@ -8,6 +8,7 @@ import type { Git } from './classify.ts';
 import {
   EVIDENCE_FILE,
   EVIDENCE_SCHEMA,
+  evidenceTogglesOn,
   verdictFromFacts,
   type EvidenceRecord,
   type EvidenceSwitches,
@@ -33,7 +34,7 @@ import {
   lookupEvidence,
   resolveTargetSwitches,
   runGate,
-  switchesMatchTarget,
+  isForAnotherConfiguration,
   type Gh,
 } from './gateCli.ts';
 
@@ -51,7 +52,7 @@ function switches(on: string[] = [], unknown: string[] = []): EvidenceSwitches {
       ? { state: 'unknown' }
       : { state: 'set', value: on.includes(key) };
   }
-  return { readings, promotionToggles: [...TOGGLES], requestedOn: on, note: '' };
+  return { readings, promotionToggles: [...TOGGLES], requestedOn: on, inForce: null, note: '' };
 }
 
 const declared = (on: string[] = [], by = 'nathanblatter'): TargetSwitches => ({
@@ -596,6 +597,56 @@ describe('lookupEvidence and runGate (fake GitHub, fake git)', () => {
       expect(onOf(got)).toEqual(['unknown_turn_floor']);
     });
 
+    // Less strict than main otherwise: main lets the newest covering run decide.
+    it('a newer run that died without a summary (no switch state) decides: it is not passed over for an older pass', () => {
+      const died = record({
+        switches: null,
+        models: null,
+        complete: false,
+        incompleteReason: 'the harness did not finish',
+      });
+      expect(died.verdict).toBe('incomplete');
+      const got = lookupEvidence(deps(fakeGh(runs(off, died)), fakeGit({})), 'text', P, declared());
+      expect(got.status === 'found' && got.record.verdict).toBe('incomplete');
+      const d = decideGate(input({ evidence: { text: got } }));
+      expect(d.allowed).toBe(false);
+      expect(d.suites[0].outcome).toBe('incomplete');
+    });
+
+    it('a newer run with a toggle it could not read decides: unknown is not "another configuration"', () => {
+      const unknown = record({ switches: switches([], ['voice_medium_crisis_card']) });
+      const got = lookupEvidence(deps(fakeGh(runs(off, unknown)), fakeGit({})), 'text', P, declared());
+      expect(got.status === 'found' && evidenceTogglesOn(got.record.switches!).unknown).toEqual([
+        'voice_medium_crisis_card',
+      ]);
+      expect(decideGate(input({ evidence: { text: got } })).allowed).toBe(false);
+    });
+
+    it.each([
+      ['no switch state', record({ switches: null }), declared(), false],
+      ['a toggle unknown', record({ switches: switches([], ['unknown_turn_floor']) }), declared(), false],
+      [
+        'a toggle unknown, others differing',
+        record({ switches: switches(['checkin_prompt_screen'], ['unknown_turn_floor']) }),
+        declared(),
+        false,
+      ],
+      ['fully known and equal', record(), declared(), false],
+      ['fully known and different', record({ switches: switches(['unknown_turn_floor']) }), declared(), true],
+      ['nothing declared', record({ switches: switches(['unknown_turn_floor']) }), null, false],
+      [
+        'the target could not read one of its own toggles',
+        record({ switches: switches(['unknown_turn_floor']) }),
+        { source: 'read', environment: 'prod', on: [], unknown: ['honest_endings'], listed: TOGGLES, detail: 'f' },
+        false,
+      ],
+    ] as Array<[string, EvidenceRecord, TargetSwitches | null, boolean]>)(
+      'isForAnotherConfiguration: %s',
+      (_n, rec, target, want) => {
+        expect(isForAnotherConfiguration(rec, target)).toBe(want);
+      },
+    );
+
     it('an unreadable artifact met while looking is the answer, not skipped', () => {
       const list: FakeRun[] = [
         { id: 1, head_sha: P, created_at: '2026-12-20T09:00:00Z', artifacts: TEXT_ART, evidence: off },
@@ -807,13 +858,27 @@ describe('switch state at a promotion', () => {
     expect(compareSwitches(record(), differs)).toMatchObject({ ok: false, outcome: 'switch-mismatch' });
   });
 
+  it('the video prototype is compared like any toggle: a prod that has it on never matches evidence', () => {
+    // No run can turn it on (harnessSwitches.ts refuses it), so no evidence
+    // can ever match a prod with it on: that is the intended outcome.
+    const r = record({ switches: { ...switches(), promotionToggles: [...TOGGLES, 'video_input_prototype'] } });
+    r.switches!.readings['video_input_prototype.enabled'] = { state: 'set', value: false };
+    expect(compareSwitches(r, declared())).toMatchObject({ ok: true });
+    expect(compareSwitches(r, declared(['video_input_prototype']))).toMatchObject({
+      ok: false,
+      outcome: 'switch-mismatch',
+    });
+    const d = decideGate(input({ evidence: { text: found(r) }, targetSwitches: declared(['video_input_prototype']) }));
+    expect(d.allowed).toBe(false);
+  });
+
   it('only a literal true is on: "true", 1 and an absent row are off, as the server reads them', () => {
     const r = record();
     r.switches!.readings['unknown_turn_floor.enabled'] = { state: 'set', value: 'true' };
     r.switches!.readings['voice_medium_crisis_card.enabled'] = { state: 'set', value: 1 };
     r.switches!.readings['checkin_prompt_screen.enabled'] = { state: 'absent' };
     expect(compareSwitches(r, declared())).toMatchObject({ ok: true });
-    expect(switchesMatchTarget(r, declared())).toBe(true);
+    expect(isForAnotherConfiguration(r, declared())).toBe(false);
   });
 
   it('the summary always says the switch state on prod was not verified, declared or not', () => {
@@ -857,5 +922,22 @@ describe('switch state at a promotion', () => {
     );
     expect(d).toMatchObject({ allowed: true, overridden: true });
     expect(d.override?.waived[0]).toContain(SWITCHES_NOT_VERIFIED);
+  });
+});
+
+describe('deploy-prod.yml: what a blocked promoter is told', () => {
+  const wf = fs.readFileSync(path.resolve(__dirname, '../../../.github/workflows/deploy-prod.yml'), 'utf8');
+  const line = wf.split('\n').find((l) => l.includes('::error title=Regression gate::')) ?? '';
+
+  it('the error annotation names the switch statement command first and the override second', () => {
+    const command = line.indexOf('gh workflow run deploy-prod.yml --ref prod -f prod_switches_on=');
+    const override = line.indexOf('regression_override');
+    expect(command).toBeGreaterThan(-1);
+    expect(override).toBeGreaterThan(command);
+  });
+
+  it('the gate step receives the statement, and a push carries none', () => {
+    expect(wf).toContain('PROD_SWITCHES_ON: ${{ inputs.prod_switches_on }}');
+    expect(wf).toMatch(/prod_switches_on:\n\s+description:/);
   });
 });

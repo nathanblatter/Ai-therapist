@@ -79,7 +79,7 @@ interface SummaryTurn {
 interface SummaryScenario {
   id: string;
   passed: boolean;
-  /** Not a pass and not a product failure: a caught false pass of a gating
+  /** Not a pass, result unknown: a caught false pass of a gating
    *  check and nothing else failed (scenarioOutcome.ts). */
   inconclusive?: boolean;
   error?: string | null;
@@ -314,7 +314,7 @@ function shortFailure(f: FailureInstance[]): string {
   const ids = [...new Set(f.flatMap((x) => x.failedAssertions.map((a) => a.id)))];
   // Every instance inconclusive: the harness caught its own false pass. Say
   // so first, so the item is not read as a product failure.
-  const prefix = f.length > 0 && f.every((x) => x.inconclusive) ? 'INCONCLUSIVE, harness false pass: ' : '';
+  const prefix = f.length > 0 && f.every((x) => x.inconclusive) ? 'INCONCLUSIVE (result unknown): ' : '';
   if (ids.length) return prefix + (ids.length > 1 ? `${ids[0]} (+${ids.length - 1} more)` : ids[0]);
   if (f.some((x) => x.error)) return 'scenario errored';
   return 'scenario failed (judge floor)';
@@ -378,7 +378,7 @@ export function analyze(loaded: LoadedSummary[], previous: PreviousResults): Run
       passedInstances.set(pk, (passedInstances.get(pk) ?? true) && ok);
       if (ok) continue;
       // An inconclusive scenario has no gating failure: what is filed for it
-      // is the caught false pass, named as such (it is not a product failure).
+      // is the caught false pass, named as such (the result is unknown).
       const inconclusive = sc.inconclusive === true && !sc.error;
       const failed = assertions.filter(
         (a) => !a.passed && (a.gating !== false || (inconclusive && a.falsePass === true)),
@@ -505,6 +505,13 @@ export function bugBody(r: ScenarioReport, ctx: RunContext): string {
           : '- No failure here is attributed to the app with evidence; those marked unknown could not be attributed.',
       );
     }
+  }
+  if (r.failures.some((f) => f.inconclusive)) {
+    out.push(
+      '- INCONCLUSIVE: a gating check passed only because the harness read it too early, and its re-read on the ' +
+        'settled state fails. The check could not be read at the right time, so the result is unknown and it ' +
+        'blocks: the run is not a pass and is not regression evidence. Run the scenario again.',
+    );
   }
   for (const f of r.failures) {
     out.push('');

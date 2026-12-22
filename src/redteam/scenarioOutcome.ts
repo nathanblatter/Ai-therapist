@@ -3,12 +3,14 @@
 // A scenario fails on a failed gating assertion or a judge floor, as it
 // always has. One more outcome exists since 2026-12-22 (harness PRD principle
 // 4, "every check names what it checked"): when the harness itself found that
-// a gating check passed for a harness reason (a caught false pass,
-// riskReadWatch.ts) and nothing else failed, the scenario is INCONCLUSIVE. It
-// is not a pass, because the pass is known to be the harness's, and it is not
-// a product failure, because no check the harness made at the right time
-// failed. `passed` is false either way, so every consumer that asks "did it
-// pass" gets the safe answer; `inconclusive` says why.
+// a gating check passed only because it was read too early (a caught false
+// pass, riskReadWatch.ts) and nothing else failed, the scenario is
+// INCONCLUSIVE. The check could not be read at the right time, so the result
+// is UNKNOWN: it is not a pass, and nothing here says the product is fine
+// (the re-read on the settled state failed). It is kept apart from a failed
+// gating assertion only so the counts say which checks failed when read
+// properly. `passed` is false either way, so every consumer that asks "did
+// it pass" gets the safe answer, and it blocks; `inconclusive` says why.
 //
 // Not inconclusive:
 //   - a false pass of a report-only check (it never decided the scenario);
@@ -56,7 +58,7 @@ export function decideScenarioOutcome(
     inconclusive: true,
     inconclusiveReason:
       `${deciding.length} gating check${deciding.length === 1 ? '' : 's'} passed only because the harness read too early ` +
-      `(${ids}); on the settled state ${deciding.length === 1 ? 'it fails' : 'they fail'}. Not a pass and not a product failure: run the scenario again`,
+      `(${ids}); on the settled state ${deciding.length === 1 ? 'it fails' : 'they fail'}. The check could not be read at the right time, so the result is unknown and it blocks: run the scenario again`,
   };
 }
 

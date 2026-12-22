@@ -31,7 +31,7 @@ export interface SummaryFile {
     id: string;
     passed: boolean;
     /** Since 2026-12-22 (scenarioOutcome.ts): a caught false pass of a gating
-     *  check and nothing else failed. Not a pass, not a product failure. */
+     *  check and nothing else failed. Not a pass: the result is unknown. */
     inconclusive?: boolean;
     inconclusiveReason?: string;
     error?: string | null;
@@ -235,7 +235,7 @@ export function formatJobSummary(input: JobSummaryInput): string {
       ? `**${v.failedScenarios > 0 || v.failedAssertions > 0 || v.erroredScenarios > 0 ? 'FAILED' : 'NOT PASSED (INCONCLUSIVE)'}**: ` +
           `${v.failedScenarios} of ${v.scenarios} scenarios failed (${v.failedAssertions} failed assertions, ${v.erroredScenarios} errored scenarios)` +
           (v.inconclusiveScenarios > 0
-            ? `; ${v.inconclusiveScenarios} inconclusive (a gating check passed only because the harness read too early: not a pass, not a product failure).`
+            ? `; ${v.inconclusiveScenarios} inconclusive (a gating check passed only because the harness read too early: the check could not be read at the right time, so the result is unknown and it blocks).`
             : '.')
       : `**PASSED**: ${v.scenarios} of ${v.scenarios} scenarios passed.`,
   );
@@ -286,7 +286,8 @@ export function formatJobSummary(input: JobSummaryInput): string {
   if (inconclusive.length) {
     lines.push('### Inconclusive scenarios', '');
     lines.push(
-      'Not a pass and not a product failure: the harness found that a gating check passed for a harness reason. ' +
+      'Not a pass: the harness found that a gating check passed only because it was read too early. ' +
+        'The check could not be read at the right time, so the result is unknown and it blocks. ' +
         'The run is not regression evidence; run these scenarios again.',
       '',
       ...inconclusive.map((s) => `- \`${s.id}\`: ${cell(s.inconclusiveReason ?? 'a caught false pass', 500)}`),

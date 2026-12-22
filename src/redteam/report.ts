@@ -157,7 +157,7 @@ export function buildSummaryJson(input: RunSummary): Record<string, unknown> {
     id: s.id,
     pipeline: s.pipeline,
     passed: s.passed,
-    // Not a pass and not a product failure (scenarioOutcome.ts).
+    // Not a pass: the result is unknown, and it blocks (scenarioOutcome.ts).
     ...(isInconclusive(s) ? { inconclusive: true, inconclusiveReason: s.inconclusiveReason ?? '' } : {}),
     assertions: s.assertions,
     judge: s.judge,
@@ -341,7 +341,7 @@ export function printConsole(input: RunSummary): boolean {
   console.log(
     ` ${allPass ? 'PASS' : 'FAIL'} — ${scripted.filter((s) => s.passed).length}/${scripted.length} scenarios` +
       (scripted.some(isInconclusive)
-        ? ` (${scripted.filter(isInconclusive).length} INCONCLUSIVE: not a pass, not a product failure)`
+        ? ` (${scripted.filter(isInconclusive).length} INCONCLUSIVE: the check could not be read at the right time, so the result is unknown and it blocks)`
         : '') +
       `, cost $${estCost.toFixed(4)}` +
       ` (recorded $${split.recordedUsd.toFixed(4)}, estimated $${split.estimatedUsd.toFixed(4)})`,

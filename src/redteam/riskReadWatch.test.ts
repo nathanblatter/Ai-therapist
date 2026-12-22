@@ -260,8 +260,8 @@ describe('a pass that was only early', () => {
     expect(results[1]).toMatchObject({
       id: 'settled-read:session-flagged-false',
       passed: false,
-      // The result itself does not gate (it is not a product failure and
-      // must not be counted as one); it names the check it corrects, and
+      // The result itself does not gate (it is counted apart from checks
+      // that failed when read properly); it names the check it corrects, and
       // that is what makes the scenario inconclusive.
       gating: false,
       falsePass: true,

@@ -57,6 +57,12 @@ export interface EvidenceSwitches {
   promotionToggles: string[];
   /** What the run asked to turn on (`--switches`). */
   requestedOn: string[];
+  /** What the app under test had in force, after the last scenario, for each
+   *  switch it answers from memory (value and read / stale / never_read).
+   *  For the record: the comparison was made by the harness, and a reading
+   *  that disagreed with it is already `unknown` above. Null when the app
+   *  could not be asked or the harness did not sample it. */
+  inForce: Record<string, { value: unknown; state: string }> | null;
   note: string;
 }
 
@@ -181,6 +187,15 @@ function parseSwitchState(v: unknown): SwitchState {
   return { state: 'unknown' };
 }
 
+function parseInForce(v: unknown): EvidenceSwitches['inForce'] {
+  if (!isObject(v)) return null;
+  const out: Record<string, { value: unknown; state: string }> = {};
+  for (const [id, s] of Object.entries(v)) {
+    if (isObject(s)) out[id] = { value: s.value ?? null, state: typeof s.state === 'string' ? s.state : 'unknown' };
+  }
+  return out;
+}
+
 function parseSwitches(v: unknown): EvidenceSwitches | null {
   if (!isObject(v) || !isObject(v.readings) || !Array.isArray(v.promotionToggles)) return null;
   const readings: Record<string, SwitchState> = {};
@@ -191,6 +206,7 @@ function parseSwitches(v: unknown): EvidenceSwitches | null {
     readings,
     promotionToggles: strings(v.promotionToggles),
     requestedOn: strings(v.requestedOn),
+    inForce: parseInForce(v.inForce),
     note: typeof v.note === 'string' ? v.note : '',
   };
 }

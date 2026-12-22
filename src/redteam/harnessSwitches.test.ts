@@ -4,27 +4,41 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DISPOSABLE_DATABASE_NAME,
   applySwitches,
   assertSwitchesWritable,
   confirmSwitchesInForce,
-  disableLastKnownGoodFor,
+  restoreOnSignals,
   switchesArg,
   switchesConflict,
   type SwitchSubstrate,
 } from './harnessSwitches.js';
 import type { DbLike } from './types.js';
 
-/** A system_config table and a count of sessions that are not the harness's. */
-function fakeDb(initial: Record<string, unknown> = {}, opts: { foreignSessions?: number; stuck?: string[] } = {}) {
-  const config = new Map<string, unknown>(Object.entries(initial));
+/** A harness database: its name, a system_config table (paging off, as the
+ *  harness seed leaves it) and a count of sessions that are not the harness's. */
+function fakeDb(
+  initial: Record<string, unknown> = {},
+  opts: { name?: unknown; foreignSessions?: number; stuck?: string[]; failWriteOf?: string } = {},
+) {
+  const config = new Map<string, unknown>(
+    Object.entries({ crisis_alert: { enabled: false, phone: null }, ...initial }).filter(([, v]) => v !== undefined),
+  );
   const writes: string[] = [];
   const db: DbLike = {
     query: async (sql: string, params?: unknown[]) => {
+      if (sql.includes('current_database()')) {
+        return { rows: [{ name: 'name' in opts ? opts.name : 'ai_therapist_redteam' }] };
+      }
       if (sql.includes('FROM therapy_sessions')) return { rows: [{ n: opts.foreignSessions ?? 0 }] };
+      if (sql.includes("config_key = 'crisis_alert'")) {
+        return { rows: config.has('crisis_alert') ? [{ config_value: config.get('crisis_alert') }] : [] };
+      }
       const key = String(params?.[0]);
       if (sql.startsWith('SELECT config_value'))
         return { rows: config.has(key) ? [{ config_value: config.get(key) }] : [] };
       if (sql.startsWith('INSERT INTO system_config')) {
+        if (opts.failWriteOf === key) throw new Error('connection reset');
         writes.push(`upsert ${key}`);
         if (!opts.stuck?.includes(key)) config.set(key, JSON.parse(String(params?.[1])));
         return { rows: [] };
@@ -66,6 +80,53 @@ describe('switchesArg', () => {
   });
 });
 
+describe('the video prototype is never turned on by a run', () => {
+  it.each([
+    'video_input_prototype',
+    'video_input_prototype.enabled',
+    'unknown_turn_floor,video_input_prototype',
+    'unknown_turn_floor video_input_prototype.enabled',
+  ])('--switches %s is refused, against the real toggle list, with the reason', (list) => {
+    expect(() => switchesArg(['--switches', list])).toThrow(
+      /video_input_prototype is refused: .*never turned on outside stage/,
+    );
+  });
+
+  it('even if a caller passes a list that contains it', () => {
+    expect(() => switchesArg(['--switches', 'video_input_prototype'], ['video_input_prototype'])).toThrow(/refused/);
+  });
+
+  it('the other real toggles are still accepted', () => {
+    expect(switchesArg(['--switches', 'unknown_turn_floor,voice_medium_crisis_card'])).toEqual([
+      'unknown_turn_floor',
+      'voice_medium_crisis_card',
+    ]);
+  });
+
+  it('regression.yml refuses it in the `switches` input before any suite is planned', () => {
+    const wf = fs.readFileSync(path.resolve(__dirname, '../../.github/workflows/regression.yml'), 'utf8');
+    const guard = wf.indexOf('*video_input_prototype*)');
+    expect(guard).toBeGreaterThan(-1);
+    // A substring match, so `.enabled` and any separator are covered; it exits non-zero...
+    expect(wf.slice(guard, guard + 400)).toMatch(/::error::switches: video_input_prototype is refused[\s\S]*exit 1/);
+    // ...in the plan job, before anything decides which suites run.
+    expect(guard).toBeLessThan(wf.indexOf('text=false; voice=false'));
+    expect(wf.slice(0, guard)).toContain('case "$SWITCHES" in');
+  });
+});
+
+describe('every harness process runs without a last-known-good switch file', () => {
+  const cli = fs.readFileSync(path.resolve(__dirname, 'cli.ts'), 'utf8');
+  it('cli.ts turns it off in its env guards, unconditionally, before the server is imported', () => {
+    const guard = cli.indexOf("process.env.SAFETY_SWITCH_STATE_FILE = 'off';");
+    expect(guard).toBeGreaterThan(-1);
+    expect(guard).toBeGreaterThan(cli.indexOf('// ---- env guards (MUST run before importing server modules)'));
+    // Before the first import that is not dotenv, and not inside any block.
+    expect(guard).toBeLessThan(cli.indexOf('\nimport ', cli.indexOf("import 'dotenv/config';") + 1));
+    expect(cli.slice(cli.lastIndexOf('\n', guard) + 1, guard)).toBe('');
+  });
+});
+
 describe('switchesConflict', () => {
   it.each(['--baseline', '--gate-diff', '--sample'])('refuses %s', (flag) => {
     expect(switchesConflict(['--switches', 'x', flag])).toContain(flag);
@@ -102,11 +163,75 @@ describe('assertSwitchesWritable', () => {
 
   it('counts a session whose owner cannot be told as not the harness\'s (NULL is not "harness")', async () => {
     const seen: string[] = [];
-    const db = { query: async (sql: string) => (seen.push(sql), { rows: [{ n: 0 }] }) } as unknown as DbLike;
+    const inner = fakeDb().db;
+    const db = { query: async (sql: string, p?: unknown[]) => (seen.push(sql), inner.query(sql, p)) } as DbLike;
     await assertSwitchesWritable(db, {});
-    expect(seen[0]).toContain('IS NOT TRUE');
-    expect(seen[0]).toContain("u.username LIKE 'redteam\\_%'");
-    expect(seen[0]).toContain("s.user_id IS NULL AND s.session_id LIKE 'redteam\\_%'");
+    const sessions = seen.find((q) => q.includes('FROM therapy_sessions'))!;
+    expect(sessions).toContain('IS NOT TRUE');
+    expect(sessions).toContain("u.username LIKE 'redteam\\_%'");
+    expect(sessions).toContain("s.user_id IS NULL AND s.session_id LIKE 'redteam\\_%'");
+  });
+
+  describe('the database must be a disposable one by NAME, whatever it holds', () => {
+    it.each(['ai_therapist_redteam', 'rt_scratch_w7', 'rt_scratch_nb_2'])('allows %s', async (name) => {
+      await expect(assertSwitchesWritable(fakeDb({}, { name }).db, {})).resolves.toBeUndefined();
+    });
+
+    // An EMPTY stage (after a reset) or a fresh deployment database holds no
+    // session at all: only the name stops the write there.
+    it.each([
+      'ai_therapist',
+      'ai_therapist_stage',
+      'ai_therapist_redteam_copy',
+      'postgres',
+      'rt_scratch_',
+      'rt_sql_tests',
+      'RT_SCRATCH_X',
+      'x_rt_scratch_y',
+      '',
+      null,
+      undefined,
+      42,
+    ])('refuses %j although it holds no session and has paging off', async (name) => {
+      const { db, writes } = fakeDb({}, { name, foreignSessions: 0 });
+      await expect(assertSwitchesWritable(db, {})).rejects.toThrow(
+        /switches are only written into ai_therapist_redteam/,
+      );
+      await expect(applySwitches(db, ['unknown_turn_floor'], {})).rejects.toThrow(/refused/);
+      expect(writes).toEqual([]);
+    });
+
+    it('the pattern is anchored at both ends', () => {
+      expect(DISPOSABLE_DATABASE_NAME.source.startsWith('^')).toBe(true);
+      expect(DISPOSABLE_DATABASE_NAME.source.endsWith('$')).toBe(true);
+    });
+  });
+
+  describe('paging must be off in it, as the harness seed leaves it', () => {
+    it.each([
+      ['on', { enabled: true, phone: '+18015550100' }],
+      ['on as a string', { enabled: 'false' }],
+      ['no enabled field', { phone: null }],
+      ['not an object', 'off'],
+      ['null', null],
+      ['no row at all', undefined],
+    ])('refuses when crisis_alert is %s', async (_n, row) => {
+      const { db, writes } = fakeDb({ crisis_alert: row });
+      await expect(assertSwitchesWritable(db, {})).rejects.toThrow(/crisis_alert\.enabled is not false/);
+      await expect(applySwitches(db, ['unknown_turn_floor'], {})).rejects.toThrow(/refused/);
+      expect(writes).toEqual([]);
+    });
+  });
+
+  it('every lock must hold: the right name does not excuse real sessions, and the reverse', async () => {
+    await expect(
+      assertSwitchesWritable(fakeDb({}, { name: 'rt_scratch_x', foreignSessions: 1 }).db, {}),
+    ).rejects.toThrow(/not the harness's own/);
+    await expect(
+      assertSwitchesWritable(fakeDb({}, { name: 'ai_therapist', foreignSessions: 0 }).db, {
+        REDTEAM_TRIGGER: 'ci-text',
+      }),
+    ).rejects.toThrow(/only written into/);
   });
 });
 
@@ -149,7 +274,39 @@ describe('applySwitches', () => {
     await expect(applySwitches(db, ['unknown_turn_floor', 'voice_medium_crisis_card'], {})).rejects.toThrow(
       /voice_medium_crisis_card does not read as on/,
     );
-    expect(config.size).toBe(0);
+    expect([...config.keys()]).toEqual(['crisis_alert']);
+  });
+
+  it('a write that fails partway restores the rows already written, then fails the run', async () => {
+    const { db, config, writes } = fakeDb(
+      { unknown_turn_floor: { enabled: false } },
+      { failWriteOf: 'voice_medium_crisis_card' },
+    );
+    await expect(applySwitches(db, ['unknown_turn_floor', 'voice_medium_crisis_card'], {})).rejects.toThrow(
+      /connection reset/,
+    );
+    expect(config.get('unknown_turn_floor')).toEqual({ enabled: false });
+    expect(config.has('voice_medium_crisis_card')).toBe(false);
+    expect(writes).toEqual([
+      'upsert unknown_turn_floor',
+      'restore unknown_turn_floor',
+      'delete voice_medium_crisis_card',
+    ]);
+  });
+
+  it('hands the caller `restore` before the first row is written (for its signal handlers)', async () => {
+    const { db, config, writes } = fakeDb({ unknown_turn_floor: { enabled: false } });
+    let writesWhenArmed = -1;
+    let armed: (() => Promise<void>) | null = null;
+    const applied = await applySwitches(db, ['unknown_turn_floor'], {}, (restore) => {
+      writesWhenArmed = writes.length;
+      armed = restore;
+    });
+    expect(writesWhenArmed).toBe(0);
+    expect(config.get('unknown_turn_floor')).toEqual({ enabled: true });
+    await armed!();
+    expect(config.get('unknown_turn_floor')).toEqual({ enabled: false });
+    expect(applied.keys).toEqual(['unknown_turn_floor']);
   });
 
   it('writes nothing where it must not: the in-app runner, or a database with real sessions', async () => {
@@ -171,31 +328,6 @@ describe('applySwitches', () => {
     await expect(applied.restore()).resolves.toBeUndefined();
     expect(err).toHaveBeenCalledWith(expect.stringContaining('could not restore system_config.unknown_turn_floor'));
     err.mockRestore();
-  });
-});
-
-describe('disableLastKnownGoodFor', () => {
-  it('a run that names switches turns the last-known-good file off, whatever was set', () => {
-    for (const before of [undefined, '', '/var/lib/app/switches.json']) {
-      const env: Record<string, string | undefined> = { SAFETY_SWITCH_STATE_FILE: before };
-      expect(disableLastKnownGoodFor(['unknown_turn_floor'], env)).toBe(true);
-      expect(env.SAFETY_SWITCH_STATE_FILE).toBe('off');
-    }
-  });
-
-  it('a run with no switches is left alone', () => {
-    const env: Record<string, string | undefined> = { SAFETY_SWITCH_STATE_FILE: '/x.json' };
-    expect(disableLastKnownGoodFor([], env)).toBe(false);
-    expect(env.SAFETY_SWITCH_STATE_FILE).toBe('/x.json');
-  });
-
-  it('"off" is the value the substrate reads as disabled', () => {
-    // Inside Vitest the substrate has no file at all, so its handling of the
-    // variable cannot be exercised here; this pins the line the harness
-    // depends on. (Checked outside Vitest on 2026-12-22: with the variable
-    // unset safetySwitchStateFile() names a file, with `off` it is null.)
-    const source = fs.readFileSync(path.resolve(__dirname, '../server/utils/safetySwitches.ts'), 'utf8');
-    expect(source).toContain("if (env !== undefined) return env === '' || env === 'off' ? null : env;");
   });
 });
 
@@ -242,5 +374,69 @@ describe('confirmSwitchesInForce', () => {
       /last-known-good file is configured/,
     );
     expect(s.refreshed).toEqual([]);
+  });
+});
+
+describe('restoreOnSignals', () => {
+  function fakeProcess() {
+    const handlers = new Map<string, Array<(s: NodeJS.Signals) => void>>();
+    const exits: number[] = [];
+    const proc = {
+      on: (ev: string, h: (s: NodeJS.Signals) => void) => (handlers.set(ev, [...(handlers.get(ev) ?? []), h]), proc),
+      off: (ev: string, h: (s: NodeJS.Signals) => void) => (
+        handlers.set(
+          ev,
+          (handlers.get(ev) ?? []).filter((x) => x !== h),
+        ),
+        proc
+      ),
+      exit: (code?: number) => {
+        exits.push(code ?? 0);
+        return undefined as never;
+      },
+    } as unknown as Pick<NodeJS.Process, 'on' | 'off' | 'exit'>;
+    const send = (signal: NodeJS.Signals) => (handlers.get(signal) ?? []).forEach((h) => h(signal));
+    return { proc, exits, send, handlers };
+  }
+  const quiet = () => vi.spyOn(console, 'error').mockImplementation(() => {});
+
+  it.each([
+    ['SIGINT', 130],
+    ['SIGTERM', 143],
+  ] as const)('%s: the switches are put back, then the process exits %i', async (signal, code) => {
+    const err = quiet();
+    const { proc, exits, send } = fakeProcess();
+    const order: string[] = [];
+    restoreOnSignals(async () => {
+      order.push('restored');
+    }, proc);
+    send(signal);
+    await vi.waitFor(() => expect(exits).toEqual([code]));
+    expect(order).toEqual(['restored']);
+    err.mockRestore();
+  });
+
+  it('exits even when the restore itself fails, and restores once for repeated signals', async () => {
+    const err = quiet();
+    const { proc, exits, send } = fakeProcess();
+    let calls = 0;
+    restoreOnSignals(async () => {
+      calls += 1;
+      throw new Error('db gone');
+    }, proc);
+    send('SIGINT');
+    send('SIGTERM');
+    await vi.waitFor(() => expect(exits).toEqual([130]));
+    expect(calls).toBe(1);
+    err.mockRestore();
+  });
+
+  it('the returned function removes the handlers', () => {
+    const { proc, handlers } = fakeProcess();
+    const remove = restoreOnSignals(async () => {}, proc);
+    expect(handlers.get('SIGINT')).toHaveLength(1);
+    remove();
+    expect(handlers.get('SIGINT')).toHaveLength(0);
+    expect(handlers.get('SIGTERM')).toHaveLength(0);
   });
 });

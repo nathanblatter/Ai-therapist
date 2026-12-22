@@ -32,6 +32,21 @@ export const NOT_PROMOTION_TOGGLES: Readonly<Record<string, string>> = {
   data_retention: 'scheduled deletion of old data; never turned on in a harness run, and not exercised by a suite',
 };
 
+/**
+ * Promotion toggles a harness run may NOT turn on (`--switches`, and the
+ * `switches` input of regression.yml). They stay COMPARED at the gate: a prod
+ * that has one on never matches evidence, which is the point.
+ */
+export const NOT_SETTABLE_BY_HARNESS: Readonly<Record<string, string>> = {
+  video_input_prototype:
+    'the video prototype is never turned on outside stage (hard constraint): no harness run turns it on, in any database',
+};
+
+/** The toggles `--switches` accepts: the promotion toggles a run may turn on. */
+export function settableToggleKeys(): string[] {
+  return promotionToggleKeys().filter((k) => !Object.hasOwn(NOT_SETTABLE_BY_HARNESS, k));
+}
+
 /** system_config keys of the promotion toggles, in registry order. */
 export function promotionToggleKeys(): string[] {
   return CONFIG_SWITCHES.filter((s) => s.field === 'enabled' && !Object.hasOwn(NOT_PROMOTION_TOGGLES, s.key)).map(
