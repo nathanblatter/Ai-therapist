@@ -23,6 +23,7 @@ const m = vi.hoisted(() => ({
   orgIdFor: vi.fn(),
   joinStaffRooms: vi.fn(),
   noteParticipantJoined: vi.fn(),
+  replayVideoGrantBlock: vi.fn(),
   noteSessionActivity: vi.fn(),
   scheduleAbandonCheck: vi.fn(),
   getActiveConnections: vi.fn(),
@@ -50,6 +51,7 @@ vi.mock('../middleware/caseload.js', () => ({ canAdminAccessSessionLive: m.canAd
 vi.mock('../middleware/org.js', () => ({ orgIdFor: m.orgIdFor }));
 vi.mock('../utils/staffSocketRooms.js', () => ({ joinStaffRooms: m.joinStaffRooms }));
 vi.mock('../services/crisisResources.js', () => ({ noteParticipantJoined: m.noteParticipantJoined }));
+vi.mock('../services/videoPrototype.service.js', () => ({ replayVideoGrantBlock: m.replayVideoGrantBlock }));
 vi.mock('../services/sessionLifecycle.service.js', () => ({
   noteSessionActivity: m.noteSessionActivity,
   scheduleAbandonCheck: m.scheduleAbandonCheck,
@@ -193,6 +195,11 @@ describe('session:join', () => {
     expect(m.noteSessionActivity).toHaveBeenCalledExactlyOnceWith('sess-own');
     expect(m.noteParticipantJoined).toHaveBeenCalledTimes(1);
     expect(m.noteParticipantJoined.mock.calls[0][0]).toBe('sess-own');
+    // Video prototype: a (re)joining participant socket is told again when
+    // the call is closed to camera grants.
+    expect(m.replayVideoGrantBlock).toHaveBeenCalledTimes(1);
+    expect(m.replayVideoGrantBlock.mock.calls[0][0]).toBe('sess-own');
+    expect(typeof m.replayVideoGrantBlock.mock.calls[0][1]).toBe('function');
   });
 
   it("a participant is refused someone else's session", async () => {
@@ -241,6 +248,7 @@ describe('session:join', () => {
     expect(m.canAdminAccessSessionLive).toHaveBeenCalledExactlyOnceWith('therapist', 7, 42, 1, 1);
     expect(m.noteSessionActivity).not.toHaveBeenCalled();
     expect(m.noteParticipantJoined).not.toHaveBeenCalled();
+    expect(m.replayVideoGrantBlock).not.toHaveBeenCalled();
   });
 
   it('staff are refused when the rule says no, the session is unknown, or the check fails', async () => {

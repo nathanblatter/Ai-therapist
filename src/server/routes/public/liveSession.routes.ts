@@ -93,6 +93,14 @@ import {
   scheduleLiveOpeningFallback,
 } from '../../services/liveOpening.service.js';
 
+import { registerVideoCall, videoPrototypeOpen } from '../../services/videoPrototype.service.js';
+import {
+  VIDEO_NOT_PERMITTED_ERROR,
+  VIDEO_START_NO_VENDOR_SESSION_KEY,
+  sdpAnswerAcceptsVideo,
+  sdpOffersVideo,
+} from '../../../shared/videoPrototype.js';
+
 import { createLogger } from '../../utils/logger.js';
 import { classifyOpenAIError, classifyOpenAIResponse } from '../../utils/openaiErrors.js';
 import { noteVendorFailure, noteVendorSuccess } from '../../services/vendorHealth.service.js';
@@ -223,6 +231,24 @@ export default function liveSessionRoutes(): Router {
           if (await verifyVoiceReturn(chatId, (row, id) => mayAccessSession(req, row, id))) resumedFromChat = chatId;
         }
         const isContinuation = isRecovery || resumedFromChat !== null;
+
+        // VIDEO INPUT PROTOTYPE (stage only, not part of the study;
+        // services/videoPrototype.service.ts). The vendor takes the request
+        // for video from the browser's SDP offer and from nowhere else: an
+        // offer with a video line asks for it, an offer without one cannot
+        // carry video for the life of the call (docs/gpt-live.md). The app's
+        // offers have no video line unless the server told that page the
+        // prototype is open, so for every other request this is one regex
+        // that does not match and nothing else: no read, no change to what is
+        // sent. An offer that does carry one is forwarded only when every
+        // lock holds right now, and never for a crisis recovery or a return
+        // from a hand-off; otherwise it is refused here, before OpenAI is
+        // called, and the page starts again without video.
+        const videoRequested = sdpOffersVideo(sdpOffer);
+        if (videoRequested && (isContinuation || !(await videoPrototypeOpen(req.session, { aiModel })))) {
+          log.warn('SDP offer carried video while the video prototype is closed; refused');
+          return res.status(409).json({ error: VIDEO_NOT_PERMITTED_ERROR });
+        }
 
         const limitCheck = await checkSessionLimits(userId, userRole);
         if (!limitCheck.allowed && !isContinuation) {
@@ -376,7 +402,10 @@ export default function liveSessionRoutes(): Router {
             systemConfig.live_backend_reasoning_effort,
             backendModel,
           ),
-          storable: isDemoSession,
+          // A call that may carry camera input is never stored by the vendor:
+          // `store` keeps a session's media for 30 days on OpenAI's side, and
+          // the prototype's rule is that nothing from the camera is stored.
+          storable: isDemoSession && !videoRequested,
           recovery: isRecovery
             ? {
                 crisisLine,
@@ -458,6 +487,15 @@ export default function liveSessionRoutes(): Router {
           if (failure.kind !== 'other') {
             return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
           }
+          // Video prototype (stage only): the vendor refused an offer that
+          // carried video with a plain 4xx, so no vendor session exists. Say
+          // so, and the page starts again as the ordinary audio call. The
+          // status and error are the ones the generic failure below gives.
+          if (videoRequested && response.status >= 400 && response.status < 500) {
+            return res
+              .status(500)
+              .json({ error: 'Failed to create Live session', [VIDEO_START_NO_VENDOR_SESSION_KEY]: true });
+          }
           throw new Error(`OpenAI Live API error: ${response.status} ${errorText}`);
         }
 
@@ -484,6 +522,12 @@ export default function liveSessionRoutes(): Router {
         // The crisis pipeline's in-memory context starts here, with the
         // check-in's words (ai-therapist-373).
         rememberSessionStart(sessionId, checkin, userId);
+        // Video prototype: a grant can be offered on this call only if video
+        // was asked for (every lock held, above) AND the vendor's answer
+        // accepts it. Anything else is an ordinary audio call.
+        const videoNegotiated = videoRequested && sdpAnswerAcceptsVideo(sdpAnswer);
+        if (videoNegotiated) registerVideoCall(sessionId);
+        else if (videoRequested) log.warn('the vendor answer does not accept video; the call is audio only');
 
         try {
           await createActiveRealtimeSession(sessionId, userId, isDemoSession);
@@ -750,6 +794,9 @@ export default function liveSessionRoutes(): Router {
           // How the opening ends (shared/openingPrompt.ts). The server delivers
           // it; the browser needs this only for the unlocked fallback.
           lead_conversation: leadConversation,
+          // Video prototype only: present, and true, when video was
+          // negotiated for this call. Absent on every other call.
+          ...(videoNegotiated ? { video_input: true } : {}),
         });
       } catch (error) {
         log.error({ err: error }, 'Session creation error');

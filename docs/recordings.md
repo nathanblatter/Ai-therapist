@@ -24,6 +24,19 @@ the server (`src/server/services/recorder.service.ts`) appends them to a temp
 file and stores the WAV when the session ends. The session row keeps each
 track's key, status, duration, sample rate and size.
 
+## Audio only: no video is ever recorded
+
+The recording is audio and nothing else. A stage-only prototype for test
+accounts (docs/gpt-live.md, "Video input prototype"; not part of the study)
+can put a camera track on the call's connection to the voice vendor. That
+track is never added to the microphone stream or to any stream handed to
+`startMixedTee`, and the uploaders carry only the PCM16 chunks the tee
+produces. As a second lock the tee passes every
+stream through `audioOnlyStream`, which drops a video track from a stream
+that carries one and logs it. `src/client/main/lib/videoGrant.recorder.test.ts`
+fails if a video track can reach a recorder node or if a `MediaRecorder`
+appears in the client.
+
 ## Lost audio is filled with silence
 
 Audio can be lost between the browser and the server: a batch refused or

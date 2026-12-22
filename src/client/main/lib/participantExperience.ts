@@ -10,19 +10,37 @@ import {
   type ParticipantExperienceFlags,
 } from '../../../shared/participantExperience';
 import { OPENING_CONTRACT_VERSION } from '../../../shared/participantWording';
+import { readVideoPrototypeHint } from '../../../shared/videoPrototype';
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface ParticipantExperienceAnswer {
+  flags: ParticipantExperienceFlags;
+  /**
+   * Video input prototype (stage only, not part of the study;
+   * shared/videoPrototype.ts): true only when the server's answer carried the
+   * key, which it does only when every lock holds for this browser session.
+   * The same request as before, read for one more key: no request is added.
+   */
+  videoPrototype: boolean;
+}
+
+/** The three switches and the video-prototype hint, from one request. */
+export async function fetchParticipantExperience(fetchImpl: FetchLike = fetch): Promise<ParticipantExperienceAnswer> {
+  try {
+    const res = await fetchImpl('/api/config/participant-experience', { credentials: 'include' });
+    if (!res.ok) return { flags: { ...PARTICIPANT_EXPERIENCE_OFF }, videoPrototype: false };
+    const body: unknown = await res.json();
+    return { flags: readParticipantExperienceFlags(body), videoPrototype: readVideoPrototypeHint(body) };
+  } catch {
+    return { flags: { ...PARTICIPANT_EXPERIENCE_OFF }, videoPrototype: false };
+  }
+}
 
 export async function fetchParticipantExperienceFlags(
   fetchImpl: FetchLike = fetch,
 ): Promise<ParticipantExperienceFlags> {
-  try {
-    const res = await fetchImpl('/api/config/participant-experience', { credentials: 'include' });
-    if (!res.ok) return { ...PARTICIPANT_EXPERIENCE_OFF };
-    return readParticipantExperienceFlags(await res.json());
-  } catch {
-    return { ...PARTICIPANT_EXPERIENCE_OFF };
-  }
+  return (await fetchParticipantExperience(fetchImpl)).flags;
 }
 
 export interface OpeningContractStatus {

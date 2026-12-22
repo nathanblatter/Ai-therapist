@@ -60,7 +60,7 @@ import {
 import {
   acknowledgeOpeningContract,
   fetchOpeningContractStatus,
-  fetchParticipantExperienceFlags,
+  fetchParticipantExperience,
   openingContractDue,
   participantSurfaces,
   type OpeningContractStatus,
@@ -69,6 +69,23 @@ import { connectionFromPeerState } from '../lib/perception';
 import { PARTICIPANT_EXPERIENCE_OFF, type ParticipantExperienceFlags } from '../../../shared/participantExperience';
 import type { ClientEndCause, EndScreen } from '../../../shared/sessionEnding';
 import PerceptionIndicator, { usePerception } from './PerceptionIndicator';
+import VideoGrantPanel from './VideoGrantPanel';
+import {
+  createVideoGrantController,
+  negotiateVideo,
+  openCameraTrack,
+  reportVideoGrantEvent,
+  videoGrantYieldsTo,
+  type GrantTransceiver,
+  type VideoGrantController,
+  type VideoGrantSnapshot,
+} from '../lib/videoGrant';
+import {
+  VIDEO_GRANT_END_EVENT,
+  VIDEO_GRANT_LEASE_EVENT,
+  isVideoGrantReason,
+  videoStartMayRetryAudioOnly,
+} from '../../../shared/videoPrototype';
 import OpeningContractScreen, { HowThisWorksLink } from './OpeningContractScreen';
 import SessionEndingHeader, { StartFailedNotice } from './SessionEndingScreen';
 import { createParticipantSocket } from '../lib/participantSocket';
@@ -394,6 +411,17 @@ export default function App() {
   const surfacesRef = useRef(surfaces);
   surfacesRef.current = surfaces;
   const [contractMode, setContractMode] = useState<'first' | 'reread' | null>(null);
+  // Video input prototype: STAGE ONLY, NOT PART OF THE STUDY
+  // (shared/videoPrototype.ts, lib/videoGrant.ts). `videoPrototypeRef` is what
+  // the server said for this page (false unless every lock held when the page
+  // loaded; the server checks again at the call's creation and at each
+  // grant). The controller exists only once a call has had video negotiated,
+  // so everywhere else `videoGrantRef.current` is null and every hook below
+  // that mentions it does nothing.
+  const videoPrototypeRef = useRef(false);
+  const videoGrantRef = useRef<VideoGrantController | null>(null);
+  const [videoGrant, setVideoGrant] = useState<VideoGrantSnapshot | null>(null);
+  const pendingVideoRef = useRef<{ sessionId: string; transceiver: GrantTransceiver } | null>(null);
   const [contractBusy, setContractBusy] = useState(false);
   // P3: why the session in progress is ending. Each end path names its cause
   // before it starts the teardown; the first one named stands
@@ -737,7 +765,8 @@ export default function App() {
     // Harness PRD P1-P3 switches (all off unless the server says on), and,
     // only when the opening contract is on, whether this participant has
     // already acknowledged it.
-    void fetchParticipantExperienceFlags().then((flags) => {
+    void fetchParticipantExperience().then(({ flags, videoPrototype }) => {
+      videoPrototypeRef.current = videoPrototype;
       setExperience(flags);
       if (flags.openingContract) void fetchOpeningContractStatus().then(setContractStatus);
     });
@@ -1631,6 +1660,8 @@ export default function App() {
       return;
     }
     moderationHandledRef.current = true;
+    // Video prototype: a vendor cut ends any camera grant, before anything else.
+    videoGrantRef.current?.release('vendor_cut');
     // Before the teardown below resets it: the spoken lines at this cut and a
     // recovery voice session follow the participant's mute.
     mutedAtCutRef.current = speakerApi.wasMuted();
@@ -1762,8 +1793,13 @@ export default function App() {
     recovery = false,
     /** A text hand-off chat this call is started from (see startSession). */
     resumeFromChat: string | null = null,
+    /** Video prototype only: the second attempt after a start that failed
+     *  with a video line in its offer. Never asks for video. */
+    withoutVideo = false,
   ): Promise<SessionStartResult> {
     voiceBackendRef.current = 'live';
+    videoGrantRef.current?.detach('call_end');
+    pendingVideoRef.current = null;
     // Drives SessionControls.startMicOn. A recovery session resumes a
     // conversation the participant was already speaking in, so it must come
     // back with the microphone live rather than muted behind a preamble it
@@ -1896,6 +1932,26 @@ export default function App() {
     setLocalStream(ms);
     pc.addTrack(ms.getTracks()[0], ms);
 
+    // Video input prototype (stage only). The vendor takes the request for
+    // video from the offer: a send-only video line, added before
+    // createOffer(), with NO track on it. No camera is opened here and no
+    // permission is asked; nothing is sent on the line until a grant puts a
+    // track on its sender. Outside the prototype this is null and the offer is
+    // the audio-only one it always was.
+    const videoTransceiver = negotiateVideo(pc, {
+      serverSaidOpen: videoPrototypeRef.current,
+      perceptionIndicator: surfacesRef.current.perceptionIndicator,
+      recovery,
+      resumeFromChat: resumeFromChat !== null,
+      withoutVideo,
+    });
+    if (videoTransceiver) {
+      pc.addEventListener('connectionstatechange', () => {
+        // Only the current call's connection speaks for the current grant.
+        if (peerConnection.current === pc) videoGrantRef.current?.connectionChanged(pc.connectionState);
+      });
+    }
+
     // The data channel and every one of its listeners must exist BEFORE
     // createOffer(): the channel is negotiated in the SDP, and `session.started`
     // can arrive the moment the answer is applied.
@@ -1934,6 +1990,29 @@ export default function App() {
           }
           pendingStartSessionRef.current = null; // start succeeded — nothing to release
           setIsConnecting(false);
+          // Video prototype: the call is up and the server said video was
+          // negotiated for it. The transceiver's own direction is the vendor's
+          // test that the answer accepted video; anything else is audio only.
+          {
+            const pendingVideo = pendingVideoRef.current;
+            pendingVideoRef.current = null;
+            if (pendingVideo && pendingVideo.transceiver.currentDirection === 'sendonly') {
+              videoGrantRef.current ??= createVideoGrantController({
+                openCamera: openCameraTrack,
+                report: reportVideoGrantEvent,
+                onChange: setVideoGrant,
+                // The lease travels on the page's socket: no socket, no grant.
+                linkUp: () => socketRef.current?.connected === true,
+                // Two frames: the state just published has been painted (the
+                // indicator and the bar say the camera is on) before the track
+                // goes on the call. A hidden tab paints nothing and resolves
+                // nothing; the hidden-tab release ends the grant instead.
+                indicatorShown: () =>
+                  new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+              });
+              videoGrantRef.current.attach(pendingVideo.sessionId, pendingVideo.transceiver);
+            }
+          }
           if (resumeFromChat && liveSessionIdRef.current) {
             // Return to voice: the call is up, so it takes the screen now and
             // returnToVoice ends the chat it came from.
@@ -2008,6 +2087,7 @@ export default function App() {
 
         // The final event. Only this confirms finalization and final usage.
         case 'session.closed': {
+          videoGrantRef.current?.release(event.reason === 'content' ? 'vendor_cut' : 'call_end');
           const usage = event.usage as { seconds?: number } | undefined;
           console.log(`[Live] Session closed: reason=${String(event.reason)} seconds=${String(usage?.seconds)}`);
           liveFinalizedRef.current = true;
@@ -2059,6 +2139,8 @@ export default function App() {
         // assistant's current speech and leave the session running. Read them
         // even while audio plays, and do not tear down on our own here.
         case 'error': {
+          // Video prototype: the vendor stopped or refused something. Camera off first.
+          videoGrantRef.current?.release('vendor_cut');
           const err = event.error as { code?: string; message?: string; client_event_id?: string } | undefined;
           console.error('[Live] API error:', err);
           // Moderation stopped the assistant mid-reply (ai-therapist-293). In
@@ -2115,7 +2197,8 @@ export default function App() {
 
     // Every early return below happens with the microphone already open (the
     // offer needs the track), so each one has to hand the mic back.
-    const abortStart = () => {
+    const abortStart = (keepConnecting = false) => {
+      pendingVideoRef.current = null;
       dataChannelRef.current = null;
       dc.close();
       pc.onconnectionstatechange = null;
@@ -2123,7 +2206,7 @@ export default function App() {
       pc.close();
       peerConnection.current = null;
       setLocalStream(null);
-      setIsConnecting(false);
+      if (!keepConnecting) setIsConnecting(false);
     };
 
     // The offer goes to our own server, which holds the project key, runs the
@@ -2159,6 +2242,20 @@ export default function App() {
     // a `session.started` that is never coming.
     if (!response.ok) {
       const errorData = (await response.json().catch(() => null)) as SessionStartErrorBody | null;
+      if (videoTransceiver && videoStartMayRetryAudioOnly(response.status, errorData)) {
+        // Video prototype: the server said no vendor session was created for
+        // this offer (it refused the video line itself, or the vendor refused
+        // the offer outright). Tried once more as the ordinary audio call, and
+        // this page does not ask for video again. Any other failure of a start
+        // with video falls through to the normal start errors below: retrying
+        // a start the vendor may have accepted could leave two calls.
+        console.warn('[Live] Start with video in the offer was refused; starting again without it.');
+        videoPrototypeRef.current = false;
+        abortStart(true);
+        return startRealtimeSession(checkin, recovery, resumeFromChat, true);
+      }
+      // Any other failed start with video in its offer: no video again on this page.
+      if (videoTransceiver) videoPrototypeRef.current = false;
       const refusal = classifySessionStartRefusal(response.status, errorData);
       if (refusal) {
         // A return to voice from a hand-off chat: the participant stays in the
@@ -2255,6 +2352,11 @@ export default function App() {
     liveSessionIdRef.current = newSessionId;
     liveChannelLockedRef.current = data.data_channel_locked === true;
     leadConversationRef.current = data.lead_conversation === true;
+    // Video prototype: only when the server says video was negotiated.
+    pendingVideoRef.current =
+      videoTransceiver && data.video_input === true
+        ? { sessionId: newSessionId, transceiver: videoTransceiver as unknown as GrantTransceiver }
+        : null;
     // A return to voice keeps the hand-off chat on screen until this call is
     // established; the switch happens at `session.started` (returnToVoice).
     if (!resumeFromChat) {
@@ -2373,7 +2475,15 @@ export default function App() {
     // before this call can carry audio in either direction: it must not be
     // picked up by the new session's microphone or talk over the assistant.
     if (recovery) stopInterimSpeechRef.current();
-    await pc.setRemoteDescription({ type: 'answer', sdp: sdpAnswer });
+    try {
+      await pc.setRemoteDescription({ type: 'answer', sdp: sdpAnswer });
+    } catch (err) {
+      // Video prototype: an answer the browser cannot apply to an offer that
+      // carried video. This start fails as any failed start does; the page
+      // does not ask for video again.
+      if (videoTransceiver) videoPrototypeRef.current = false;
+      throw err;
+    }
 
     // If the answer applies but `session.started` never lands, the participant
     // would sit on "Connecting..." forever with a session that is already
@@ -2886,7 +2996,20 @@ export default function App() {
     // crisis-emergency event opens the resource card directly. The server also
     // sends it when the vendor stops or cuts a reply; only our own high flag
     // marks the session as in crisis (lib/crisisRecovery.ts).
+    // Video prototype (stage only): the server ends a camera grant (a clinical
+    // steer was sent on this call).
+    socket.on(VIDEO_GRANT_END_EVENT, (data: { reason?: unknown } | undefined) => {
+      videoGrantRef.current?.release(isVideoGrantReason(data?.reason) ? data.reason : 'safety');
+    });
+    // The lease: the grant lives only while the server keeps renewing it.
+    socket.on(VIDEO_GRANT_LEASE_EVENT, (data: { sessionId?: unknown } | undefined) => {
+      videoGrantRef.current?.leaseRenewed(data?.sessionId);
+    });
+
     socket.on('session:crisis-emergency', (data: { severity?: unknown } | undefined) => {
+      // Video prototype: any crisis signal (high, medium, a vendor stop) ends
+      // a camera grant at once, and no grant is offered again on this call.
+      videoGrantRef.current?.release('safety');
       if (crisisEmergencyMarksCrisis(data)) crisisActiveRef.current = true;
       openingCrisisRef.current = true;
       setToolUI({ kind: 'resource', resourceType: 'all' });
@@ -3048,6 +3171,9 @@ export default function App() {
 
     socket.on('disconnect', () => {
       console.log('Socket.io disconnected');
+      // Video prototype: the lease cannot be renewed without the socket, so
+      // the camera is released at once (null, and nothing, outside it).
+      videoGrantRef.current?.linkLost();
     });
 
     socketRef.current = socket;
@@ -3230,6 +3356,9 @@ export default function App() {
     }
 
     // ---- Handle the GPT-Live voice session -------------------------------
+    // Video prototype: the call is ending. Camera off before anything is awaited.
+    videoGrantRef.current?.detach('call_end');
+    pendingVideoRef.current = null;
     isTearingDownRef.current = true;
     // Separate from isTearingDown, which stays true afterwards so a late
     // session.closed cannot start anything. This one is cleared at the end, so
@@ -3853,6 +3982,10 @@ export default function App() {
     },
     start_grounding_exercise: async () => {
       setActiveExercise({ type: 'grounding' });
+      // Video prototype (stage only): a grounding exercise in a call that had
+      // video negotiated may offer a camera grant, for this exercise only.
+      // Null, and so nothing, on every other call.
+      if (!crisisActiveRef.current && !openingCrisisRef.current) void videoGrantRef.current?.offer();
       return { shown: true };
     },
     start_body_scan: async (args: unknown) => {
@@ -3871,6 +4004,8 @@ export default function App() {
     },
     show_resource_card: async (args: unknown) => {
       const a = (args ?? {}) as { resource_type?: string };
+      // Video prototype: the resource card ends a camera grant before it opens.
+      videoGrantRef.current?.release('safety');
       setToolUI({ kind: 'resource', resourceType: a.resource_type ?? 'all' });
       return { shown: true };
     },
@@ -3913,6 +4048,8 @@ export default function App() {
     },
     create_safety_plan: async (args: unknown, opts?: { unconfirmed?: boolean }) => {
       const plan = (args ?? {}) as SafetyPlanData;
+      // Video prototype: a safety plan ends a camera grant before it opens.
+      videoGrantRef.current?.release('safety');
       presentToolUI({ kind: 'safety_plan', plan, ...(opts?.unconfirmed ? { unconfirmed: true } : {}) });
       setSessionSafetyPlan(plan); // kept for "Download my work" (ai-therapist-76)
       return { shown: true };
@@ -3971,7 +4108,43 @@ export default function App() {
       voiceBackendRef.current === 'grok'
         ? (grokClientRef.current?.linkState ?? 'unknown')
         : connectionFromPeerState(peerConnection.current?.connectionState),
+    // Video prototype only: undefined (no camera state at all) unless this
+    // call had video negotiated; then the grant's real track, or null.
+    cameraTrack: videoGrant?.attached ? videoGrant.track : undefined,
   });
+
+  // Video prototype (stage only): a camera grant belongs to one grounding
+  // exercise, in a voice call, in a visible tab. Each of these ends it; each
+  // does nothing at all while no call has video negotiated (the ref is null).
+  const groundingOpen = activeExercise?.type === 'grounding';
+  useEffect(() => {
+    if (!groundingOpen) videoGrantRef.current?.release('exercise_end');
+  }, [groundingOpen]);
+  // Anything else that takes the screen (a crisis or resource card, a safety
+  // plan, a recovery, ending or hand-off screen, any other tool overlay) ends
+  // the grant, and while it is up the camera panel draws nothing: the camera
+  // question can never sit above crisis numbers.
+  const videoYieldsTo = videoGrantYieldsTo({
+    toolKind: toolUI?.kind ?? null,
+    moderationRecovery: moderationRecovery !== null,
+    postSession: postSessionData !== null || isEndingSession,
+    statusBlock: studyStatusBlock !== null || signedOutNotice !== null,
+    chat: sessionType === 'chat' || handoff !== null,
+  });
+  useEffect(() => {
+    if (videoYieldsTo) videoGrantRef.current?.release(videoYieldsTo);
+  }, [videoYieldsTo]);
+  useEffect(() => {
+    const onVisibility = () => videoGrantRef.current?.setHidden(document.visibilityState === 'hidden');
+    const onPageHide = () => videoGrantRef.current?.release('tab_hidden');
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      videoGrantRef.current?.detach('call_end');
+    };
+  }, []);
 
   // P1: between consent and the check-in, the opening contract, once per
   // participant. With the switch off this is exactly "open the check-in".
@@ -4212,6 +4385,20 @@ export default function App() {
               : `[The participant closed the ${label} early. Don't push — acknowledge gently and ask what they'd prefer to do instead.]`,
           );
         }}
+      />
+
+      {/* Video prototype (stage only, not part of the study): the camera
+          question, and while the camera is on the line that says so with its
+          off button. Renders nothing unless this call had video negotiated,
+          and nothing while any other screen takes precedence. */}
+      <VideoGrantPanel
+        grant={videoGrant}
+        camera={perception?.camera ?? null}
+        yielding={videoYieldsTo !== null}
+        onAccept={() => void videoGrantRef.current?.accept()}
+        onDecline={() => videoGrantRef.current?.decline()}
+        onTurnOff={() => videoGrantRef.current?.release('participant_stopped')}
+        onDismissNotice={() => videoGrantRef.current?.dismissNotice()}
       />
 
       {/* A voice screener, worksheet or safety plan the server has not confirmed yet */}

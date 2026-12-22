@@ -73,6 +73,7 @@ import opsRoutes from './routes/admin/ops.routes.js';
 import adminHealthRoutes from './routes/admin/health.routes.js';
 import consentRoutes from './routes/public/consent.routes.js';
 import participantExperienceRoutes from './routes/public/participantExperience.routes.js';
+import videoPrototypeRoutes from './routes/public/videoPrototype.routes.js';
 import progressRoutes from './routes/public/progress.routes.js';
 import adminConsentRoutes from './routes/admin/consent.routes.js';
 import caseloadRoutes from './routes/admin/caseload.routes.js';
@@ -407,6 +408,9 @@ app.use(consentRoutes());
 // Participant-experience switches, the opening contract and how a session
 // ended (harness PRD P1-P3) -> routes/public/participantExperience.routes.ts.
 app.use(participantExperienceRoutes());
+// Video input prototype, stage only (404 everywhere else)
+// -> routes/public/videoPrototype.routes.ts.
+app.use(videoPrototypeRoutes());
 
 // Participant progress home (/api/me/*) -> routes/public/progress.routes.ts.
 app.use(progressRoutes());

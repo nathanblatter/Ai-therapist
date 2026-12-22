@@ -12,6 +12,14 @@ services:
       # per-session version record). Empty when IMAGE_TAG is unset: the app
       # then reports 'unknown' rather than guessing.
       GIT_SHA: ${IMAGE_TAG:-}
+      # Prod is never the demo site. Pinned here (compose precedence: this
+      # block wins over env_file) so a stray DEMO_SITE line in the box's .env
+      # cannot turn on stage-only behaviour: the demo pill, the magic-link demo
+      # and the stage-only camera prototype (docs/gpt-live.md). Every reader
+      # compares with === 'true', so 'false' behaves exactly like unset; the
+      # per-session version record now reads env.DEMO_SITE as 'false' instead
+      # of absent.
+      DEMO_SITE: 'false'
     networks:
       - web
     healthcheck:

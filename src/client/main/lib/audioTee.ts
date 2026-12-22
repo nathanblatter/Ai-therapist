@@ -6,6 +6,27 @@ export interface AudioTeeHandle {
   stop: () => void;
 }
 
+/**
+ * The recording is audio and nothing else. Every stream handed to a tee goes
+ * through here first: a stream that carries a video track is replaced by one
+ * holding only its audio tracks, and the fact is logged loudly, because it
+ * means a caller passed the recorder something it must never be given.
+ *
+ * No caller does. The one camera track in the app (the stage-only video
+ * prototype, lib/videoGrant.ts) lives on the call's video sender and is never
+ * added to the microphone stream or to any stream passed here. This is the
+ * second lock on that: even if one were, no video track reaches a recorder
+ * node. (A MediaStreamAudioSourceNode reads audio tracks only in any case.)
+ */
+export function audioOnlyStream(
+  stream: MediaStream,
+  make: (tracks: MediaStreamTrack[]) => MediaStream = (tracks) => new MediaStream(tracks),
+): MediaStream {
+  if (!stream || typeof stream.getVideoTracks !== 'function' || stream.getVideoTracks().length === 0) return stream;
+  console.error('[AudioTee] A stream with a video track was handed to the recorder. The video track is left out.');
+  return make(stream.getAudioTracks());
+}
+
 type WebkitWindow = Window & { webkitAudioContext?: typeof AudioContext };
 
 /**
@@ -18,7 +39,7 @@ export function startAudioTee(
 ): AudioTeeHandle {
   const AudioCtx = window.AudioContext || (window as WebkitWindow).webkitAudioContext!;
   const ctx = new AudioCtx();
-  const source = ctx.createMediaStreamSource(stream);
+  const source = ctx.createMediaStreamSource(audioOnlyStream(stream));
   const processor = ctx.createScriptProcessor(4096, 1, 1);
   // The participant already hears the assistant via the WebRTC audio element;
   // route the tap through a muted gain so it doesn't double-play here.
@@ -92,7 +113,7 @@ export function startMixedTee(
   const sources = streams
     .filter((s) => s && s.getAudioTracks().length > 0)
     .map((stream) => {
-      const src = ctx.createMediaStreamSource(stream);
+      const src = ctx.createMediaStreamSource(audioOnlyStream(stream));
       const gain = ctx.createGain();
       gain.gain.value = 0.85; // headroom so two simultaneous voices don't clip hard
       src.connect(gain);
@@ -126,7 +147,7 @@ export function startMixedTee(
   let participantMute: GainNode | null = null;
   let participantSource: MediaStreamAudioSourceNode | null = null;
   if (participantTap && participantTap.stream.getAudioTracks().length > 0) {
-    const micSource = ctx.createMediaStreamSource(participantTap.stream);
+    const micSource = ctx.createMediaStreamSource(audioOnlyStream(participantTap.stream));
     participantSource = micSource;
     participantProcessor = ctx.createScriptProcessor(4096, 1, 1);
     participantProcessor.onaudioprocess = (e) => {

@@ -7,8 +7,9 @@
 // only: every state has its own icon and its own words. Changes are announced
 // politely to a screen reader; the indicator never takes focus.
 //
-// The camera half renders only when a camera state is passed. Nothing passes
-// one: the app has no camera code path, and this file adds none.
+// The camera half renders only when a camera state is passed. Only the
+// stage-only video prototype passes one (lib/videoGrant.ts, behind three
+// server-side locks); this file opens no media of any kind.
 import { useEffect, useRef, useState } from 'react';
 import { HelpCircle, Mic, MicOff, Video, VideoOff } from 'react-feather';
 import { PERCEPTION_LABELS, PERCEPTION_REGION_LABEL } from '../../../shared/participantWording';
@@ -118,6 +119,13 @@ export interface UsePerceptionOptions {
   localStream: MediaStream | null;
   /** Reads the call's connection from the transport, each time it is asked. */
   getConnection: () => PerceptionConnection;
+  /**
+   * Video input prototype only (stage, not part of the study): the camera
+   * track of the current call's grant, or null when the call can carry video
+   * and no camera is open. Leave undefined everywhere else: no camera state
+   * exists and nothing is rendered for one.
+   */
+  cameraTrack?: PerceptionTrack | null;
 }
 
 /**
@@ -134,10 +142,11 @@ export function usePerception({
   mode,
   localStream,
   getConnection,
+  cameraTrack,
 }: UsePerceptionOptions): PerceptionSnapshot | null {
   const [snapshot, setSnapshot] = useState<PerceptionSnapshot | null>(null);
-  const latest = useRef({ mode, localStream, getConnection });
-  latest.current = { mode, localStream, getConnection };
+  const latest = useRef({ mode, localStream, getConnection, cameraTrack });
+  latest.current = { mode, localStream, getConnection, cameraTrack };
   const readRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -153,7 +162,13 @@ export function usePerception({
     const read = () => {
       const now = latest.current;
       const track = (now.localStream?.getAudioTracks()[0] ?? null) as PerceptionTrack | null;
-      tracker.update({ mode: now.mode, micTrack: track, connection: now.getConnection(), permission });
+      tracker.update({
+        mode: now.mode,
+        micTrack: track,
+        connection: now.getConnection(),
+        permission,
+        ...(now.cameraTrack !== undefined ? { cameraTrack: now.cameraTrack } : {}),
+      });
     };
     readRef.current = read;
     read();
@@ -209,7 +224,7 @@ export function usePerception({
     if (mode === null) return;
     const timer = setInterval(() => readRef.current?.(), PERCEPTION_POLL_MS);
     return () => clearInterval(timer);
-  }, [enabled, mode, localStream]);
+  }, [enabled, mode, localStream, cameraTrack]);
 
   return enabled ? snapshot : null;
 }
