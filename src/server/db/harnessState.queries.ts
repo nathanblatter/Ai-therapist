@@ -135,8 +135,8 @@ export interface OweSteerInput {
   /**
    * When the turn this steer answers was scored, for a steer asked for LATE
    * (a response being resumed, crisisPipeline `completing`). The debt's clock
-   * then starts at the turn, not at the late request, so the one limit
-   * (owedSteers OWED_STEER_MAX_AGE_MS) is counted from the turn whichever
+   * then starts at the turn, not at the late request, so the limit on an owed
+   * steer (owedSteers OWED_STEER_MAX_AGE_MS) is counted from the turn whichever
    * path asks. Absent: now, as always. Never moves an open debt's clock back.
    */
   askedAt?: Date;
@@ -523,6 +523,9 @@ export interface SteerDebtSince {
   /** The safety protocol debt was closed without ever reaching the model
    *  (the call ended, or it expired). */
   protocolNeverInjected: boolean;
+  /** Set when migration 154 is not applied: no debt can be stored here, so
+   *  "nothing owed" says nothing about what this process may hold. */
+  storeMissing?: true;
 }
 
 const NO_STEER_DEBT: SteerDebtSince = {
@@ -549,11 +552,12 @@ const NO_STEER_DEBT: SteerDebtSince = {
  * `protocolNeverInjected` when it was closed without reaching it. A medium
  * `risk_steering` debt is never any of the three.
  *
- * Migration 154 not applied: nothing is owed on record (all false).
+ * Migration 154 not applied: nothing is owed on record (all false, and
+ * `storeMissing`).
  * THROWS on any other failed read, as the response record does.
  */
 export async function getSteerDebtSince(sessionId: string, since: Date): Promise<SteerDebtSince> {
-  if (knownMissing()) return { ...NO_STEER_DEBT };
+  if (knownMissing()) return { ...NO_STEER_DEBT, storeMissing: true };
   try {
     const result = await pool.query<{
       steer: boolean | null;
@@ -583,7 +587,7 @@ export async function getSteerDebtSince(sessionId: string, since: Date): Promise
   } catch (err) {
     if (!isHarnessStateMissing(err)) throw err;
     logHarnessStateMissing('the steer debts of a turn', err);
-    return { ...NO_STEER_DEBT };
+    return { ...NO_STEER_DEBT, storeMissing: true };
   }
 }
 

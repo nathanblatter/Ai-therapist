@@ -25,6 +25,7 @@ import {
 
 const UNDEFINED_TABLE = '42P01';
 const UNDEFINED_COLUMN = '42703';
+const CHECK_VIOLATION = '23514';
 
 function pgCode(err: unknown): string | undefined {
   return (err as { code?: string } | null)?.code;
@@ -75,10 +76,25 @@ function storedMessageId(id: string | number | null | undefined): string | null 
 }
 
 /**
+ *   written      the row is there
+ *   unsupported  this database cannot hold the event at all: the table is
+ *                missing (migration 141) or its CHECK does not allow the kind
+ *                yet. Trying again changes nothing until a migration runs
+ *   failed       anything else (a timeout, a lost connection): worth a retry
+ */
+export type IntegrityWriteOutcome = 'written' | 'unsupported' | 'failed';
+
+/**
  * Write one integrity event. Returns true when the row was written. Never
  * throws: recording must not break the path that is being recorded.
  */
 export async function insertIntegrityEvent(input: IntegrityEventInput): Promise<boolean> {
+  return (await writeIntegrityEvent(input)) === 'written';
+}
+
+/** insertIntegrityEvent, for a caller that waits on the record before it
+ *  changes a state: says WHY the row was not written. Never throws. */
+export async function writeIntegrityEvent(input: IntegrityEventInput): Promise<IntegrityWriteOutcome> {
   try {
     await pool.query(
       `INSERT INTO session_integrity_events (session_id, message_id, kind, reason, detail)
@@ -91,10 +107,11 @@ export async function insertIntegrityEvent(input: IntegrityEventInput): Promise<
         JSON.stringify(input.detail ?? {}),
       ],
     );
-    return true;
+    return 'written';
   } catch (err) {
     if (isIntegrityRecordMissing(err)) {
       logIntegrityRecordMissing(`integrity event '${input.kind}'`, err);
+      return 'unsupported';
     } else {
       console.error(
         `[integrity] FAILED to record '${input.kind}'${input.reason ? ` (${input.reason})` : ''} for session ` +
@@ -102,7 +119,7 @@ export async function insertIntegrityEvent(input: IntegrityEventInput): Promise<
         err,
       );
     }
-    return false;
+    return pgCode(err) === CHECK_VIOLATION ? 'unsupported' : 'failed';
   }
 }
 

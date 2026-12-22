@@ -62,10 +62,11 @@ import {
  * PENDING_STEER_TTL_MS): a steer for something said long ago is not replayed
  * into a later reconnect. It is closed as `expired` and staff are told.
  *
- * It is THE one limit on a late steer: a response being resumed uses the
- * same number, counted from the turn (crisisPipeline RESUMED_STEER_MAX_AGE_S
- * is derived from it), and a steer such a pass has to leave owed is dated at
- * its turn (OweSteerInput.askedAt), so it expires here at that same moment.
+ * It limits the DELIVERY of a steer that was asked for in time. A response
+ * being resumed may ASK for one only within a minute of its turn
+ * (crisisPipeline RESUMED_STEER_MAX_AGE_S); one it then has to leave owed is
+ * dated at its turn (OweSteerInput.askedAt), so this limit runs from the turn
+ * whichever path asked.
  */
 export const OWED_STEER_MAX_AGE_MS = 5 * 60 * 1000;
 

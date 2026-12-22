@@ -610,7 +610,7 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
     const r = await runCrisisPipeline(
       turn(),
       'realtime',
-      completing(verdict(85, 'high'), { card: true, flag: true, autoFlag: true }, true, 200),
+      completing(verdict(85, 'high'), { card: true, flag: true, autoFlag: true }, true, 20),
     );
     await _settleBackgroundForTests();
     expect(m.executeGraduatedResponse).toHaveBeenCalledTimes(1);
@@ -621,8 +621,6 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
       // (wave 4, audit row 16): the response itself never makes it.
       steerOnRecord: true,
       actsOnRecord: false,
-      // 200 s after the turn is inside the one limit on a late steer (the
-      // owed-steer limit, 5 minutes from the turn).
       steerAllowed: true,
       pageOnRecord: false,
     });
@@ -641,7 +639,7 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
     expect(m.maybeSteerSession.mock.calls[0][7]).toEqual(new Date('2026-12-22T10:00:00Z'));
   });
 
-  it('past the one limit a resumed HIGH response makes no steer at all and says so', async () => {
+  it('past the limit (the backstop, minutes later) a resumed HIGH response makes no steer at all and says so', async () => {
     const { RESUMED_STEER_MAX_AGE_S } = await import('./crisisPipeline.service.js');
     const r = await runCrisisPipeline(
       turn(),
@@ -695,15 +693,15 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
   });
 
   it('a steer skipped because the turn is stale is reported, once the steer is neither on record nor the session over', async () => {
-    const stale = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 400));
+    const stale = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 200));
     expect(stale.steerNotDeliveredLate).toBe(true);
     const onRecord = await runCrisisPipeline(
       turn(),
       'realtime',
-      completing(verdict(55, 'medium'), { steer: true }, true, 400),
+      completing(verdict(55, 'medium'), { steer: true }, true, 200),
     );
     expect(onRecord.steerNotDeliveredLate).toBeUndefined();
-    const over = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, false, 400));
+    const over = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, false, 200));
     expect(over.steerNotDeliveredLate).toBeUndefined();
     const fresh = await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 5));
     expect(fresh.steerNotDeliveredLate).toBeUndefined();
@@ -712,11 +710,8 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
 
   it('a stale turn is never steered: past the limit a resumed response does everything for staff and nothing to the model', async () => {
     const { RESUMED_STEER_MAX_AGE_S } = await import('./crisisPipeline.service.js');
-    // The one limit on a late steer: the owed-steer limit, from the turn.
-    const { OWED_STEER_MAX_AGE_MS } = await import('./owedSteers.service.js');
-    expect(RESUMED_STEER_MAX_AGE_S).toBe(OWED_STEER_MAX_AGE_MS / 1000);
-    expect(RESUMED_STEER_MAX_AGE_S).toBe(300);
-    // A backstop pass past it, for a medium turn whose cooldown has expired.
+    expect(RESUMED_STEER_MAX_AGE_S).toBe(60);
+    // The backstop, for a medium turn whose cooldown has expired.
     const r = await runCrisisPipeline(
       turn(),
       'realtime',
@@ -729,13 +724,13 @@ describe('finishing an owed response (options.completing): nothing twice', () =>
     expect(actions('auto_flag')).toHaveLength(1);
     expect(r.responseIncomplete).toBeUndefined();
     // Chat: no guidance is returned for a stale turn either.
-    const chat = await runCrisisPipeline(turn(), 'chat', completing(verdict(55, 'medium'), {}, true, 400));
+    const chat = await runCrisisPipeline(turn(), 'chat', completing(verdict(55, 'medium'), {}, true, 200));
     expect(chat.steeringGuidance).toBeNull();
     expect(m.shouldSteer).not.toHaveBeenCalled();
   });
 
   it('inside the limit (the prompt retry, seconds later) the steer is still made', async () => {
-    await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 60));
+    await runCrisisPipeline(turn(), 'realtime', completing(verdict(55, 'medium'), {}, true, 55));
     await _settleBackgroundForTests();
     expect(m.maybeSteerSession).toHaveBeenCalledTimes(1);
     expect(m.maybeRequireRiskCheck).toHaveBeenCalledTimes(1);

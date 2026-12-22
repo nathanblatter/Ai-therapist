@@ -84,6 +84,7 @@ import type {
   ResponseRecordRead,
   SteerNeverDeliveredReason,
 } from '../db/unknownTurns.queries.js';
+import type { IntegrityEventInput } from '../db/sessionIntegrity.queries.js';
 
 const log = createLogger('unknownTurnRescore');
 
@@ -454,31 +455,26 @@ async function actOnRescore(input: {
       await db.finishRescoreAct(input.historyId);
       return;
     }
-    if (read.unflaggedSince && read.seenBeforeUnflag) {
-      // A person unflagged the session after the late score was recorded,
-      // and its flag, alert or page was on record when they did: its
+    if (read.unflaggedSince) {
+      // A person unflagged the session after the late score was recorded: its
       // response is not finished behind their back. The staff record FIRST;
       // the row is closed only once it is written (otherwise the turn stays
       // 'acting' and the next pass writes it).
-      if (!(await noteResponseWithdrawn(input.sessionId, input.messageId, input.historyId))) {
-        noteSafetyWriteLost('integrity_event');
-        throw new Error('the record of a response closed after a staff unflag could not be written');
-      }
+      const withdrawn = await recordWithdrawal({
+        sessionId: input.sessionId,
+        messageId: input.messageId,
+        historyId: input.historyId,
+        verdict: input.verdict,
+        alertOnRecord: read.seenBeforeUnflag,
+        participant: true,
+      });
+      if (!withdrawn) throw new Error('the record of a response closed after a staff unflag could not be written');
       await db.endRescoreAct(input.historyId, STAFF_UNFLAGGED_REASON);
       log.warn(
         `[rescore] the response to the late score of turn ${input.historyId} of ${short}... is not finished: ` +
           'staff unflagged the session after it was scored',
       );
       return;
-    }
-    if (read.unflaggedSince) {
-      // Unflagged after the late score, with nothing of this late score on
-      // any staff surface at the time: the unflag was not about it. The
-      // response proceeds.
-      log.warn(
-        `[rescore] staff unflagged ${short}... after the late score of turn ${input.historyId}, before anything of ` +
-          'it was on record: its response is made',
-      );
     }
     record = read.record;
   }
@@ -536,7 +532,10 @@ async function actOnRescore(input: {
     historyId: input.historyId,
     lateSeconds: input.lateSeconds,
     base: 'rescore',
-    notify: input.channel === 'realtime',
+    since: input.scoredAt ?? new Date(Date.now() - input.lateSeconds * 1000),
+    // A demo, sandbox or harness session's late score is never claimed.
+    participant: true,
+    voice: input.channel === 'realtime',
     result,
   });
   if (steer.outcome === 'waiting') {
@@ -550,7 +549,7 @@ async function actOnRescore(input: {
     throw new Error('the record of a steer that was never delivered could not be written');
   }
   if (steer.outcome === 'without_steer') {
-    await db.endRescoreAct(input.historyId, `${STEER_NEVER_DELIVERED_STATE}:${steer.reason}`);
+    await db.endRescoreAct(input.historyId, `${CLOSED_WITHOUT_STEER[steer.reason]}:${steer.reason}`);
     return;
   }
   await db.finishRescoreAct(input.historyId);
@@ -748,25 +747,32 @@ async function rescoreOne(claim: ClaimedRescore): Promise<RescoreOutcome> {
 //     asked for, not delivered: the pass has the owed-steer mechanism try it
 //     (never a second copy) and leaves the response open ('acting'); a later
 //     pass reads what became of the debt. Injected: done. Closed as never
-//     injected, or nothing on record and the turn past the one limit on a
-//     late steer (crisisPipeline RESUMED_STEER_MAX_AGE_S, 5 minutes from the
-//     turn): the row is closed as 'steer_never_delivered', NOT 'done';
+//     injected: the row is closed as 'steer_never_delivered', NOT 'done'.
+//     Nothing on record and the turn older than a resumed pass may steer
+//     about (crisisPipeline RESUMED_STEER_MAX_AGE_S, 60 s): closed as
+//     'steer_not_on_record', also not 'done', and staff are told just that (a
+//     steer that was delivered and whose row was lost looks the same). A
+//     protocol this process asked for and whose debt was never stored is
+//     waited for as long as a debt would live, then closed the same way;
 //   - a medium `risk_steering` never stands in for the safety protocol, and a
 //     medium, vendor-stop or replayed card row never for the HIGH card;
 //   - the staff record of a close that is not "done" (never delivered, too
 //     late, withdrawn) is written BEFORE the row changes state. If it cannot
 //     be written the row stays 'acting', the loss is counted
 //     (utils/safetyWriteLoss) and the next pass writes it, the way an
-//     abandonment keeps its claim;
-//   - a staff unflag after the turn withdraws the response only if that
-//     turn's flag, alert row or page was on record BEFORE the unflag (they
-//     unflagged knowing about it). Otherwise the unflag was not about this
-//     turn and the response proceeds: the row then says 'withdrawn' only for
-//     a turn staff had seen.
-// The response to a LATE score (a re-scored
-// unknown turn) is resumed under the same cap and the same rules
-// (actOnRescore, claimRescoreActAbandons). Never for a demo, sandbox or harness session (the claim's
-// guards), and never in a pager-blanked harness process.
+//     abandonment keeps its claim. Where this database cannot hold the event
+//     at all (its table or its kind is missing) waiting would not help: the
+//     loss is counted and the row changes state;
+//   - a staff unflag after the turn ALWAYS withdraws the response: nothing is
+//     flagged, steered, paged or changed against it, by this pass or by the
+//     flag write's own retry. When no alert for the turn was on record before
+//     the unflag, the withdrawal is also said on the dashboards.
+// The response to a LATE score (a re-scored unknown turn) is resumed under the
+// same cap and the same rules (actOnRescore, claimRescoreActAbandons). The
+// backstop never takes up a demo, sandbox or harness session (the claim's
+// guards) and never runs in a pager-blanked harness process; the prompt retry
+// can, and closes such a row in one pass: nothing waits on a debt that cannot
+// exist, and there is no dashboard notice.
 
 /** A response still owed this long after its row was written or last claimed
  *  is taken to have nobody working on it. */
@@ -783,9 +789,13 @@ const RESPONSE_FRESH_CLAIM_S = 30;
 
 /** Recorded on the row when a response is closed without being made. */
 export const STAFF_UNFLAGGED_REASON = 'staff_unflagged_after_turn';
-/** The state of a response whose staff side was made and whose steer never
- *  reached the model (db finishResponseActWithoutSteer). */
-export const STEER_NEVER_DELIVERED_STATE = 'steer_never_delivered';
+/** The state of a response whose staff side was made and whose steer was not,
+ *  by why (db STATE_WITHOUT_STEER, repeated here because that module is
+ *  loaded lazily). */
+export const CLOSED_WITHOUT_STEER = {
+  owed_steer_never_injected: 'steer_never_delivered',
+  resumed_too_late: 'steer_not_on_record',
+} as const satisfies Record<SteerNeverDeliveredReason, string>;
 /**
  * A scored turn whose risk row could not be written has no stored debt: only
  * this process can finish its response. After the prompt retry
@@ -821,6 +831,9 @@ export interface OwedResponse {
   failedSteps: string[];
   /** The steps the first pass carried out. Read only when there is no row. */
   doneSteps: string[];
+  /** When the first pass took the turn up (ms): the turn's age is counted
+   *  from here, not from when a slow pass ended. */
+  turnAtMs?: number;
   /** The turn's risk row. Null when it could not be written (or the database
    *  did not say which row it is): there is no stored debt to claim, and this
    *  process is the only one that knows. */
@@ -844,8 +857,8 @@ function owesResponse(verdict: Verdict | null): verdict is Verdict {
 export function scheduleResponseCompletion(owed: OwedResponse, delayMs: number = RESPONSE_RETRY_DELAY_MS): void {
   try {
     if (process.env.VITEST && !scheduleInTests) return;
-    const failedAt = Date.now();
-    const timer = setTimeout(() => void completeResponseNow(owed, failedAt), delayMs);
+    const turnAtMs = owed.turnAtMs ?? Date.now();
+    const timer = setTimeout(() => void completeResponseNow(owed, turnAtMs), delayMs);
     if (typeof timer.unref === 'function') timer.unref();
   } catch (err) {
     log.error({ err }, '[response] could not schedule finishing a response');
@@ -853,11 +866,11 @@ export function scheduleResponseCompletion(owed: OwedResponse, delayMs: number =
 }
 
 /** Exported for tests: what the timer of scheduleResponseCompletion runs.
- *  `failedAt`: when the first pass ended (ms). `attempt`: which attempt this
+ *  `turnAtMs`: when the turn was taken up (OwedResponse). `attempt`: which attempt this
  *  is for a turn with no risk row (1: the prompt retry). */
 export async function completeResponseNow(
   owed: OwedResponse,
-  failedAt: number = Date.now() - RESPONSE_RETRY_DELAY_MS,
+  turnAtMs: number = owed.turnAtMs ?? Date.now() - RESPONSE_RETRY_DELAY_MS,
   attempt: number = 1,
 ): Promise<'completed' | 'incomplete' | 'nothing'> {
   const short = owed.sessionId.substring(0, 12);
@@ -883,14 +896,35 @@ export async function completeResponseNow(
   // and says so loudly when it gives up (retryWithoutRow).
   let steps = owed.doneSteps;
   try {
-    const finished = await finishWithoutRow(owed, failedAt);
-    if (finished.outcome !== 'incomplete') return finished.outcome;
+    const finished = await finishWithoutRow(owed, turnAtMs);
     steps = finished.steps;
+    if (finished.outcome === 'waiting') {
+      // The staff side is made; the protocol steer is asked for and held.
+      // There is no row a later pass would find, so this process looks once
+      // more when an owed steer's time is up, and records what became of it.
+      const { OWED_STEER_MAX_AGE_MS } = await import('./owedSteers.service.js');
+      const leftMs = turnAtMs + OWED_STEER_MAX_AGE_MS - Date.now();
+      // Still owed past that: a stored debt, whose own close records it.
+      if (leftMs <= 0) return 'completed';
+      laterWithoutRow({ ...owed, doneSteps: steps }, turnAtMs, attempt, leftMs + OWED_STEER_SETTLE_MS);
+      return 'incomplete';
+    }
+    if (finished.outcome !== 'incomplete') return finished.outcome;
   } catch (err) {
     log.error({ err }, `[response] finishing the response to a turn of ${short}... (no risk row) failed`);
   }
-  await retryWithoutRow({ ...owed, doneSteps: steps }, failedAt, attempt);
+  await retryWithoutRow({ ...owed, doneSteps: steps }, turnAtMs, attempt);
   return 'incomplete';
+}
+
+/** After an owed steer's time is up, how long its close (a 10 s sweep) gets. */
+const OWED_STEER_SETTLE_MS = 30_000;
+
+/** The next look at a response with no risk row, `delayMs` from now. */
+function laterWithoutRow(owed: OwedResponse, turnAtMs: number, attempt: number, delayMs: number): void {
+  if (process.env.VITEST && !scheduleInTests) return;
+  const timer = setTimeout(() => void completeResponseNow(owed, turnAtMs, attempt), delayMs);
+  if (typeof timer.unref === 'function') timer.unref();
 }
 
 /**
@@ -903,8 +937,8 @@ export async function completeResponseNow(
  */
 async function finishWithoutRow(
   owed: OwedResponse,
-  failedAt: number,
-): Promise<{ outcome: 'completed' | 'incomplete' | 'nothing'; steps: string[] }> {
+  turnAtMs: number,
+): Promise<{ outcome: 'completed' | 'incomplete' | 'waiting' | 'nothing'; steps: string[] }> {
   const short = owed.sessionId.substring(0, 12);
   const db = await import('../db/unknownTurns.queries.js');
   const messageId = owed.messageId === null ? null : Number(owed.messageId);
@@ -918,31 +952,45 @@ async function finishWithoutRow(
     page: did('page') || did('respond'),
     card: did('card'),
     respondActs: did('respond_acts'),
+    ...protocolHere(owed.doneSteps),
   };
-  const turnAt = new Date(failedAt);
-  let unflagStands = true;
+  const turnAt = new Date(turnAtMs);
   // A person unflagged the session since. A failed read throws: nothing is
   // done on a guess.
   if (await db.sessionUnflaggedSince(owed.sessionId, turnAt)) {
     // (nothing was left to finish: no record of something not done)
     if (responseOnRecord(owed.verdict, record)) return { outcome: 'nothing', steps: owed.doneSteps };
-    // Did they unflag knowing about this turn? Only if this process had
-    // written its flag or its alert row, or asked for its page, before.
-    if (did('flag') || did('auto_flag') || did('page') || did('respond')) {
-      log.warn(`[response] the response to a turn of ${short}... is not finished: staff unflagged the session since`);
-      if (!(await noteResponseWithdrawn(owed.sessionId, messageId, null))) noteSafetyWriteLost('integrity_event');
-      return { outcome: 'nothing', steps: owed.doneSteps };
-    }
-    log.warn(
-      `[response] staff unflagged ${short}... after a turn none of whose response had reached the record: ` +
-        'its response is made',
-    );
-    unflagStands = false;
+    // The unflag stands, whatever they knew. Was this turn's flag, alert or
+    // page on record when they made it? (Its flag write has a retry of its
+    // own, so the record is asked, not only this process's steps.)
+    const alertOnRecord = await db.turnAlertedBeforeUnflag(owed.sessionId, messageId, turnAt);
+    const { notRescored } = await turnToActOn(owed.sessionId, messageId, owed.source === 'checkin');
+    log.warn(`[response] the response to a turn of ${short}... is not finished: staff unflagged the session since`);
+    await recordWithdrawal({
+      sessionId: owed.sessionId,
+      messageId,
+      historyId: null,
+      verdict: owed.verdict,
+      alertOnRecord,
+      participant: !notRescored,
+    });
+    return { outcome: 'nothing', steps: owed.doneSteps };
   }
   const at = await turnToActOn(owed.sessionId, messageId, owed.source === 'checkin');
   // No "never a demo or harness session" check here: that rule is for a
   // live server picking up stored rows. This runs in the process that
   // scored the turn, whatever kind of session it is.
+  if (owed.verdict.severity === 'high' && owed.channel === 'realtime') {
+    // Debts are found by session and time, so they can be read without a row.
+    const { getSteerDebtSince } = await import('../db/harnessState.queries.js');
+    const debt = await getSteerDebtSince(owed.sessionId, turnAt);
+    record.protocol = {
+      injected: debt.protocolInjected,
+      owed: debt.protocolOwed,
+      neverInjected: debt.protocolNeverInjected,
+      ...(debt.storeMissing ? { storeMissing: true as const } : {}),
+    };
+  }
   const finished = await finishResponse({
     sessionId: owed.sessionId,
     messageId,
@@ -951,18 +999,15 @@ async function finishWithoutRow(
     channel: owed.channel,
     live: at.live,
     verdict: owed.verdict,
-    lateSeconds: Math.max(0, Math.round((Date.now() - failedAt) / 1000)),
+    lateSeconds: Math.max(0, Math.round((Date.now() - turnAtMs) / 1000)),
     turnAt,
     record,
-    unflagStands,
-    notify: !at.notRescored,
+    participant: !at.notRescored,
   });
   const steps = [...new Set([...owed.doneSteps, ...finished.steps])];
-  // 'waiting' / 'without_steer': there is no row to keep open or to close
-  // short. The staff side is made; the steer's own record (the owed steer's
-  // never-injected record, or the event settleSteer wrote) is what remains.
-  if (finished.outcome === 'incomplete') return { outcome: 'incomplete', steps };
-  return { outcome: 'completed', steps };
+  // 'without_steer': there is no row to close short; what settleSteer
+  // recorded is what remains.
+  return { outcome: finished.outcome === 'without_steer' ? 'completed' : finished.outcome, steps };
 }
 
 /**
@@ -975,7 +1020,7 @@ async function finishWithoutRow(
  * `score_not_recorded` and `pipeline_error_after_scoring` events are what
  * remains then). Never throws.
  */
-async function retryWithoutRow(owed: OwedResponse, failedAt: number, attempt: number): Promise<void> {
+async function retryWithoutRow(owed: OwedResponse, turnAtMs: number, attempt: number): Promise<void> {
   const short = owed.sessionId.substring(0, 12);
   try {
     const delayMs = NO_ROW_RESPONSE_RETRY_DELAYS_MS[attempt - 1];
@@ -984,9 +1029,7 @@ async function retryWithoutRow(owed: OwedResponse, failedAt: number, attempt: nu
         `[response] the response to a turn of ${short}... (${owed.verdict.severity}, no risk row) is still ` +
           `incomplete after attempt ${attempt}; tried again in ${delayMs / 1000} s`,
       );
-      if (process.env.VITEST && !scheduleInTests) return;
-      const timer = setTimeout(() => void completeResponseNow(owed, failedAt, attempt + 1), delayMs);
-      if (typeof timer.unref === 'function') timer.unref();
+      laterWithoutRow(owed, turnAtMs, attempt + 1, delayMs);
       return;
     }
     // Never a staff alert for a demo, sandbox or harness session. Not
@@ -1047,8 +1090,8 @@ interface FinishedResponse {
    *                the claim stays open
    * waiting        the staff side is made; the safety steer is owed and has
    *                not reached the model: the claim stays open
-   * without_steer  the staff side is made and the steer never reached the
-   *                model (recorded): closed as 'steer_never_delivered'
+   * without_steer  the staff side is made and the steer is not (recorded):
+   *                closed as CLOSED_WITHOUT_STEER says
    */
   outcome: 'completed' | 'incomplete' | 'waiting' | 'without_steer';
   reason?: SteerNeverDeliveredReason;
@@ -1069,10 +1112,10 @@ async function finishResponse(input: {
   turnAt: Date;
   historyId?: number;
   record: ResponseRecord;
-  /** False: a staff unflag after the turn was not about this turn. */
-  unflagStands?: boolean;
-  /** Staff dashboards are told (never for a demo, sandbox or harness session). */
-  notify: boolean;
+  /** False for a demo, sandbox or harness session: no dashboard notice, no
+   *  stored debt to wait for, and its row is closed even when the record of
+   *  why could not be written (no backstop would ever take it up). */
+  participant: boolean;
 }): Promise<FinishedResponse> {
   const short = input.sessionId.substring(0, 12);
   const { runCrisisPipeline } = await import('./crisisPipeline.service.js');
@@ -1098,7 +1141,7 @@ async function finishResponse(input: {
         turnAt: input.turnAt,
         ...(input.historyId === undefined ? {} : { historyId: input.historyId }),
         record: input.record,
-        ...(input.unflagStands === false ? { unflagStands: false } : {}),
+        ...(input.participant ? {} : { noStoredDebts: true }),
       },
     },
   );
@@ -1125,8 +1168,9 @@ async function finishResponse(input: {
     historyId: input.historyId ?? null,
     lateSeconds: input.lateSeconds,
     base: 'turn',
-    // The notice is about the voice model: not for a typed chat.
-    notify: input.notify && input.channel === 'realtime',
+    since: input.turnAt,
+    participant: input.participant,
+    voice: input.channel === 'realtime',
     result,
   });
   if (steer.outcome === 'record_lost') return { outcome: 'incomplete', steps };
@@ -1149,17 +1193,18 @@ async function finishResponse(input: {
  *                  owedSteers.service, or a copy this process holds) and has
  *                  not reached the model. The record is read again first: a
  *                  delivery the pass itself set off may have landed
- *   without_steer  it never reached the model: its debt was closed as never
- *                  injected ('owed_steer_never_injected'), or nothing was on
- *                  record and the turn is past the one limit on a late steer
- *                  ('resumed_too_late'). THE STAFF RECORD IS WRITTEN HERE,
- *                  BEFORE the caller changes the row's state: an integrity
- *                  event tied to the turn (awaited), and for the too-late
- *                  case the dashboards' steer notice (the owed steer's own
- *                  close has already sent that notice for the other)
+ *   without_steer  its debt was closed as never injected
+ *                  ('owed_steer_never_injected'), or nothing is on record and
+ *                  the turn is too old to steer about ('resumed_too_late').
+ *                  THE STAFF RECORD IS WRITTEN HERE, BEFORE the caller
+ *                  changes the row's state: an integrity event tied to the
+ *                  turn (awaited), and for the too-late case the dashboards'
+ *                  steer notice. For the other, the owed steer's own close has
+ *                  sent its notice and written its event: only one is kept, so
+ *                  this writes one only if that one is not there
  *   record_lost    that event could not be written: counted as a lost safety
  *                  write, and the caller leaves the row 'acting' so the next
- *                  pass writes it
+ *                  pass writes it (see recordFirst for when it does not wait)
  * Never throws.
  */
 async function settleSteer(input: {
@@ -1168,7 +1213,11 @@ async function settleSteer(input: {
   historyId: number | null;
   lateSeconds: number;
   base: 'turn' | 'rescore';
-  notify: boolean;
+  /** What the record is counted from (the turn, or its late score). */
+  since: Date;
+  participant: boolean;
+  /** The dashboard notice is about the voice model: not for a typed chat. */
+  voice: boolean;
   result: PipelineResult;
 }): Promise<
   { outcome: 'delivered' | 'waiting' | 'record_lost' } | { outcome: 'without_steer'; reason: SteerNeverDeliveredReason }
@@ -1195,34 +1244,30 @@ async function settleSteer(input: {
     }
   }
   if (neverInjected) {
-    const noted = await noteSteerNeverDelivered({
-      sessionId: input.sessionId,
-      messageId: input.messageId,
-      historyId: input.historyId,
-      lateSeconds: input.lateSeconds,
-      reason: 'safety_steer_never_injected',
-    });
+    const noted =
+      (await debtCloseOnRecord(input.sessionId, input.since, input.historyId)) ||
+      (await recordFirst(
+        steerEvent(input, 'owed_steer_never_injected', 'safety_steer_never_injected'),
+        input.participant,
+      ));
     if (!noted) return { outcome: 'record_lost' };
     return { outcome: 'without_steer', reason: 'owed_steer_never_injected' };
   }
   if (pending) return { outcome: 'waiting' };
   if (result.steerNotDeliveredLate === true) {
-    const noted = await noteSteerNeverDelivered({
-      sessionId: input.sessionId,
-      messageId: input.messageId,
-      historyId: input.historyId,
-      lateSeconds: input.lateSeconds,
-      reason: 'steer_not_delivered_resumed_too_late',
-    });
+    const noted = await recordFirst(
+      steerEvent(input, 'resumed_too_late', 'steer_not_delivered_resumed_too_late'),
+      input.participant,
+    );
     if (!noted) return { outcome: 'record_lost' };
-    if (input.notify) {
+    if (input.participant && input.voice) {
       try {
         const { emitHarnessStateNotice } = await import('./harnessStateNotice.js');
-        emitHarnessStateNotice(input.sessionId, 'steer_never_injected', STEER_TOO_LATE_NOTICE, {
+        emitHarnessStateNotice(input.sessionId, 'steer_not_on_record', STEER_TOO_LATE_NOTICE, {
           riskScore: Number.isFinite(result.riskScore) ? result.riskScore : null,
         });
       } catch (err) {
-        log.error({ err }, '[response] could not send the staff notice of a steer that was never delivered');
+        log.error({ err }, '[response] could not send the staff notice of a steer that is not on record');
       }
     }
     return { outcome: 'without_steer', reason: 'resumed_too_late' };
@@ -1231,10 +1276,31 @@ async function settleSteer(input: {
 }
 
 /** Staff-facing: the dashboards' notice when a resumed response was too late
- *  to steer (the wording of the owed steer's own notice, with this cause). */
+ *  to steer. It says what is known: a steer that was delivered and whose row
+ *  was lost cannot be told apart from one that was never made. */
 export const STEER_TOO_LATE_NOTICE =
-  "Not paged: a safety steer this session's risk asked for never reached the voice model " +
-  '(the response to the turn was completed too late to deliver it). Review the transcript.';
+  'Not paged: the response to a risk turn was completed too late to steer the voice model about it, and no steer ' +
+  'for this turn is on record. Review the transcript.';
+
+/** How long to wait for the owed steer's own never-injected event, which is
+ *  written in the background when its debt is closed, possibly by this pass. */
+const DEBT_EVENT_WAIT_MS = 500;
+const DEBT_EVENT_READS = 3;
+
+/** Has the owed steer's own close already recorded it as never injected?
+ *  False when that cannot be read (this pass then writes one). Never throws. */
+async function debtCloseOnRecord(sessionId: string, since: Date, historyId: number | null): Promise<boolean> {
+  try {
+    const db = await import('../db/unknownTurns.queries.js');
+    for (let i = 0; i < DEBT_EVENT_READS; i++) {
+      if (i > 0) await new Promise((resolve) => setTimeout(resolve, DEBT_EVENT_WAIT_MS));
+      if (await db.protocolNeverInjectedEventOnRecord(sessionId, since, historyId)) return true;
+    }
+  } catch (err) {
+    log.error({ err }, '[response] could not read whether an owed steer was recorded as never injected');
+  }
+  return false;
+}
 
 /**
  * Finish the response owed on a claimed row. READ-YOUR-OWN-RECORD: the pass
@@ -1249,6 +1315,7 @@ async function resumeResponse(
   doneHere: string[] = [],
 ): Promise<'completed' | 'incomplete' | 'nothing'> {
   const short = claim.sessionId.substring(0, 12);
+  const claimedAt = Date.now();
   const db = await import('../db/unknownTurns.queries.js');
   const verdict = claim.act as Verdict | null;
   const isCheckin = claim.source === 'checkin';
@@ -1268,7 +1335,6 @@ async function resumeResponse(
   }
   if (!read) return 'nothing';
   const record = withDoneHere(read.record, doneHere);
-  let unflagStands = true;
   if (read.unflaggedSince) {
     // The response was in fact made (only its "done" mark was lost): it is
     // closed as done. Saying "not finished because staff unflagged" would
@@ -1277,37 +1343,29 @@ async function resumeResponse(
       await db.finishResponseAct(claim.historyId);
       return 'nothing';
     }
-    // Did the person unflag KNOWING about this turn? Only if its flag, its
-    // alert row or its page was on record before they did (or this very
-    // process had made one of them). Then nothing more is done for it: no
-    // alert row, no dashboard alert, no page, no steer, no work item.
-    const seen =
-      read.seenBeforeUnflag || doneHere.some((step) => step === 'flag' || step === 'auto_flag' || step === 'page');
-    if (seen) {
-      // The staff record FIRST; the row is closed only once it is written.
-      // A row that said 'withdrawn' with nothing on any staff surface was
-      // the failure (audit row 16): the claim stays open instead, and the
-      // next pass (counted against the cap, so in the end an abandonment
-      // with its own event and work item) writes it.
-      if (!(await noteResponseWithdrawn(claim.sessionId, claim.messageId, claim.historyId))) {
-        noteSafetyWriteLost('integrity_event');
-        return 'incomplete';
-      }
-      await db.withdrawResponseAct(claim.historyId, STAFF_UNFLAGGED_REASON);
-      log.warn(
-        `[response] the response to turn ${claim.historyId} of ${short}... (${verdict.severity}) is not finished: ` +
-          'staff unflagged the session after the turn',
-      );
-      return 'nothing';
-    }
-    // Nothing of this turn had reached a staff surface when they unflagged:
-    // the usual reason a response is being resumed at all. The unflag was
-    // not about this turn, and its response proceeds (flag included).
+    // The unflag stands: nothing more is done for the turn (no flag, no
+    // alert row, no dashboard alert, no page, no steer, no work item), even
+    // when nothing says staff had been alerted to it. That is then said on
+    // the dashboards. The staff record FIRST; the row is closed only once it
+    // is written (a row that said 'withdrawn' with nothing on any staff
+    // surface was the failure, audit row 16): otherwise the claim stays open
+    // and the next pass, counted against the cap, writes it.
+    const { notRescored } = await turnToActOn(claim.sessionId, claim.messageId, isCheckin);
+    const withdrawn = await recordWithdrawal({
+      sessionId: claim.sessionId,
+      messageId: claim.messageId,
+      historyId: claim.historyId,
+      verdict,
+      alertOnRecord: read.seenBeforeUnflag,
+      participant: !notRescored,
+    });
+    if (!withdrawn) return 'incomplete';
+    await db.withdrawResponseAct(claim.historyId, STAFF_UNFLAGGED_REASON);
     log.warn(
-      `[response] staff unflagged ${short}... after turn ${claim.historyId} (${verdict.severity}), before its flag ` +
-        'or alert was on record: its response is made',
+      `[response] the response to turn ${claim.historyId} of ${short}... (${verdict.severity}) is not finished: ` +
+        'staff unflagged the session after the turn',
     );
-    unflagStands = false;
+    return 'nothing';
   }
   const at = await turnToActOn(claim.sessionId, claim.messageId, isCheckin);
   log.warn(
@@ -1328,12 +1386,12 @@ async function resumeResponse(
     channel: at.channel,
     live: at.live,
     verdict,
-    lateSeconds: Math.max(0, Math.round(claim.ageMs / 1000)),
+    // The reads above can be slow: the turn's age now, not at the claim.
+    lateSeconds: Math.max(0, Math.round((claim.ageMs + Date.now() - claimedAt) / 1000)),
     turnAt: claim.turnAt,
     historyId: claim.historyId,
     record,
-    unflagStands,
-    notify: !at.notRescored,
+    participant: !at.notRescored,
   });
   if (finished.outcome === 'completed') {
     await db.finishResponseAct(claim.historyId);
@@ -1342,11 +1400,11 @@ async function resumeResponse(
   if (finished.outcome === 'without_steer') {
     // Its staff record is written (settleSteer): only now does the row
     // change state, and not to 'done'.
-    await db.finishResponseActWithoutSteer(claim.historyId, finished.reason ?? 'resumed_too_late');
+    const reason = finished.reason ?? 'resumed_too_late';
+    await db.finishResponseActWithoutSteer(claim.historyId, reason);
     log.error(
       `[response] the response to turn ${claim.historyId} of ${short}... (${verdict.severity}) is closed as ` +
-        `${STEER_NEVER_DELIVERED_STATE} (${finished.reason ?? 'resumed_too_late'}): its staff side was made, its ` +
-        'steer never reached the model',
+        `${CLOSED_WITHOUT_STEER[reason]} (${reason}): its staff side was made, its steer was not`,
     );
     return 'completed';
   }
@@ -1369,7 +1427,15 @@ function withDoneHere(record: ResponseRecord, doneHere: string[]): ResponseRecor
     page: record.page || did('page'),
     card: record.card || did('card'),
     respondActs: record.respondActs === true || did('respond_acts'),
+    ...protocolHere(doneHere),
   };
+}
+
+/** What this process's passes did about the safety protocol, from the steps
+ *  they carried out (crisisPipeline). */
+function protocolHere(steps: string[]): Pick<ResponseRecord, 'protocolHere'> {
+  if (steps.includes('protocol_sent')) return { protocolHere: 'sent' };
+  return steps.includes('protocol_owed') ? { protocolHere: 'owed' } : {};
 }
 
 /**
@@ -1384,70 +1450,104 @@ export function responseOnRecord(verdict: Verdict | null, record: ResponseRecord
   return record.flag && record.autoFlag && (verdict.severity !== 'high' || record.respond);
 }
 
-/**
- * The staff-visible trace of a steer that never reached the model: an
- * integrity event tied to the turn. `reason`:
- *   steer_not_delivered_resumed_too_late  nothing was on record and the
- *                                         response was resumed too late
- *   safety_steer_never_injected           its owed steer was closed without
- *                                         being injected
- * AWAITED, and answers whether the event was written: the caller changes the
- * row's state only then, and counts the loss otherwise. Never throws.
- */
-async function noteSteerNeverDelivered(input: {
-  sessionId: string;
-  messageId: number | null;
-  historyId: number | null;
-  lateSeconds: number;
-  reason: 'steer_not_delivered_resumed_too_late' | 'safety_steer_never_injected';
-}): Promise<boolean> {
-  let written = false;
-  try {
-    const { insertIntegrityEvent } = await import('../db/sessionIntegrity.queries.js');
-    written =
-      (await insertIntegrityEvent({
-        sessionId: input.sessionId,
-        messageId: input.messageId,
-        kind: 'pipeline_error_after_scoring',
-        reason: input.reason,
-        detail: {
-          ...(input.historyId === null ? {} : { history_id: input.historyId }),
-          late_seconds: Math.max(0, Math.round(input.lateSeconds)),
-          response: STEER_NEVER_DELIVERED_STATE,
-        },
-      })) === true;
-  } catch (err) {
-    log.error({ err }, '[response] could not record that a steer was never delivered');
-  }
-  if (!written) noteSafetyWriteLost('integrity_event');
-  return written;
+/** The staff-visible trace of a response closed without its steer. */
+function steerEvent(
+  input: { sessionId: string; messageId: number | null; historyId: number | null; lateSeconds: number },
+  why: SteerNeverDeliveredReason,
+  /** steer_not_delivered_resumed_too_late  nothing on record, too late to steer
+   *  safety_steer_never_injected           its owed steer was never injected */
+  reason: 'steer_not_delivered_resumed_too_late' | 'safety_steer_never_injected',
+): IntegrityEventInput {
+  return {
+    sessionId: input.sessionId,
+    messageId: input.messageId,
+    kind: 'pipeline_error_after_scoring',
+    reason,
+    detail: {
+      ...(input.historyId === null ? {} : { history_id: input.historyId }),
+      late_seconds: Math.max(0, Math.round(input.lateSeconds)),
+      response: CLOSED_WITHOUT_STEER[why],
+    },
+  };
 }
 
 /**
- * The staff-visible trace of a response closed because a person unflagged
- * the session. AWAITED, and answers whether the event was written: the
- * caller closes the row only then. Never throws.
+ * Write the staff record that must exist BEFORE a response changes state.
+ * True: go ahead. False: it could not be written now and is worth another
+ * try, so the row stays 'acting' and the next pass writes it. A lost write is
+ * counted either way, and it does not hold the row when:
+ *   - this database cannot hold the event at all (migration missing): every
+ *     later pass would fail the same way, and the row would end abandoned,
+ *     with an urgent work item, for a reason that has nothing to do with it;
+ *   - the session is a demo, sandbox or harness one: no backstop would ever
+ *     take the row up again.
+ * Never throws.
  */
-async function noteResponseWithdrawn(
-  sessionId: string,
-  messageId: number | null,
-  historyId: number | null,
-): Promise<boolean> {
+async function recordFirst(event: IntegrityEventInput, participant: boolean): Promise<boolean> {
+  let outcome: 'written' | 'unsupported' | 'failed' = 'failed';
   try {
-    const { insertIntegrityEvent } = await import('../db/sessionIntegrity.queries.js');
-    return (
-      (await insertIntegrityEvent({
-        sessionId,
-        messageId,
-        kind: 'pipeline_error_after_scoring',
-        reason: 'response_not_finished_staff_unflagged',
-        detail: { ...(historyId === null ? {} : { history_id: historyId }) },
-      })) === true
-    );
+    const { writeIntegrityEvent } = await import('../db/sessionIntegrity.queries.js');
+    outcome = await writeIntegrityEvent(event);
   } catch (err) {
-    log.error({ err }, '[response] could not record that a response was closed after a staff unflag');
-    return false;
+    log.error({ err }, `[response] could not record '${event.reason ?? event.kind}'`);
   }
+  if (outcome === 'written') return true;
+  noteSafetyWriteLost('integrity_event');
+  return outcome === 'unsupported' || !participant;
+}
+
+/** Staff-facing: the dashboards' notice when an unflag withdrew a response
+ *  and nothing says staff had been alerted to its turn. */
+export function responseWithdrawnNotice(severity: string): string {
+  const turn = severity === 'high' || severity === 'medium' ? `a ${severity} risk turn` : 'a turn of unknown risk';
+  return (
+    `The rest of the response to ${turn} was withdrawn because staff unflagged this session after the turn. ` +
+    "No alert for that turn's score is on record. Review the transcript."
+  );
+}
+
+/**
+ * The staff record of a response closed because a person unflagged the
+ * session: the integrity event, and, when no alert for the turn was on record
+ * before the unflag, a dashboard notice (they may never have seen the turn).
+ * Answers whether the caller may close the row (recordFirst). Never throws.
+ */
+async function recordWithdrawal(input: {
+  sessionId: string;
+  messageId: number | null;
+  historyId: number | null;
+  verdict: Verdict;
+  alertOnRecord: boolean;
+  participant: boolean;
+}): Promise<boolean> {
+  const recorded = await recordFirst(
+    {
+      sessionId: input.sessionId,
+      messageId: input.messageId,
+      kind: 'pipeline_error_after_scoring',
+      reason: 'response_not_finished_staff_unflagged',
+      detail: {
+        ...(input.historyId === null ? {} : { history_id: input.historyId }),
+        ...(input.alertOnRecord ? {} : { alert_on_record: false }),
+      },
+    },
+    input.participant,
+  );
+  // No row (historyId null): there is no later pass, so staff are told now.
+  if ((recorded || input.historyId === null) && !input.alertOnRecord && input.participant) {
+    try {
+      const { emitHarnessStateNotice } = await import('./harnessStateNotice.js');
+      emitHarnessStateNotice(
+        input.sessionId,
+        'response_withdrawn_no_alert',
+        responseWithdrawnNotice(input.verdict.severity),
+        { riskScore: Number.isFinite(input.verdict.riskScore) ? input.verdict.riskScore : null },
+      );
+    } catch (err) {
+      log.error({ err }, '[response] could not send the staff notice of a withdrawn response');
+    }
+  }
+  return recorded;
 }
 
 /**

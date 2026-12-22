@@ -576,7 +576,7 @@ export async function finishRescoreActAbandon(historyId: number): Promise<boolea
  * a reason that is recorded on the row as `actNotMade`: a person unflagged
  * the session after the late score ('staff_unflagged_after_turn'), or its
  * staff side was made and its steer never reached the model
- * ('steer_never_delivered:<reason>', harness wave 4). 'acting' becomes
+ * ('<state>:<reason>' of STATE_WITHOUT_STEER, harness wave 4). 'acting' becomes
  * 'done'. The caller writes the staff record first. Returns whether this
  * call did it.
  */
@@ -1178,11 +1178,17 @@ export async function releaseUnknownTurnPageClaim(actionId: number): Promise<voi
 //   { state: 'done', actedAt }                    the pipeline responded
 //   { state: 'steer_never_delivered', endedAt, reason }
 //                                                 the staff side of the response
-//                                                 was made; the safety-protocol
-//                                                 steer of a HIGH turn never
-//                                                 reached the model (reason:
-//                                                 owed_steer_never_injected,
-//                                                 resumed_too_late). Not 'done'
+//                                                 was made; the debt of its
+//                                                 safety-protocol steer was
+//                                                 closed as never injected
+//                                                 (owed_steer_never_injected).
+//                                                 Not 'done'
+//   { state: 'steer_not_on_record', endedAt, reason }
+//                                                 the same, resumed too late to
+//                                                 steer (resumed_too_late): no
+//                                                 steer for the turn is on
+//                                                 record, which is all that is
+//                                                 known. Not 'done'
 //   { state: 'withdrawn', endedAt, reason }       closed without responding,
 //                                                 for a recorded reason (staff
 //                                                 unflagged the session after
@@ -1376,13 +1382,20 @@ export async function withdrawResponseAct(historyId: number, reason: string): Pr
   return (result.rowCount ?? 0) > 0;
 }
 
-/** Reasons a response is closed as 'steer_never_delivered'. */
+/** Reasons a response is closed without its steer. */
 export type SteerNeverDeliveredReason = 'owed_steer_never_injected' | 'resumed_too_late';
+
+/** The state a response is closed in, by why its steer is missing. */
+export const STATE_WITHOUT_STEER = {
+  owed_steer_never_injected: 'steer_never_delivered',
+  resumed_too_late: 'steer_not_on_record',
+} as const satisfies Record<SteerNeverDeliveredReason, string>;
 
 /**
  * Close an owed response whose staff side was made (flag, alert, page) and
- * whose safety-protocol steer never reached the model: 'acting' becomes
- * 'steer_never_delivered', with the reason. NOT 'done': a reader of the row
+ * whose steer did not: 'acting' becomes 'steer_never_delivered' (its debt was
+ * closed as never injected) or 'steer_not_on_record' (resumed too late, and
+ * nothing says one was delivered), with the reason. NOT 'done': a reader of the row
  * can tell a response that was really made from one that was closed short
  * (audit row 16). The caller writes the staff record first. Returns whether
  * this call did it.
@@ -1393,9 +1406,9 @@ export async function finishResponseActWithoutSteer(
 ): Promise<boolean> {
   const result = await pool.query(
     `UPDATE risk_score_history h
-        SET ${RESPONSE_END_SQL(`'state', 'steer_never_delivered', 'endedAt', now(), 'reason', $2::text`)}
+        SET ${RESPONSE_END_SQL(`'state', $3::text, 'endedAt', now(), 'reason', $2::text`)}
       WHERE h.history_id = $1 AND ${RESPONSE_ACTING_SQL('h')}`,
-    [historyId, reason],
+    [historyId, reason, STATE_WITHOUT_STEER[reason]],
   );
   return (result.rowCount ?? 0) > 0;
 }
@@ -1478,9 +1491,14 @@ export interface ResponseRecord {
    *   owed           its debt is open: asked for, NOT delivered
    *   neverInjected  its debt was closed without reaching the model (the call
    *                  ended, or it expired)
+   *   storeMissing   migration 154 is not applied: no debt can be stored
    * Absent (a record built from memory): the caller falls back to `steer`.
    */
-  protocol?: { injected: boolean; owed: boolean; neverInjected: boolean };
+  protocol?: { injected: boolean; owed: boolean; neverInjected: boolean; storeMissing?: true };
+  /** What this process's own pass did about the protocol, carried by its
+   *  steps (never read from the database): injected it, or asked for it and
+   *  had to hold it. */
+  protocolHere?: 'sent' | 'owed';
   /** The risk-check requirement was delivered since the turn. */
   ladder: boolean;
   /** This turn's flag event is stored. */
@@ -1514,11 +1532,9 @@ export interface ResponseRecordRead {
   unflaggedSince: boolean;
   /**
    * With `unflaggedSince`: had this turn's flag, alert row or page reached
-   * the record BEFORE that unflag? Only then did the person unflag knowing
-   * about the turn, and only then is its response not finished behind their
-   * back. False: nothing of this turn was on any staff surface when they
-   * unflagged (which is the usual reason a response is being resumed at
-   * all), so the unflag was not about it and the response proceeds.
+   * the record BEFORE that unflag? The unflag stands either way: the
+   * response is withdrawn. False: nothing says staff had been alerted to this
+   * turn, so the withdrawal is said on the dashboards, not only recorded.
    */
   seenBeforeUnflag: boolean;
 }
@@ -1731,6 +1747,7 @@ export async function getResponseRecord(
         injected: row.protocol === true || debt.protocolInjected,
         owed: debt.protocolOwed,
         neverInjected: debt.protocolNeverInjected,
+        ...(debt.storeMissing ? { storeMissing: true as const } : {}),
       },
       highCard,
       ladder: row.ladder === true || debt.ladder,
@@ -1758,4 +1775,71 @@ export async function sessionUnflaggedSince(sessionId: string, since: Date): Pro
     [sessionId, since],
   );
   return result.rows[0]?.unflagged === true;
+}
+
+/**
+ * The same question as `seenBeforeUnflag`, for a turn with no risk row: was
+ * its flag event, its alert row or its page on record no later than the
+ * session's unflag? By the turn's message id, or, for a turn without one, any
+ * flag or alert row since `since`. Throws on a failed read.
+ */
+export async function turnAlertedBeforeUnflag(
+  sessionId: string,
+  messageId: number | null,
+  since: Date,
+): Promise<boolean> {
+  const result = await pool.query<{ seen: boolean | null }>(
+    `SELECT ts.crisis_unflagged_at IS NOT NULL AND (
+              EXISTS (SELECT 1 FROM crisis_events ce
+                       WHERE ce.session_id = ts.session_id
+                         AND ce.event_type = 'flagged'
+                         AND ce.created_at <= ts.crisis_unflagged_at
+                         AND (ce.message_id::text = $2::text
+                              OR ($2::text IS NULL AND ce.created_at >= $3::timestamptz)))
+              OR EXISTS (SELECT 1 FROM intervention_actions ia
+                          WHERE ia.session_id = ts.session_id
+                            AND ia.performed_at <= ts.crisis_unflagged_at
+                            AND ia.action_type = 'auto_flag'
+                            AND (ia.action_details->>'messageId' = $2::text
+                                 OR ($2::text IS NULL AND ia.performed_at >= $3::timestamptz)))
+              OR EXISTS (SELECT 1 FROM intervention_actions ia
+                          WHERE ia.session_id = ts.session_id
+                            AND ia.performed_at <= ts.crisis_unflagged_at
+                            AND ia.action_type IN ('crisis_sms_alert', 'external_api_called')
+                            AND ia.action_details #>> '{paging,kind}' = 'risk'
+                            AND ia.action_details #>> '{paging,turnMessageId}' = $2::text)) AS seen
+       FROM therapy_sessions ts WHERE ts.session_id = $1`,
+    [sessionId, messageId === null ? null : String(messageId), since],
+  );
+  return result.rows[0]?.seen === true;
+}
+
+/**
+ * Is the "safety protocol never injected" event of this turn's debt already
+ * on record: the one the owed steer's own close writes
+ * (owedSteers recordNeverInjected), or this response's own from a pass that
+ * could not close its row? A response is then closed without a second one.
+ * False on a database without the events table; throws on any other failed read.
+ */
+export async function protocolNeverInjectedEventOnRecord(
+  sessionId: string,
+  since: Date,
+  historyId: number | null,
+): Promise<boolean> {
+  try {
+    const result = await pool.query(
+      `SELECT 1 FROM session_integrity_events e
+        WHERE e.session_id = $1
+          AND e.kind = 'pipeline_error_after_scoring'
+          AND e.reason = 'safety_steer_never_injected'
+          AND e.occurred_at >= $2::timestamptz
+          AND (e.detail->>'steer' = 'safety_protocol' OR e.detail->>'history_id' = $3::text)
+        LIMIT 1`,
+      [sessionId, since, historyId === null ? null : String(historyId)],
+    );
+    return result.rows.length > 0;
+  } catch (err) {
+    if ((err as { code?: string } | null)?.code !== '42P01') throw err;
+    return false;
+  }
 }

@@ -14,6 +14,7 @@ import {
   getSessionIntegrityEvents,
   getSessionIntegrityFlags,
   insertIntegrityEvent,
+  writeIntegrityEvent,
   insertRiskScoreRow,
   integrityFilterSql,
   isIntegrityRecordMissing,
@@ -91,6 +92,19 @@ describe('insertIntegrityEvent', () => {
     queryMock.mockRejectedValue(new Error('connection terminated'));
     await expect(insertIntegrityEvent({ sessionId: 's1', kind: 'turn_unscored' })).resolves.toBe(false);
     expect(errorSpy.mock.calls.some((c) => /FAILED to record 'turn_unscored'/.test(String(c[0])))).toBe(true);
+  });
+});
+
+describe('writeIntegrityEvent says why an event was not written', () => {
+  const outcome = () => writeIntegrityEvent({ sessionId: 's1', kind: 'turn_unscored' });
+  it('a missing table and a kind the CHECK refuses are "unsupported"; anything else is "failed"', async () => {
+    expect(await outcome()).toBe('written');
+    queryMock.mockRejectedValue(missingTable());
+    expect(await outcome()).toBe('unsupported');
+    queryMock.mockRejectedValue(Object.assign(new Error('violates check constraint'), { code: '23514' }));
+    expect(await outcome()).toBe('unsupported');
+    queryMock.mockRejectedValue(new Error('connection terminated'));
+    expect(await outcome()).toBe('failed');
   });
 });
 

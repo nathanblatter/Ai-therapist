@@ -840,8 +840,7 @@ function holdSteer(
   steer: Omit<PendingSteer, 'at'>,
   /** `askedAt`: the steer is asked for LATE, by a response being resumed, and
    *  answers a turn scored then. The held copy and the stored debt are dated
-   *  at the turn, so both run out OWED_STEER_MAX_AGE_MS after the TURN (the
-   *  one limit on a late steer, owedSteers.service). */
+   *  at the turn, so both run out OWED_STEER_MAX_AGE_MS after the TURN. */
   opts: { callOver?: boolean; askedAt?: Date | null } = {},
 ): void {
   const now = Date.now();
@@ -966,6 +965,8 @@ async function deliverHeldCopy(
       if (held.crisisLine) markVoiceCrisisLineRequested(sessionId);
       steeringLastSent.set(sessionId, Date.now());
       fromMemory = held.rank === 2 ? 'safety_protocol' : 'risk_steering';
+      // Delivered, whether or not its row below lands (highRiskResponseRecord).
+      if (held.rank === 2) noteHighRiskMade(sessionId, 'steerSentAt');
     }
     await logInterventionAction(sessionId, held.rank === 2 ? 'safety_protocol' : 'risk_steering', {
       riskScore: held.riskScore,
@@ -1013,6 +1014,7 @@ async function deliverStoredDebts(
           continue;
         }
         steered = true;
+        if (row.kind === 'safety_protocol') noteHighRiskMade(sessionId, 'steerSentAt');
         if (row.detail.crisisLine === true) markVoiceCrisisLineRequested(sessionId);
         steeringLastSent.set(sessionId, Date.now());
         // The copy this process still holds of that same debt (it was held

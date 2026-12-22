@@ -897,7 +897,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
         expect(await state(e)).toEqual({ injected: true, owed: false, never: true, steer: true });
       });
 
-      it('wave 4: a steer asked for LATE is dated at its turn, so the one limit runs from the turn; never in the future, never moved back', async () => {
+      it('wave 4: a steer asked for LATE is dated at its turn, so its limit runs from the turn; never in the future, never moved back', async () => {
         const requestedAgo = async (sessionId: string): Promise<number> =>
           Number(
             (
@@ -1247,6 +1247,12 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
         expect(await hs.dropStaleOwedSteers(300)).toBeNull();
         expect(await hs.getSessionsWithOwedSteers()).toBeNull();
         expect(await hs.getSteerDebt([s])).toBeNull();
+        // The record since a turn says the debts cannot be known, both when the
+        // table is first found missing and while that is remembered.
+        const since = new Date(Date.now() - 60_000);
+        expect(await hs.getSteerDebtSince(s, since)).toMatchObject({ protocolOwed: false, storeMissing: true });
+        hs._resetHarnessStateLogThrottleForTests();
+        expect(await hs.getSteerDebtSince(s, since)).toMatchObject({ protocolOwed: false, storeMissing: true });
         expect(await hs.beatSidebandWatch([s], 'a')).toBeNull();
         expect(await hs.getGapCandidates(30)).toBeNull();
         expect(

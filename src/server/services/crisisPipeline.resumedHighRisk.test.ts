@@ -139,7 +139,7 @@ const finishing = (
   record: Partial<typeof NOTHING> & { respondActs?: boolean; protocol?: Protocol; highCard?: boolean },
   lateSeconds: number,
   live = true,
-  extra: { turnAt?: Date; unflagStands?: boolean } = {},
+  extra: { turnAt?: Date } = {},
 ) =>
   runCrisisPipeline({ sessionId, messageId, content: '' }, 'realtime', {
     completing: {
@@ -149,7 +149,6 @@ const finishing = (
       turnAt: extra.turnAt ?? turnAt,
       historyId: HID,
       record: { ...NOTHING, ...record },
-      ...(extra.unflagStands === undefined ? {} : { unflagStands: extra.unflagStands }),
     },
   });
 /** Everything the staff side of a high response leaves on record. */
@@ -200,10 +199,10 @@ describe("the turn's own pass: the high-risk response is what it always was", ()
 });
 
 describe('(A) the process stopped after the score; the backstop finishes the response minutes later', () => {
-  it('past the one limit (5 minutes), nothing on record: everything for staff is done, the safety protocol is NOT injected', async () => {
+  it('minutes later, nothing on record: everything for staff is done, the safety protocol is NOT injected', async () => {
     const t = newTurn();
     m.sideband.getActiveConnections.mockReturnValue([t.sessionId]);
-    const r = await finishing(t.sessionId, t.messageId, {}, 301);
+    const r = await finishing(t.sessionId, t.messageId, {}, 200);
     await _settleBackgroundForTests();
     expect(r.responseIncomplete).toBeUndefined();
     // Nothing is said to the model about a turn the conversation has left.
@@ -222,22 +221,6 @@ describe('(A) the process stopped after the score; the backstop finishes the res
     // And staff are told the steer was never made.
     expect(r.steerNotDeliveredLate).toBe(true);
     expect(r.steerPending).toBeUndefined();
-  });
-
-  // Wave 4: the 60 s resumed-steer limit and the 5 minute owed-steer limit
-  // were two rules for one thing. A backstop pass 3 minutes on is inside the
-  // one limit, as an owed steer of the same age would be.
-  it('3 minutes late, nothing on record, call live: the safety protocol is injected ONCE, inside the one limit', async () => {
-    const t = newTurn();
-    m.sideband.getActiveConnections.mockReturnValue([t.sessionId]);
-    const r = await finishing(t.sessionId, t.messageId, {}, 200);
-    await _settleBackgroundForTests();
-    expect(protocolInjections()).toHaveLength(1);
-    expect(rows('safety_protocol')).toHaveLength(1);
-    expect(rows('high_risk_emergency')).toHaveLength(1);
-    expect(r.steerNotDeliveredLate).toBeUndefined();
-    expect(r.steerPending).toBeUndefined();
-    clearSteeringState(t.sessionId);
   });
 
   it('2 hours late: the same, and still no steer', async () => {
@@ -518,9 +501,8 @@ describe('(i) "steer on record" for a HIGH verdict means the safety protocol REA
     expect(sent).toHaveLength(1);
     expect(protocolInjections()).toHaveLength(0);
     expect(_pendingSteerCountForTests()).toBe(heldBefore);
-    // The pipeline does not call that "done" itself: the caller reads the
-    // record again (unknownTurnRescore settleSteer).
-    expect(r.steerPending).toBe(true);
+    // This process saw it go out: nothing is pending, whatever its row says.
+    expect(r.steerPending).toBeUndefined();
     clearSteeringState(t.sessionId);
   });
 
@@ -609,9 +591,9 @@ describe('(i) "steer on record" for a HIGH verdict means the safety protocol REA
   it('nothing of the protocol on record and no sideband: held, DATED AT THE TURN, and the response stays open', async () => {
     const heldBefore = _pendingSteerCountForTests();
     const t = newTurn();
-    // The turn was scored 200 s ago.
-    const scoredAt = new Date(Date.now() - 200_000);
-    const r = await finishing(t.sessionId, t.messageId, { ...STAFF_SIDE, protocol: NO_PROTOCOL }, 200, true, {
+    // The turn was scored 20 s ago.
+    const scoredAt = new Date(Date.now() - 20_000);
+    const r = await finishing(t.sessionId, t.messageId, { ...STAFF_SIDE, protocol: NO_PROTOCOL }, 20, true, {
       turnAt: scoredAt,
     });
     await _settleBackgroundForTests();
@@ -625,10 +607,10 @@ describe('(i) "steer on record" for a HIGH verdict means the safety protocol REA
 
   it('...and a copy held for a turn older than the limit is never sent: the limit runs from the turn, not from the late request', async () => {
     const t = newTurn();
-    // The pass believes the turn is 200 s old, but its row is 6 minutes old:
+    // The pass believes the turn is 20 s old, but its row is 6 minutes old:
     // the copy is dated at the row.
     const scoredAt = new Date(Date.now() - 6 * 60_000);
-    await finishing(t.sessionId, t.messageId, { ...STAFF_SIDE, protocol: NO_PROTOCOL }, 200, true, {
+    await finishing(t.sessionId, t.messageId, { ...STAFF_SIDE, protocol: NO_PROTOCOL }, 20, true, {
       turnAt: scoredAt,
     });
     await _settleBackgroundForTests();
@@ -677,16 +659,16 @@ describe('(v) "card on record" for a resumed HIGH response is THIS turn\'s high 
   });
 });
 
-describe('(iii) a staff unflag that was not about this turn does not stop its flag', () => {
-  it("by default (the unflag stands) the flag is guarded by the turn's time; with unflagStands false it is not", async () => {
-    const a = newTurn();
-    await finishing(a.sessionId, a.messageId, {}, 20);
-    const b = newTurn();
-    await finishing(b.sessionId, b.messageId, {}, 20, true, { unflagStands: false });
+describe('a staff unflag after the turn always stands', () => {
+  it("the flag write is guarded by the turn's time, so an unflag made since is never overridden", async () => {
+    const t = newTurn();
+    m.flagSessionCrisis.mockResolvedValue('skipped_unflagged');
+    await finishing(t.sessionId, t.messageId, {}, 20);
     await _settleBackgroundForTests();
-    const optionsOf = (i: number) => m.flagSessionCrisis.mock.calls[i][8] as Record<string, unknown>;
-    expect(optionsOf(0)).toMatchObject({ retry: true, attemptedAt: turnAt, historyId: HID });
-    expect(optionsOf(1)).toMatchObject({ retry: true, historyId: HID });
-    expect(optionsOf(1)).not.toHaveProperty('attemptedAt');
+    expect(m.flagSessionCrisis.mock.calls[0][8]).toMatchObject({ retry: true, attemptedAt: turnAt, historyId: HID });
+    // Nothing that follows a flag is done.
+    expect(rows('auto_flag')).toHaveLength(0);
+    expect(rows('monitoring_increased')).toHaveLength(0);
+    expect(protocolInjections()).toHaveLength(0);
   });
 });
