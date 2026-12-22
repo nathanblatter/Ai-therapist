@@ -126,7 +126,10 @@ const check = vi.fn(async (_sessionId: string, _topics: string[], items: Array<{
 });
 
 const tool = (name: string, args: Record<string, unknown> = {}) =>
-  toolRegistry.executeTool(name, args, { sessionId: 'later-session' }) as Promise<Record<string, unknown>>;
+  // offeredTools: the registry runs only what the caller says was offered (ai-therapist-497).
+  toolRegistry.executeTool(name, args, { sessionId: 'later-session', offeredTools: [name] }) as Promise<
+    Record<string, unknown>
+  >;
 
 /** Everything the three memory read paths would give the model, as one string. */
 async function everythingMemoryReads(): Promise<string> {
