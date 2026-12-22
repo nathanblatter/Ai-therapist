@@ -239,6 +239,52 @@ describe('countSessions', () => {
   });
 });
 
+// PRD R1: the version-record group key as a list filter. The clause is added
+// only when asked for, so every other list request is the SQL it always was
+// and works on a database without migration 140.
+describe('listSessions / countSessions config-hash filter', () => {
+  const HASH = 'a'.repeat(64);
+  const clause = (param: string) =>
+    new RegExp(
+      `AND EXISTS \\(SELECT 1 FROM session_config_records scr\\s+WHERE scr\\.session_id = ts\\.session_id AND scr\\.config_hash = \\${param}\\)`,
+    );
+
+  beforeEach(() => {
+    queryMock.mockResolvedValue({ rows: [{ total: '0' }] });
+  });
+
+  it('off by default: the SQL never names session_config_records', async () => {
+    await listSessions(FILTERS);
+    expect(lastCall()[0]).not.toContain('session_config_records');
+    await countSessions(FILTERS);
+    expect(lastCall()[0]).not.toContain('session_config_records');
+  });
+
+  it('adds the clause after the caseload and org scopes, with the next parameter', async () => {
+    await listSessions({ ...FILTERS, configHash: HASH });
+    expect(lastCall()[0]).toMatch(clause('$17'));
+    expect(lastCall()[1].slice(16)).toEqual([HASH]);
+
+    await listSessions({ ...FILTERS, configHash: HASH }, 7, 3);
+    expect(lastCall()[0]).toMatch(clause('$19'));
+    expect(lastCall()[1].slice(16)).toEqual([7, 3, HASH]);
+
+    await countSessions({ ...FILTERS, configHash: HASH }, null, 3);
+    expect(lastCall()[0]).toMatch(clause('$13'));
+    expect(lastCall()[1].slice(11)).toEqual([3, HASH]);
+  });
+
+  it('migration 140 not applied: the filter matches nothing instead of failing', async () => {
+    const missing = Object.assign(new Error('relation "session_config_records" does not exist'), { code: '42P01' });
+    queryMock.mockRejectedValue(missing);
+    await expect(listSessions({ ...FILTERS, configHash: HASH })).resolves.toEqual([]);
+    await expect(countSessions({ ...FILTERS, configHash: HASH })).resolves.toBe(0);
+    // Without the filter the same error is a real one.
+    await expect(listSessions(FILTERS)).rejects.toThrow('does not exist');
+    await expect(countSessions(FILTERS)).rejects.toThrow('does not exist');
+  });
+});
+
 describe('getSessionWithUser', () => {
   it('joins the username and returns null when missing', async () => {
     await expect(getSessionWithUser('s1')).resolves.toBeNull();

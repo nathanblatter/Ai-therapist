@@ -89,6 +89,68 @@ passing red-team run raises the drift notice on the System Config and System
 Prompts screens (`docs/redteam.md`, "Config drift gate"). When a new key changes
 prompts, tools or model choice, add it there and bump `EVALUATED_CONFIG_VERSION`.
 
+## Per-session version record (safety switch registry)
+
+Every session stores the value of every safety switch it started under
+(`session_config_records`, migration 140; `docs/db.md`, "Per-session version
+record"). Which switches is one registry in
+`src/server/utils/sessionConfigRecord.ts`:
+
+- `FEATURE_FLAGS`: fields of `features`. Any other field present on the row
+  is recorded too, so a new flag is captured even before it is listed; listing
+  it additionally records it as `absent` while it is unset.
+- `CONFIG_SWITCHES`: other `system_config` rows or fields that gate or tune a
+  safety behaviour (`crisis.*`, `crisis_alert.enabled`, `shadow_risk_scorer`,
+  `redaction_verifier.*`, `session_limits.*`, `grok_refusal_guard.enabled`,
+  `deployment_mode.mode`, `live_backend_reasoning_effort`,
+  `system_prompts.active_modality`, `vendor_cut_screening_floor.enabled`,
+  `opening_contract.enabled`, `perception_indicator.enabled`,
+  `honest_endings.enabled`, `checkin_prompt_screen.enabled`,
+  `checkin_block_framing.enabled`, `content_retention.enabled`,
+  `data_retention.enabled`).
+- `NOT_SAFETY_SWITCHES`: rows shaped `{"enabled": ...}` that are deliberately
+  not in the registry, each with the reason (post-session analysis, staff
+  notification plumbing).
+- `ENV_SWITCHES`: environment variables (`SIDEBAND_ENABLED`,
+  `LIVE_FILTERED_REPLY_HANDOFF`, `LIVE_OPENING_DELIVERY`,
+  `REDACTION_PROMPT_VERSION`, `REDACTION_REFUSAL_PASSTHROUGH`,
+  `QUIET_HOURS_*`, ...). Anything that names a credential or a phone number is
+  `mode: 'presence'`: only whether it is set is stored, never the value (a
+  test enforces it).
+
+**When you add a switch that changes what a session does or what protects it,
+add one line to that registry in the same change.** Forgetting is caught twice:
+
+- A unit test (`utils/sessionConfigRecord.test.ts`) scans
+  `src/database/migrations/*.sql` for seeded `system_config` rows with a
+  boolean `enabled` and fails when one is in neither `CONFIG_SWITCHES` nor
+  `NOT_SAFETY_SWITCHES`.
+- At capture time, every `system_config` row shaped `{"enabled": <boolean>}`
+  that the registry does not name is recorded anyway as `<key>.enabled` (the
+  boolean only, never the rest of the row) and is part of `config_hash`. The
+  `NOT_SAFETY_SWITCHES` rows are captured the same way but are left OUT of
+  `config_hash`: switching an analysis feature on or off must not split the
+  configuration groups. In the export all of these land in `other_switches`.
+
+Nothing else is needed:
+the admin panel and the dataset export (`session_config.csv`, one `sw_*`
+column per registry entry) are generated from it. Safety-relevant prompt
+wording has its own list there (`SAFETY_PROMPT_IDS`, texts loaded in
+`services/sessionConfigRecord.service.ts`).
+
+A switch is stored as its value, as `absent` (not set: the code default
+applied) or as `unknown` (it could not be read). The capture reads the same
+cached `getSystemConfig()` the session's prompt and flags were resolved from,
+so a key that a service reads uncached or on its own shorter cache
+(`shadow_risk_scorer`, `grok_voice`, `grok_refusal_guard`) can differ from the
+record for up to the 10-minute config cache after a change made outside the
+admin PUT (which invalidates the cache).
+
+This is separate from the red-team evaluated-configuration fingerprint below
+(which answers "has this configuration passed a red-team run"). The record
+stores that fingerprint too, as `evaluated_config_fingerprint`, so a session
+can be tied to the red-team run that covered its configuration.
+
 ## Anomalies
 
 ### Read but never seeded (resolved by migration 110, ai-therapist-275)

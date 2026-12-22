@@ -13,6 +13,11 @@ import {
   resolveLeadConversation,
   getSystemPrompt,
   getSystemConfig,
+  getSystemConfigChecked,
+  resolveConfiguredPrompt,
+  setSystemPromptOverride,
+  DEFAULT_SYSTEM_PROMPT,
+  PROACTIVE_OFFERING_ADDITION,
   setFeatureOverrides,
   setPsychoeducationCueArmOverride,
 } from './sessionHelpers.js';
@@ -290,5 +295,93 @@ describe('harness overrides', () => {
     for (let i = 0; i < 3; i++) expect(await resolvePsychoeducationCue()).toBe(true);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
+  });
+});
+
+// ---------- per-session version record inputs (PRD R1) ----------
+
+function setupConfig(rows: Array<{ config_key: string; config_value: unknown }>) {
+  queryMock.mockReset();
+  queryMock.mockImplementation((sql: string) => Promise.resolve({ rows: sql.includes('system_config') ? rows : [] }));
+  invalidateConfigCache();
+}
+
+describe('getSystemConfigChecked', () => {
+  it('readable when the database answered, with the same config getSystemConfig returns', async () => {
+    setupConfig([{ config_key: 'features', config_value: { chat_enabled: true } }]);
+    const checked = await getSystemConfigChecked();
+    expect(checked.readable).toBe(true);
+    expect(checked.config).toEqual(await getSystemConfig());
+  });
+
+  it('not readable when the read failed: the fallback is flagged, so a missing key is unknown, not absent', async () => {
+    queryMock.mockReset();
+    queryMock.mockRejectedValue(new Error('connection refused'));
+    invalidateConfigCache();
+    const checked = await getSystemConfigChecked();
+    expect(checked.readable).toBe(false);
+    // The fallback itself is unchanged: sessions still get crisis resources and limits.
+    expect(checked.config.crisis_contact?.phone).toBe('988');
+    expect(checked.config.features).toBeUndefined();
+    expect(await getSystemConfig()).toEqual(checked.config);
+  });
+
+  it('carries the harness overrides, as getSystemConfig does', async () => {
+    setupConfig([{ config_key: 'features', config_value: { chat_enabled: true } }]);
+    setFeatureOverrides({ lead_conversation_enabled: true });
+    expect((await getSystemConfigChecked()).config.features).toEqual({
+      chat_enabled: true,
+      lead_conversation_enabled: true,
+    });
+  });
+});
+
+describe('resolveConfiguredPrompt', () => {
+  afterEach(() => setSystemPromptOverride(null));
+
+  it('code default when nothing is stored, with the crisis text interpolated', async () => {
+    setupConfig([]);
+    const p = await resolveConfiguredPrompt('realtime');
+    expect(p).toMatchObject({ source: 'code_default', lastModified: null, modality: null });
+    expect(p.text).not.toContain('{{crisis_text}}');
+    expect(DEFAULT_SYSTEM_PROMPT).toContain('{{crisis_text}}');
+  });
+
+  it('the stored prompt for the channel, its save stamp and the active modality', async () => {
+    setupConfig([
+      {
+        config_key: 'system_prompts',
+        config_value: {
+          realtime: { prompt: 'VOICE BASE {{crisis_text}}', last_modified: '2026-11-30T10:00:00Z' },
+          chat: { prompt: 'CHAT BASE' },
+          active_modality: 'cbt',
+        },
+      },
+      {
+        config_key: 'crisis_contact',
+        config_value: { hotline: 'Line', phone: '555', text: '', enabled: true },
+      },
+    ]);
+    const voice = await resolveConfiguredPrompt('realtime');
+    expect(voice).toMatchObject({ source: 'system_config', lastModified: '2026-11-30T10:00:00Z', modality: 'cbt' });
+    expect(voice.text.startsWith('VOICE BASE Line 555')).toBe(true);
+    expect(voice.text.length).toBeGreaterThan('VOICE BASE Line 555, or 911'.length); // modality appendix
+    const chat = await resolveConfiguredPrompt('chat');
+    expect(chat).toMatchObject({ source: 'system_config', lastModified: null });
+    expect(chat.text.startsWith('CHAT BASE')).toBe(true);
+  });
+
+  it('getSystemPrompt is this text plus the per-session parts, in the same order as before', async () => {
+    setupConfig([
+      { config_key: 'system_prompts', config_value: { realtime: { prompt: 'BASE' }, active_modality: 'cbt' } },
+      {
+        config_key: 'languages',
+        config_value: { languages: [{ value: 'es', label: 'Spanish', enabled: true, systemPromptAddition: ' HABLA' }] },
+      },
+    ]);
+    const configured = await resolveConfiguredPrompt('realtime');
+    expect(await getSystemPrompt('es', 'realtime', true)).toBe(
+      configured.text + PROACTIVE_OFFERING_ADDITION + ' HABLA',
+    );
   });
 });

@@ -91,6 +91,19 @@ describe('getSessionsExport', () => {
     expect(viewSql).toMatch(/ts\.is_demo IS NOT TRUE AND ts\.created_at <= \$1/);
   });
 
+  it('version_record_missing is read so that a view without the column gives an EMPTY cell, not an error', async () => {
+    arrange([
+      flagsRow('S0001', { integrity_version_record_missing: true }),
+      flagsRow('S0002', { integrity_version_record_missing: null }),
+    ]);
+    const rows = await getSessionsExport('2026-12-22T00:00:00Z');
+    expect(rows[0].integrity_version_record_missing).toBe(true);
+    expect(rows[1].integrity_version_record_missing).toBeNull();
+    const viewSql = String(queryMock.mock.calls.find((c) => String(c[0]).includes('session_integrity_flags'))![0]);
+    expect(viewSql).toContain("(to_jsonb(f)->>'version_record_missing')::boolean AS integrity_version_record_missing");
+    expect(viewSql).not.toMatch(/f\.version_record_missing/);
+  });
+
   it('a database without migration 141: every integrity cell is EMPTY, and the miss is logged loudly', async () => {
     arrange(Object.assign(new Error('relation "session_integrity_flags" does not exist'), { code: '42P01' }));
     const rows = await getSessionsExport('2026-12-31T00:00:00Z');

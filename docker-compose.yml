@@ -1,6 +1,11 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      # Stamps the image with its commit (Dockerfile ARG GIT_SHA). Empty when
+      # the caller does not export GIT_SHA, and the app then reports 'unknown'.
+      args:
+        GIT_SHA: ${GIT_SHA:-}
     restart: unless-stopped
     extra_hosts:
       - 'host.docker.internal:host-gateway'

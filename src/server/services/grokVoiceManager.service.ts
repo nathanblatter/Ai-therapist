@@ -591,6 +591,10 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
           await pool
             .query('UPDATE session_configurations SET ai_model = $1 WHERE session_id = $2', [session.model, sessionId])
             .catch((err) => console.error('[Grok] Failed to pin resolved model:', err));
+          // Same fact on the write-once version record (PRD R1). Never rejects.
+          void import('./sessionConfigRecord.service.js').then((m) =>
+            m.noteReportedVoiceModel(sessionId, session.model as string),
+          );
         }
         break;
       }

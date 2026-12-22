@@ -78,7 +78,7 @@ jobs:
           # Layer cache is safe here: COPY . . invalidates from the source layer
           # onward on any code change, and npm ci re-runs whenever the lockfile
           # changes. If an image ever looks stale, rebuild once with --no-cache.
-          docker compose build app
+          GIT_SHA=$(git rev-parse HEAD) docker compose build app
 
           # Get current running container ID
           OLD_CONTAINER=$(docker compose ps -q app 2>/dev/null | head -1)

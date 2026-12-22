@@ -28,7 +28,13 @@ export default defineConfig({
     hookTimeout: 20_000,
     // supertest servers bind 127.0.0.1 so no other process on the machine can
     // answer a test's request (ai-therapist-279; see the file's header).
-    setupFiles: ['src/server/testing/supertestLoopback.ts', 'src/server/testing/shiftedClock.ts'],
+    // noSessionConfigRecord: the per-session version record's background write
+    // is a no-op unless a test asks for it (see the file's header).
+    setupFiles: [
+      'src/server/testing/supertestLoopback.ts',
+      'src/server/testing/shiftedClock.ts',
+      'src/server/testing/noSessionConfigRecord.ts',
+    ],
     // Set before any test module loads. OPENAI_API_KEY makes getOpenAIKey()
     // short-circuit before touching AWS Secrets Manager — several modules call
     // it at import time (e.g. redaction.service), so tests must never depend on

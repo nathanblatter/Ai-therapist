@@ -15,7 +15,7 @@ import { studyWeekSql } from './qualtricsResponses.queries.js';
 import { allianceRatingStaleSql } from './allianceRatings.queries.js';
 import { sessionFeaturesStaleSql } from './sessionFeatures.queries.js';
 import { judgeWithheldCountSql } from './sessionJudge.queries.js';
-import { isIntegrityRecordMissing, logIntegrityRecordMissing } from './sessionIntegrity.queries.js';
+import { integrityColumnSql, isIntegrityRecordMissing, logIntegrityRecordMissing } from './sessionIntegrity.queries.js';
 import { SESSION_FEATURES, featureExportCells, type SessionFeatureValues } from '../services/sessionFeatures.js';
 
 // Every export row is a flat string/number/bool/null map keyed by column name.
@@ -297,6 +297,7 @@ export const INTEGRITY_EXPORT_COLUMNS = [
   'integrity_risk_check_undelivered',
   'integrity_sideband_gap',
   'integrity_pipeline_error',
+  'integrity_version_record_missing',
 ] as const;
 
 /**
@@ -307,7 +308,7 @@ export async function getSessionIntegrityExport(asOf: string): Promise<Map<strin
   try {
     const { rows } = await pool.query<DatasetRow>(
       `SELECT rp.pseudonym AS session_pseudo_id,
-              ${INTEGRITY_EXPORT_COLUMNS.map((c) => `f.${c.replace(/^integrity_/, '')} AS ${c}`).join(',\n              ')}
+              ${INTEGRITY_EXPORT_COLUMNS.map((c) => `${integrityColumnSql(c.replace(/^integrity_/, ''), 'f')} AS ${c}`).join(',\n              ')}
          FROM therapy_sessions ts
          JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
          JOIN session_integrity_flags f ON f.session_id = ts.session_id

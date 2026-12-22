@@ -19,6 +19,16 @@ RUN npm ci && npm cache clean --force
 COPY . .
 RUN npm run build
 
+# The commit this image was built from, read by src/server/utils/gitSha.ts
+# (the per-session version record, the dataset export codebook, the IRB
+# packet). The image has no .git, so without it the app reports 'unknown'.
+# Declared after the build on purpose: a new value invalidates only this layer.
+# Pass it with `--build-arg GIT_SHA=$(git rev-parse HEAD)`; compose does
+# (docker-compose.yml build.args), and prod sets the variable at run time
+# from the image tag instead (docker-compose.prod.yml).
+ARG GIT_SHA=""
+ENV GIT_SHA=${GIT_SHA}
+
 EXPOSE 3067
 
 CMD ["npm", "start"]

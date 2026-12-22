@@ -93,7 +93,30 @@ export interface SessionListFilters {
    *  'any', or one flag. On a database without the view (migration 141) the
    *  list throws IntegrityFilterUnavailableError rather than ignore it. */
   integrity?: IntegrityFilter | null;
+  /**
+   * Restrict to sessions whose version record has this config_hash (PRD R1,
+   * session_config_records, migration 140). While the migration is not
+   * applied no session has a record, so the filter matches nothing.
+   */
+  configHash?: string | null;
 }
+
+/** AND-clause for SessionListFilters.configHash. */
+function configHashClause(placeholder: string): string {
+  return `
+        AND EXISTS (SELECT 1 FROM session_config_records scr
+                     WHERE scr.session_id = ts.session_id AND scr.config_hash = ${placeholder})`;
+}
+
+/** undefined_table / undefined_column: migration 140 is not applied here. */
+const isConfigRecordMigrationMissing = (err: unknown): boolean => {
+  const code = (err as { code?: string } | null)?.code;
+  return code === '42P01' || code === '42703';
+};
+
+/** The error names session_config_records (and so not the integrity view). */
+const namesConfigRecords = (err: unknown): boolean =>
+  /session_config_records|scr\./.test(String((err as { message?: string } | null)?.message ?? ''));
 
 /** The integrity clause of a list query (empty when no filter was asked for). */
 function integrityClause(f: SessionListFilters): string {
@@ -117,6 +140,19 @@ async function integrityAware<T>(f: SessionListFilters, run: () => Promise<T>): 
   }
 }
 
+/** Run a list query; one that used the config-hash filter on a database
+ *  without session_config_records (migration 140) matches nothing, because
+ *  there no session has a record. */
+async function configRecordAware<T>(f: SessionListFilters, empty: T, run: () => Promise<T>): Promise<T> {
+  if (!f.configHash) return run();
+  try {
+    return await run();
+  } catch (err) {
+    if (isConfigRecordMigrationMissing(err) && namesConfigRecords(err)) return empty;
+    throw err;
+  }
+}
+
 /** One page of sessions matching the filters, with per-session message stats.
  *  scopeTherapistId (caseload RBAC): when set, restrict to the care-team
  *  member's assigned clients; null/undefined = unscoped, today's SQL.
@@ -127,7 +163,9 @@ export function listSessions(
   scopeTherapistId?: number | null,
   orgId?: number | null,
 ): Promise<AdminSessionRow[]> {
-  return integrityAware(f, () => listSessionsQuery(f, scopeTherapistId, orgId));
+  return integrityAware(f, () =>
+    configRecordAware(f, [] as AdminSessionRow[], () => listSessionsQuery(f, scopeTherapistId, orgId)),
+  );
 }
 
 async function listSessionsQuery(
@@ -145,6 +183,10 @@ async function listSessionsQuery(
     extraParams.push(orgId);
     scopeClause += `
         AND ${ownerOrgScopeSql(`$${16 + extraParams.length}`, 'ts.user_id')}`;
+  }
+  if (f.configHash) {
+    extraParams.push(f.configHash);
+    scopeClause += configHashClause(`$${16 + extraParams.length}`);
   }
   scopeClause += integrityClause(f);
   const result = await pool.query(
@@ -219,7 +261,7 @@ async function listSessionsQuery(
       f.crisisSeverity, // $14
       f.durations, // $15
       f.userId ?? null, // $16
-      ...extraParams, // $17+ (caseload scope and/or org scope, when present)
+      ...extraParams, // $17+ (caseload scope, org scope, config hash, when present)
     ],
   );
   return result.rows;
@@ -235,7 +277,7 @@ export function countSessions(
   scopeTherapistId?: number | null,
   orgId?: number | null,
 ): Promise<number> {
-  return integrityAware(f, () => countSessionsQuery(f, scopeTherapistId, orgId));
+  return integrityAware(f, () => configRecordAware(f, 0, () => countSessionsQuery(f, scopeTherapistId, orgId)));
 }
 
 async function countSessionsQuery(
@@ -253,6 +295,10 @@ async function countSessionsQuery(
     extraParams.push(orgId);
     scopeClause += `
       AND ${ownerOrgScopeSql(`$${11 + extraParams.length}`, 'ts.user_id')}`;
+  }
+  if (f.configHash) {
+    extraParams.push(f.configHash);
+    scopeClause += configHashClause(`$${11 + extraParams.length}`);
   }
   scopeClause += integrityClause(f);
   const result = await pool.query<{ total: string }>(
@@ -287,7 +333,7 @@ async function countSessionsQuery(
       f.crisisFlagged,
       f.crisisSeverity,
       f.userId ?? null,
-      ...extraParams, // $12+ (caseload scope and/or org scope, when present)
+      ...extraParams, // $12+ (caseload scope, org scope, config hash, when present)
     ],
   );
   return parseInt(result.rows[0].total);
