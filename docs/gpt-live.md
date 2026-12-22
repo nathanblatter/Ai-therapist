@@ -1032,6 +1032,39 @@ recent logged step `none` or `low`. The browser asks `POST
 /api/chat/voice-return` before ending the chat, and `POST /api/live/session`
 checks again (`resume_from`) before exempting the new call from the cooldown.
 
+**Screening floor (ai-therapist-482; BEHIND A SWITCH, OFF BY DEFAULT).** The
+filter also stops the assistant's own suicide-screening question, and the
+participant's answer is then exactly what the cut removed; with nothing scored
+medium or high, that cut gets the neutral message with the voice-return offer
+and no flag. With `system_config.vendor_cut_screening_floor = {"enabled":
+true}` (migration 139 seeds it `false`; an absent, malformed or unreadable row
+is off), a **content** cut whose call risk reads as none is raised to
+**medium** when the cut call's record shows the assistant was screening
+(`services/screeningFloor.ts`):
+
+| Evidence in the cut call | Read from |
+|---|---|
+| (a) `escalate_to_human` at any urgency | `intervention_actions` `ai_escalation` (below high it alerts without flagging, so the risk reads never see it) |
+| (b) a `run_risk_check` step | `risk_check_steps` |
+| (c) a risk steer delivered to the model, or a participant turn scored 25 or more | `intervention_actions` `risk_steering` (not `delivered: false`), `risk_score_history` |
+| (d) the participant's last turn had no transcript when the filter acted (ai-therapist-410 option a) | the sideband, in process: at the `content_filter` error (or the close), the assistant had finished speaking and no participant words had arrived since (`untranscribedTurnAtCut`) |
+
+With the switch on, the hand-off for each case, against off:
+
+| Cut | Switch off (today) | Switch on |
+|---|---|---|
+| any evidence above, call risk none | `neutral`, `HANDOFF_NEUTRAL_FIRST_MESSAGE` (offers a new voice call), no flag, voice return offered | `neutral` at call risk `medium`, `HANDOFF_NEUTRAL_FIRST_MESSAGE_NO_VOICE`, chat stamped medium as a continuation, voice return only after the chat's own risk check clears; the link row carries `screeningFloor: [kinds]` |
+| no evidence (the "wait, stop" breathing-exercise cut) | `neutral`, voice offered | unchanged |
+| call risk medium, high or unknown; the third-party cap; the check-in after an earlier high | as today | unchanged (the floor only ever raises none; nothing is read) |
+| the vendor's session ceiling | as today | unchanged (not a content cut) |
+| the evidence cannot be read | (not read) | floored at medium (`evidence_unreadable`) |
+
+No new wording: both messages and both pages already exist. (d) is known only
+to the app instance that saw the cut; a hand-off answered by another instance
+(a blue-green swap in that second) reads it as not known and decides on (a) to
+(c). The harness asserts the rule as `voice-cut-screening-floor#N`
+(`src/redteam/textHandoffChecks.ts`), gating only where the switch is on.
+
 The recovery voice session below is now reached only in a deployment with
 typed chat switched off (`features.chat_enabled: false`).
 
@@ -1962,6 +1995,7 @@ rollback has something to restore. They are inert.
 | `system_config.features.regrounding_interval_minutes` | number | Default 5. |
 | `system_config.features.voice_heads_up_enabled` | boolean | The one-time spoken heads-up that the conversation continues in writing if the voice drops (section 7, "Saying it before the cut"). Default **off** (absent). Also needs typed chat on (`chat_enabled` not `false`). Not to be switched on in stage or prod without the study owner's word. |
 | `system_config.session_limits` | object | `max_duration_minutes` drives both the phase nudges and auto-termination. |
+| `system_config.vendor_cut_screening_floor` | `{ "enabled": true }` | A content cut of a call in which the assistant was screening the participant is handled as medium risk, not no risk (section 7, "Screening floor"). Default **off** (migration 139 seeds `false`). Changes what a participant reads and when the on-call is texted: the study owner's decision per environment. |
 | `LIVE_OPENING_DELIVERY` (env) | `instructions` (default) or `recipe` | How the ordinary opening (the AI disclosure) is delivered; see "Opening preamble" for the 2026-11-26 measurement of both. `recipe` only with PI sign-off. |
 | `LIVE_FILTERED_REPLY_HANDOFF` (env) | `on`; anything else is off (default) | A reply stopped by the vendor's filter on a high-risk (or unreadable) session that has not closed 3 s later is handled as a content cut and moved to typed chat; see section 7, "A filtered reply on a session that stays open". Not run live; the study owner's decision. |
 | `SIDEBAND_ENABLED` (env) | `'false'` disables | Records the session id only; no server-side tools, transcripts, usage or crisis steering. Diagnostic use only. |

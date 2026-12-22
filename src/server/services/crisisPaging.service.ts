@@ -62,6 +62,13 @@ import {
 } from '../db/paging.queries.js';
 import { field, page, renderPage, type PageField, type PageMessage } from '../utils/pageMessage.js';
 import { knownSessionParticipant } from '../utils/sessionAccounts.js';
+import {
+  readScreeningEvidenceKinds,
+  readScreeningFloor,
+  screeningFloorApplies,
+  screeningFloorEnabled,
+  type ScreeningEvidenceKind,
+} from './screeningFloor.js';
 
 const log = createLogger('crisisPaging');
 
@@ -1499,7 +1506,19 @@ async function performSilenceCheck(sessionId: string, cutAt: number): Promise<Si
   // Their risk as it stands now. There was no flag at the cut, but the turn
   // the filter cut on may have been scored since (the assessor answers a
   // second or two after the vendor closes the session).
-  const peak = await resolveIncidentPeak(sessionId, { flagged: false, severity: null });
+  let peak = await resolveIncidentPeak(sessionId, { flagged: false, severity: null });
+  // The screening floor (services/screeningFloor.ts), off unless switched on.
+  // The level is the lowest either way; what changes is that the text and the
+  // record say medium, not "nothing flagged", when the cut call shows the
+  // assistant was screening.
+  let screeningFloor: ScreeningEvidenceKind[] | null = null;
+  if (peak.severity === 'none') {
+    const floor = await readScreeningFloor(sessionId);
+    if (floor.enabled && screeningFloorApplies(floor)) {
+      screeningFloor = floor.kinds;
+      peak = { severity: 'medium', riskScore: null };
+    }
+  }
   const decision = await dispatchPage({
     sessionId,
     kind: 'vendor_cut',
@@ -1511,6 +1530,7 @@ async function performSilenceCheck(sessionId: string, cutAt: number): Promise<Si
       peakSeverity: peak.severity,
       trigger: 'participant_silent_after_cut',
       ...(peak.subject && peak.subject !== 'own' ? { ownSeverity: peak.ownSeverity ?? 'none' } : {}),
+      ...(screeningFloor ? { screeningFloor, assessedSeverity: 'none' } : {}),
     },
     summary:
       'the vendor content filter ended this voice session and the participant has not spoken in any session ' +
@@ -1847,6 +1867,24 @@ export async function resolveIncidentPeak(
   }
 }
 
+/** Longest a content cut's page waits, with the screening floor on, for the
+ *  cut call's last participant turn to be scored (the hand-off's wait,
+ *  textHandoff.service HANDOFF_SCORING_WAIT_MS). */
+export const VENDOR_CUT_SCORING_WAIT_MS = 3_000;
+
+/** Wait for the cut call's last participant turn to be scored. True when a
+ *  turn may have been scored in the meantime (re-read the peak). Never throws. */
+async function waitForCutTurnScored(sessionId: string): Promise<boolean> {
+  try {
+    const { sidebandManager } = await import('./sidebandManager.service.js');
+    await sidebandManager.waitForUserTurnsScored(sessionId, VENDOR_CUT_SCORING_WAIT_MS);
+    return true;
+  } catch (err) {
+    log.error({ err }, `[paging] could not wait for ${sessionId.substring(0, 12)}... to finish scoring`);
+    return true;
+  }
+}
+
 /**
  * The voice vendor ended a session: its content filter ('content_filter') or
  * its session ceiling during a high flag ('expired'; the caller only reports
@@ -1866,6 +1904,11 @@ export async function resolveIncidentPeak(
  *           later high flag is a higher level and still pages at once.
  *   none    no SMS at the cut: a record for review and a live admin
  *           notification, then runVendorCutSilenceCheck 3 minutes later.
+ *           With the screening floor switched on (services/screeningFloor.ts,
+ *           ai-therapist-482; off by default), a none cut in a call where the
+ *           assistant was screening the participant is paged as medium
+ *           instead, with the medium wording above, and no silence check is
+ *           armed for it.
  */
 export async function pageVendorTermination(input: {
   sessionId: string;
@@ -1899,7 +1942,28 @@ export async function pageVendorTermination(input: {
       });
     }
 
-    const peak = await resolveIncidentPeak(sessionId, { flagged: input.flagged, severity: input.severity });
+    let peak = await resolveIncidentPeak(sessionId, { flagged: input.flagged, severity: input.severity });
+    // The screening floor (services/screeningFloor.ts), off unless switched
+    // on: a cut whose participant risk reads as none, in a call where the
+    // assistant was screening them, pages as medium.
+    let screeningFloor: ScreeningEvidenceKind[] | null = null;
+    if (peak.severity === 'none' && (await screeningFloorEnabled())) {
+      // First give the turn the vendor cut on the moment the text hand-off
+      // also gives it (the assessor answers a second or two after the close),
+      // so the page and the hand-off judge the same record: a turn that
+      // scores high in that time pages high now, once, instead of a medium
+      // page now and a high one seconds later.
+      if (await waitForCutTurnScored(sessionId)) {
+        peak = await resolveIncidentPeak(sessionId, { flagged: input.flagged, severity: input.severity });
+      }
+      if (peak.severity === 'none') {
+        const kinds = await readScreeningEvidenceKinds(sessionId);
+        if (kinds.length > 0) {
+          screeningFloor = kinds;
+          peak = { severity: 'medium', riskScore: null };
+        }
+      }
+    }
     const level = vendorCutLevel(peak.severity);
     if (level === null) {
       const summary =
@@ -1957,8 +2021,12 @@ export async function pageVendorTermination(input: {
         cause,
         peakSeverity: peak.severity,
         ...(peak.subject && peak.subject !== 'own' ? { ownSeverity: peak.ownSeverity ?? 'none' } : {}),
+        ...(screeningFloor ? { screeningFloor, assessedSeverity: 'none' } : {}),
       },
-      summary: `the vendor content filter ended this voice session; ${peakWords(peak, 'before the cut')}.`,
+      summary: screeningFloor
+        ? 'the vendor content filter ended this voice session while the assistant was screening the participant ' +
+          `(${screeningFloor.join(', ')}); no medium or high score, paged as medium by the screening floor.`
+        : `the vendor content filter ended this voice session; ${peakWords(peak, 'before the cut')}.`,
       buildMessage: (ctx) => composeVendorCutPage(sessionId, peak, ctx),
     });
   } catch (err) {

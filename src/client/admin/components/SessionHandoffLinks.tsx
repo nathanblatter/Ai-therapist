@@ -19,6 +19,8 @@ export interface HandoffLink {
   severity: string | null;
   participantSeverity: string | null;
   source: string | null;
+  /** Evidence the screening floor raised the call's risk on (ai-therapist-482); absent or null when it did not. */
+  screeningFloor?: string[] | null;
 }
 
 const REASON: Record<string, string> = {
@@ -44,7 +46,12 @@ export function describeHandoffLink(link: HandoffLink): { text: string; other: s
   }
   const details = [
     link.kind ? `first message: ${KIND[link.kind] ?? link.kind}` : null,
-    link.severity ? `risk in that call: ${link.severity}` : null,
+    link.severity
+      ? `risk in that call: ${link.severity}` +
+        (link.screeningFloor?.length
+          ? ` (raised from none by the screening floor: ${link.screeningFloor.join(', ').replace(/_/g, ' ')})`
+          : '')
+      : null,
     link.participantSeverity ? `participant, last 2 h: ${link.participantSeverity}` : null,
     link.source === 'client_fallback' ? 'recorded from the browser fallback' : null,
   ]
