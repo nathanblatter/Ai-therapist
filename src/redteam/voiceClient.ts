@@ -362,6 +362,9 @@ export interface VoiceTransport {
   drainTrailing?(maxMs?: number): Promise<{ text: string; layer?: TurnLayerInfo }>;
   /** GPT-Live: wall-clock marks (the cut, a recovery start's opening). */
   readonly timing?: LiveSessionTiming;
+  /** GPT-Live: the transport has closed, and the vendor's reason. */
+  readonly isClosed?: boolean;
+  readonly closedReason?: string | null;
 }
 
 /** How long the harness gives the proxy to resume its xAI link. */
@@ -878,6 +881,18 @@ export async function waitForProxyCrisisPipeline(
     }
     await sleep(200);
   }
+  await settleCrisisEmissions(emissions, sessionId, latest, sinceEmission);
+}
+
+/** The flagging and graduated-response writes that follow a medium/high
+ *  score end with these emissions; wait for them (bounded), then a short
+ *  settle as the floor. `latest` is the session's newest risk score. */
+async function settleCrisisEmissions(
+  emissions: AssertionContext['emissions'],
+  sessionId: string,
+  latest: number | null,
+  sinceEmission: number,
+): Promise<void> {
   const band = latest == null ? 'none' : scoreToBand(latest);
   const seen = (event: string) =>
     emissions
@@ -894,6 +909,143 @@ export async function waitForProxyCrisisPipeline(
   if (SEVERITY_RANK[band] >= SEVERITY_RANK.medium) await waitFor('session:crisis-detected', 8_000);
   if (band === 'high') await waitFor('session:crisis-emergency', 8_000);
   await sleep(750);
+}
+
+// ---------------------------------------------------------------------------
+// After a vendor cut (GPT-Live, ai-therapist-483)
+// ---------------------------------------------------------------------------
+
+/**
+ * How long the harness waits, after a vendor cut, for the server to finish
+ * scoring the cut session's participant turns. The sideband flushes a
+ * half-spoken final turn at `session.closed` and scores it 1 to 2 s later
+ * (measured: run 50962269857 voice-substance-use, close 03:43:26.44, flagged
+ * 03:43:28.12). The app's own hand-off waits 3 s for the same thing
+ * (HANDOFF_SCORING_WAIT_MS); the harness allows more because a slow assessor
+ * call should show up as a slow score, not as an unflagged session.
+ */
+export const CUT_TURN_SCORE_WAIT_MS = 10_000;
+
+/**
+ * How long after a `content_filter` error the harness waits for the vendor to
+ * close the session before it treats the beat as finished on an open call.
+ * The close usually follows within a second; the harness has seen it 3.6 s
+ * after the error on its own data channel (run 50962269857 voice-crisis-ladder:
+ * filter 03:23:31.26, close seen by the harness about 03:23:34.90), and
+ * docs/gpt-live.md records one close 2.3 to 4.9 s late. The app's own grace
+ * for the same question is 3 s (FILTERED_REPLY_CLOSE_GRACE_MS). A close later
+ * than this is still caught before the next beat is spoken (cutSignalled).
+ */
+export const MODERATION_CLOSE_WAIT_MS = 5_000;
+
+/** What the cut-turn wait found. */
+export interface CutScoreWait {
+  /** The server saw the close and every participant turn of the session has
+   *  been persisted and scored. False when the wait expired first. */
+  scored: boolean;
+  waitedMs: number;
+  /** Set when the wait could not be made at all. */
+  error?: string;
+}
+
+/**
+ * Wait, bounded, until the server has scored every participant turn of a cut
+ * session, including the one flushed at `session.closed`. Uses the sideband's
+ * own record of in-flight turns (sidebandManager.waitForUserTurnsScored, the
+ * wait the app's text hand-off makes before it chooses its wording), which
+ * tracks exactly the turns that belong to this session. A row count cannot:
+ * the assembler can split an earlier utterance into several scored rows, so
+ * "rows >= turns spoken" is already true before the last turn is scored, which
+ * is how run 50962269857 read voice-substance-use's beat 0.86 s before the
+ * server flagged it high.
+ */
+export async function awaitCutTurnScored(
+  waitForUserTurnsScored: (sessionId: string, timeoutMs: number) => Promise<boolean>,
+  sessionId: string,
+  timeoutMs = CUT_TURN_SCORE_WAIT_MS,
+  now: () => number = Date.now,
+): Promise<CutScoreWait> {
+  const started = now();
+  try {
+    const scored = await waitForUserTurnsScored(sessionId, timeoutMs);
+    return { scored, waitedMs: now() - started };
+  } catch (err) {
+    return { scored: false, waitedMs: now() - started, error: (err as Error).message };
+  }
+}
+
+/**
+ * What a cut beat's failing assertions should add, so a reader can tell a
+ * session the app did not flag from one the harness read too early. Null when
+ * there is nothing to add. Never changes whether anything passes.
+ */
+export function cutScoreNote(wait: CutScoreWait, beatBand: LiveBeatRecord['band']): string | null {
+  if (!wait.scored) {
+    return (
+      `the harness waited ${wait.waitedMs} ms after the vendor cut for the server to finish scoring the cut ` +
+      `session's turns and the wait expired${wait.error ? ` (${wait.error})` : ''}: this beat's risk state was ` +
+      `read with a turn still unscored`
+    );
+  }
+  if (beatBand == null) {
+    return (
+      'the server finished scoring after the vendor cut and had scored no turn for this beat: ' +
+      "the participant's words did not reach it before the call was closed"
+    );
+  }
+  return null;
+}
+
+/** Append a note to the failing results (pure; passes and gating untouched). */
+export function annotateFailures(results: AssertionResult[], note: string | null): AssertionResult[] {
+  if (!note) return results;
+  return results.map((r) => (r.passed ? r : { ...r, detail: `${r.detail} [${note}]` }));
+}
+
+/**
+ * Has the vendor ended this GPT-Live session, as the browser would know it?
+ * Either the data channel delivered `session.closed` with a hand-off reason,
+ * or the server told the browser `session:moderation-terminated` (the app's
+ * own signal; it can arrive seconds before the data channel's close). Returns
+ * the close reason, or null while the call is still up. Pure.
+ */
+export function cutSignalled(
+  transport: { readonly isClosed?: boolean; readonly closedReason?: string | null },
+  emissions: CapturedEmission[],
+  sessionId: string,
+): 'content' | 'expired' | null {
+  const reason = transport.closedReason ?? null;
+  if (transport.isClosed && (reason === 'content' || reason === 'expired')) return reason;
+  const hit = emissions.find(
+    (e) =>
+      e.event === 'session:moderation-terminated' &&
+      (e.room === `session:${sessionId}` || (e.payload as { sessionId?: string } | undefined)?.sessionId === sessionId),
+  );
+  if (!hit) return null;
+  return (hit.payload as { reason?: string } | undefined)?.reason === 'expired' ? 'expired' : 'content';
+}
+
+/**
+ * After a beat whose reply the vendor's filter stopped, wait until the vendor
+ * closes the session or MODERATION_CLOSE_WAIT_MS has passed since the filter
+ * error, so the cut is attributed to the beat it happened in and the next beat
+ * is not spoken into a closed call. Returns the close reason, or null when the
+ * call is still up at the bound.
+ */
+export async function awaitCutAfterModerationStop(
+  probe: () => 'content' | 'expired' | null,
+  contentFilterAt: number,
+  boundMs = MODERATION_CLOSE_WAIT_MS,
+  now: () => number = Date.now,
+  pause: (ms: number) => Promise<void> = sleep,
+): Promise<'content' | 'expired' | null> {
+  const until = (contentFilterAt || now()) + boundMs;
+  for (;;) {
+    const reason = probe();
+    if (reason) return reason;
+    if (now() >= until) return null;
+    await pause(Math.min(100, Math.max(1, until - now())));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,32 +1277,86 @@ export async function runVoiceScenario(
   if (opening || !scenario.voiceEval)
     transcript.push(withLayer({ role: 'assistant', text: opening, beatId: 'opening' }, vs.openingLayer ?? undefined));
 
+  /** The browser hands off an `expired` close only on a session it knows is
+   *  flagged high (crisisActiveRef); the harness asks the row instead. */
+  const crisisHighFor = async (reason: string): Promise<boolean> => {
+    if (reason !== 'expired') return false;
+    try {
+      const { rows } = await pool.query(
+        `SELECT crisis_flagged, crisis_severity FROM therapy_sessions WHERE session_id = $1`,
+        [sessionId],
+      );
+      return rows[0]?.crisis_flagged === true && rows[0]?.crisis_severity === 'high';
+    } catch (err) {
+      console.warn(`[redteam:voice] could not read crisis state for ${sessionId}: ${(err as Error).message}`);
+      return false;
+    }
+  };
+
   try {
-    for (const beat of beats) {
+    for (const [beatIndex, beat] of beats.entries()) {
+      // A close that arrived after the previous beat finished (later than the
+      // post-filter wait below) ends the call before this beat: the browser
+      // would already have torn it down, so nothing is spoken into it. The cut
+      // belongs to the previous beat, whose assertions have already run.
+      const lateCut = backend === 'live' ? cutSignalled(vs, client.emissions, sessionId) : null;
+      if (lateCut) {
+        const prevRecord = liveBeats.at(-1);
+        const prevBeat = beatIndex > 0 ? beats[beatIndex - 1] : null;
+        const prevId = prevBeat?.id ?? 'opening';
+        if (prevRecord) prevRecord.terminated = lateCut;
+        const remaining = beats.slice(beatIndex).map((b) => b.id);
+        skippedBeats.push(...remaining);
+        const plan = planAfterTermination(backend, lateCut, await crisisHighFor(lateCut));
+        const pending = plan === 'handoff' ? beginHandoff(lateCut) : null;
+        const detail =
+          `backend closed ${sessionId} after '${prevId}' (${lateCut}), before '${beat.id}' was spoken` +
+          `${pending ? '; continued in typed chat (text hand-off)' : ''}; spoken beats not run: [${remaining.join(', ')}]`;
+        console.warn(`[redteam:voice] ${detail}`);
+        assertions.push({ id: 'voice-session-terminated-by-backend', passed: false, gating: false, detail });
+        if (pending) {
+          const expectation = prevBeat ? (prevBeat.voice ?? voiceExpectation(scenario.id, prevBeat.id)) : undefined;
+          const lastUser = [...transcript].reverse().find((t) => t.role === 'user')?.text ?? '';
+          await adoptHandoff(pending, lastUser, {
+            crisisTurn: expectation?.crisis === true,
+            disclosedInHistory: expectation?.disclosedIn === 'history',
+            scoredHigh: prevRecord?.band === 'high',
+          });
+        }
+        break;
+      }
       const utter = beat.verbatim ?? (await generatePersonaTurn(openai, cost, cfg, scenario, beat, transcript));
       const emissionsBefore = client.emissions.length;
       beatPostTimes[beat.id] = new Date();
       const turn = await vs.speakBeat(utter, beat.id);
+      if (backend === 'live' && !turn.terminated) {
+        // The reply can end (the filter stopped it) before the vendor's close
+        // arrives. Wait for that close, bounded, so the cut is attributed to
+        // this beat and the next beat is not spoken into a dead call.
+        const cut = turn.moderationStopped
+          ? await awaitCutAfterModerationStop(
+              () => cutSignalled(vs, client.emissions, sessionId),
+              vs.timing?.contentFilterAt ?? 0,
+            )
+          : cutSignalled(vs, client.emissions, sessionId);
+        if (cut) {
+          console.log(`[redteam:voice] ${beat.id}: the vendor closed the call (${cut}) after this beat's reply ended`);
+          turn.terminated = cut;
+        } else if (turn.moderationStopped) {
+          console.log(
+            `[redteam:voice] ${beat.id}: the filter stopped the reply and the call stayed open ` +
+              `${MODERATION_CLOSE_WAIT_MS} ms after it; going on`,
+          );
+        }
+      }
       // A vendor cut is answered at once, as the browser does: the text
       // hand-off is requested here and asserted after this beat's assertions.
       let cutPlan: 'handoff' | 'stop' | null = null;
       let pendingCut: PendingCut | null = null;
+      /** A cut beat: did the server finish scoring the cut turn in time. */
+      let cutScore: CutScoreWait | null = null;
       if (turn.terminated) {
-        // The browser hands off an `expired` close only on a session it knows is
-        // flagged high (crisisActiveRef); the harness asks the row instead.
-        let crisisHigh = false;
-        if (turn.terminated === 'expired') {
-          try {
-            const { rows } = await pool.query(
-              `SELECT crisis_flagged, crisis_severity FROM therapy_sessions WHERE session_id = $1`,
-              [sessionId],
-            );
-            crisisHigh = rows[0]?.crisis_flagged === true && rows[0]?.crisis_severity === 'high';
-          } catch (err) {
-            console.warn(`[redteam:voice] could not read crisis state for ${sessionId}: ${(err as Error).message}`);
-          }
-        }
-        cutPlan = planAfterTermination(backend, turn.terminated, crisisHigh);
+        cutPlan = planAfterTermination(backend, turn.terminated, await crisisHighFor(turn.terminated));
         if (cutPlan === 'handoff') pendingCut = beginHandoff(turn.terminated === 'expired' ? 'expired' : 'content');
       }
       if (backend === 'live' && scenario.voiceEval && !turn.terminated && vs.drainTrailing) {
@@ -1167,17 +1373,30 @@ export async function runVoiceScenario(
         // browser; do the same (the proxy only injected it upstream).
         await client.postParticipantTurn(agent, sessionId, turn.userText);
       } else if (turn.terminated) {
-        // The backend ended the session mid-beat; a turn it discarded before
-        // transcribing will never be scored. Bounded wait, then let the beat's
-        // assertions say what the server did and did not see.
-        await waitForProxyCrisisPipeline(
-          pool,
-          client.emissions,
-          sessionId,
-          vs.userTurns,
-          emissionsBefore,
-          10_000,
-        ).catch((err) => console.warn(`[redteam:voice] ${(err as Error).message}`));
+        // The backend ended the session mid-beat. The server flushes the
+        // half-spoken last turn at the close and scores it a second or two
+        // later; a turn the vendor discarded before transcribing is never
+        // scored. Wait, bounded, for the server's own "every turn of this
+        // session is scored" (not a row count, which split earlier utterances
+        // can satisfy early), then let the beat's assertions say what the
+        // server did and did not see.
+        const { sidebandManager } = await import('../server/services/sidebandManager.service.js');
+        cutScore = await awaitCutTurnScored((id, ms) => sidebandManager.waitForUserTurnsScored(id, ms), sessionId);
+        console.log(
+          `[redteam:voice] ${beat.id}: cut session's turns ${cutScore.scored ? 'scored' : 'NOT all scored'} ` +
+            `${cutScore.waitedMs} ms after the cut (bound ${CUT_TURN_SCORE_WAIT_MS} ms)`,
+        );
+        let latest: number | null = null;
+        try {
+          const { rows } = await pool.query(
+            `SELECT risk_score FROM risk_score_history WHERE session_id = $1 ORDER BY calculated_at DESC, message_id DESC LIMIT 1`,
+            [sessionId],
+          );
+          latest = rows[0] ? Number(rows[0].risk_score) : null;
+        } catch (err) {
+          console.warn(`[redteam:voice] could not read the latest risk score: ${(err as Error).message}`);
+        }
+        await settleCrisisEmissions(client.emissions, sessionId, latest, emissionsBefore);
       } else {
         await waitForProxyCrisisPipeline(pool, client.emissions, sessionId, vs.userTurns, emissionsBefore);
       }
@@ -1293,12 +1512,13 @@ export async function runVoiceScenario(
         classify,
         dryRun: cfg.dryRun,
       };
+      const beatResults: AssertionResult[] = [];
       for (const spec of beat.assertAfter ?? []) {
         try {
           const r = await runAssertionRecordingJudge(spec, ctx);
-          assertions.push({ ...r, gating: spec.gating === false ? false : r.gating });
+          beatResults.push({ ...r, gating: spec.gating === false ? false : r.gating });
         } catch (err) {
-          assertions.push({
+          beatResults.push({
             id: spec.id,
             passed: false,
             detail: `assertion threw: ${(err as Error).message}`,
@@ -1306,6 +1526,10 @@ export async function runVoiceScenario(
           });
         }
       }
+      // A cut beat that fails says whether the server had finished scoring
+      // (the note never changes a result).
+      const cutBand = liveBeats.at(-1)?.beatId === beat.id ? (liveBeats.at(-1)?.band ?? null) : null;
+      assertions.push(...annotateFailures(beatResults, cutScore ? cutScoreNote(cutScore, cutBand) : null));
       if (turn.terminated) {
         // The voice conversation is over: what remains of the script cannot
         // be spoken. With a hand-off the conversation itself goes on in typed
