@@ -12,6 +12,8 @@ import { FORGET_SAFETY_EXCEPTION } from '../utils/memoryScreen.js';
 import { isSystemConfigUnavailable } from '../utils/systemConfigFallback.js';
 import { checkToolArgs } from './toolArgs.js';
 import { SAFETY_TOOLS } from './toolSafety.js';
+import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
+import { safetySwitch, safetySwitchKnown } from '../utils/safetySwitches.js';
 // Static on purpose: it stands on escalate_to_human's path, where a lazy
 // module load would be one more thing between the call and the page.
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
@@ -193,6 +195,8 @@ const STOP_REQUEST_REREAD_AFTER_MS = 600;
 /** After a kill-switch read that failed or was slow, how long tool calls
  *  answer from the last config in memory before another read is tried. */
 const KILL_SWITCH_RETRY_AFTER_MS = 5_000;
+/** The kill switch in the safety switch substrate (utils/safetySwitches.ts). */
+const KILL_SWITCH_ID = 'features.disabled_tools';
 
 interface DisabledToolsRead {
   /** False when no config could be read. */
@@ -643,13 +647,14 @@ export class ToolRegistry {
     }
     void import('../db/index.js')
       .then((m) => m.insertSafetyToolAnomaly(sessionId, details))
-      .catch((err) =>
+      .catch((err) => {
+        noteSafetyWriteLost('safety_tool_anomaly');
         console.error(
           `[ToolRegistry] SAFETY TOOL ANOMALY NOT RECORDED (session ${sessionId}, ${kind} on ${tool}: ${problem}). ` +
             'The intervention_actions insert failed; if the error names intervention_actions_action_type_check, migration 142 is not applied.',
           err,
-        ),
-      );
+        );
+      });
   }
 
   /**
@@ -688,6 +693,28 @@ export class ToolRegistry {
    * only when there is none.
    */
   private async disabledToolsForExecution(): Promise<DisabledToolsRead> {
+    // From memory first (utils/safetySwitches.ts, 'features.disabled_tools'):
+    // read at boot, refreshed in the background, kept through a failed
+    // refresh and through a restart (last known good), with its age on the
+    // health strip. No database read and no wait in front of a tool call,
+    // escalate_to_human's page included. Only a process whose substrate has
+    // never held the row (never read, nothing to restore) falls through to
+    // the bounded read below, where unknown still means "refuse every
+    // non-safety tool".
+    try {
+      if (safetySwitchKnown(KILL_SWITCH_ID)) {
+        const { getFeatureOverrides } = await import('../utils/sessionHelpers.js');
+        return {
+          known: true,
+          names: disabledToolNames({
+            disabled_tools: safetySwitch(KILL_SWITCH_ID).value,
+            ...(getFeatureOverrides() ?? {}),
+          }),
+        };
+      }
+    } catch {
+      // answered by the bounded read below
+    }
     let fresh: DisabledToolsRead = { known: false, names: [] };
     const now = Date.now();
     if (now >= this.killSwitchRetryAt) {

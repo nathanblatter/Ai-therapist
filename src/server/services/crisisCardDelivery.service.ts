@@ -58,7 +58,13 @@ import { isPagerBlankedHarnessProcess } from '../utils/pagerBlankedProcess.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { createLogger } from '../utils/logger.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
-import { getSystemConfigByKey } from '../db/config.queries.js';
+import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
+import {
+  _readSafetySwitchesInTests,
+  refreshSafetySwitches,
+  safetySwitchOn,
+  startSafetySwitchRefresh,
+} from '../utils/safetySwitches.js';
 import { VOICE_MEDIUM_RESOURCES_EVENT } from '../../shared/crisisCardEvents.js';
 import {
   CARD_CLOSED_UNSEEN,
@@ -176,10 +182,10 @@ export function _resetCardDeliveryForTests(): void {
   sweepTimer = null;
   recordMissingUntil = 0;
   lastMissingLogAt = 0;
-  switchValue = null;
-  switchRefreshStarted = false;
-  if (switchTimer) clearInterval(switchTimer);
-  switchTimer = null;
+  // The switch is held by the safety switch substrate: forget it there, and
+  // let its refresh read (through the mocked config query) only while this
+  // test file has delivery on, as the reader this module used to have did.
+  if (process.env.VITEST) _readSafetySwitchesInTests(enabledInTests);
 }
 
 // ---- the switch ---------------------------------------------------------------
@@ -192,18 +198,13 @@ export function _resetCardDeliveryForTests(): void {
  *   - the card is drawn above every overlay that does not carry the numbers;
  *   - a card the browser received but never displayed is opened again when
  *     it is re-sent.
- * Read like the other safety switches (unknownTurnFloor.ts): from memory,
- * refreshed in the background, one bounded read at a time, the last value
- * standing when a read fails, and off until a read has said otherwise. No
- * read of it sits in front of a card: the card is sent first.
+ * Answered from memory by the safety switch substrate
+ * (utils/safetySwitches.ts), like every other safety switch: read before the
+ * server accepts traffic, refreshed in the background, the last value
+ * standing when a read fails (through a restart too). No read of it sits in
+ * front of a card: the card is sent first.
  */
 export const CARD_REDELIVERY_CONFIG_KEY = 'crisis_card_redelivery';
-const SWITCH_REFRESH_MS = 15_000;
-const SWITCH_TIMEOUT_MS = 1_000;
-let switchValue: boolean | null = null;
-let switchRefreshStarted = false;
-let switchTimer: ReturnType<typeof setInterval> | null = null;
-let switchInFlight: Promise<void> | null = null;
 
 function bounded<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -217,57 +218,22 @@ function bounded<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
   ]).finally(() => clearTimeout(timer));
 }
 
-/** Read the switch now. One read in flight at a time. Never throws. */
+/** Read the safety switches now (the substrate's one refresh). Never throws. */
 export function refreshCardRedeliverySwitch(): Promise<void> {
   if (disabled()) return Promise.resolve();
-  if (switchInFlight) return switchInFlight;
-  const flight = (async () => {
-    try {
-      const row = await bounded(
-        getSystemConfigByKey(CARD_REDELIVERY_CONFIG_KEY),
-        SWITCH_TIMEOUT_MS,
-        `the ${CARD_REDELIVERY_CONFIG_KEY} read`,
-      );
-      let parsed: unknown = row?.config_value;
-      if (typeof parsed === 'string') {
-        try {
-          parsed = JSON.parse(parsed) as unknown;
-        } catch {
-          parsed = null; // a row that is not JSON is a malformed switch: off
-        }
-      }
-      const on = (parsed as { enabled?: unknown } | null | undefined)?.enabled === true;
-      if (switchValue !== on && (on || switchValue !== null)) {
-        log.warn(`switch ${CARD_REDELIVERY_CONFIG_KEY} is now ${on ? 'ON' : 'off'}`);
-      }
-      switchValue = on;
-    } catch (err) {
-      log.warn(
-        { err },
-        `could not read ${CARD_REDELIVERY_CONFIG_KEY}; keeping it ${switchValue === true ? 'ON (last value read)' : 'off'}`,
-      );
-    }
-  })().finally(() => {
-    if (switchInFlight === flight) switchInFlight = null;
-  });
-  switchInFlight = flight;
-  return flight;
+  return refreshSafetySwitches().then(() => undefined);
 }
 
-/** Start the background refresh (boot, or the first question asked). Idempotent. */
+/** Start the background refresh (the substrate's; index.ts boots it). Idempotent. */
 export function startCardRedeliverySwitchRefresh(): void {
-  if (disabled() || switchRefreshStarted) return;
-  switchRefreshStarted = true;
-  switchTimer = setInterval(() => void refreshCardRedeliverySwitch(), SWITCH_REFRESH_MS);
-  if (typeof switchTimer.unref === 'function') switchTimer.unref();
-  void refreshCardRedeliverySwitch();
+  if (disabled()) return;
+  startSafetySwitchRefresh();
 }
 
 /** Is re-presentation on, as last read? Synchronous, from memory, never throws. */
 export function crisisCardRedeliveryOn(): boolean {
   if (disabled()) return false;
-  if (!switchRefreshStarted) startCardRedeliverySwitchRefresh();
-  return switchValue === true;
+  return safetySwitchOn(CARD_REDELIVERY_CONFIG_KEY);
 }
 
 // ---- the cards in memory ------------------------------------------------------
@@ -818,6 +784,7 @@ function retryAck(sessionId: string, keys: string[], source: string, index: numb
   if (index >= ACK_RECORD_RETRY_MS.length) {
     // LOUD, and specific: this is the one write that says a participant saw
     // the crisis numbers.
+    noteSafetyWriteLost('crisis_card_shown');
     console.error(
       `[CrisisCardDelivery] the confirmation that the crisis card was SHOWN for ${short(sessionId)} is NOT RECORDED ` +
         `after ${index + 1} attempts (${source}; ${keys.length} card(s)). The card was shown; the session trace ` +
@@ -1080,6 +1047,7 @@ export async function settleNotShown(input: {
         const { markCardNotShownAlertSent } = await queries();
         await bounded(markCardNotShownAlertSent(emitKey), CARD_DB_TIMEOUT_MS, 'the record of the staff alert');
       } catch (err) {
+        noteSafetyWriteLost('crisis_card_shown');
         console.error(
           `[CrisisCardDelivery] the staff alert for the unconfirmed crisis card of ${short(sessionId)} WAS SENT but is ` +
             'NOT RECORDED as sent; the panel will say it is not recorded and it may be sent again.',

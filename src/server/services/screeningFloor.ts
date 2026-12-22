@@ -53,13 +53,15 @@
 // every later cut of the voice call started from it.
 //
 // The switch: system_config.vendor_cut_screening_floor = {"enabled": true}.
-// Only a literal true turns it on; an absent row, a malformed value or a
-// failed read is off (the behaviour before this rule). Read uncached on each
-// content cut, which is rare, so a change applies to the next cut. With it on,
-// a failed EVIDENCE read floors (fails toward care, like every other risk read
-// in the hand-off and paging paths).
+// Only a literal true turns it on; an absent row or a malformed value is off.
+// It is answered FROM MEMORY (utils/safetySwitches.ts): no database read and
+// no wait stands in front of the cut decision, and a database that cannot be
+// read at the cut (which is when it is most likely to be slow) leaves the
+// switch as it was last read, across a restart too. A change applies within
+// SAFETY_SWITCH_REFRESH_MS. With it on, a failed EVIDENCE read floors (fails
+// toward care, like every other risk read in the hand-off and paging paths).
 import { createLogger } from '../utils/logger.js';
-import { getSystemConfigByKey } from '../db/config.queries.js';
+import { SAFETY_SWITCH_TIMEOUT_MS, safetySwitchOn, safetySwitchOnAsync } from '../utils/safetySwitches.js';
 import { getScreeningEvidence, type ScreeningEvidence } from '../db/textHandoff.queries.js';
 import { readStoredVendorCut, vendorCutIsRiskSignal, type VendorCutClass } from './vendorCutEvidence.js';
 
@@ -93,33 +95,21 @@ export type ScreeningFloor =
    *  screening, which leaves the cut as it was. */
   | { enabled: true; kinds: ScreeningEvidenceKind[] };
 
-/** Longest the switch read may take. It sits in front of the hand-off on
- *  every content cut whose risk reads as none, switch on or off, so a slow
- *  database must not hold the participant up: slower is off. */
-export const SCREENING_FLOOR_SWITCH_TIMEOUT_MS = 1_000;
+/** Kept for importers: the bound on the substrate's background read. */
+export const SCREENING_FLOOR_SWITCH_TIMEOUT_MS = SAFETY_SWITCH_TIMEOUT_MS;
 
-/** Is the floor switched on in this environment? Never throws. */
-export async function screeningFloorEnabled(): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const row = await Promise.race([
-      getSystemConfigByKey(SCREENING_FLOOR_CONFIG_KEY),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`switch read timed out after ${SCREENING_FLOOR_SWITCH_TIMEOUT_MS} ms`)),
-          SCREENING_FLOOR_SWITCH_TIMEOUT_MS,
-        );
-      }),
-    ]);
-    const value = row?.config_value;
-    const parsed = typeof value === 'string' ? (JSON.parse(value) as unknown) : value;
-    return (parsed as { enabled?: unknown } | null | undefined)?.enabled === true;
-  } catch (err) {
-    log.warn({ err }, `could not read ${SCREENING_FLOOR_CONFIG_KEY}; treating the screening floor as off`);
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
+/** Is the floor switched on, as it is in force? Synchronous, from memory. */
+export function screeningFloorOn(): boolean {
+  return safetySwitchOn(SCREENING_FLOOR_CONFIG_KEY);
+}
+
+/**
+ * Is the floor switched on in this environment? Never throws. Kept
+ * asynchronous for its callers; it answers from memory and does not read the
+ * database or wait (utils/safetySwitches.ts safetySwitchOnAsync).
+ */
+export function screeningFloorEnabled(): Promise<boolean> {
+  return safetySwitchOnAsync(SCREENING_FLOOR_CONFIG_KEY);
 }
 
 /** The evidence kinds present, in a fixed order. Pure. */

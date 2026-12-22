@@ -42,6 +42,7 @@
 // participant is behind the screening-floor switch.
 import os from 'node:os';
 import { createLogger } from '../utils/logger.js';
+import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
 import type { StoredVendorCut, VendorCutClass, VendorSignal } from '../db/vendorCutEvidence.queries.js';
 
 const log = createLogger('vendorCutEvidence');
@@ -187,6 +188,7 @@ export function recordVendorCut(seen: VendorCutSeen): Promise<boolean> {
         const delay = CUT_EVIDENCE_RETRY_DELAYS_MS[n];
         if (delay === undefined) {
           lostWrites++;
+          noteSafetyWriteLost('vendor_cut_evidence');
           log.error(
             { err, lostWrites },
             `LOST SAFETY WRITE: the evidence of the vendor cut of ${seen.sessionId.substring(0, 12)}... could not ` +

@@ -1,52 +1,35 @@
 // Reads the three participant-experience switches (harness PRD P1, P2, P3;
 // shared/participantExperience.ts) and answers what the browser is told.
 //
-// Fail-safe by construction: each switch is on only when its system_config
-// row holds a literal {"enabled": true}. An absent row (migration 144 not
-// applied), a malformed value, a read that fails or takes longer than
-// SWITCH_READ_TIMEOUT_MS: all off, which is the participant app as it was.
-// One switch failing to read does not affect the other two.
+// Each switch is on only when its system_config row holds a literal
+// {"enabled": true}; an absent row (migration 144 not applied) or a malformed
+// value is off, which is the participant app as it was.
 //
-// Read uncached (like vendor_cut_screening_floor): the browser asks once per
-// page load, and a change then applies to the next load with no cache to
-// invalidate, whether it was made through the admin API or in psql.
+// Answered from memory (utils/safetySwitches.ts): the browser's page load
+// does not wait on a switch read, and a database that cannot be read leaves
+// each switch as it was last read, so an outage does not change what a
+// participant sees part-way through a study. (video_input_prototype, which
+// services/videoPrototype.service reads through participantSwitchEnabled, is
+// declared the other way round there: anything but a recent read of ON is
+// off.) A change applies within SAFETY_SWITCH_REFRESH_MS, whether it was made
+// through the admin API or in psql.
 import { createLogger } from '../utils/logger.js';
-import { getSystemConfigByKey } from '../db/config.queries.js';
+import { SAFETY_SWITCH_TIMEOUT_MS, safetySwitchOnAsync } from '../utils/safetySwitches.js';
 import {
   HONEST_ENDINGS_CONFIG_KEY,
   OPENING_CONTRACT_CONFIG_KEY,
   PERCEPTION_INDICATOR_CONFIG_KEY,
-  switchValueIsOn,
   type ParticipantExperienceFlags,
 } from '../../shared/participantExperience.js';
 
 const log = createLogger('participantExperience');
 
-/** Longest one switch read may take; a slower one is off. */
-export const SWITCH_READ_TIMEOUT_MS = 1_000;
+/** Kept for importers: the bound on the substrate's background read. */
+export const SWITCH_READ_TIMEOUT_MS = SAFETY_SWITCH_TIMEOUT_MS;
 
-/** Is this switch on? Never throws. */
-export async function participantSwitchEnabled(key: string): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const row = await Promise.race([
-      getSystemConfigByKey(key),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`switch read timed out after ${SWITCH_READ_TIMEOUT_MS} ms`)),
-          SWITCH_READ_TIMEOUT_MS,
-        );
-      }),
-    ]);
-    const value = row?.config_value;
-    const parsed = typeof value === 'string' ? (JSON.parse(value) as unknown) : value;
-    return switchValueIsOn(parsed);
-  } catch (err) {
-    log.warn({ err }, `could not read ${key}; treating it as off`);
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
+/** Is this switch on, as it is in force? Never throws; answered from memory. */
+export function participantSwitchEnabled(key: string): Promise<boolean> {
+  return safetySwitchOnAsync(key);
 }
 
 /**

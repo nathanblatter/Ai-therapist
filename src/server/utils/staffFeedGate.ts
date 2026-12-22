@@ -6,18 +6,18 @@
 // researcher. This module is the three things the broadcast needs to close
 // that. While the gate is OFF delivery is what it was: no emit is altered and
 // no duty room is joined. What still RUNS with the gate off, so that switching
-// it on takes effect without a restart: the background re-read of the switch
-// (at most one `system_config` read per GATE_REFRESH_MS, started by an emit),
-// and one timer per connected researcher socket that reads the switch every
+// it on takes effect without a restart: the safety switch substrate's
+// background refresh (one `system_config` read per GATE_REFRESH_MS for every
+// switch together), and one timer per connected researcher socket that reads the switch every
 // DUTY_RECHECK_MS (15 s) and, finding it off, does nothing else (no duty read).
 //
 // 1. THE SWITCH, READ FROM MEMORY (staffFeedGateOn). An emit never awaits a
-//    switch read: a crisis alert is behind it. The value is the last one
-//    researcherRedactionGateEnabled() returned to this process, refreshed in
-//    the background every GATE_REFRESH_MS. That reader keeps a value it read
-//    as ON through read failures, and so does this. A process that has not
-//    yet completed its first read is OFF, the same rule as the reader's
-//    ("never read: off"); primeStaffFeedGate() starts that read at boot.
+//    switch read: a crisis alert is behind it. Since harness wave 3 the value
+//    is the safety switch substrate's (utils/safetySwitches.ts), the memory
+//    researcherRedactionGateEnabled() itself answers from: read before the
+//    server listens, refreshed in the background, and a value read as ON
+//    stays ON through read failures and a restart (last known good). Only a
+//    process with nothing ever read and no last known good is OFF.
 //
 // 2. THE SESSION HALF OF THE DECISION (feedPlanForSession). The transcript
 //    route decides per researcher and per session
@@ -128,56 +128,47 @@ import {
   noteGateStateReadOk,
 } from '../services/gateStateOutage.js';
 import { createLogger } from './logger.js';
+import { SAFETY_SWITCH_REFRESH_MS, safetySwitchOn } from './safetySwitches.js';
+import { RESEARCHER_REDACTION_GATE_CONFIG_KEY } from '../../shared/researcherRedactionGate.js';
 
 const log = createLogger('staffFeedGate');
 
 // ---- 1. the switch, from memory ---------------------------------------------
 
-/** How often the in-memory switch value is refreshed in the background. */
-export const GATE_REFRESH_MS = 5_000;
+/** How often the in-memory switch value is refreshed in the background (the
+ *  safety switch substrate's interval; this module no longer re-reads). */
+export const GATE_REFRESH_MS = SAFETY_SWITCH_REFRESH_MS;
 
-// Unit tests: no background switch reads (most suites leave the pool
-// unmocked or mock the barrel partially), so the gate is OFF unless a test
-// sets it (setStaffFeedGateForTest). No effect outside NODE_ENV=test.
+// Unit tests: the gate is OFF unless a test sets it (setStaffFeedGateForTest),
+// as before (most suites leave the pool unmocked or mock the barrel
+// partially). No effect outside NODE_ENV=test.
 const gateReadsEnabled = process.env.NODE_ENV !== 'test';
 let gateOverride: boolean | null = null;
-let gateValue = false;
-let gateReadAt = 0;
-let gateRefresh: Promise<void> | null = null;
 
-function refreshGate(): Promise<void> {
-  if (gateRefresh) return gateRefresh;
-  gateRefresh = researcherRedactionGateEnabled()
-    .then((value) => {
-      gateValue = value;
-      gateReadAt = Date.now();
-    })
-    .catch((err: unknown) => {
-      // The reader does not throw; if it ever does, the last value stands.
-      log.error({ err }, 'researcher redaction gate read failed; keeping the last value');
-      gateReadAt = Date.now();
-    })
-    .finally(() => {
-      gateRefresh = null;
-    });
-  return gateRefresh;
-}
-
-/** Start the first switch read (boot). Resolves when it has landed. */
+/** Start the first switch read (boot). Resolves when it has landed. The
+ *  server has already read every switch before it listens (index.ts); a
+ *  process that has not waits here for the substrate's one bounded boot read. */
 export function primeStaffFeedGate(): Promise<void> {
   if (!gateReadsEnabled || gateOverride !== null) return Promise.resolve();
-  return refreshGate();
+  return researcherRedactionGateEnabled()
+    .then(() => undefined)
+    .catch((err: unknown) => {
+      // The reader does not throw; if it ever does, the value in memory stands.
+      log.error({ err }, 'researcher redaction gate read failed; keeping the last value');
+    });
 }
 
 /**
- * Is the researcher redaction gate on, as far as this process last read?
- * Synchronous on purpose: see the file header.
+ * Is the researcher redaction gate on, as it is in force? Synchronous on
+ * purpose (see the file header): answered from the safety switch substrate
+ * (utils/safetySwitches.ts), the same memory researcherRedactionGateEnabled()
+ * answers from, so the feed and the transcript route cannot disagree. A value
+ * read as ON stays ON through read failures and a restart.
  */
 export function staffFeedGateOn(): boolean {
   if (gateOverride !== null) return gateOverride;
   if (!gateReadsEnabled) return false;
-  if (Date.now() - gateReadAt > GATE_REFRESH_MS) void refreshGate();
-  return gateValue;
+  return safetySwitchOn(RESEARCHER_REDACTION_GATE_CONFIG_KEY);
 }
 
 /** Test hook: force the gate on or off for the feed; null restores reading. */

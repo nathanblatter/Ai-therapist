@@ -1,7 +1,8 @@
-// Health strip (PRD S3): shown under the header on every admin page. Five
-// pills, one per harness component staff rely on during a session (risk
-// assessor, redaction, on-call paging, voice vendor, version record), each reading ok,
-// degraded or unknown, with since when.
+// Health strip (PRD S3): shown under the header on every admin page. One pill
+// per harness component staff rely on during a session (risk assessor,
+// redaction, on-call paging, voice vendor, version record, safety switches,
+// safety records, safety jobs), each reading ok, degraded or unknown, with
+// since when.
 //
 // Unknown is its own state and never drawn as ok: a component that has not
 // been exercised since the server started, a reading that failed, and a strip
@@ -18,7 +19,15 @@ import { getJson } from '../../shared/http';
 import { useSocket } from '../hooks/useSocket';
 
 export type HealthStatus = 'ok' | 'degraded' | 'unknown';
-export type HealthComponentName = 'risk_assessor' | 'redaction' | 'paging' | 'vendor' | 'version_record';
+export type HealthComponentName =
+  | 'risk_assessor'
+  | 'redaction'
+  | 'paging'
+  | 'vendor'
+  | 'version_record'
+  | 'safety_switches'
+  | 'safety_writes'
+  | 'safety_jobs';
 
 export interface ComponentHealth {
   component: HealthComponentName;
@@ -54,6 +63,9 @@ export const COMPONENT_ORDER: HealthComponentName[] = [
   'paging',
   'vendor',
   'version_record',
+  'safety_switches',
+  'safety_writes',
+  'safety_jobs',
 ];
 
 export const COMPONENT_LABEL: Record<HealthComponentName, string> = {
@@ -62,10 +74,13 @@ export const COMPONENT_LABEL: Record<HealthComponentName, string> = {
   paging: 'Paging',
   vendor: 'Voice vendor',
   version_record: 'Version record',
+  safety_switches: 'Safety switches',
+  safety_writes: 'Safety records',
+  safety_jobs: 'Safety jobs',
 };
 
 /**
- * The pills to draw, always all five and always in the same order. A
+ * The pills to draw, always all of them and always in the same order. A
  * component the server did not report, or any component when the reading
  * could not be fetched, is unknown: a missing reading is never ok.
  */
@@ -128,8 +143,8 @@ export function explain(pill: ComponentHealth): string {
       if (detail === 'no_channel_configured') {
         return 'No paging channel is configured in this environment: every page is skipped.';
       }
-      if (detail === 'configured_no_recent_page') {
-        return 'Paging is configured. No page was sent in the last 30 days, so delivery has not been exercised.';
+      if (detail === 'configured_no_page_evidence') {
+        return 'Paging is configured, but nothing shows that a page gets through: none was sent in the last 30 days. Not known to work.';
       }
       if (detail === 'page_history_unreadable') return 'Paging is configured, but recent pages could not be read.';
       if (status === 'degraded') {
@@ -155,6 +170,26 @@ export function explain(pill: ComponentHealth): string {
         return 'No session has started since the server started, so whether its configuration is recorded is not yet known.';
       }
       return 'Each session start is recording the models, prompts and switches it ran under.';
+    case 'safety_switches':
+      if (status === 'degraded') {
+        return `Safety switches cannot be read from the database. Each keeps the last value that was read, or its default if it was never read${cls}.`;
+      }
+      if (status === 'unknown') return 'The safety switches have not been loaded by this server.';
+      return 'Every safety switch has been read from the database within its time limit.';
+    case 'safety_writes':
+      if (status === 'degraded') {
+        return `Background safety records could not be written in the last hour${cls}. What they would have recorded is missing.`;
+      }
+      if (status === 'unknown') return 'Background safety records could not be checked.';
+      return detail
+        ? `No background safety record was lost in the last hour. Earlier since the server started${cls}.`
+        : 'No background safety record has been lost since the server started.';
+    case 'safety_jobs':
+      if (status === 'degraded') {
+        return `This server was started with a setting that switches off a background safety job${cls}.`;
+      }
+      if (status === 'unknown') return 'The background safety jobs could not be checked.';
+      return 'Page retries, the backstop sweep and the re-score sweep are not switched off by the environment.';
   }
 }
 

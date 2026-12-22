@@ -30,10 +30,13 @@ export default defineConfig({
     // answer a test's request (ai-therapist-279; see the file's header).
     // noSessionConfigRecord: the per-session version record's background write
     // is a no-op unless a test asks for it (see the file's header).
+    // freshSafetySwitches: no safety switch value carries from one test into
+    // the next (see the file's header).
     setupFiles: [
       'src/server/testing/supertestLoopback.ts',
       'src/server/testing/shiftedClock.ts',
       'src/server/testing/noSessionConfigRecord.ts',
+      'src/server/testing/freshSafetySwitches.ts',
     ],
     // Set before any test module loads. OPENAI_API_KEY makes getOpenAIKey()
     // short-circuit before touching AWS Secrets Manager — several modules call

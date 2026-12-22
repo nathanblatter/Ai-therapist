@@ -39,6 +39,20 @@ export async function getSystemConfigByKey(key: string): Promise<SystemConfigFul
   return result.rows[0] ?? null;
 }
 
+/**
+ * The values of the named rows, in one query (a key with no row is simply not
+ * returned). The safety-switch substrate's background refresh
+ * (utils/safetySwitches.ts): one small read for every switch, every few
+ * seconds, instead of one read per switch per use.
+ */
+export async function getSystemConfigValues(keys: readonly string[]): Promise<SystemConfigRow[]> {
+  const result = await pool.query<SystemConfigRow>(
+    'SELECT config_key, config_value FROM system_config WHERE config_key = ANY($1::text[])',
+    [[...keys]],
+  );
+  return result.rows;
+}
+
 /** Overwrite a config value (stamping updated_at/by); null if the key is absent. */
 export async function updateSystemConfig(
   key: string,

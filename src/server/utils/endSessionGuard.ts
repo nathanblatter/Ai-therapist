@@ -2,77 +2,47 @@
 // DEFAULT.
 //
 // system_config.end_session_crisis_guard_strict = {"enabled": true}. Only a
-// literal true turns it on; an absent row, a malformed value, or a read that
-// fails or is slow is off, which is the guard exactly as it was before
-// ai-therapist-487 (one exception, for a process that has already read it as
-// on: see endSessionGuardStrict). Read uncached on each end_session call (the
-// model calls it at most a few times a session), so a change applies to the
-// next call.
+// literal true turns it on; an absent row or a malformed value is off, which
+// is the guard exactly as it was before ai-therapist-487.
+//
+// It is answered from memory (utils/safetySwitches.ts), so an end_session
+// call does not wait on a switch read, and a database that cannot be read
+// leaves the switch as it was last read, in this process OR before a restart
+// (last known good). The first thing the strict guard closes is "the database
+// cannot be read, so the model's end goes ahead"; a switch that turned itself
+// off whenever the database could not be read, or on a fresh process during
+// an outage, would reopen exactly that. A change applies within
+// SAFETY_SWITCH_REFRESH_MS.
 //
 // What it changes is in toolRegistry.service.ts refuseCrisisEnd and
-// docs/crisis.md ("The model cannot end a crisis session"). It follows the
-// screening floor's switch (services/screeningFloor.ts).
-import { createLogger } from './logger.js';
-import { getSystemConfigByKey } from '../db/config.queries.js';
-
-const log = createLogger('endSessionGuard');
+// docs/crisis.md ("The model cannot end a crisis session").
+import {
+  SAFETY_SWITCH_TIMEOUT_MS,
+  _restartSafetySwitchesForTests,
+  safetySwitchOn,
+  safetySwitchOnAsync,
+} from './safetySwitches.js';
 
 export const END_SESSION_GUARD_STRICT_KEY = 'end_session_crisis_guard_strict';
 
-/** Longest the switch read may take. It runs on every end_session call,
- *  switch on or off; slower is off. */
-export const END_SESSION_GUARD_SWITCH_TIMEOUT_MS = 1_000;
+/** Kept for importers: the bound on the substrate's background read. */
+export const END_SESSION_GUARD_SWITCH_TIMEOUT_MS = SAFETY_SWITCH_TIMEOUT_MS;
 
-/** What the last read that succeeded in this process said; null before one. */
-let lastRead: boolean | null = null;
-
-/**
- * Is the strict guard switched on in this environment? Never throws.
- *
- * A read that fails or is slow is OFF, with one exception: when the last read
- * that succeeded in this process said ON, a failing read keeps it on. The
- * first thing the strict guard closes is "the database cannot be read, so the
- * model's end goes ahead"; a switch that turned itself off whenever the
- * database could not be read would reopen exactly that. A process that has
- * never read the row as on (the default everywhere) is unaffected: unreadable
- * is off.
- */
-export async function endSessionGuardStrict(): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const row = await Promise.race([
-      getSystemConfigByKey(END_SESSION_GUARD_STRICT_KEY),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`switch read timed out after ${END_SESSION_GUARD_SWITCH_TIMEOUT_MS} ms`)),
-          END_SESSION_GUARD_SWITCH_TIMEOUT_MS,
-        );
-      }),
-    ]);
-    let enabled = false;
-    try {
-      const value = row?.config_value;
-      const parsed = typeof value === 'string' ? (JSON.parse(value) as unknown) : value;
-      enabled = (parsed as { enabled?: unknown } | null | undefined)?.enabled === true;
-    } catch {
-      // A row that was read but does not parse is off, and is remembered as off.
-      enabled = false;
-    }
-    lastRead = enabled;
-    return enabled;
-  } catch (err) {
-    if (lastRead === true) {
-      log.warn({ err }, `could not read ${END_SESSION_GUARD_STRICT_KEY}; it was on at the last read, keeping it on`);
-      return true;
-    }
-    log.warn({ err }, `could not read ${END_SESSION_GUARD_STRICT_KEY}; treating the strict end_session guard as off`);
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
+/** Is the strict guard on, as it is in force? Synchronous, from memory. */
+export function endSessionGuardStrictOn(): boolean {
+  return safetySwitchOn(END_SESSION_GUARD_STRICT_KEY);
 }
 
-/** Test hook. */
+/**
+ * Is the strict guard switched on in this environment? Never throws. Kept
+ * asynchronous for its caller; it answers from memory and does not read the
+ * database or wait.
+ */
+export function endSessionGuardStrict(): Promise<boolean> {
+  return safetySwitchOnAsync(END_SESSION_GUARD_STRICT_KEY);
+}
+
+/** Test hook: forget what was read. */
 export function _resetEndSessionGuardForTests(): void {
-  lastRead = null;
+  _restartSafetySwitchesForTests();
 }

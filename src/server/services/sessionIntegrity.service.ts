@@ -7,8 +7,10 @@
 // may be waiting on a safety response (a score, a page, a hand-off), often on
 // the failure branch of it, and the database may be the thing that is failing.
 // The write is therefore never awaited by the caller and can never throw into
-// it. It is logged loudly when it is lost.
+// it. It is logged loudly when it is lost, and counted for the health strip
+// (utils/safetyWriteLoss.ts).
 import { trackBackground } from '../utils/backgroundWork.js';
+import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
 import type { IntegrityEventInput } from '../db/sessionIntegrity.queries.js';
 
 export type { IntegrityEventInput };
@@ -36,7 +38,14 @@ export function noteIntegrityEvent(input: IntegrityEventInput): void {
     trackBackground(
       import('../db/sessionIntegrity.queries.js')
         .then((m) => m.insertIntegrityEvent(input))
+        // insertIntegrityEvent does not throw: false is "not written" (the
+        // insert failed, or the table is not on this database), which it has
+        // already logged. Counted here for the health strip.
+        .then((written) => {
+          if (written === false) noteSafetyWriteLost('integrity_event');
+        })
         .catch((err: unknown) => {
+          noteSafetyWriteLost('integrity_event');
           console.error(
             `[integrity] FAILED to record '${input.kind}' for session ${String(input.sessionId).substring(0, 12)}...:`,
             err,
@@ -44,6 +53,7 @@ export function noteIntegrityEvent(input: IntegrityEventInput): void {
         }),
     );
   } catch (err) {
+    noteSafetyWriteLost('integrity_event');
     console.error(`[integrity] FAILED to start recording '${input.kind}':`, err);
   }
 }

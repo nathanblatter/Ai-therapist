@@ -9,7 +9,8 @@
 // of the voice vendor should reach the on-call phone is an owner decision.
 //
 // Used by the components that had no alert of their own (on-call paging, the
-// voice vendor connection). The assessor and redaction keep theirs, so they
+// voice vendor connection, the safety switches, the background safety records
+// and the background safety jobs). The assessor and redaction keep theirs, so they
 // are not alerted twice.
 //
 // Deduplication: one alert per component per incident, per process. A second
@@ -24,11 +25,14 @@ import { broadcastSystemAlert } from '../utils/researcherRooms.js';
 
 const log = createLogger('healthAlert');
 
-export type AlertingComponent = 'paging' | 'vendor';
+export type AlertingComponent = 'paging' | 'vendor' | 'safety_switches' | 'safety_writes' | 'safety_jobs';
 
 const LABEL: Record<AlertingComponent, string> = {
   paging: 'On-call paging',
   vendor: 'Voice vendor connection',
+  safety_switches: 'Safety switches',
+  safety_writes: 'Background safety records',
+  safety_jobs: 'Background safety jobs',
 };
 
 const open = new Map<AlertingComponent, { since: string }>();

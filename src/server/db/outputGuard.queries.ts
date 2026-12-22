@@ -9,6 +9,7 @@
 // The migration may not be applied yet (prod lags): a missing table is "not
 // recorded", said loudly once a minute, never an exception into the caller.
 import { pool } from '../config/db.js';
+import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
 import { recordCrisisEvent } from './crisis.queries.js';
 import { harnessSessionSql } from './paging.queries.js';
 
@@ -75,6 +76,7 @@ export async function insertOutputGuardEvent(input: OutputGuardEventInput): Prom
     );
     return true;
   } catch (err) {
+    noteSafetyWriteLost('output_guard_event');
     if (isMissing(err)) {
       const now = Date.now();
       if (now - lastMissingLogAt >= 60_000) {
