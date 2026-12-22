@@ -44,7 +44,7 @@ const m = vi.hoisted(() => ({
   injectGuidance: vi.fn(),
   insertIntegrityEvent: vi.fn(async (..._args: unknown[]) => true),
   /** This database cannot hold integrity events (their table or kind is missing). */
-  eventsUnsupported: false,
+  eventsRefused: null as null | 'rejected' | 'parent_missing',
   turnAlertedBeforeUnflag: vi.fn(async (..._args: unknown[]): Promise<boolean> => false),
   protocolNeverInjectedEventOnRecord: vi.fn(async (..._args: unknown[]): Promise<boolean> => false),
   getSteerDebtSince: vi.fn(async (..._args: unknown[]): Promise<Record<string, unknown>> => ({})),
@@ -99,9 +99,9 @@ vi.mock('./riskAssessorHealth.service.js', () => ({ onAssessorRecovered: vi.fn()
 vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess: m.isPagerBlankedHarnessProcess }));
 vi.mock('../db/sessionIntegrity.queries.js', () => ({
   insertIntegrityEvent: m.insertIntegrityEvent,
-  writeIntegrityEvent: async (event: unknown) => {
-    if (m.eventsUnsupported) return 'unsupported';
-    return (await m.insertIntegrityEvent(event)) ? 'written' : 'failed';
+  insertIntegrityEventOutcome: async (event: unknown) => {
+    if (m.eventsRefused) return m.eventsRefused;
+    return (await m.insertIntegrityEvent(event)) ? 'written' : 'unavailable';
   },
 }));
 vi.mock('./workQueue.service.js', () => ({ enqueueWorkItem: m.enqueueWorkItem }));
@@ -173,7 +173,7 @@ beforeEach(() => {
   m.getResponseRecord.mockResolvedValue(read(NOTHING));
   m.sessionUnflaggedSince.mockResolvedValue(false);
   m.insertIntegrityEvent.mockResolvedValue(true);
-  m.eventsUnsupported = false;
+  m.eventsRefused = null;
   m.turnAlertedBeforeUnflag.mockResolvedValue(false);
   m.protocolNeverInjectedEventOnRecord.mockResolvedValue(false);
   m.getSteerDebtSince.mockResolvedValue({ protocolInjected: false, protocolOwed: false, protocolNeverInjected: false });
@@ -305,16 +305,19 @@ describe('path (a): the backstop finishes a response that did not complete', () 
       expect(m.emitHarnessStateNotice).not.toHaveBeenCalled();
     });
 
-    it('this database cannot hold the event (migration 141 absent): not left open five passes; withdrawn, told, and counted', async () => {
-      m.eventsUnsupported = true;
-      m.claimResponseActs.mockResolvedValue([claim()]);
-      m.getResponseRecord.mockResolvedValue(read(NOTHING, true, false));
-      await completeOwedResponses();
-      expect(m.withdrawResponseAct).toHaveBeenCalledTimes(1);
-      expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
-      expect(lost('integrity_event')).toBe(1);
-      expect(m.enqueueWorkItem).not.toHaveBeenCalled();
-    });
+    it.each(['rejected', 'parent_missing'] as const)(
+      'the event can never be written (%s): not left open five passes; withdrawn, told, and counted',
+      async (refused) => {
+        m.eventsRefused = refused;
+        m.claimResponseActs.mockResolvedValue([claim()]);
+        m.getResponseRecord.mockResolvedValue(read(NOTHING, true, false));
+        await completeOwedResponses();
+        expect(m.withdrawResponseAct).toHaveBeenCalledTimes(1);
+        expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
+        expect(lost('integrity_event')).toBe(1);
+        expect(m.enqueueWorkItem).not.toHaveBeenCalled();
+      },
+    );
 
     it("the turn's flag or alert WAS on record before the unflag: nothing is finished, the event is written FIRST, then the row says why", async () => {
       // Turn flags high, the process dies before the high_risk_emergency row,
@@ -613,6 +616,8 @@ describe('path (a): the prompt retry by the process that saw the step fail', () 
       flag: true,
       steer: true,
       card: true,
+      // A high turn's own card is the HIGH card.
+      highCard: true,
       respondActs: true,
     });
   });
@@ -762,15 +767,18 @@ describe('path (a): the prompt retry by the process that saw the step fail', () 
       expect(m.emitHarnessStateNotice).not.toHaveBeenCalled();
     });
 
-    it('too late, and this database cannot hold the event: closed and told all the same, the loss counted', async () => {
-      m.eventsUnsupported = true;
-      m.claimResponseActs.mockResolvedValue([claim()]);
-      m.runCrisisPipeline.mockResolvedValue({ severity: 'high', riskScore: 85, steerNotDeliveredLate: true });
-      expect(await completeOwedResponses()).toBe(1);
-      expect(m.finishResponseActWithoutSteer).toHaveBeenCalledWith(31, 'resumed_too_late');
-      expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
-      expect(lost('integrity_event')).toBe(1);
-    });
+    it.each(['rejected', 'parent_missing'] as const)(
+      'too late, and the event can never be written (%s): closed and told all the same, the loss counted',
+      async (refused) => {
+        m.eventsRefused = refused;
+        m.claimResponseActs.mockResolvedValue([claim()]);
+        m.runCrisisPipeline.mockResolvedValue({ severity: 'high', riskScore: 85, steerNotDeliveredLate: true });
+        expect(await completeOwedResponses()).toBe(1);
+        expect(m.finishResponseActWithoutSteer).toHaveBeenCalledWith(31, 'resumed_too_late');
+        expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
+        expect(lost('integrity_event')).toBe(1);
+      },
+    );
 
     it('still pending and the record cannot be read again: still pending (never closed on a guess)', async () => {
       m.claimResponseActs.mockResolvedValue([claim()]);
@@ -1172,6 +1180,16 @@ describe('the response to a LATE score is capped like any owed response (review 
     expect(m.emitHarnessStateNotice.mock.calls).toEqual([
       ['live_session_L', 'response_withdrawn_no_alert', responseWithdrawnNotice('medium'), { riskScore: 55 }],
     ]);
+  });
+
+  it('the unflag lands while the resumed pass runs: closed as withdrawn, not as done', async () => {
+    m.claimRescoreActs.mockResolvedValue([act()]);
+    m.getResponseRecord.mockResolvedValueOnce(read(NOTHING)).mockResolvedValue(read(NOTHING, true, false));
+    m.runCrisisPipeline.mockResolvedValue({ severity: 'medium', riskScore: 55, staffUnflagged: true });
+    await sweepUnknownTurnRescores();
+    expect(m.endRescoreAct.mock.calls).toEqual([[71, STAFF_UNFLAGGED_REASON]]);
+    expect(m.finishRescoreAct).not.toHaveBeenCalled();
+    expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
   });
 
   it('unflagged after the late score, but its response is fully on record: closed as done, no false event', async () => {

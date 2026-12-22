@@ -554,12 +554,13 @@ Tested against a real Postgres by `src/server/db/harnessState.queries.live.test.
   with one loud log line and the screening floor treats the cut as unrecognised.
 
 JSON marks on `risk_score_history.score_factors` that need no migration:
-`response = { state: 'acting' | 'done' | 'steer_never_delivered' | 'steer_not_on_record' | 'withdrawn' | 'abandoning' | 'abandoned', ... }` (the
+`response = { state: 'acting' | 'done' | 'steer_never_delivered' | 'steer_not_on_record' | 'protocol_not_on_record' | 'withdrawn' | 'abandoning' | 'abandoned', ... }` (the
 response owed to a turn scored medium or high, or floored at medium; always claimed and
-closed by the row's own `history_id`; `withdrawn` and the two `steer_` states carry a `reason`: in both the staff side was made;
+closed by the row's own `history_id`; `withdrawn` and the three states without a steer carry a `reason`: in each the staff side was made;
 `steer_never_delivered` (`owed_steer_never_injected`) says the safety-protocol steer's debt
 was closed as never injected, `steer_not_on_record` (`resumed_too_late`) only that no steer
-for the turn is on record and it was too late to make one), `abandoning` is the
+for the turn is on record and it was too late to make one, `protocol_not_on_record`
+(`protocol_resumed_too_late`, `protocol_call_ended`) the same of the safety protocol alone), `abandoning` is the
 claim under which the staff record of a given-up response is written; `actingAt` is the
 last sign of life of whoever is responding: a claim's, or, with no `claimedBy`, the
 heartbeat of the pass that scored the turn; `flagAt` / `rescoreFlagAt` say a keyed flag

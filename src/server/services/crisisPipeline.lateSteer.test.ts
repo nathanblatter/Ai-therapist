@@ -9,6 +9,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 const m = vi.hoisted(() => ({
+  pagerBlanked: false,
   analyzeMessageRisk: vi.fn(),
   flagSessionCrisis: vi.fn(),
   logInterventionAction: vi.fn(),
@@ -17,7 +18,6 @@ const m = vi.hoisted(() => ({
   pageHighRisk: vi.fn(async (..._args: unknown[]) => ({ outcome: 'paged' })),
   reportUnrecordedCrisisRecord: vi.fn(),
   enqueueWorkItem: vi.fn(async (..._args: unknown[]) => null),
-  emitCrisisResources: vi.fn(),
   emitHarnessStateNotice: vi.fn(),
   writeIntegrityEvent: vi.fn(async (..._args: unknown[]): Promise<string> => 'written'),
   getSteerDebtSince: vi.fn(),
@@ -87,7 +87,7 @@ vi.mock('../db/harnessState.queries.js', async (importOriginal) => ({
   getSteerDebtSince: m.getSteerDebtSince,
 }));
 vi.mock('../db/sessionIntegrity.queries.js', () => ({
-  writeIntegrityEvent: m.writeIntegrityEvent,
+  insertIntegrityEventOutcome: m.writeIntegrityEvent,
   insertIntegrityEvent: async (e: unknown) => (await m.writeIntegrityEvent(e)) === 'written',
 }));
 vi.mock('./harnessStateNotice.js', () => ({ emitHarnessStateNotice: m.emitHarnessStateNotice }));
@@ -99,11 +99,7 @@ vi.mock('./crisisPaging.service.js', async (importOriginal) => ({
   reportUnrecordedCrisisRecord: m.reportUnrecordedCrisisRecord,
 }));
 vi.mock('./adverseEvent.service.js', () => ({ draftAdverseEventFromCrisis: vi.fn(async () => 1) }));
-vi.mock('./crisisResources.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./crisisResources.js')>()),
-  emitCrisisResources: m.emitCrisisResources,
-}));
-vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess: () => false }));
+vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess: () => m.pagerBlanked }));
 vi.mock('./shadowRiskScorer.service.js', () => ({ shadowScoreTurn: vi.fn() }));
 
 const { runCrisisPipeline, RESUMED_STEER_MAX_AGE_S, _resetEarlyPageStateForTests, _trackResponsesInTests } =
@@ -114,6 +110,8 @@ const { SAFETY_PROTOCOL_GUIDANCE, clearSteeringState, deliverPendingSteer } = aw
 const {
   completeOwedResponses,
   completeResponseNow,
+  PROTOCOL_CALL_ENDED_NOTICE,
+  PROTOCOL_TOO_LATE_NOTICE,
   STEER_TOO_LATE_NOTICE,
   _resetRescoreStateForTests,
   _scheduleRescoresInTests,
@@ -191,6 +189,8 @@ beforeEach(() => {
   _resetSafetyWriteLossForTests();
   _trackResponsesInTests(true);
   (global as unknown as { io: unknown }).io = { to: vi.fn(() => ({ emit: vi.fn() })) };
+  m.pagerBlanked = false;
+  m.db.getResponseRecord.mockReset();
   m.logInterventionAction.mockResolvedValue(true);
   m.flagSessionCrisis.mockResolvedValue('written');
   m.writeIntegrityEvent.mockResolvedValue('written');
@@ -367,7 +367,7 @@ describe('F2: the backstop at 200 s never steers, whether the first steer was ma
     await vi.advanceTimersByTimeAsync(20_000);
     await pass;
     expect(protocols()).toBe(0);
-    expect(m.db.finishResponseActWithoutSteer).toHaveBeenCalledWith(HID, 'resumed_too_late');
+    expect(m.db.finishResponseActWithoutSteer).toHaveBeenCalledWith(HID, 'protocol_resumed_too_late');
   });
 });
 
@@ -510,14 +510,345 @@ describe('F4: a protocol that is owed only in memory ends', () => {
     _scheduleRescoresInTests(true);
     await held(verdict(NO_ROW));
     await vi.advanceTimersByTimeAsync(200_000);
-    expect(events()).not.toContain('steer_not_delivered_resumed_too_late');
+    expect(events()).not.toContain('protocol_not_on_record_resumed_too_late');
     await vi.advanceTimersByTimeAsync(200_000);
-    expect(events().filter((r) => r === 'steer_not_delivered_resumed_too_late')).toHaveLength(1);
+    expect(events().filter((r) => r === 'protocol_not_on_record_resumed_too_late')).toHaveLength(1);
     expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
     expect(lost('owed_response')).toBe(0);
     // Once.
     await vi.advanceTimersByTimeAsync(1_000_000);
     expect(m.emitHarnessStateNotice).toHaveBeenCalledTimes(1);
     expect(said()).toEqual([]);
+  });
+});
+
+// ---- second review ----------------------------------------------------------
+
+const notices = () => m.emitHarnessStateNotice.mock.calls.map((c) => [c[1], c[2]]);
+const retryNow = (
+  t: ReturnType<typeof newTurn>,
+  doneSteps: string[],
+  over: Record<string, unknown> = {},
+  at?: number,
+) =>
+  completeResponseNow(
+    {
+      sessionId: t.sessionId,
+      messageId: t.messageId,
+      content: t.content,
+      channel: 'realtime',
+      verdict: verdict(NO_ROW) as never,
+      failedSteps: ['auto_flag'],
+      doneSteps,
+      historyId: null,
+      ...over,
+    },
+    at,
+  );
+
+describe('N1: a steer IS on record and the safety protocol is not', () => {
+  const closedAboutTheProtocol = () => {
+    expect(protocols()).toBe(0);
+    expect(events()).toEqual(['protocol_not_on_record_resumed_too_late']);
+    expect(m.db.finishResponseActWithoutSteer.mock.calls).toEqual([[HID, 'protocol_resumed_too_late']]);
+    expect(notices()).toEqual([['protocol_not_on_record', PROTOCOL_TOO_LATE_NOTICE]]);
+    expect(PROTOCOL_TOO_LATE_NOTICE).not.toMatch(/steer/);
+  };
+
+  it('the process stopped between the steer and the protocol: staff are told about the protocol only', async () => {
+    const t = newTurn();
+    onRecord({ ...NOTHING, steer: true, flag: true, autoFlag: true, protocol: NO_PROTOCOL });
+    expect(await backstop(t, Date.now() - 200_000)).toBe(1);
+    expect(said()).toEqual([]);
+    closedAboutTheProtocol();
+  });
+
+  it('a resumed pass that steers at 50 s and is past 60 s at the protocol: the same', async () => {
+    const t = newTurn();
+    onRecord({ ...NOTHING, protocol: NO_PROTOCOL });
+    m.logInterventionAction.mockImplementation(async (_s: unknown, type: string) => {
+      if (type === 'auto_flag') await new Promise((resolve) => setTimeout(resolve, 15_000));
+      return true;
+    });
+    m.db.claimResponseActs.mockResolvedValueOnce([claimOf(t, Date.now() - 50_000)]);
+    const pass = completeOwedResponses();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pass).toBe(1);
+    expect(said()).toHaveLength(1);
+    closedAboutTheProtocol();
+  });
+});
+
+describe('N2: the call has ended and its protocol was never delivered', () => {
+  const ended = () => {
+    m.db.getTurnForRescore.mockResolvedValue({
+      notRescored: false,
+      content: 'x',
+      sessionType: 'voice',
+      sessionStatus: 'ended',
+      history: [],
+    });
+  };
+
+  it.each([20_000, 200_000])(
+    'nothing on record (its debt was never stored), %i ms on: closed as not delivered',
+    async (age) => {
+      // Held by this very process, and the sideband even looks open.
+      m.sideband.isConnected.mockReturnValue(false);
+      m.sideband.getActiveConnections.mockReturnValue([]);
+      const t = newTurn();
+      const at = Date.now();
+      await ownPass(t, verdict());
+      m.writeIntegrityEvent.mockClear();
+      m.db.finishResponseAct.mockClear();
+      m.sideband.isConnected.mockReturnValue(true);
+      m.sideband.getActiveConnections.mockReturnValue([t.sessionId]);
+      ended();
+      await vi.advanceTimersByTimeAsync(age);
+      onRecord({ ...STAFF_SIDE, steer: true, protocol: NO_PROTOCOL });
+      expect(await backstop(t, at)).toBe(1);
+      expect(said()).toEqual([]);
+      expect(events()).toEqual(['protocol_not_on_record_call_ended']);
+      expect(m.db.finishResponseAct).not.toHaveBeenCalled();
+      expect(m.db.finishResponseActWithoutSteer.mock.calls).toEqual([[HID, 'protocol_call_ended']]);
+      expect(notices()).toEqual([['protocol_not_on_record_call_ended', PROTOCOL_CALL_ENDED_NOTICE]]);
+    },
+  );
+
+  it('its debt was dropped as call_ended: the debt has its own event and notice, no second of either', async () => {
+    const t = newTurn();
+    ended();
+    m.db.protocolNeverInjectedEventOnRecord.mockResolvedValue(true);
+    onRecord({ ...STAFF_SIDE, protocol: { ...NO_PROTOCOL, neverInjected: true } });
+    expect(await backstop(t, Date.now() - 200_000)).toBe(1);
+    expect(said()).toEqual([]);
+    expect(events()).toEqual([]);
+    expect(notices()).toEqual([]);
+    expect(m.db.finishResponseActWithoutSteer.mock.calls).toEqual([[HID, 'owed_steer_never_injected']]);
+  });
+
+  it('the debt is dropped while the pass runs: read again before anything is written', async () => {
+    const t = newTurn();
+    ended();
+    m.db.protocolNeverInjectedEventOnRecord.mockResolvedValue(true);
+    onRecord({ ...STAFF_SIDE, protocol: { ...NO_PROTOCOL, neverInjected: true } });
+    m.db.getResponseRecord.mockResolvedValueOnce({
+      record: { ...STAFF_SIDE, protocol: NO_PROTOCOL },
+      unflaggedSince: false,
+      seenBeforeUnflag: false,
+    });
+    expect(await backstop(t, Date.now() - 200_000)).toBe(1);
+    expect(events()).toEqual([]);
+    expect(notices()).toEqual([]);
+  });
+
+  it('its debt is still open: not injected, left for the owed-steer sweep to close', async () => {
+    const t = newTurn();
+    ended();
+    onRecord({ ...STAFF_SIDE, protocol: { ...NO_PROTOCOL, owed: true } });
+    expect(await backstop(t, Date.now() - 200_000)).toBe(0);
+    expect(said()).toEqual([]);
+    expect(events()).toEqual([]);
+  });
+
+  it('the protocol had been delivered: done, as before', async () => {
+    const t = newTurn();
+    ended();
+    onRecord({ ...STAFF_SIDE, protocol: { ...NO_PROTOCOL, injected: true } });
+    expect(await backstop(t, Date.now() - 200_000)).toBe(1);
+    expect(m.db.finishResponseAct).toHaveBeenCalledWith(HID);
+    expect(events()).toEqual([]);
+  });
+
+  it('no risk row: judged from the debts of the session, with one event', async () => {
+    const t = newTurn();
+    ended();
+    const done = retryNow(
+      t,
+      ['steer', 'ladder', 'flag', 'respond', 'respond_acts', 'page', 'card'],
+      {},
+      Date.now() - 5_000,
+    );
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await done).toBe('completed');
+    expect(said()).toEqual([]);
+    expect(events()).toEqual(['protocol_not_on_record_call_ended']);
+  });
+});
+
+describe('N4: the HIGH card is carried as a step', () => {
+  const cards = () => {
+    const io = (global as unknown as { io: { to: ReturnType<typeof vi.fn> } }).io;
+    return io.to.mock.results.flatMap((r) =>
+      (r.value as { emit: ReturnType<typeof vi.fn> }).emit.mock.calls.filter(
+        (c) => c[0] === 'session:crisis-emergency' && (c[1] as { reason?: string }).reason === 'high_risk',
+      ),
+    ).length;
+  };
+
+  it('no risk row, three retries over 155 s: the card the participant closed is not put up again', async () => {
+    _scheduleRescoresInTests(true);
+    const t = newTurn();
+    await ownPass(t, verdict(NO_ROW), { lands: () => false });
+    m.logInterventionAction.mockResolvedValue(false);
+    expect(cards()).toBe(1);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(lost('owed_response')).toBe(1);
+    expect(cards()).toBe(1);
+  });
+
+  it('a session whose earlier turn had shown it: the re-emit of this turn is carried too', async () => {
+    _scheduleRescoresInTests(true);
+    const t = newTurn();
+    await ownPass(t, verdict());
+    await vi.advanceTimersByTimeAsync(60_000);
+    await ownPass({ ...t, messageId: 5_000 + seq }, verdict(NO_ROW), { lands: () => false });
+    m.logInterventionAction.mockResolvedValue(false);
+    expect(cards()).toBe(2);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(cards()).toBe(2);
+  });
+
+  it('with a risk row whose card row was lost: the prompt retry does not show it again either', async () => {
+    const t = newTurn();
+    onRecord({ ...STAFF_SIDE, autoFlag: false, respond: false, card: false, highCard: false, protocol: NO_PROTOCOL });
+    m.db.claimResponseActFor.mockResolvedValue(claimOf(t, Date.now() - 20_000));
+    await retryNow(t, ['card', 'protocol_sent'], { historyId: HID, verdict: verdict() });
+    expect(m.logInterventionAction.mock.calls.some((c) => c[1] === 'high_risk_emergency')).toBe(true);
+    expect(cards()).toBe(0);
+  });
+
+  it('an emit that was refused is still made by the retry, once', async () => {
+    _scheduleRescoresInTests(true);
+    const t = newTurn();
+    const { io } = global as unknown as { io: unknown };
+    (global as unknown as { io: unknown }).io = undefined;
+    await ownPass(t, verdict(NO_ROW), { lands: () => false });
+    m.logInterventionAction.mockResolvedValue(false);
+    (global as unknown as { io: unknown }).io = io;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(cards()).toBe(1);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(cards()).toBe(1);
+  });
+});
+
+describe('N3: given up in an outage, whose session is it', () => {
+  const outage = async (t: ReturnType<typeof newTurn>, doneFirst = false) => {
+    _scheduleRescoresInTests(true);
+    m.logInterventionAction.mockResolvedValue(false);
+    if (doneFirst) {
+      m.db.getTurnForRescore.mockResolvedValueOnce({
+        notRescored: true,
+        content: 'x',
+        sessionType: 'voice',
+        sessionStatus: 'active',
+        history: [],
+      });
+    }
+    m.db.getTurnForRescore.mockRejectedValue(new Error('connection refused'));
+    await retryNow(t, ['steer', 'ladder', 'flag', 'page', 'card', 'protocol_sent']);
+    await vi.advanceTimersByTimeAsync(300_000);
+  };
+  const silent = () => {
+    expect(m.reportUnrecordedCrisisRecord).not.toHaveBeenCalled();
+    expect(events()).toEqual([]);
+    expect(lost('owed_response')).toBe(0);
+  };
+
+  it('a harness session id: nothing is raised', async () => {
+    await outage({ ...newTurn(), sessionId: `redteam_rt_${seq}` });
+    silent();
+  });
+
+  it('a harness process, whatever the session is called: nothing is raised', async () => {
+    m.pagerBlanked = true;
+    await outage(newTurn());
+    silent();
+  });
+
+  it('a demo or sandbox session an earlier read here had established: nothing is raised', async () => {
+    await outage(newTurn(), true);
+    silent();
+  });
+
+  it('truly not known: still raised', async () => {
+    await outage(newTurn());
+    expect(m.reportUnrecordedCrisisRecord).toHaveBeenCalledTimes(1);
+    expect(lost('owed_response')).toBe(1);
+  });
+});
+
+describe('N5: staff unflag the session while a resumed pass runs', () => {
+  const landsDuringThePass = (alerted: boolean) => {
+    onRecord({ ...NOTHING }, true, alerted);
+    m.db.getResponseRecord.mockResolvedValueOnce({
+      record: { ...NOTHING, protocol: NO_PROTOCOL },
+      unflaggedSince: false,
+      seenBeforeUnflag: false,
+    });
+    m.flagSessionCrisis.mockResolvedValue('skipped_unflagged');
+  };
+  const withdrawn = () => {
+    expect(events()).toEqual(['response_not_finished_staff_unflagged']);
+    expect(m.db.finishResponseAct).not.toHaveBeenCalled();
+    expect(m.db.finishResponseActWithoutSteer).not.toHaveBeenCalled();
+    expect(m.logInterventionAction.mock.calls.filter((c) => c[1] === 'auto_flag')).toEqual([]);
+    expect(protocols()).toBe(0);
+  };
+
+  it('no alert on record by then: withdrawn, with the event and the notice', async () => {
+    const t = newTurn();
+    landsDuringThePass(false);
+    await backstop(t, Date.now() - 200_000);
+    withdrawn();
+    expect(m.db.withdrawResponseAct).toHaveBeenCalledTimes(1);
+    expect(notices().map(([status]) => status)).toEqual(['response_withdrawn_no_alert']);
+  });
+
+  it('its alert was on record: withdrawn, the event and no notice', async () => {
+    const t = newTurn();
+    landsDuringThePass(true);
+    await backstop(t, Date.now() - 200_000);
+    withdrawn();
+    expect(m.db.withdrawResponseAct).toHaveBeenCalledTimes(1);
+    expect(notices()).toEqual([]);
+  });
+
+  it('the record cannot be read again: left open for the next pass', async () => {
+    const t = newTurn();
+    landsDuringThePass(false);
+    m.db.getResponseRecord.mockRejectedValue(new Error('timeout'));
+    expect(await backstop(t, Date.now() - 200_000)).toBe(0);
+    expect(m.db.withdrawResponseAct).not.toHaveBeenCalled();
+    expect(m.db.finishResponseActWithoutSteer).not.toHaveBeenCalled();
+    expect(events()).toEqual([]);
+  });
+
+  it('no risk row: the same event and notice, and no further retry', async () => {
+    _scheduleRescoresInTests(true);
+    const t = newTurn();
+    m.flagSessionCrisis.mockResolvedValue('skipped_unflagged');
+    expect(await retryNow(t, ['page', 'card'])).toBe('nothing');
+    await vi.advanceTimersByTimeAsync(300_000);
+    withdrawn();
+    expect(notices().map(([status]) => status)).toEqual(['response_withdrawn_no_alert']);
+  });
+
+  it('a late score: a RESUMED pass does not put the flag back; its first pass is as on main', async () => {
+    const scoredAt = new Date(Date.now() - 200_000);
+    const late = (over: Record<string, unknown>) =>
+      runCrisisPipeline(newTurn(), 'realtime', {
+        rescored: { verdict: verdict() as never, live: true, lateSeconds: 200, historyId: HID, ...over },
+      });
+    m.flagSessionCrisis.mockResolvedValue('skipped_unflagged');
+    const resumed = await late({ resumed: true, record: { ...NOTHING, protocol: NO_PROTOCOL }, scoredAt });
+    expect(m.flagSessionCrisis.mock.calls[0][8]).toMatchObject({ historyFlag: 'rescore', attemptedAt: scoredAt });
+    expect(resumed).toMatchObject({ staffUnflagged: true, flagged: false });
+    m.flagSessionCrisis.mockClear();
+    m.flagSessionCrisis.mockResolvedValue('written');
+    const first = await late({});
+    expect(m.flagSessionCrisis.mock.calls[0][8]).toEqual({ historyId: HID, historyFlag: 'rescore' });
+    expect(first.staffUnflagged).toBeUndefined();
   });
 });

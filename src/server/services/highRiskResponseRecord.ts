@@ -6,11 +6,12 @@
 // `steerAt`: the protocol steer was sent OR held for a socket (it was asked
 // for, so it is not asked for again). `steerSentAt`: it was injected into the
 // live model, which is the only one of the two that is delivery (audit row
-// 16: a held steer is owed, not delivered).
-const highRiskMade = new Map<string, { steerAt?: number; steerSentAt?: number; actsAt?: number }>();
+// 16: a held steer is owed, not delivered). `cardAt`: its crisis card was
+// accepted for the participant's browser (a refused emit is not noted).
+const highRiskMade = new Map<string, { steerAt?: number; steerSentAt?: number; actsAt?: number; cardAt?: number }>();
 const HIGH_RISK_MADE_MAX_SESSIONS = 500;
 
-export function noteHighRiskMade(sessionId: string, what: 'steerAt' | 'steerSentAt' | 'actsAt'): void {
+export function noteHighRiskMade(sessionId: string, what: 'steerAt' | 'steerSentAt' | 'actsAt' | 'cardAt'): void {
   const entry = highRiskMade.get(sessionId) ?? {};
   entry[what] = Date.now();
   highRiskMade.delete(sessionId);
@@ -28,12 +29,13 @@ export function noteHighRiskMade(sessionId: string, what: 'steerAt' | 'steerSent
 export function highRiskResponseMade(
   sessionId: string,
   sinceMs: number,
-): { steer: boolean; steerSent: boolean; acts: boolean } {
+): { steer: boolean; steerSent: boolean; acts: boolean; card: boolean } {
   const entry = highRiskMade.get(sessionId);
   return {
     steer: entry?.steerAt !== undefined && entry.steerAt >= sinceMs,
     steerSent: entry?.steerSentAt !== undefined && entry.steerSentAt >= sinceMs,
     acts: entry?.actsAt !== undefined && entry.actsAt >= sinceMs,
+    card: entry?.cardAt !== undefined && entry.cardAt >= sinceMs,
   };
 }
 

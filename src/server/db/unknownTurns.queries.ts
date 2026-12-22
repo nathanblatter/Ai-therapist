@@ -1383,19 +1383,26 @@ export async function withdrawResponseAct(historyId: number, reason: string): Pr
 }
 
 /** Reasons a response is closed without its steer. */
-export type SteerNeverDeliveredReason = 'owed_steer_never_injected' | 'resumed_too_late';
+export type SteerNeverDeliveredReason =
+  | 'owed_steer_never_injected'
+  | 'resumed_too_late'
+  | 'protocol_resumed_too_late'
+  | 'protocol_call_ended';
 
 /** The state a response is closed in, by why its steer is missing. */
 export const STATE_WITHOUT_STEER = {
   owed_steer_never_injected: 'steer_never_delivered',
   resumed_too_late: 'steer_not_on_record',
+  protocol_resumed_too_late: 'protocol_not_on_record',
+  protocol_call_ended: 'protocol_not_on_record',
 } as const satisfies Record<SteerNeverDeliveredReason, string>;
 
 /**
  * Close an owed response whose staff side was made (flag, alert, page) and
  * whose steer did not: 'acting' becomes 'steer_never_delivered' (its debt was
  * closed as never injected) or 'steer_not_on_record' (resumed too late, and
- * nothing says one was delivered), with the reason. NOT 'done': a reader of the row
+ * nothing says one was delivered) or 'protocol_not_on_record' (the same for
+ * the safety protocol alone: too late, or the call is over), with the reason. NOT 'done': a reader of the row
  * can tell a response that was really made from one that was closed short
  * (audit row 16). The caller writes the staff record first. Returns whether
  * this call did it.

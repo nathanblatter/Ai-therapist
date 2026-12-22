@@ -3073,9 +3073,10 @@ export async function flagSessionCrisis(
    *  later turn may have flagged the session at a higher score meanwhile: the
    *  session row keeps the higher score (its crisis event still records this
    *  turn's own). Only used for HIGH flags, which no flag can outrank.
-   *  `attemptedAt` (with `retry`): when the first write was attempted. A staff
-   *  unflag after that moment wins: the retry writes nothing
-   *  (ai-therapist-373). With a message id, a 'flagged' crisis event already
+   *  `attemptedAt`: when the first write was attempted (or, for the resumed
+   *  response to a late score, when that score was recorded). A staff
+   *  unflag after that moment wins: nothing is written
+   *  (ai-therapist-373). With `retry` and a message id, a 'flagged' crisis event already
    *  stored for the same message also means nothing is written. */
   options: {
     retry?: boolean;
@@ -3133,21 +3134,21 @@ export async function flagSessionCrisis(
           return 'skipped_duplicate';
         }
       }
-      // A member of staff cleared the flag after this turn's first attempt:
-      // the retry must not put it back. The comparison is on the app's clock
-      // (the attempt) against the database's (the unflag); a skew of seconds
-      // only matters for an unflag inside that skew.
-      if (options.attemptedAt) {
-        const unflagged = await client.query(
-          `SELECT 1 FROM therapy_sessions
-            WHERE session_id = $1 AND crisis_unflagged_at IS NOT NULL AND crisis_unflagged_at > $2::timestamptz
-            FOR UPDATE`,
-          [sessionId, options.attemptedAt.toISOString()],
-        );
-        if ((unflagged.rowCount ?? unflagged.rows?.length ?? 0) > 0) {
-          await client.query('ROLLBACK');
-          return 'skipped_unflagged';
-        }
+    }
+    // A member of staff cleared the flag after this turn's first attempt:
+    // the retry must not put it back. The comparison is on the app's clock
+    // (the attempt) against the database's (the unflag); a skew of seconds
+    // only matters for an unflag inside that skew.
+    if (options.attemptedAt) {
+      const unflagged = await client.query(
+        `SELECT 1 FROM therapy_sessions
+          WHERE session_id = $1 AND crisis_unflagged_at IS NOT NULL AND crisis_unflagged_at > $2::timestamptz
+          FOR UPDATE`,
+        [sessionId, options.attemptedAt.toISOString()],
+      );
+      if ((unflagged.rowCount ?? unflagged.rows?.length ?? 0) > 0) {
+        await client.query('ROLLBACK');
+        return 'skipped_unflagged';
       }
     }
 

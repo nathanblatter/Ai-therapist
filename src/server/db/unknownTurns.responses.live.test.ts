@@ -445,6 +445,20 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
           flagAt: expect.any(String),
           rescoreFlagAt: expect.any(String),
         });
+        // Staff unflagged after the late score: its resumed flag write (no
+        // `retry`, so the floor's own flag does not stand in for it) is
+        // refused. One made before the score was recorded does not refuse it.
+        const v = await session();
+        const vid = await rescoredRow(v, null);
+        await q(
+          `UPDATE therapy_sessions SET crisis_unflagged_at = now() - interval '30 seconds' WHERE session_id = $1`,
+          [v],
+        );
+        expect(await flag(v, vid, { retry: false, historyFlag: 'rescore' })).toBe('skipped_unflagged');
+        expect(await flagged(v)).toBe(0);
+        expect(
+          await flag(v, vid, { retry: false, historyFlag: 'rescore', attemptedAt: new Date(Date.now() - 5_000) }),
+        ).toBe('written');
         await settleAll();
       });
 
@@ -1095,6 +1109,12 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
           state: 'steer_not_on_record',
           reason: 'resumed_too_late',
         });
+        for (const reason of ['protocol_resumed_too_late', 'protocol_call_ended'] as const) {
+          const p = await session();
+          const pid = await owedRow(p, await msg(p, 'user', 'x', 400), { ageSeconds: 400 });
+          expect(await finishResponseActWithoutSteer(pid, reason)).toBe(true);
+          expect((await factors(pid)).response).toMatchObject({ state: 'protocol_not_on_record', reason });
+        }
         // A row already done is left alone.
         const u = await session();
         const uid = await owedRow(u, await msg(u, 'user', 'x', 400), { ageSeconds: 400 });

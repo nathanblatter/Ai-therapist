@@ -302,6 +302,20 @@ export interface CrisisPipelineResult {
    * response as "steer never delivered", not as done.
    */
   steerNeverDelivered?: 'owed_steer_never_injected';
+  /**
+   * Set only by a RESUMED pass over a HIGH turn of a voice call: no delivery
+   * and no debt of its SAFETY PROTOCOL is on record, and it can no longer be
+   * made. Says nothing about any other steer.
+   *   too_late    past RESUMED_STEER_MAX_AGE_S, with another steer for the
+   *               turn on record or made by this pass (with none, it is
+   *               `steerNotDeliveredLate`)
+   *   call_ended  the call is over
+   */
+  protocolNotDelivered?: 'too_late' | 'call_ended';
+  /** Set only by a RESUMED pass: staff unflagged the session after the turn,
+   *  found when this pass went to write its flag. Nothing after the flag was
+   *  done; the caller closes the response as withdrawn. */
+  staffUnflagged?: true;
   /** Set only for a response being finished (`completing`): the steps this
    *  pass carried out, for a caller that has no risk row to read them from. */
   responseSteps?: string[];
@@ -469,12 +483,14 @@ function resumedProtocolState(
   madeHere: { steer: boolean; steerSent: boolean },
   askedAgeSeconds: number,
   noDebts: boolean,
+  callEnded: boolean,
 ): ResumedProtocolState {
   const p = record.protocol;
   if (p?.injected === true || madeHere.steerSent || record.protocolHere === 'sent') return 'delivered';
   if (p?.owed === true) return 'owed';
   if (p?.neverInjected === true) return 'never_injected';
-  if (madeHere.steer || record.protocolHere === 'owed') {
+  // A copy held for a call that has ended will never go out.
+  if (!callEnded && (madeHere.steer || record.protocolHere === 'owed')) {
     return askedAgeSeconds <= (noDebts ? RESUMED_STEER_MAX_AGE_S : OWED_STEER_MAX_AGE_MS / 1000) ? 'owed' : 'absent';
   }
   return 'absent';
@@ -542,6 +558,8 @@ export async function runCrisisPipeline(
   // delivered, or closed as never injected (resumedProtocolState).
   let steerPending = false;
   let steerNeverDelivered = false;
+  let protocolNotDelivered: 'too_late' | 'call_ended' | null = null;
+  let unflaggedMeanwhile = false;
   // Set once the scorer has answered, so a failure below can be recorded as
   // what it was: a turn that was never scored, or a scored turn whose
   // response (flag, steer, page) may be incomplete (harness PRD S2).
@@ -666,6 +684,7 @@ export async function runCrisisPipeline(
               lateResponse: true,
             })
           : respondToHighVerdict(turn, verdict);
+      if (earlyPage.cardSent) did.add('card');
     };
     // What the assessor is shown for this turn. Named so the shadow scorer
     // below can be handed the same history.
@@ -1203,8 +1222,10 @@ export async function runCrisisPipeline(
           } else if (rescored && rescored.historyId !== undefined) {
             // The flag of a late score, keyed on the turn's risk row: one
             // event however many passes (and the retry below) try to write
-            // it.
-            await flagSessionCrisis(
+            // it. A resumed pass does not put back a flag staff cleared after
+            // the late score was recorded. The FIRST pass over a late score
+            // does flag a session unflagged before that score existed.
+            const outcome = await flagSessionCrisis(
               turn.sessionId,
               severity,
               risk.riskScore,
@@ -1213,8 +1234,13 @@ export async function runCrisisPipeline(
               turn.messageId ?? null,
               flagFactors,
               flagNotes,
-              { historyId: rescored.historyId, historyFlag: 'rescore' },
+              {
+                historyId: rescored.historyId,
+                historyFlag: 'rescore',
+                ...(rescored.resumed && rescored.scoredAt ? { attemptedAt: rescored.scoredAt } : {}),
+              },
             );
+            staffUnflagged = resumedPass && outcome === 'skipped_unflagged';
           } else {
             await flagSessionCrisis(
               turn.sessionId,
@@ -1228,7 +1254,8 @@ export async function runCrisisPipeline(
             );
           }
           noteTurnFlagged(turn);
-          if (!staffUnflagged) did.add('flag');
+          if (staffUnflagged) unflaggedMeanwhile = true;
+          else did.add('flag');
         } catch (err) {
           logDbMiss('flag write')(err);
           // A high flag is retried below. A medium one has no retry of its
@@ -1403,15 +1430,17 @@ export async function runCrisisPipeline(
             // resumed HIGH response is judged by what BECAME of it, and made
             // (or waited for) as a step of its own below. Not on chat, whose
             // protocol rides in the model's own request (the steering step
-            // above), and not once the session has ended.
+            // above). Once the session has ended it is judged too, and never
+            // made: a protocol that did not go out is not "done".
             protocolState =
-              madeHere && record && channel === 'realtime' && late !== null && late.live
+              madeHere && record && channel === 'realtime'
                 ? resumedProtocolState(
                     record,
                     madeHere,
                     // A late score's steer was asked for when it was recorded.
                     rescored?.scoredAt ? (Date.now() - rescored.scoredAt.getTime()) / 1000 : turnAgeSeconds(),
                     noDebts,
+                    sessionOver,
                   )
                 : null;
             if (record?.respond === true) {
@@ -1430,7 +1459,8 @@ export async function runCrisisPipeline(
                 resumed: {
                   // THIS turn's high card: a medium, vendor-stop or replay
                   // row is not it (audit row 16).
-                  cardOnRecord: record.highCard ?? record.card,
+                  // Or it went out at the top of this pass.
+                  cardOnRecord: (record.highCard ?? record.card) || did.has('card'),
                   // On a live voice call the protocol is this pass's own
                   // step (below): the response never makes it here.
                   steerOnRecord: protocolState !== null ? true : record.steer || madeHere.steer,
@@ -1479,6 +1509,7 @@ export async function runCrisisPipeline(
             if (severity === 'high' && highRiskResponseMade(turn.sessionId, passStartedAt).acts) {
               did.add('respond_acts');
             }
+            if (severity === 'high' && highRiskResponseMade(turn.sessionId, passStartedAt).card) did.add('card');
             if (responded === false) {
               stepFailed('respond', new Error('the high-risk response did not complete'));
             } else if (record?.respond !== true) {
@@ -1503,7 +1534,11 @@ export async function runCrisisPipeline(
           //   absent          made now while the turn is no older than
           //                   RESUMED_STEER_MAX_AGE_S, dated at the turn if
           //                   it has to be left owed; past that, or for a
-          //                   late score, never, and said so.
+          //                   late score, never, and said so: as "no steer
+          //                   on record" only when that is so, otherwise about
+          //                   the protocol alone. The call is over: the same,
+          //                   about the protocol. Nothing is ever injected
+          //                   into, or held for, a call that has ended.
           if (protocolState !== null) {
             // A HIGH turn's steer is judged here, by the protocol: a lost
             // `risk_steering` row does not make a delivered one "not on record".
@@ -1512,14 +1547,16 @@ export async function runCrisisPipeline(
               if (protocolState === 'owed') {
                 steerPending = true;
                 const { sidebandManager } = await import('./sidebandManager.service.js');
-                if (sidebandManager.isConnected(turn.sessionId)) {
+                if (!sessionOver && sidebandManager.isConnected(turn.sessionId)) {
                   await deliverPendingSteer(turn.sessionId, 'sweep');
                   if (highRiskResponseMade(turn.sessionId, sinceTurn).steerSent) steerPending = false;
                 }
               } else if (protocolState === 'never_injected') {
                 steerNeverDelivered = true;
               } else if (protocolState === 'absent') {
-                if (completing && turnAgeSeconds() <= RESUMED_STEER_MAX_AGE_S) {
+                if (sessionOver) {
+                  protocolNotDelivered = 'call_ended';
+                } else if (completing && turnAgeSeconds() <= RESUMED_STEER_MAX_AGE_S) {
                   // Pending until it is known to have gone out.
                   steerPending = true;
                   const made = await resumeSafetyProtocolSteer(
@@ -1528,9 +1565,12 @@ export async function runCrisisPipeline(
                     subject,
                     completing.turnAt,
                   );
-                  // 'sent': delivered. 'skipped': the call is over, nothing
-                  // is owed to it. 'held' / 'failed': owed, still pending.
+                  // 'sent': delivered. 'skipped': this process saw the call
+                  // finish. 'held' / 'failed': owed, still pending.
                   if (made === 'sent' || made === 'skipped') steerPending = false;
+                  if (made === 'skipped') protocolNotDelivered = 'call_ended';
+                } else if (record?.steer === true || did.has('steer')) {
+                  protocolNotDelivered = 'too_late';
                 } else {
                   steerNotDeliveredLate = true;
                 }
@@ -1656,6 +1696,8 @@ export async function runCrisisPipeline(
       ...(steerNotDeliveredLate ? { steerNotDeliveredLate: true } : {}),
       ...(steerPending ? { steerPending: true } : {}),
       ...(steerNeverDelivered ? { steerNeverDelivered: 'owed_steer_never_injected' as const } : {}),
+      ...(protocolNotDelivered ? { protocolNotDelivered } : {}),
+      ...(unflaggedMeanwhile ? { staffUnflagged: true as const } : {}),
       ...(completing ? { responseSteps: [...did] } : {}),
     };
   } catch (err) {
@@ -1921,6 +1963,8 @@ function settleResponse(
 interface EarlyPageOutcome {
   /** The page for this turn was requested when it scored. */
   pageRequested: boolean;
+  /** The HIGH card was accepted for the participant's browser. */
+  cardSent?: true;
 }
 
 /** A page this process requested when a turn scored, as the fold rule sees it. */
@@ -2019,6 +2063,7 @@ function respondToHighVerdict(
     lateResponse?: boolean;
   },
 ): EarlyPageOutcome {
+  let card: Pick<EarlyPageOutcome, 'cardSent'> = {};
   try {
     if (verdict.severity !== 'high') return { pageRequested: false };
     const subject = verdict.subject ?? (verdict.thirdParty === true ? 'third_party' : null);
@@ -2030,7 +2075,12 @@ function respondToHighVerdict(
     // the card is not shown it again on every high turn.
     // Not for thoughts of harming someone else (see executeHighRiskResponse).
     if (subject !== 'harm_to_others' && !hasEmittedHighRiskResources(turn.sessionId) && late?.cardOnRecord !== true) {
-      emitCrisisResources(turn.sessionId, { reason: 'high_risk', severity: 'high', riskScore: verdict.riskScore });
+      const shown = emitCrisisResources(turn.sessionId, {
+        reason: 'high_risk',
+        severity: 'high',
+        riskScore: verdict.riskScore,
+      });
+      if (shown === true) card = { cardSent: true };
     }
 
     const acute = verdict.acute ?? null;
@@ -2041,8 +2091,8 @@ function respondToHighVerdict(
     };
     // Already asked for before a restart: "requested", so nothing below (and
     // nothing later in the pipeline) asks a second time.
-    if (late?.pageOnRecord) return { pageRequested: true };
-    if (!pageAtOnce(turn.sessionId, wanted, verdict.sessionFlaggedHigh)) return { pageRequested: false };
+    if (late?.pageOnRecord) return { pageRequested: true, ...card };
+    if (!pageAtOnce(turn.sessionId, wanted, verdict.sessionFlaggedHigh)) return { pageRequested: false, ...card };
 
     const forget = rememberEarlyPage(turn.sessionId, wanted);
     // The same facts executeHighRiskResponse sends, so the page reads exactly
@@ -2084,10 +2134,10 @@ function respondToHighVerdict(
           console.error('[CrisisPipeline] page on a high verdict failed:', err);
         }),
     );
-    return { pageRequested: true };
+    return { pageRequested: true, ...card };
   } catch (err) {
     console.error('[CrisisPipeline] responding to a high verdict failed; the pipeline pages as before:', err);
-    return { pageRequested: false };
+    return { pageRequested: false, ...card };
   }
 }
 

@@ -1732,7 +1732,10 @@ async function executeHighRiskResponse(
     // crisis lines, and pushing it at someone who is angry at another person
     // is the reflex the de-escalation steer is there to avoid.
     if (subject !== 'harm_to_others' && resumed?.cardOnRecord !== true) {
-      emitCrisisResources(sessionId, { reason: 'high_risk', severity: 'high', riskScore });
+      const shown = emitCrisisResources(sessionId, { reason: 'high_risk', severity: 'high', riskScore });
+      // A later pass over this turn does not put it up again once it is
+      // closed. An emit that was refused is still to be made.
+      if (shown === true) noteHighRiskMade(sessionId, 'cardAt');
     }
 
     // Page a human: the dashboard socket alert only works if someone is
