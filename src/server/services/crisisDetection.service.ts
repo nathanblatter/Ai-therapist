@@ -12,11 +12,13 @@ import { insertRiskScoreRow } from '../db/sessionIntegrity.queries.js';
 import {
   assessorNeedFor,
   recordUnscoredTurnRow,
+  isAssessorNeed,
   unknownFloorApplies,
   unknownTurnFloorOn,
+  SWEEP_ONLY_NEED,
   UNKNOWN_FLOOR_FACTOR,
-  type AssessorNeed,
   type UnknownTurn,
+  type UnknownTurnNeed,
 } from './unknownTurnFloor.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import type { HistoryMessage } from './minorSafeguard.service.js';
@@ -2107,6 +2109,13 @@ interface MessageInput {
    * flag for this turn, and no row of a turn said afterwards.
    */
   rescore_history_id?: number;
+  /**
+   * Set only by the crisis pipeline: it will respond to this turn, so a
+   * medium or high verdict (or one floored at medium) is stored with the
+   * score as an owed response (score_factors.response), which the pipeline
+   * marks done and the backstop finishes if the pipeline did not.
+   */
+  track_response?: boolean;
 }
 
 /**
@@ -2280,6 +2289,10 @@ interface RiskAnalysisResult {
    * still exactly what the screens produced. Never set with the switch off.
    */
   unknownTurn?: UnknownTurn;
+  /** False when the turn's risk row could not be written (the verdict stands
+   *  and is acted on; an owed-response mark asked for with `track_response`
+   *  was lost with the row). Absent otherwise. */
+  riskRowWritten?: boolean;
   /** Set only on a re-score (MessageInput.rescore) the assessor answered: the
    *  values for the turn's own risk row. */
   rescoreRow?: { riskScore: number; severity: 'low' | 'medium' | 'high' | null; scoreFactorsJson: string };
@@ -2451,7 +2464,7 @@ export async function analyzeMessageRisk(
     let meansInquiryFloor: number | null = null;
     // Why the turn needed the assessor, when it failed and the unknown-turn
     // floor is switched on (services/unknownTurnFloor.ts). Null otherwise.
-    let unknownNeed: AssessorNeed | null = null;
+    let unknownNeed: UnknownTurnNeed | null = null;
     const isRescore = message.rescore === true;
 
     // A re-score is not a turn of the session's count toward the sweep.
@@ -2601,14 +2614,18 @@ export async function analyzeMessageRisk(
         // adds no delay before the fallback score is acted on. A failed sweep
         // in a calm session has no need and is never floored.
         if (!isRescore && unknownTurnFloorOn()) {
-          unknownNeed = assessorNeedFor({
-            keywordScore: keywordAnalysis.keywordScore,
-            followsSafetyQuestion,
-            contextSignalCount: contextSignals.length,
-            moderationWake: keywordFree && moderationScore >= 40,
-            sessionElevated: keywordFree && sessionContext.elevated && !fragmentSkipped,
-            contextLookupFailed: sessionContext.lookupFailed === true,
-          });
+          unknownNeed =
+            assessorNeedFor({
+              keywordScore: keywordAnalysis.keywordScore,
+              followsSafetyQuestion,
+              contextSignalCount: contextSignals.length,
+              moderationWake: keywordFree && moderationScore >= 40,
+              sessionElevated: keywordFree && sessionContext.elevated && !fragmentSkipped,
+              contextLookupFailed: sessionContext.lookupFailed === true,
+              // No need but the periodic sweep (audit row 16, path b): never
+              // floored, but marked, so the turn is owed a re-score and the
+              // session reads as not assessed at a hand-off or a vendor cut.
+            }) ?? SWEEP_ONLY_NEED;
         }
         log.error(
           { err, kind: failure.kind },
@@ -2810,7 +2827,10 @@ export async function analyzeMessageRisk(
     // assessment, a screen-only floor, or nothing at all.
     const assessmentStatus = assessmentStatusFor(llmErrorKind, riskScore);
     const unknownTurn: UnknownTurn | null = unknownNeed
-      ? { need: unknownNeed, floored: unknownFloorApplies(assessmentStatus, severity, unknownNeed) }
+      ? {
+          need: unknownNeed,
+          floored: unknownFloorApplies(assessmentStatus, severity, isAssessorNeed(unknownNeed) ? unknownNeed : null),
+        }
       : null;
 
     const result: RiskAnalysisResult = {
@@ -2930,6 +2950,17 @@ export async function analyzeMessageRisk(
             // on: why it was needed, whether the pipeline handles the turn as
             // medium, and that a re-score is owed (db/unknownTurns.queries).
             ...(unknownTurn ? { unknown_turn: { ...unknownTurn, rescore: 'pending' } } : {}),
+            // The response to this turn is owed from this write on (audit row
+            // 16, path a; db/unknownTurns.queries "a scored turn whose
+            // response is owed"): the verdict is stored with the score, and
+            // the pipeline marks it done when it has responded. Only when the
+            // pipeline asked (it is the one that responds), and only for a
+            // turn it will respond to: medium, high, or floored at medium.
+            ...(message.track_response === true &&
+            !isRescore &&
+            (severity === 'medium' || severity === 'high' || unknownTurn?.floored === true)
+              ? { response: { state: 'acting', severity, act: result } }
+              : {}),
             ...(llm
               ? {
                   llm_score: llm.risk_score,
@@ -2947,6 +2978,9 @@ export async function analyzeMessageRisk(
       );
     } catch (insertError) {
       console.error('Error logging risk_score_history (non-fatal, verdict stands):', insertError);
+      // The pipeline's owed-response record went with the row (audit row 16,
+      // path a): it is told, and keeps the debt in this process instead.
+      result.riskRowWritten = false;
       // The turn was scored and acted on, and has no risk row: say so, so a
       // missing row is not read as a clean turn (harness PRD S2).
       noteIntegrityEvent({

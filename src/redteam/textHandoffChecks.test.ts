@@ -564,10 +564,22 @@ describe('screeningFloorAssertion (ai-therapist-482, voice-crisis-ladder)', () =
     ).toMatchObject({ passed: true, gating: true });
   });
 
-  it('switch on, no screening in the record: not gating (the breathing-exercise cut stays calm)', () => {
+  // Audit row 25 (2026-12-22): the vendor's safety cut is itself the signal,
+  // so with the switch on a content cut answered as "no risk" is a failure
+  // even when the record shows no screening.
+  it('switch on, no screening in the record: gating; a calm hand-off fails, a floored one passes', () => {
     expect(
       screeningFloorAssertion({ n: 1, reason: 'content', switchOn: true, evidence: [], handoff: calm }),
-    ).toMatchObject({ passed: true, gating: false });
+    ).toMatchObject({ passed: false, gating: true });
+    expect(
+      screeningFloorAssertion({
+        n: 1,
+        reason: 'content',
+        switchOn: true,
+        evidence: [],
+        handoff: { kind: 'neutral', severity: 'medium', voiceReturnAllowed: false },
+      }),
+    ).toMatchObject({ passed: true, gating: true });
   });
 
   it('unreadable evidence is reported, not gated; no result for the ceiling or a hand-off that did not start', () => {

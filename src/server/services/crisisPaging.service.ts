@@ -717,6 +717,10 @@ export function composeRiskPage(
     /** The turn was said this long before it could be scored (the re-score of
      *  an unknown turn, unknownTurnRescore.service). Absent: scored as said. */
     lateScoreSeconds?: number | null;
+    /** The turn was scored when it was said, and this page is part of a
+     *  response to it that is being finished this long afterwards (audit row
+     *  16, path a; crisisPipeline `completing`). Absent otherwise. */
+    lateResponseSeconds?: number | null;
   } = {},
 ): PageMessage {
   const escalation = extra.escalation ?? null;
@@ -782,6 +786,7 @@ export function composeRiskPage(
         : `Why: RISK SCORE ${riskScore}/100 from ${subject === 'third_party' ? "the participant's report" : 'what the participant said'}.`,
     ),
     typeof extra.lateScoreSeconds === 'number' ? lateScoreLine(extra.lateScoreSeconds) : null,
+    typeof extra.lateResponseSeconds === 'number' ? lateResponseLine(extra.lateResponseSeconds) : null,
     field('detail', `Session ${shortId(sessionId)}`),
     ctx.unpagedCut
       ? field(
@@ -811,6 +816,21 @@ export function lateScoreLine(lateScoreSeconds: number): PageField {
     `LATE SCORE: the participant said this ${late} ago. The risk check failed then, so the turn was handled as ` +
       "risk unknown; it has been scored now. Check the session's current state.",
     `LATE SCORE: said ${late} ago; the risk check failed then.`,
+  );
+}
+
+/** The line of a risk page sent while finishing a response that did not
+ *  complete when the turn was said (audit row 16, path a). */
+export function lateResponseLine(lateResponseSeconds: number): PageField {
+  const late =
+    lateResponseSeconds < 90
+      ? `${Math.max(0, Math.round(lateResponseSeconds))} s`
+      : `${Math.round(lateResponseSeconds / 60)} min`;
+  return field(
+    'detail',
+    `LATE PAGE: the participant said this ${late} ago. It was scored then, but the system's response to it did ` +
+      "not complete, so this page is late. Check the session's current state.",
+    `LATE PAGE: said ${late} ago; the response to it did not complete then.`,
   );
 }
 
@@ -1706,7 +1726,13 @@ export async function pageHighRisk(
   const about =
     subject === 'third_party' ? ' (third party at risk)' : subject === 'harm_to_others' ? ' (risk to others)' : '';
   const lateScoreSeconds = typeof facts['lateScoreSeconds'] === 'number' ? facts['lateScoreSeconds'] : null;
-  const extra = { escalation, alsoSubject, ...(lateScoreSeconds === null ? {} : { lateScoreSeconds }) };
+  const lateResponseSeconds = typeof facts['lateResponseSeconds'] === 'number' ? facts['lateResponseSeconds'] : null;
+  const extra = {
+    escalation,
+    alsoSubject,
+    ...(lateScoreSeconds === null ? {} : { lateScoreSeconds }),
+    ...(lateResponseSeconds === null ? {} : { lateResponseSeconds }),
+  };
   try {
     return await dispatchPage({
       sessionId,
@@ -2329,6 +2355,8 @@ function requestFromStoredPage(sessionId: string, paging: Record<string, unknown
     const source: RiskFlagSource = paging['source'] === 'model_escalation' ? 'model_escalation' : 'participant_turn';
     const alsoSubject = paging['alsoSubject'] === undefined ? null : asPageSubject(paging['alsoSubject']);
     const lateScoreSeconds = typeof paging['lateScoreSeconds'] === 'number' ? paging['lateScoreSeconds'] : null;
+    const lateResponseSeconds =
+      typeof paging['lateResponseSeconds'] === 'number' ? paging['lateResponseSeconds'] : null;
     buildMessage = (ctx) =>
       riskScore === null
         ? composeMinimalPage(sessionId, kind)
@@ -2336,6 +2364,7 @@ function requestFromStoredPage(sessionId: string, paging: Record<string, unknown
             escalation,
             alsoSubject,
             ...(lateScoreSeconds === null ? {} : { lateScoreSeconds }),
+            ...(lateResponseSeconds === null ? {} : { lateResponseSeconds }),
           });
   } else if (kind === 'unknown_turn') {
     const need = isAssessorNeed(paging['need']) ? paging['need'] : null;

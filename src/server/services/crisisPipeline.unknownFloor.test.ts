@@ -630,7 +630,7 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
       throw new Error('exploded after the score');
     });
     const r = await runCrisisPipeline(turn(), channel);
-    expect(r).toEqual({ ...NONE, assessmentStatus: 'unscored_error' });
+    expect(r).toEqual({ ...NONE, assessmentStatus: 'unscored_error', responseIncomplete: ['unexpected'] });
     expect(m.noteIntegrityEvent).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'pipeline_error_after_scoring' }),
     );

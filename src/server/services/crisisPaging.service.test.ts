@@ -212,6 +212,10 @@ const floor = vi.hoisted(() => ({
   evidence: { aiEscalation: false, riskCheck: false, riskSteer: false, scoredLow: false },
   evidenceFails: false,
   untranscribed: null as boolean | null,
+  /** The class of the stored record of the cut (vendor_cut_evidence,
+   *  migration 152): 'none' is no stored record. */
+  cutClass: 'safety' as 'safety' | 'not_safety' | 'unknown' | 'none',
+  storedCutReads: 0,
   /** Run during the scoring wait (a turn scored meanwhile). */
   duringWait: null as null | (() => void),
   configReads: 0,
@@ -242,6 +246,23 @@ vi.mock('./sidebandManager.service.js', () => ({
       return true;
     }),
   },
+}));
+vi.mock('./vendorCutEvidence.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./vendorCutEvidence.js')>()),
+  readStoredVendorCut: vi.fn(async () => {
+    floor.storedCutReads++;
+    return floor.cutClass === 'none'
+      ? null
+      : {
+          cutAt: new Date(),
+          vendorSignal: 'content_filter_error',
+          vendorReason: null,
+          cutClass: floor.cutClass,
+          participantTranscriptArrived: null,
+          participantMidTurn: false,
+          lastScreen: null,
+        };
+  }),
 }));
 vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: broadcastMock }));
 
@@ -350,6 +371,8 @@ beforeEach(() => {
   floor.evidence = { aiEscalation: false, riskCheck: false, riskSteer: false, scoredLow: false };
   floor.evidenceFails = false;
   floor.untranscribed = null;
+  floor.cutClass = 'safety';
+  floor.storedCutReads = 0;
   floor.duringWait = null;
   floor.configReads = 0;
   floor.evidenceReads = 0;
@@ -1682,6 +1705,7 @@ describe('ai-therapist-482: the screening floor for a content cut (behind a swit
     expect(paging(db.rows[0])).not.toHaveProperty('screeningFloor');
     expect(floor.waits).toBe(0);
     expect(floor.evidenceReads).toBe(0);
+    expect(floor.storedCutReads).toBe(0);
   });
 
   it('switch row unreadable: off', async () => {
@@ -1714,15 +1738,34 @@ describe('ai-therapist-482: the screening floor for a content cut (behind a swit
       expect(paging(db.rows[0])).toMatchObject({
         decision: 'paged',
         peakSeverity: 'medium',
-        screeningFloor: [kind],
+        screeningFloor: [kind, 'vendor_safety_cut'],
         assessedSeverity: 'none',
       });
       expect(rowsOf('no_page')).toHaveLength(0);
     },
   );
 
-  it('no evidence (the "wait, stop" case of ai-therapist-349): unchanged, a record and a silence check', async () => {
+  // Audit row 25: the cut itself is a signal. Before this, a safety cut with
+  // no other evidence was a record and a silence check, with no page.
+  it.each([
+    ["the vendor's safety cut", 'safety', 'vendor_safety_cut'],
+    ['a close the app does not recognise', 'unknown', 'cut_reason_unknown'],
+    ['no stored record of the cut', 'none', 'cut_reason_unknown'],
+  ] as const)('nothing else known, %s: one page at the lowest level, no silence check', async (_label, cls, kind) => {
     on();
+    floor.cutClass = cls;
+    const decision = await cut(session('s1', 7), { flagged: false, severity: null });
+    expect(decision).toMatchObject({ outcome: 'paged', kind: 'vendor_cut', level: PAGE_LEVEL.mediumVendorCut });
+    expect(sendCrisisAlertMock).toHaveBeenCalledTimes(1);
+    expect(texts()[0]).toMatch(/VENDOR CUT, NOT a high risk score/);
+    expect(texts()[0]).not.toMatch(/URGENT/);
+    expect(paging(db.rows[0])).toMatchObject({ decision: 'paged', peakSeverity: 'medium', screeningFloor: [kind] });
+    expect(rowsOf('no_page')).toHaveLength(0);
+  });
+
+  it('a close the vendor named as something else, nothing else known: unchanged, a record and a silence check', async () => {
+    on();
+    floor.cutClass = 'not_safety';
     const decision = await cut(session('s1', 7), { flagged: false, severity: null });
     expect(decision.outcome).toBe('no_page');
     expect(sendCrisisAlertMock).not.toHaveBeenCalled();
@@ -1735,7 +1778,7 @@ describe('ai-therapist-482: the screening floor for a content cut (behind a swit
     floor.evidenceFails = true;
     const decision = await cut(session('s1', 7), { flagged: false, severity: null });
     expect(decision).toMatchObject({ outcome: 'paged', level: PAGE_LEVEL.mediumVendorCut });
-    expect(paging(db.rows[0])).toMatchObject({ screeningFloor: ['evidence_unreadable'] });
+    expect(paging(db.rows[0])).toMatchObject({ screeningFloor: ['evidence_unreadable', 'vendor_safety_cut'] });
   });
 
   it('a real medium or high peak is never touched, and nothing is read for it', async () => {
@@ -1802,6 +1845,7 @@ describe('ai-therapist-482: the screening floor for a content cut (behind a swit
     const cutAt = Date.now();
     // The cut happened with no evidence yet (so no page and a check owed)...
     on();
+    floor.cutClass = 'not_safety';
     expect((await cut(s1, { flagged: false, severity: null })).outcome).toBe('no_page');
     // ...and a risk steer is in the record by the time the check runs.
     floor.evidence.riskSteer = true;

@@ -27,6 +27,8 @@ vi.mock('../db/sessionEndings.queries.js', () => ({
   VENDOR_CONTENT_CUT_EVENTS: ['moderation_terminated_session', 'moderation_stop_handed_off'],
   VENDOR_CEILING_EVENT: 'session_expired_in_crisis',
 }));
+const unknownTurns = vi.hoisted(() => ({ countTurnsNotAssessed: vi.fn() }));
+vi.mock('../db/unknownTurns.queries.js', () => unknownTurns);
 vi.mock('../db/paging.queries.js', () => ({
   getIncidentChainSessionIds: m.getIncidentChainSessionIds,
   getParticipantFlagEvents: m.getParticipantFlagEvents,
@@ -35,6 +37,7 @@ vi.mock('../db/paging.queries.js', () => ({
 
 import {
   ENDING_IO_TIMEOUT_MS,
+  _countTurnsNotAssessedInTests,
   _resetSessionEndingForTests,
   classifyEnding,
   getSessionEnding,
@@ -302,6 +305,57 @@ describe('recording', () => {
     expect(await recordEndScreen('s1', 'Session complete')).toBe(false);
     expect(await recordEndScreen('s1', undefined)).toBe(false);
     expect(m.setSessionEndingScreen).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Audit row 16, path (b): staff-facing, unconditional. The session's end
+// record says how many of its turns have no risk assessment.
+describe('the end record counts the turns whose risk was not assessed', () => {
+  const stored = () => m.upsertSessionEnding.mock.calls[0][0] as { detail: Record<string, unknown> };
+
+  it('outside a test that asks, nothing is counted and the record is exactly what it was', async () => {
+    await recordServerEnding('s1', 'duration_limit', { endedBy: 'system' });
+    expect(unknownTurns.countTurnsNotAssessed).not.toHaveBeenCalled();
+    expect(stored().detail).toEqual({ server_reason: 'duration_limit', ended_by: 'system' });
+  });
+
+  it.each([0, 3])('a count of %i is stored as risk_not_assessed_turns (0 is a count, not an absence)', async (n) => {
+    _countTurnsNotAssessedInTests(true);
+    unknownTurns.countTurnsNotAssessed.mockResolvedValue(n);
+    await recordServerEnding('s1', 'duration_limit', { endedBy: 'system' });
+    expect(unknownTurns.countTurnsNotAssessed).toHaveBeenCalledWith('s1');
+    expect(stored().detail).toEqual({
+      server_reason: 'duration_limit',
+      ended_by: 'system',
+      risk_not_assessed_turns: n,
+    });
+  });
+
+  it('the browser-named ending carries it too', async () => {
+    _countTurnsNotAssessedInTests(true);
+    unknownTurns.countTurnsNotAssessed.mockResolvedValue(2);
+    await recordClientEnding('s1', 'participant_ended');
+    expect(stored().detail).toMatchObject({ risk_not_assessed_turns: 2 });
+  });
+
+  it('a count that fails or never answers: the ending is still recorded, and says nothing (never 0)', async () => {
+    _countTurnsNotAssessedInTests(true);
+    unknownTurns.countTurnsNotAssessed.mockRejectedValue(new Error('db down'));
+    await recordServerEnding('s1', 'duration_limit', { endedBy: 'system' });
+    expect(stored().detail).not.toHaveProperty('risk_not_assessed_turns');
+
+    m.upsertSessionEnding.mockClear();
+    vi.useFakeTimers();
+    try {
+      unknownTurns.countTurnsNotAssessed.mockReturnValue(new Promise(() => undefined));
+      const pending = recordServerEnding('s2', 'duration_limit', { endedBy: 'system' });
+      await vi.advanceTimersByTimeAsync(ENDING_IO_TIMEOUT_MS + 10);
+      await pending;
+      expect(m.upsertSessionEnding).toHaveBeenCalledTimes(1);
+      expect(stored().detail).not.toHaveProperty('risk_not_assessed_turns');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

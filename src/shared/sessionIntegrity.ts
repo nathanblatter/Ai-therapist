@@ -84,8 +84,11 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 (reason: scorer_exception, pipeline_exception)
  *   score_not_recorded            the turn was scored and acted on, and its
  *                                 risk row could not be written
- *   pipeline_error_after_scoring  the pipeline threw after the score: the flag,
- *                                 steer or page for the turn may be incomplete
+ *   pipeline_error_after_scoring  part of the response to a scored turn failed
+ *                                 (detail.steps names the steps). For a medium
+ *                                 or high turn the response stays owed and is
+ *                                 finished by the backstop; reason
+ *                                 response_never_completed: it never was
  *   handoff_incomplete_read       the typed hand-off after a vendor cut was
  *                                 decided without a complete read of the cut
  *                                 call (reason: wait_timed_out, wait_failed,
@@ -104,6 +107,12 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 for longer than the vendor replays, so
  *                                 speech in the gap was never transcribed or
  *                                 scored (reason: reconnect, reattach)
+ *   turn_never_assessed           a turn the risk assessor could not score was
+ *                                 still owed a score when its re-score window
+ *                                 closed (reason: not_rescored_in_time), or
+ *                                 its words are not stored (words_not_stored):
+ *                                 it must be read by a person. Kind added by
+ *                                 migration 152
  */
 export const INTEGRITY_EVENT_KINDS = [
   'turn_unscored',
@@ -114,6 +123,7 @@ export const INTEGRITY_EVENT_KINDS = [
   'vendor_cut_assistant_turn',
   'vendor_cut_participant_turn',
   'sideband_gap',
+  'turn_never_assessed',
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
@@ -126,6 +136,7 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   vendor_cut_assistant_turn: 'Assistant reply cut by the voice service',
   vendor_cut_participant_turn: 'Participant turn cut by the voice service',
   sideband_gap: 'Server detached from the call',
+  turn_never_assessed: 'Participant turn never risk-assessed',
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -144,6 +155,9 @@ const REASON_LABEL: Record<string, string> = {
   untranscribed: 'the filter acted on speech that was never transcribed',
   reconnect: 'speech during the gap was not transcribed or scored',
   reattach: 'reattached after a restart; the length of the gap is not known',
+  not_rescored_in_time: 'the risk check kept failing and the re-score window closed; review the turn',
+  words_not_stored: "the turn's words are not stored, so it cannot be scored; review the session",
+  response_never_completed: 'the response to the scored turn was never completed; review the session',
 };
 
 /** "Unknown" lines are built from a fixed vocabulary only: never free text. */

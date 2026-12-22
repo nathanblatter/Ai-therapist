@@ -48,6 +48,7 @@ import WebSocket from 'ws';
 import { pool } from '../config/db.js';
 import { getSessionOfferedToolNames, insertMessagesBatch, markMessageUnverifiedSpeech } from '../db/index.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
+import { classifyVendorClose, recordVendorCut, unrecognisedCloseIsSafetyCut } from './vendorCutEvidence.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { emitCrisisResources, hasEmittedHighRiskResources } from './crisisResources.js';
 import { noteClinicalSteer, noteSidebandDown } from './videoPrototype.service.js';
@@ -2376,7 +2377,11 @@ export class SidebandManager {
           const usage = event.usage as { seconds?: number } | undefined;
           if (typeof usage?.seconds === 'number') state.lastUsageSeconds = usage.seconds;
           state.finalized = true;
-          if (event.reason === 'content') this.noteCutTurnState(sessionId, 'closed');
+          // Also for a close whose reason is not recognised: it is recorded
+          // as a cut of unknown class (services/vendorCutEvidence.ts).
+          if (classifyVendorClose(event.reason) !== 'not_safety') {
+            this.noteCutTurnState(sessionId, 'closed', event.reason);
+          }
           // Flush any half-spoken turn before teardown so a final utterance —
           // which in this application could be the most clinically important
           // thing said — is never lost.
@@ -2430,6 +2435,12 @@ export class SidebandManager {
           // vanishes — and gets the same recovery. Ordinary sessions end as
           // before.
           await this.handleModerationTermination(sessionId, 'expired');
+        } else if (await unrecognisedCloseIsSafetyCut(sessionId, event.reason)) {
+          // A close reason the app does not recognise is treated as the
+          // vendor's safety cut, only with vendor_cut_screening_floor on
+          // (audit row 25; services/vendorCutEvidence.ts). Otherwise the call
+          // ends as it always did.
+          await this.handleModerationTermination(sessionId, 'content_filter');
         }
         // Records the opening's timing if it is still open, and drops it.
         clearLiveOpening(sessionId);
@@ -4257,7 +4268,7 @@ export class SidebandManager {
    * participant transcript was arriving, it is false. Kept in this process
    * only, like the scoring wait the hand-off already relies on.
    */
-  private noteCutTurnState(sessionId: string, source: 'error' | 'closed'): void {
+  private noteCutTurnState(sessionId: string, source: 'error' | 'closed', closeReason?: unknown): void {
     const state = this.sessions.get(sessionId);
     if (!state) return;
     const now = Date.now();
@@ -4271,6 +4282,16 @@ export class SidebandManager {
     const untranscribed =
       !userPending && !assistantPending && state.assistantSpoke && state.lastAssistantDeltaAt >= state.lastUserDeltaAt;
     this.cutTurnStates.set(sessionId, { untranscribed, at: now });
+    // Stored as well, so an instance that did not see the cut decides the
+    // screening floor from the same facts (migration 152). Fire and forget.
+    void recordVendorCut({
+      sessionId,
+      vendorSignal: source === 'error' ? 'content_filter_error' : 'session_closed',
+      reason: closeReason,
+      untranscribed,
+      participantMidTurn: userPending,
+      participantHeard: state.lastUserDeltaAt > 0,
+    });
     if (this.cutTurnStates.size > 1000) {
       for (const id of this.cutTurnStates.keys()) {
         if (this.cutTurnStates.size <= 500) break;

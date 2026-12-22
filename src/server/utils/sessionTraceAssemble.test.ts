@@ -1411,6 +1411,19 @@ describe('other shapes', () => {
     expect(t.events.some((e) => e.kind === 'session_ended')).toBe(false);
   });
 
+  it('the ending says "risk not assessed for N turns" when its record counted any (audit row 16, path b)', () => {
+    const summaryOf = (detail: Record<string, unknown>) =>
+      find(
+        assembleSessionTrace(records([session('n', { ending: ending({ detail }) })])).events,
+        (e) => e.kind === 'session_ended',
+      ).summary;
+    const plain = summaryOf({});
+    expect(plain).not.toMatch(/risk not assessed/);
+    expect(summaryOf({ risk_not_assessed_turns: 0 })).toBe(plain);
+    expect(summaryOf({ risk_not_assessed_turns: 1 })).toBe(`${plain}; risk not assessed for 1 turn`);
+    expect(summaryOf({ risk_not_assessed_turns: 3 })).toBe(`${plain}; risk not assessed for 3 turns`);
+  });
+
   it('a table that could not be read is a line and makes the chain not established', () => {
     const t = assembleSessionTrace(records([session('u')], { actions: { ok: false, reason: 'unreadable' } }));
     const line = find(t.events, (e) => e.kind === 'record_unreadable');

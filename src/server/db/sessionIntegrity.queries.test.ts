@@ -314,7 +314,23 @@ describe('migration 141 agrees with the code', () => {
   it('the event kind CHECK lists exactly the shared kinds', () => {
     const check = /CHECK \(kind IN \(([^)]+)\)\)/.exec(sql);
     expect(check).not.toBeNull();
-    expect(check![1].split(',').map((v) => v.trim())).toEqual(quotedList(INTEGRITY_EVENT_KINDS));
+    // 141's own list: every shared kind but the ones a later migration adds.
+    expect(check![1].split(',').map((v) => v.trim())).toEqual(
+      quotedList(INTEGRITY_EVENT_KINDS.filter((kind) => kind !== 'turn_never_assessed')),
+    );
+  });
+
+  it("'turn_never_assessed' is added by migration 152, as a union with whatever the CHECK holds", () => {
+    const m152 = readFileSync(
+      fileURLToPath(new URL('../../database/migrations/152_crisis_pipeline_fail_closed.sql', import.meta.url)),
+      'utf8',
+    );
+    expect(INTEGRITY_EVENT_KINDS).toContain('turn_never_assessed');
+    expect(m152).toContain("kinds := kinds || 'turn_never_assessed'::text;");
+    // It reads the kinds the constraint allows today rather than listing them,
+    // so it cannot drop a kind another migration added.
+    expect(m152).toContain('pg_get_constraintdef(c.oid)');
+    expect(m152).not.toMatch(/CHECK \(kind IN \('/);
   });
 
   it('the view has one column per shared flag, in order, then any_flag and the counts', () => {

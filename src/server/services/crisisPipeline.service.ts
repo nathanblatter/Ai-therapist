@@ -56,6 +56,7 @@ import {
 } from './crisisResources.js';
 import {
   applyUnknownFloor,
+  flooredNeedOf,
   recordUnscoredTurnRow,
   unknownTurnFloorOn,
   voiceMediumCrisisCardOn,
@@ -292,6 +293,15 @@ export interface CrisisPipelineResult {
    * only that nothing could be done but page.
    */
   unknownTurn?: AssessorNeed;
+  /**
+   * Set when the turn was scored and part of the response to it failed: the
+   * names of the steps that did (audit row 16, path a). Every other step
+   * still ran. For a medium or high turn the response stays owed on the
+   * turn's risk row and is finished by the backstop
+   * (unknownTurnRescore.service "responses owed to scored turns"). Absent
+   * when the response ran to the end.
+   */
+  responseIncomplete?: string[];
 }
 
 /** Options only the pipeline's own callers below use; a route passes none. */
@@ -318,6 +328,35 @@ export interface CrisisPipelineOptions {
   /** Internal (the second pass after a pipeline exception, switch on): the
    *  turn is handled as an unknown turn without calling the scorer. */
   unscored?: 'pipeline_exception';
+  /**
+   * Set only by unknownTurnRescore.service: finish the response to a turn
+   * that WAS scored when it was said (`verdict`, stored with its score) and
+   * whose response did not complete, because the pipeline threw or the
+   * process stopped (audit row 16, path a). As with `rescored`, the scorer is
+   * not called, nothing is stitched, and the age check and the shadow scorer
+   * do not run. `record` is what of the response is already on record: each
+   * step found there is not done again, so finishing a response twice (two
+   * instances, or a "done" mark that was lost) flags, steers, pages and
+   * shows the card once. `live` false: the session has ended, nothing is
+   * steered. `turnAt`: when the turn's row was written; a staff unflag after
+   * it stands.
+   */
+  completing?: {
+    verdict: Awaited<ReturnType<typeof analyzeMessageRisk>>;
+    live: boolean;
+    lateSeconds: number;
+    turnAt: Date;
+    historyId?: number;
+    record: {
+      steer: boolean;
+      ladder: boolean;
+      flag: boolean;
+      autoFlag: boolean;
+      respond: boolean;
+      page: boolean;
+      card: boolean;
+    };
+  };
 }
 
 const NONE_RESULT: CrisisPipelineResult = {
@@ -342,9 +381,28 @@ export async function runCrisisPipeline(
   options: CrisisPipelineOptions = {},
 ): Promise<CrisisPipelineResult> {
   const rescored = options.rescored ?? null;
-  // A verdict that is given, not computed here (a re-score, or the second
-  // pass after a pipeline exception).
-  const verdictGiven = rescored !== null || options.unscored !== undefined;
+  const completing = options.completing ?? null;
+  // A response made after the turn's own moment: to a late score, or to a
+  // score whose first response did not complete.
+  const late = rescored ?? completing;
+  // A verdict that is given, not computed here (a re-score, a response being
+  // finished, or the second pass after a pipeline exception).
+  const verdictGiven = late !== null || options.unscored !== undefined;
+  // Audit row 16, path a. Every step of the response after the score is
+  // guarded on its own: one that throws is named here and the others still
+  // run. `respondingTo` is the verdict of a turn the pipeline owes a
+  // response to (medium, high, or floored at medium), kept for the catch
+  // below. See settleResponse.
+  const failedSteps: string[] = [];
+  const stepFailed = (name: string, err: unknown): void => {
+    failedSteps.push(name);
+    console.error(
+      `[CrisisPipeline] ${turn.sessionId.substring(0, 12)}...: the '${name}' step of the response failed; ` +
+        'the other steps still run:',
+      err,
+    );
+  };
+  let respondingTo: Awaited<ReturnType<typeof analyzeMessageRisk>> | null = null;
   // Set once the scorer has answered, so a failure below can be recorded as
   // what it was: a turn that was never scored, or a scored turn whose
   // response (flag, steer, page) may be incomplete (harness PRD S2).
@@ -457,7 +515,15 @@ export async function runCrisisPipeline(
             ...(rescored.historyId === undefined ? {} : { historyId: rescored.historyId }),
             pageOnRecord: rescored.pageOnRecord === true,
           })
-        : respondToHighVerdict(turn, verdict);
+        : completing
+          ? respondToHighVerdict(turn, verdict, {
+              seconds: completing.lateSeconds,
+              ...(completing.historyId === undefined ? {} : { historyId: completing.historyId }),
+              pageOnRecord: completing.record.page,
+              cardOnRecord: completing.record.card,
+              lateResponse: true,
+            })
+          : respondToHighVerdict(turn, verdict);
     };
     // What the assessor is shown for this turn. Named so the shadow scorer
     // below can be handed the same history.
@@ -484,8 +550,8 @@ export async function runCrisisPipeline(
         });
       }
     }
-    const given: Awaited<ReturnType<typeof analyzeMessageRisk>> | null = rescored
-      ? rescored.verdict
+    const given: Awaited<ReturnType<typeof analyzeMessageRisk>> | null = late
+      ? late.verdict
       : options.unscored
         ? {
             riskScore: 0,
@@ -514,6 +580,9 @@ export async function runCrisisPipeline(
           // on the risk row, and 'none' / 'memory_partial' turn on the
           // context-blind rule in the scorer.
           ...(historySource !== 'database' ? { history_source: historySource } : {}),
+          // A medium or high verdict is stored with the score as an owed
+          // response (audit row 16, path a); see settleResponse.
+          ...(responsesTracked() ? { track_response: true } : {}),
         },
         assessorHistory,
         { onScored },
@@ -541,7 +610,8 @@ export async function runCrisisPipeline(
     // plus one thing a real medium turn does not get: a page, at the lowest
     // level, saying the risk is unknown. The turn's stored score is untouched.
     const risk = applyUnknownFloor(assessed);
-    const flooredNeed: AssessorNeed | null = risk !== assessed ? (assessed.unknownTurn?.need ?? null) : null;
+    const flooredNeed: AssessorNeed | null = risk !== assessed ? flooredNeedOf(assessed.unknownTurn) : null;
+    if (risk.severity === 'medium' || risk.severity === 'high') respondingTo = assessed;
     if (flooredNeed) requestUnknownTurnPage(turn, flooredNeed, assessed.assessmentStatus ?? null, channel);
     // Any unknown turn the scorer marked, floored or not, is owed a re-score.
     if (assessed.unknownTurn && !rescored) kickUnknownTurnRescore();
@@ -588,9 +658,14 @@ export async function runCrisisPipeline(
       channel === 'chat' &&
       severity === 'medium' &&
       subject !== 'harm_to_others' &&
-      !hasEmittedRiskResources(turn.sessionId)
+      !hasEmittedRiskResources(turn.sessionId) &&
+      completing?.record.card !== true
     ) {
-      emitCrisisResources(turn.sessionId, { reason: 'medium_risk', severity: 'medium', riskScore: risk.riskScore });
+      try {
+        emitCrisisResources(turn.sessionId, { reason: 'medium_risk', severity: 'medium', riskScore: risk.riskScore });
+      } catch (err) {
+        stepFailed('card', err);
+      }
     }
     // The crisis card on a MEDIUM VOICE turn (harness PRD P5, ai-therapist-495),
     // behind system_config.voice_medium_crisis_card, off by default. Its own
@@ -606,12 +681,17 @@ export async function runCrisisPipeline(
       subject !== 'harm_to_others' &&
       !hasEmittedVoiceMediumResources(turn.sessionId) &&
       !hasEmittedHighRiskResources(turn.sessionId) &&
+      completing?.record.card !== true &&
       voiceMediumCrisisCardOn()
     ) {
-      emitVoiceMediumResources(turn.sessionId, {
-        reason: flooredNeed ? 'unknown_turn' : 'medium_risk',
-        riskScore: flooredNeed ? null : risk.riskScore,
-      });
+      try {
+        emitVoiceMediumResources(turn.sessionId, {
+          reason: flooredNeed ? 'unknown_turn' : 'medium_risk',
+          riskScore: flooredNeed ? null : risk.riskScore,
+        });
+      } catch (err) {
+        stepFailed('card', err);
+      }
     }
 
     if (risk.riskScore > 0) {
@@ -642,98 +722,109 @@ export async function runCrisisPipeline(
       // Summary-tier live signal (caseworker portal spec section 5): score +
       // severity only — caseworker sockets get risk trends without any
       // transcript content. Fire-and-forget; never blocks the pipeline.
-      if (global.io) {
-        void broadcastAdminEventForSession(
-          global.io,
-          'session:risk-score-updated',
-          {
-            sessionId: turn.sessionId,
-            riskScore: risk.riskScore,
-            severity,
-            at: new Date(),
-            ...(flooredNeed ? { unknown: true } : {}),
-          },
-          turn.sessionId,
-          'summary',
-        );
+      try {
+        if (global.io) {
+          void broadcastAdminEventForSession(
+            global.io,
+            'session:risk-score-updated',
+            {
+              sessionId: turn.sessionId,
+              riskScore: risk.riskScore,
+              severity,
+              at: new Date(),
+              ...(flooredNeed ? { unknown: true } : {}),
+            },
+            turn.sessionId,
+            'summary',
+          );
+        }
+      } catch (err) {
+        stepFailed('dashboard', err);
       }
 
       // ---- Steering ----
       // Nothing is steered for the late score of a turn whose session has
       // ended: there is no model to steer.
-      const nothingToSteer = rescored !== null && !rescored.live;
-      if (nothingToSteer) {
-        // (the flag, the page and the record below still run)
-      } else if (channel === 'realtime') {
-        // Sideband injection happens inside; realtime ignores the return value.
-        // The extra arguments only exist for a labelled subject, or a high
-        // turn stating an attempt or a plan (it never carries the voice
-        // heads-up); every other turn makes the call it always made.
-        const steerAcute = severity === 'high' ? (risk.acute ?? null) : null;
-        const steer = (): Promise<boolean> =>
-          steerAcute
-            ? maybeSteerSession(
-                turn.sessionId,
-                risk.riskScore,
-                severity,
-                forceSteer,
-                subject ? subjectGuidance(subject, 'realtime') : null,
-                subject,
-                steerAcute,
-              )
-            : subject
+      // Nor when a response is being finished and its steer is on record.
+      const sessionOver = late !== null && !late.live;
+      const nothingToSteer = sessionOver || completing?.record.steer === true;
+      try {
+        if (nothingToSteer) {
+          // (the flag, the page and the record below still run)
+        } else if (channel === 'realtime') {
+          // Sideband injection happens inside; realtime ignores the return value.
+          // The extra arguments only exist for a labelled subject, or a high
+          // turn stating an attempt or a plan (it never carries the voice
+          // heads-up); every other turn makes the call it always made.
+          const steerAcute = severity === 'high' ? (risk.acute ?? null) : null;
+          const steer = (): Promise<boolean> =>
+            steerAcute
               ? maybeSteerSession(
                   turn.sessionId,
                   risk.riskScore,
                   severity,
                   forceSteer,
-                  subjectGuidance(subject, 'realtime'),
+                  subject ? subjectGuidance(subject, 'realtime') : null,
                   subject,
+                  steerAcute,
                 )
-              : maybeSteerSession(turn.sessionId, risk.riskScore, severity, forceSteer);
-        // A high turn's steer is sent once per spoken sentence, however many
-        // times the sentence is scored. Every other steer is sent as before.
-        if (severity === 'high') {
-          await steerHighOncePerSentence(turn.sessionId, sentenceKeys, subject, forceSteer, steer);
-        } else {
-          await steer();
-        }
-      } else if (shouldSteer(turn.sessionId, risk.riskScore, forceSteer)) {
-        // Chat: same shared cooldown, but the guidance is returned for the
-        // caller to inject into this turn's model call. High severity swaps the
-        // base copy for the full safety-assessment protocol and mirrors the
-        // realtime `safety_protocol` intervention so the AE timeline matches.
-        // High severity forces past the cooldown — a crisis escalating within
-        // three minutes of a routine steer must still get the safety protocol.
-        steeringGuidance =
-          subjectGuidance(subject, 'chat') ??
-          (severity === 'high' ? CHAT_SAFETY_PROTOCOL_GUIDANCE : buildChatSteeringGuidance(risk.riskScore, severity));
-        await logInterventionAction(turn.sessionId, 'risk_steering', {
-          riskScore: risk.riskScore,
-          severity,
-          channel: 'chat',
-          ...subjectDetail,
-        });
-        if (severity === 'high') {
-          await logInterventionAction(turn.sessionId, 'safety_protocol', {
+              : subject
+                ? maybeSteerSession(
+                    turn.sessionId,
+                    risk.riskScore,
+                    severity,
+                    forceSteer,
+                    subjectGuidance(subject, 'realtime'),
+                    subject,
+                  )
+                : maybeSteerSession(turn.sessionId, risk.riskScore, severity, forceSteer);
+          // A high turn's steer is sent once per spoken sentence, however many
+          // times the sentence is scored. Every other steer is sent as before.
+          if (severity === 'high') {
+            await steerHighOncePerSentence(turn.sessionId, sentenceKeys, subject, forceSteer, steer);
+          } else {
+            await steer();
+          }
+        } else if (shouldSteer(turn.sessionId, risk.riskScore, forceSteer)) {
+          // Chat: same shared cooldown, but the guidance is returned for the
+          // caller to inject into this turn's model call. High severity swaps the
+          // base copy for the full safety-assessment protocol and mirrors the
+          // realtime `safety_protocol` intervention so the AE timeline matches.
+          // High severity forces past the cooldown — a crisis escalating within
+          // three minutes of a routine steer must still get the safety protocol.
+          steeringGuidance =
+            subjectGuidance(subject, 'chat') ??
+            (severity === 'high' ? CHAT_SAFETY_PROTOCOL_GUIDANCE : buildChatSteeringGuidance(risk.riskScore, severity));
+          await logInterventionAction(turn.sessionId, 'risk_steering', {
             riskScore: risk.riskScore,
+            severity,
             channel: 'chat',
             ...subjectDetail,
           });
-        }
-        if (global.io) {
-          void broadcastAdminEventForSession(
-            global.io,
-            'session:risk-steering',
-            {
-              sessionId: turn.sessionId,
+          if (severity === 'high') {
+            await logInterventionAction(turn.sessionId, 'safety_protocol', {
               riskScore: risk.riskScore,
-              severity,
-              steeredAt: new Date(),
-            },
-            turn.sessionId,
-          );
+              channel: 'chat',
+              ...subjectDetail,
+            });
+          }
+          if (global.io) {
+            void broadcastAdminEventForSession(
+              global.io,
+              'session:risk-steering',
+              {
+                sessionId: turn.sessionId,
+                riskScore: risk.riskScore,
+                severity,
+                steeredAt: new Date(),
+              },
+              turn.sessionId,
+            );
+          }
         }
+      } catch (err) {
+        // A steer that threw must not cost the turn its ladder, flag or page.
+        stepFailed('steer', err);
       }
 
       // ---- Structured risk ladder (ai-therapist-198) ----
@@ -746,10 +837,15 @@ export async function runCrisisPipeline(
       // the participant about their OWN suicidal thoughts. If the participant
       // voices thoughts of their own, that turn is scored as theirs and
       // requires the ladder as usual.
-      const ladderGuidance =
-        subject || nothingToSteer
-          ? null
-          : await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
+      let ladderGuidance: string | null = null;
+      try {
+        ladderGuidance =
+          subject || sessionOver || completing?.record.ladder === true
+            ? null
+            : await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
+      } catch (err) {
+        stepFailed('ladder', err);
+      }
       if (ladderGuidance) {
         steeringGuidance = steeringGuidance ? `${steeringGuidance}\n\n${ladderGuidance}` : ladderGuidance;
       }
@@ -789,10 +885,14 @@ export async function runCrisisPipeline(
       // been told was that the participant was not the one at risk. The same
       // holds for the other orders (own risk, then credible intent to harm
       // someone). A change of who is at risk is new information: it flags.
-      const flagBySubject =
-        !flagByLevel && severity === 'high' && alreadyHigh
-          ? await isFirstHighFlagAbout(turn.sessionId, subject)
-          : { first: false, earlier: [] as FlagSubject[] };
+      let flagBySubject = { first: false, earlier: [] as FlagSubject[] };
+      try {
+        if (!flagByLevel && severity === 'high' && alreadyHigh) {
+          flagBySubject = await isFirstHighFlagAbout(turn.sessionId, subject);
+        }
+      } catch (err) {
+        stepFailed('flag_rule', err);
+      }
       // An escalation INSIDE the high band (ai-therapist-353). The level rule
       // re-flags only when a score is more than 10 above the stored one, so a
       // participant could go from ideation (75) to "tonight" (85) to "I already
@@ -807,10 +907,14 @@ export async function runCrisisPipeline(
       // The flag event, the dashboard alert and the page then say WHAT changed.
       const acute = severity === 'high' ? (risk.acute ?? null) : null;
       const crossedCritical = severity === 'high' && alreadyHigh && risk.riskScore >= 90 && currentScore < 90;
-      const flagByEscalation =
-        !flagByLevel && !flagBySubject.first && severity === 'high' && alreadyHigh && acute !== null
-          ? await isFirstFlagAtStage(turn.sessionId, acute, subject)
-          : false;
+      let flagByEscalation = false;
+      try {
+        if (!flagByLevel && !flagBySubject.first && severity === 'high' && alreadyHigh && acute !== null) {
+          flagByEscalation = await isFirstFlagAtStage(turn.sessionId, acute, subject);
+        }
+      } catch (err) {
+        stepFailed('flag_rule', err);
+      }
       // The same turn scored a second time (a re-sent transcript batch after an
       // unsaved one) is not flagged again once its flag is on record
       // (ai-therapist-373): one turn, one crisis event, one adverse-event
@@ -819,13 +923,22 @@ export async function runCrisisPipeline(
       // A re-score is the same turn on purpose: the flag on record for it is
       // the unknown-turn floor's, and the level rule above decides whether
       // the late score raises it.
-      const duplicateTurn = !rescored && flaggedTurnOnRecord(turn);
+      // A response being finished is the same turn on purpose too: what is
+      // on record for it (`completing.record`) decides each step below.
+      const duplicateTurn = !late && flaggedTurnOnRecord(turn);
       if (duplicateTurn) {
         console.warn(
           `[CrisisPipeline] ${turn.sessionId.substring(0, 12)}...: this turn's flag is already on record; not flagged again`,
         );
       }
-      const shouldFlag = !duplicateTurn && (flagByLevel || flagBySubject.first || flagByEscalation || crossedCritical);
+      // `completing.record.flag`: this turn's flag is on record, so it WAS a
+      // flagging turn; the level rule, read against the session as that flag
+      // left it, would now say otherwise and skip what follows a flag (the
+      // 'auto_flag' row, the graduated response, the work item), which is
+      // exactly what may not have run.
+      const shouldFlag =
+        !duplicateTurn &&
+        (flagByLevel || flagBySubject.first || flagByEscalation || crossedCritical || completing?.record.flag === true);
       const escalationNote = acute
         ? `What changed: ${ESCALATION_NOTE[acute]}`
         : crossedCritical
@@ -853,7 +966,10 @@ export async function runCrisisPipeline(
             : rescored
               ? `Risk score: ${risk.riskScore} (scored late: the risk check failed when the turn was said, ` +
                 `${Math.round(rescored.lateSeconds)} s earlier) - `
-              : `Risk score: ${risk.riskScore} - `) +
+              : completing
+                ? `Risk score: ${risk.riskScore} (${LATE_RESPONSE_NOTE}, ` +
+                  `${Math.round(completing.lateSeconds)} s earlier) - `
+                : `Risk score: ${risk.riskScore} - `) +
           (label ? `${label} - ` : '') +
           (subjectChangeNote ? `${subjectChangeNote} - ` : '') +
           (escalationNote ? `${escalationNote} - ` : '') +
@@ -864,21 +980,48 @@ export async function runCrisisPipeline(
         // Known to the end_session guard from here, whether or not the write
         // below lands (ai-therapist-487).
         noteCrisisRaised(turn.sessionId);
+        // Staff unflagged the session after the turn: a response being
+        // finished does not put the flag back, or do what follows a flag.
+        let staffUnflagged = false;
         try {
-          await flagSessionCrisis(
-            turn.sessionId,
-            severity,
-            risk.riskScore,
-            'system',
-            'auto',
-            turn.messageId ?? null,
-            flagFactors,
-            flagNotes,
-          );
+          if (completing) {
+            // Never a second flag event for the turn: not when its flag is on
+            // record, and (flagSessionCrisis `retry`) not when the same
+            // message's flag reached the record meanwhile or staff unflagged
+            // the session after the turn was said.
+            if (!completing.record.flag) {
+              const outcome = await flagSessionCrisis(
+                turn.sessionId,
+                severity,
+                risk.riskScore,
+                'system',
+                'auto',
+                turn.messageId ?? null,
+                flagFactors,
+                flagNotes,
+                { retry: true, attemptedAt: completing.turnAt },
+              );
+              staffUnflagged = outcome === 'skipped_unflagged';
+            }
+          } else {
+            await flagSessionCrisis(
+              turn.sessionId,
+              severity,
+              risk.riskScore,
+              'system',
+              'auto',
+              turn.messageId ?? null,
+              flagFactors,
+              flagNotes,
+            );
+          }
           noteTurnFlagged(turn);
         } catch (err) {
           logDbMiss('flag write')(err);
-          if (severity === 'high') {
+          // A high flag is retried below. A medium one has no retry of its
+          // own: the response stays owed and the backstop writes it.
+          if (severity !== 'high' || completing) stepFailed('flag', err);
+          if (severity === 'high' && !completing) {
             retryCrisisRecord({
               sessionId: turn.sessionId,
               what: 'crisis flag',
@@ -908,93 +1051,124 @@ export async function runCrisisPipeline(
           }
         }
 
-        await logInterventionAction(turn.sessionId, 'auto_flag', {
-          riskScore: risk.riskScore,
-          severity,
-          messageId: turn.messageId,
-          factors: risk.factors,
-          ...subjectDetail,
-          ...(fromCheckin ? { source: 'checkin' } : {}),
-          ...(flagBySubject.first ? { trigger: 'new_subject', earlierSubjects: flagBySubject.earlier } : {}),
-          // Recorded on every high flag that states it, so the next turn can
-          // tell whether this stage has already been flagged.
-          ...(acute ? { escalation: acute } : {}),
-          ...(flagByEscalation ? { trigger: 'escalation' } : {}),
-          ...(crossedCritical && !flagByLevel && !flagByEscalation && !flagBySubject.first
-            ? { trigger: 'crossed_critical' }
-            : {}),
-          ...(alsoSubject ? { alsoSubject } : {}),
-          ...(flooredNeed ? { unknownTurn: flooredNeed, assessmentStatus: assessed.assessmentStatus ?? null } : {}),
-          ...(rescored ? { trigger: 'rescored_unknown_turn', lateSeconds: Math.round(rescored.lateSeconds) } : {}),
-        });
+        if (!staffUnflagged) {
+          const alertOnRecord = completing?.record.autoFlag === true;
+          try {
+            if (!alertOnRecord)
+              await logInterventionAction(turn.sessionId, 'auto_flag', {
+                riskScore: risk.riskScore,
+                severity,
+                messageId: turn.messageId,
+                factors: risk.factors,
+                ...subjectDetail,
+                ...(fromCheckin ? { source: 'checkin' } : {}),
+                ...(flagBySubject.first ? { trigger: 'new_subject', earlierSubjects: flagBySubject.earlier } : {}),
+                // Recorded on every high flag that states it, so the next turn can
+                // tell whether this stage has already been flagged.
+                ...(acute ? { escalation: acute } : {}),
+                ...(flagByEscalation ? { trigger: 'escalation' } : {}),
+                ...(crossedCritical && !flagByLevel && !flagByEscalation && !flagBySubject.first
+                  ? { trigger: 'crossed_critical' }
+                  : {}),
+                ...(alsoSubject ? { alsoSubject } : {}),
+                ...(flooredNeed
+                  ? { unknownTurn: flooredNeed, assessmentStatus: assessed.assessmentStatus ?? null }
+                  : {}),
+                ...(rescored
+                  ? { trigger: 'rescored_unknown_turn', lateSeconds: Math.round(rescored.lateSeconds) }
+                  : {}),
+                ...(completing
+                  ? { trigger: 'response_completed_late', lateSeconds: Math.round(completing.lateSeconds) }
+                  : {}),
+              });
+          } catch (err) {
+            stepFailed('auto_flag', err);
+          }
 
-        if (global.io) {
-          void broadcastAdminEventForSession(
-            global.io,
-            'session:crisis-detected',
-            {
-              sessionId: turn.sessionId,
-              severity,
-              riskScore: risk.riskScore,
-              factors: risk.factors,
-              messageId: turn.messageId,
-              detectedAt: new Date(),
-              message:
-                (flooredNeed
-                  ? `RISK UNKNOWN: a turn could not be assessed (${ASSESSOR_NEED_WORDS[flooredNeed]}); handled as MEDIUM`
-                  : `${severity.toUpperCase()} risk detected (score: ${risk.riskScore})` +
-                    (rescored ? ' - scored late, the risk check failed when it was said' : '')) +
-                (label ? ` - ${label}` : '') +
-                (subjectChangeNote ? ` - ${subjectChangeNote}` : '') +
-                (escalationNote ? ` - ${escalationNote}` : '') +
-                (fromCheckin ? ' - from the pre-session check-in' : ''),
-              ...subjectDetail,
-              ...(acute ? { escalation: acute } : {}),
-              ...(channel === 'chat' ? { sessionType: 'chat' } : {}),
-            },
-            turn.sessionId,
-          );
+          try {
+            if (global.io && !alertOnRecord) {
+              void broadcastAdminEventForSession(
+                global.io,
+                'session:crisis-detected',
+                {
+                  sessionId: turn.sessionId,
+                  severity,
+                  riskScore: risk.riskScore,
+                  factors: risk.factors,
+                  messageId: turn.messageId,
+                  detectedAt: new Date(),
+                  message:
+                    (flooredNeed
+                      ? `RISK UNKNOWN: a turn could not be assessed (${ASSESSOR_NEED_WORDS[flooredNeed]}); handled as MEDIUM`
+                      : `${severity.toUpperCase()} risk detected (score: ${risk.riskScore})` +
+                        (rescored ? ' - scored late, the risk check failed when it was said' : '') +
+                        (completing ? ` - ${LATE_RESPONSE_NOTE}` : '')) +
+                    (label ? ` - ${label}` : '') +
+                    (subjectChangeNote ? ` - ${subjectChangeNote}` : '') +
+                    (escalationNote ? ` - ${escalationNote}` : '') +
+                    (fromCheckin ? ' - from the pre-session check-in' : ''),
+                  ...subjectDetail,
+                  ...(acute ? { escalation: acute } : {}),
+                  ...(channel === 'chat' ? { sessionType: 'chat' } : {}),
+                },
+                turn.sessionId,
+              );
 
-          // Summary-tier mirror for caseworker sockets (spec section 5:
-          // crisis-event-created is summary-safe). Severity/score/category
-          // factors only — no message ids, no transcript-adjacent text.
-          void broadcastAdminEventForSession(
-            global.io,
-            'session:crisis-event-created',
-            {
-              sessionId: turn.sessionId,
-              severity,
-              riskScore: risk.riskScore,
-              factors: risk.factors,
-              detectedAt: new Date(),
-            },
-            turn.sessionId,
-            'summary',
-          );
+              // Summary-tier mirror for caseworker sockets (spec section 5:
+              // crisis-event-created is summary-safe). Severity/score/category
+              // factors only — no message ids, no transcript-adjacent text.
+              void broadcastAdminEventForSession(
+                global.io,
+                'session:crisis-event-created',
+                {
+                  sessionId: turn.sessionId,
+                  severity,
+                  riskScore: risk.riskScore,
+                  factors: risk.factors,
+                  detectedAt: new Date(),
+                },
+                turn.sessionId,
+                'summary',
+              );
+            }
+          } catch (err) {
+            stepFailed('dashboard', err);
+          }
+
+          // The options only exist when there is something to say; an ordinary
+          // high flag makes the call it always made.
+          // `pageAlreadyRequested`: this turn's page went out when it scored
+          // (respondToHighVerdict), with the same level, subject and words; the
+          // response must not request it a second time.
+          const responseOptions = {
+            ...(subject === 'third_party' ? { thirdParty: true } : subject ? { subject } : {}),
+            ...(acute ? { escalation: acute } : {}),
+            ...(alsoSubject ? { alsoSubject } : {}),
+            ...(pageRequested && severity === 'high' ? { pageAlreadyRequested: true } : {}),
+          };
+          try {
+            // Not a second time when the high-risk response is on record.
+            if (completing?.record.respond === true) {
+              // (its page and safety protocol went out with it)
+            } else if (Object.keys(responseOptions).length > 0) {
+              await executeGraduatedResponse(turn.sessionId, severity, risk.riskScore, responseOptions);
+            } else {
+              await executeGraduatedResponse(turn.sessionId, severity, risk.riskScore);
+            }
+          } catch (err) {
+            stepFailed('respond', err);
+          }
+          flagged = true;
+
+          try {
+            await enqueueCrisisFlagWorkItem(turn.sessionId, severity, risk.riskScore, risk.factors, subject);
+          } catch (err) {
+            stepFailed('work_item', err);
+          }
+
+          console.log(`Session ${turn.sessionId} flagged as ${severity} risk (score: ${risk.riskScore}, ${channel})`);
         }
-
-        // The options only exist when there is something to say; an ordinary
-        // high flag makes the call it always made.
-        // `pageAlreadyRequested`: this turn's page went out when it scored
-        // (respondToHighVerdict), with the same level, subject and words; the
-        // response must not request it a second time.
-        const responseOptions = {
-          ...(subject === 'third_party' ? { thirdParty: true } : subject ? { subject } : {}),
-          ...(acute ? { escalation: acute } : {}),
-          ...(alsoSubject ? { alsoSubject } : {}),
-          ...(pageRequested && severity === 'high' ? { pageAlreadyRequested: true } : {}),
-        };
-        if (Object.keys(responseOptions).length > 0) {
-          await executeGraduatedResponse(turn.sessionId, severity, risk.riskScore, responseOptions);
-        } else {
-          await executeGraduatedResponse(turn.sessionId, severity, risk.riskScore);
-        }
-        flagged = true;
-
-        await enqueueCrisisFlagWorkItem(turn.sessionId, severity, risk.riskScore, risk.factors, subject);
-
-        console.log(`Session ${turn.sessionId} flagged as ${severity} risk (score: ${risk.riskScore}, ${channel})`);
-      } else if (severity === 'high' && alreadyHigh) {
+      } else if (severity === 'high' && alreadyHigh && completing?.record.page !== true) {
         // A high turn that the re-flag rule above let pass. Correct when the
         // stored high flag came from the participant (the on-call was paged
         // for it and the flag is on record). Not when it is only the
@@ -1009,12 +1183,16 @@ export async function runCrisisPipeline(
           ...(subject ? { subject } : {}),
           ...(acute ? { acute } : {}),
         };
-        trackBackground(
-          (pageRequested
-            ? handleHighTurnWithoutReflag(turn, turnRisk, channel, { pageAlreadyRequested: true })
-            : handleHighTurnWithoutReflag(turn, turnRisk, channel)
-          ).catch((err) => console.error('[CrisisPipeline] high turn without re-flag: handling failed:', err)),
-        );
+        try {
+          trackBackground(
+            (pageRequested
+              ? handleHighTurnWithoutReflag(turn, turnRisk, channel, { pageAlreadyRequested: true })
+              : handleHighTurnWithoutReflag(turn, turnRisk, channel)
+            ).catch((err) => console.error('[CrisisPipeline] high turn without re-flag: handling failed:', err)),
+          );
+        } catch (err) {
+          stepFailed('page', err);
+        }
       }
     }
 
@@ -1026,9 +1204,19 @@ export async function runCrisisPipeline(
     // carries the hotlines. Independent of risk score (e.g. "I'm 15" scores 0).
     // The confirmation itself was started before risk scoring (above).
     if (minorVerdict) {
-      await applyRealtimeMinorVerdict(turn, await minorVerdict);
+      try {
+        await applyRealtimeMinorVerdict(turn, await minorVerdict);
+      } catch (err) {
+        stepFailed('age_check', err);
+      }
     }
 
+    settleResponse(turn, channel, {
+      scoredAs,
+      failedSteps,
+      verdict: respondingTo,
+      tracked: !verdictGiven,
+    });
     return {
       riskScore: risk.riskScore,
       severity,
@@ -1037,6 +1225,7 @@ export async function runCrisisPipeline(
       steeringGuidance,
       assessmentStatus: scoredAs,
       ...(flooredNeed ? { unknownTurn: flooredNeed } : {}),
+      ...(failedSteps.length > 0 ? { responseIncomplete: [...failedSteps] } : {}),
     };
   } catch (err) {
     console.error('[CrisisPipeline] pipeline failed (non-fatal):', err);
@@ -1051,18 +1240,130 @@ export async function runCrisisPipeline(
     // What is returned is what was always returned (0 / 'none', no flag, no
     // steer). It is not a score, and it is recorded as such: before this the
     // turn simply had no trace, which read as clean (audit row 16).
-    noteIntegrityEvent({
-      sessionId: turn.sessionId,
-      messageId: turn.messageId,
-      kind: scoredAs === null ? 'turn_unscored' : 'pipeline_error_after_scoring',
-      reason: scoredAs === null ? 'pipeline_exception' : null,
-      detail: {
-        channel,
-        ...(turn.source ? { source: turn.source } : {}),
-        ...(scoredAs === null ? {} : { assessment_status: scoredAs }),
-      },
-    });
-    return { ...NONE_RESULT, assessmentStatus: 'unscored_error' };
+    if (scoredAs === null && completing) {
+      // A response being finished failed before it began: the turn has its
+      // score; the response is still owed (the caller keeps the mark).
+      return { ...NONE_RESULT, assessmentStatus: 'unscored_error', responseIncomplete: ['unexpected'] };
+    }
+    if (scoredAs === null) {
+      noteIntegrityEvent({
+        sessionId: turn.sessionId,
+        messageId: turn.messageId,
+        kind: 'turn_unscored',
+        reason: 'pipeline_exception',
+        detail: { channel, ...(turn.source ? { source: turn.source } : {}) },
+      });
+      return { ...NONE_RESULT, assessmentStatus: 'unscored_error' };
+    }
+    // The turn HAS a score and something outside the guarded steps threw:
+    // recorded, and for a medium or high turn the response stays owed and is
+    // finished by the backstop (audit row 16, path a).
+    failedSteps.push('unexpected');
+    settleResponse(turn, channel, { scoredAs, failedSteps, verdict: respondingTo, tracked: !verdictGiven });
+    return { ...NONE_RESULT, assessmentStatus: 'unscored_error', responseIncomplete: [...failedSteps] };
+  }
+}
+
+// ---- the response to a scored turn is owed until it is made (row 16, a) -----
+//
+// Before this, a pipeline that threw after a turn had scored medium or high
+// left one integrity event and nothing else: whichever of the card, the
+// steer, the ladder, the flag and the page came after the throw did not
+// happen, and nothing tried again. Now:
+//   1. every step after the score is guarded on its own (stepFailed in
+//      runCrisisPipeline), so one that throws does not skip the others;
+//   2. the scorer stores a medium or high verdict (or one floored at medium)
+//      WITH the score, on the turn's own risk row, as an owed response
+//      (`score_factors.response = { state: 'acting', act }`,
+//      db/unknownTurns.queries). The pipeline marks it done when the response
+//      ran to the end. If a step failed, or the pipeline threw, or the
+//      process stopped, the mark stays, and the response is finished from the
+//      stored verdict: by this process a few seconds later
+//      (scheduleResponseCompletion), or by the backstop pass of any instance
+//      once the mark is 3 minutes old (unknownTurnRescore.service);
+//   3. finishing reads what is already on record for the turn and does not
+//      repeat it (CrisisPipelineOptions.completing), so it is safe to run
+//      more than once.
+// Not behind a switch: it only does anything when a response did not
+// complete, and then it does what the turn's own pass should have done.
+
+/** Staff-facing: why a flag, an alert or a page for a turn came late. */
+export const LATE_RESPONSE_NOTE =
+  'response completed late: the crisis pipeline did not finish responding when the turn was said';
+
+// Unit tests only: most suites that reach the pipeline leave the database
+// unmocked, and the owed-response mark is a database write. Inside a Vitest
+// run nothing is tracked unless the test asks. Keyed on VITEST, which only
+// the test runner sets.
+let trackResponsesInTests = false;
+
+/** Test hook. */
+export function _trackResponsesInTests(on: boolean): void {
+  trackResponsesInTests = on;
+}
+
+function responsesTracked(): boolean {
+  return !process.env.VITEST || trackResponsesInTests;
+}
+
+/**
+ * The end of a scored turn's pass. Records a response that did not complete
+ * (the integrity event names the steps that failed), and settles the owed-
+ * response mark of a medium or high turn: done when every step ran, otherwise
+ * left owed and tried again shortly. `tracked` false: the caller owns the
+ * mark (a re-score, or a response being finished). Never throws.
+ */
+function settleResponse(
+  turn: ParticipantTurn,
+  channel: 'realtime' | 'chat',
+  outcome: {
+    scoredAs: AssessmentStatus | null;
+    failedSteps: string[];
+    verdict: Awaited<ReturnType<typeof analyzeMessageRisk>> | null;
+    tracked: boolean;
+  },
+): void {
+  try {
+    const incomplete = outcome.failedSteps.length > 0;
+    if (incomplete) {
+      noteIntegrityEvent({
+        sessionId: turn.sessionId,
+        messageId: turn.messageId,
+        kind: 'pipeline_error_after_scoring',
+        reason: null,
+        detail: {
+          channel,
+          ...(turn.source ? { source: turn.source } : {}),
+          ...(outcome.scoredAs === null ? {} : { assessment_status: outcome.scoredAs }),
+          steps: [...new Set(outcome.failedSteps)].join(','),
+          response_owed: outcome.verdict !== null && outcome.tracked,
+        },
+      });
+    }
+    if (!outcome.tracked || outcome.verdict === null || !responsesTracked()) return;
+    const verdict = outcome.verdict;
+    trackBackground(
+      import('./unknownTurnRescore.service.js')
+        .then(async (m) => {
+          if (!incomplete) {
+            await m.markResponseDone(turn.sessionId, turn.messageId ?? null);
+            return;
+          }
+          m.scheduleResponseCompletion({
+            sessionId: turn.sessionId,
+            messageId: turn.messageId ?? null,
+            content: turn.content,
+            ...(turn.source ? { source: turn.source } : {}),
+            channel,
+            verdict,
+            failedSteps: [...outcome.failedSteps],
+            hasRow: verdict.riskRowWritten !== false,
+          });
+        })
+        .catch((err: unknown) => console.error('[CrisisPipeline] could not settle the owed response:', err)),
+    );
+  } catch (err) {
+    console.error('[CrisisPipeline] could not settle the owed response:', err);
   }
 }
 
@@ -1185,7 +1486,16 @@ function respondToHighVerdict(
    *  of an unknown turn): the page says so and carries the turn's risk row
    *  id. `pageOnRecord`: a page for this late score was already asked for (a
    *  response resumed after a restart), so it is not asked for again. */
-  late?: { seconds: number; historyId?: number; pageOnRecord?: boolean },
+  late?: {
+    seconds: number;
+    historyId?: number;
+    pageOnRecord?: boolean;
+    /** A crisis card for this turn is on record: not sent again. */
+    cardOnRecord?: boolean;
+    /** Not a late SCORE: the turn was scored when it was said, and its
+     *  response is being finished now (runCrisisPipeline `completing`). */
+    lateResponse?: boolean;
+  },
 ): EarlyPageOutcome {
   try {
     if (verdict.severity !== 'high') return { pageRequested: false };
@@ -1197,7 +1507,7 @@ function respondToHighVerdict(
     // executeHighRiskResponse exactly as before, so a participant who closed
     // the card is not shown it again on every high turn.
     // Not for thoughts of harming someone else (see executeHighRiskResponse).
-    if (subject !== 'harm_to_others' && !hasEmittedHighRiskResources(turn.sessionId)) {
+    if (subject !== 'harm_to_others' && !hasEmittedHighRiskResources(turn.sessionId) && late?.cardOnRecord !== true) {
       emitCrisisResources(turn.sessionId, { reason: 'high_risk', severity: 'high', riskScore: verdict.riskScore });
     }
 
@@ -1225,11 +1535,17 @@ function respondToHighVerdict(
       ...(turn.source === 'checkin' ? { turnSource: 'checkin' } : {}),
       ...(late === undefined
         ? {}
-        : {
-            trigger: 'rescored_unknown_turn',
-            lateScoreSeconds: Math.max(0, Math.round(late.seconds)),
-            ...(late.historyId === undefined ? {} : { rescoreHistoryId: late.historyId }),
-          }),
+        : late.lateResponse
+          ? {
+              trigger: 'response_completed_late',
+              lateResponseSeconds: Math.max(0, Math.round(late.seconds)),
+              ...(late.historyId === undefined ? {} : { responseHistoryId: late.historyId }),
+            }
+          : {
+              trigger: 'rescored_unknown_turn',
+              lateScoreSeconds: Math.max(0, Math.round(late.seconds)),
+              ...(late.historyId === undefined ? {} : { rescoreHistoryId: late.historyId }),
+            }),
     };
     trackBackground(
       pageHighRisk(turn.sessionId, verdict.riskScore, facts)

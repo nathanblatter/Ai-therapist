@@ -484,6 +484,39 @@ the column; the recorded statuses and events are lost, nothing else).
 Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
 (`INTEGRITY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
 
+## Crisis pipeline fail-closed (migration 152, harness PRD wave 3, audit rows 16 and 25)
+
+`152_crisis_pipeline_fail_closed.sql`: additive, idempotent, seeds no `system_config` row.
+
+- **`session_integrity_events.kind` gains `turn_never_assessed`.** The CHECK is rebuilt as the
+  union of the kinds it allows when the migration runs and the new one (read from
+  `pg_get_constraintdef`), so it can be applied before or after any other migration that adds
+  a kind. Skipped when migration 141 is not applied. Until 152 is applied the code's write of
+  that kind is rejected by the CHECK and logged; the care-team work item filed with it does
+  not depend on the migration.
+- **`vendor_cut_evidence`**: `evidence_id` BIGSERIAL, `session_id` (FK, ON DELETE CASCADE),
+  `cut_at`, `vendor_signal` (CHECK: `content_filter_error`, `session_closed`), `vendor_reason`
+  VARCHAR(60) NULL, `cut_class` (CHECK: `safety`, `not_safety`, `unknown`),
+  `participant_transcript_arrived` BOOLEAN NULL, `participant_mid_turn` BOOLEAN NULL,
+  `last_screen` JSONB NULL, `recorded_by`, `created_at`. Indexed on `(session_id, cut_at DESC)`.
+  No message text. Written by `insertVendorCutEvidence`, read by `getVendorCutEvidence`
+  (`src/server/db/vendorCutEvidence.queries.ts`); see `docs/crisis.md` and `docs/gpt-live.md`
+  ("Screening floor"). Code tolerates the table being absent (42P01): the write is dropped
+  with one loud log line and the screening floor treats the cut as unrecognised.
+
+Two JSON marks on `risk_score_history.score_factors` need no migration:
+`response = { state: 'acting' | 'done' | 'abandoned', ... }` (the response owed to a turn
+scored medium or high) and `unknown_turn.review = { state: 'noting' | 'noted' }` (the staff
+record of a turn that was never assessed). Neither is read by scoring.
+
+Rollback: `152_crisis_pipeline_fail_closed_rollback.sql` drops the table (the stored cut
+evidence is lost) and removes the kind from the CHECK, unless `turn_never_assessed` rows
+exist, in which case the kind stays allowed and it says so. Verified on a scratch database
+built by the bootstrap: applied twice, rolled back twice, applied again. SQL exercised by
+`src/server/db/unknownTurns.responses.live.test.ts` and
+`src/server/db/vendorCutEvidence.queries.live.test.ts` (`UNKNOWN_TURNS_SQL_DATABASE_URL`,
+throwaway database only; both run in the `sql-tests` CI job).
+
 ## Crisis card record (`crisis_resource_emits`, migration 149, harness PRD S1)
 
 One row per crisis resource card sent to a participant's browser: `emit_id` BIGSERIAL,
@@ -493,7 +526,9 @@ the voice medium card, `VOICE_MEDIUM_RECORD_REASON` there), `severity` (NULL for
 `risk_score`, `delivery` (CHECK: `room_emit`, `replayed_on_join`), `emitted_at`. Indexed on
 `(session_id, emitted_at)`. No message text. Written in the background after the socket emit
 by `insertCrisisResourceEmit` (`src/server/db/sessionTrace.queries.ts`), which never throws;
-read only by the session trace (`getTraceCrisisCards`). Nothing decides anything from it.
+read by the session trace (`getTraceCrisisCards`) and, since 2026-12-22, by the pass that
+finishes an incomplete crisis response, only to avoid sending a card a second time
+(`getResponseRecord`).
 
 Code tolerates the migration not being applied (42P01): the write is dropped with a loud,
 throttled `NOT RECORDED: migration 149` log and the trace says the send is not recorded.
