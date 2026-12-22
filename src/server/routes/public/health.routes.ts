@@ -4,6 +4,7 @@ import { getDatabasePoolStats, pingDatabase } from '../../db/health.queries.js';
 import { unhandledRejectionCount } from '../../utils/processPolicy.js';
 import { redactionHealthSnapshot } from '../../services/redactionHealth.service.js';
 import { getHarnessHealth, type HealthComponentName, type HealthStatus } from '../../services/harnessHealth.service.js';
+import { safetySwitchReadiness } from '../../utils/safetySwitches.js';
 
 /** What the public deep check says about the harness: which component, its
  *  status and since when. No `detail`, no `source`, no error class: this route
@@ -70,13 +71,39 @@ export default function healthRoutes(): Router {
   //
   // `health` (PRD S3) is the components of the admin health strip: risk
   // assessor, redaction, paging, vendor, version record (PRD R1), safety
-  // switches, safety records and safety jobs (harness wave 3), each ok /
-  // degraded / unknown with
+  // switches, safety records and safety jobs (harness wave 3), the output
+  // guard screener (wave 4), each ok / degraded / unknown with
   // since when, and nothing else (no detail, no error class: see
   // PublicHealthBlock). It is a reading only: it changes neither the
   // HTTP code nor the top-level `status`, for the same reason.
+  //
+  // READINESS (third audit, "cold-read"). The one other thing that makes this
+  // route answer 503 is a process that has NEVER read its safety switches and
+  // has no last known good for them (utils/safetySwitches.ts
+  // safetySwitchReadiness): every gate would answer with its default, off.
+  // Both compose healthchecks call this route and fail on a 5xx, and the
+  // blue-green step of deploy.yml / deploy-prod.yml waits for the NEW
+  // container to be `healthy` before it stops the old one, so a deploy whose
+  // new container cannot read the switches (and has no usable file on the
+  // shared volume) is rolled back and the old container keeps serving.
+  // Boot readiness only: it is latched in the process, so an instance that
+  // was ready never answers 503 here because a later refresh failed, and a
+  // not-ready one becomes ready by itself at the first read that succeeds
+  // (retried every 5 s). The body says so in `readiness`.
   router.get('/health/deep', async (_req, res) => {
     const [db, health] = await Promise.all([pingDatabase(), harnessHealthBlock()]);
+    // Built field by field: this route is public. `basis` (read from the
+    // database, or restored from the file) stays out of it: "restored" says
+    // the process booted without its database. Staff read it on the Safety
+    // switches pill (GET /admin/api/health).
+    let readiness: { ready: boolean; reason: string | null };
+    try {
+      const r = safetySwitchReadiness();
+      readiness = { ready: r.ready, reason: r.reason };
+    } catch {
+      // The reading itself failed: not known to be ready.
+      readiness = { ready: false, reason: 'readiness_check_failed' };
+    }
     const r = redactionHealthSnapshot();
     const redaction = {
       status: r.status,
@@ -84,9 +111,11 @@ export default function healthRoutes(): Router {
       // business. Counts are on the researcher-only Data Retention endpoint.
       ...(r.status === 'degraded' ? { since: r.failingSince, error: r.lastError } : {}),
     };
-    res.status(db ? 200 : 503).json({
-      status: db && r.status === 'ok' ? 'ok' : 'degraded',
+    res.status(db && readiness.ready ? 200 : 503).json({
+      status: db && readiness.ready && r.status === 'ok' ? 'ok' : 'degraded',
       db,
+      // Why a 503 that is not the database: `reason` names it.
+      readiness,
       redaction,
       health,
       // Pool in-use/waiting counts and timeouts since start (ai-therapist-366).

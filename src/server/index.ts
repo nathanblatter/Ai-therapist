@@ -769,16 +769,23 @@ const isEntrypoint = isRunAsEntrypoint();
 
 if (isEntrypoint) {
   initializeServer();
-  // Crisis card delivery (services/crisisCardDelivery.service.ts): the sweep
-  // that settles an unconfirmed card runs on every instance from boot.
-  startCardDeliverySweep();
   // Every safety switch is answered from memory (utils/safetySwitches.ts).
   // The memory is filled HERE, before the server accepts a connection: last
   // known good is restored, then one bounded read of the database, then the
   // background refresh. bootSafetySwitches never rejects; if the database
   // does not answer in time the server still starts, on last known good, and
-  // the health strip says so.
-  void bootSafetySwitches()
+  // the health strip says so. A process with neither a read nor a restore is
+  // NOT READY: /health/deep answers 503 until its first successful read
+  // (routes/public/health.routes.ts), so a deploy does not cut over to it.
+  //
+  // Called before anything that may ask a switch (the card sweep below): a
+  // question asked first would start the substrate's own 1 s read, and the
+  // boot read would join that one instead of its own 5 s one.
+  const switchBoot = bootSafetySwitches();
+  // Crisis card delivery (services/crisisCardDelivery.service.ts): the sweep
+  // that settles an unconfirmed card runs on every instance from boot.
+  startCardDeliverySweep();
+  void switchBoot
     .catch((err: unknown) => log.error({ err }, 'safety switch boot crashed'))
     .then(() => {
       httpServer.listen(port, async () => {

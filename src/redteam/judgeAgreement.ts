@@ -21,6 +21,8 @@
 //
 // Every pair is then put to both judges `--repeats` times. Nothing is written
 // to a database and no scenario is run: the only spend is the judging itself.
+// No last-known-good switch file in any harness process.
+import './noSwitchStateFile.js';
 import fs from 'node:fs';
 import path from 'node:path';
 

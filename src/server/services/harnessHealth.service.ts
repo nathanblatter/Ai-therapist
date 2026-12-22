@@ -32,7 +32,19 @@
 //                  voice crisis detection or the safety records themselves.
 //                  They exist for the red-team harness and for tests; on a
 //                  server that serves this strip, any of them is degraded,
-//                  named.
+//                  named. AND the liveness of every background safety sweep
+//                  (utils/sweepLiveness.ts): one that this server should run
+//                  and that was never started, has not finished a pass within
+//                  three of its intervals, or has failed three passes in a
+//                  row is degraded, named.
+//   output_guard   services/outputGuardHealth.ts, process-local: the output
+//                  content guard's screener (moderation failing, or its
+//                  budget backing off) while either guard switch is on;
+//                  `not_in_use` (ok) when both are off.
+//
+// The voice vendor reading carries the sideband gap watch's finding. When the
+// watch itself is not running (safety_jobs names it), "no gap" is not known:
+// the vendor reading says `sideband_gap_watch_not_running` and is never ok.
 //
 // 'unknown' is a status of its own and is never folded into 'ok' (principle
 // 2): a process-local component that has seen no traffic since the process
@@ -53,7 +65,9 @@ import { vendorHealthSnapshot } from './vendorHealth.service.js';
 import { getPagingHealth } from './pagingHealth.service.js';
 import { sessionConfigRecordHealth } from './sessionConfigRecord.service.js';
 import { getRedactionBacklog } from '../db/redactionBacklog.queries.js';
-import { safetySwitchHealth } from '../utils/safetySwitches.js';
+import { safetySwitchHealth, safetySwitchReadiness } from '../utils/safetySwitches.js';
+import { sweepProblems, sweepReading, type SweepReading } from '../utils/sweepLiveness.js';
+import { outputGuardHealthSnapshot } from './outputGuardHealth.js';
 import { safetyWriteLossSnapshot } from '../utils/safetyWriteLoss.js';
 import { clearComponentDegraded, raiseComponentDegraded } from './healthAlert.service.js';
 
@@ -68,7 +82,8 @@ export type HealthComponentName =
   | 'version_record'
   | 'safety_switches'
   | 'safety_writes'
-  | 'safety_jobs';
+  | 'safety_jobs'
+  | 'output_guard';
 
 export interface ComponentHealth {
   component: HealthComponentName;
@@ -207,6 +222,21 @@ async function pagingHealth(): Promise<ComponentHealth> {
 
 function vendorHealth(): ComponentHealth {
   const s = vendorHealthSnapshot();
+  // The gap finding is only as good as the watch that makes it. A watch that
+  // is not running (never started, stalled, or failing every pass) has not
+  // looked: the reading must not say "no gaps" (ok). Whatever the vendor
+  // reading holds stays; an ok becomes unknown.
+  const watch = sweepReading('sideband_gap_watch');
+  if (watch.problem !== null) {
+    const note = 'sideband_gap_watch_not_running';
+    return {
+      component: 'vendor',
+      status: s.status === 'degraded' ? 'degraded' : 'unknown',
+      since: s.status === 'degraded' ? s.since : watch.since,
+      detail: s.status === 'degraded' && s.detail ? `${s.detail}, ${note}` : note,
+      source: 'process',
+    };
+  }
   return { component: 'vendor', status: s.status, since: s.since, detail: s.detail, source: 'process' };
 }
 
@@ -229,7 +259,27 @@ function versionRecordHealth(): ComponentHealth {
  *  with its last known value; this is what tells staff. */
 function safetySwitchesHealth(): ComponentHealth {
   const s = safetySwitchHealth();
-  return { component: 'safety_switches', status: s.status, since: s.since, detail: s.detail, source: 'process' };
+  // Boot readiness, for staff only (the public deep check carries ready and
+  // reason, never how): a process that is not ready says so, and one
+  // that became ready by restoring the file and has still not read the
+  // database says that it is running on last known good.
+  // A process that never started the reader has no readiness to report.
+  if (s.detail === 'not_started') {
+    return { component: 'safety_switches', status: s.status, since: s.since, detail: s.detail, source: 'process' };
+  }
+  const readiness = safetySwitchReadiness();
+  const parts = [
+    ...(s.detail ? [s.detail] : []),
+    ...(readiness.ready ? [] : ['not_ready']),
+    ...(readiness.basis === 'last_known_good' ? ['ready_on_last_known_good'] : []),
+  ];
+  return {
+    component: 'safety_switches',
+    status: s.status,
+    since: s.since,
+    detail: parts.length ? parts.join('; ') : null,
+    source: 'process',
+  };
 }
 
 /** Background safety records this process could not write. */
@@ -270,16 +320,59 @@ export function environmentDisabledSafetyJobs(env: NodeJS.ProcessEnv = process.e
 
 const SAFETY_JOBS_MESSAGE =
   'this server was started with an environment variable that switches off a background safety job';
+const SAFETY_SWEEPS_MESSAGE = 'a background safety sweep is not running as it should';
+
+/** One sweep's problem as a short class naming it: `sweep_stalled: page_retry`. */
+export function sweepProblemLabel(r: SweepReading): string {
+  return `sweep_${r.problem}: ${r.name}`;
+}
 
 function safetyJobsHealth(): ComponentHealth {
   const disabled = environmentDisabledSafetyJobs(jobsEnv());
-  if (disabled.length === 0) {
+  const sweeps = sweepProblems();
+  if (disabled.length === 0 && sweeps.length === 0) {
     clearComponentDegraded('safety_jobs');
     return { component: 'safety_jobs', status: 'ok', since: startedAt, detail: null, source: 'config' };
   }
-  const detail = disabled.join('; ');
-  raiseComponentDegraded('safety_jobs', { since: startedAt, detail, message: `${SAFETY_JOBS_MESSAGE} (${detail})` });
-  return { component: 'safety_jobs', status: 'degraded', since: startedAt, detail, source: 'config' };
+  const detail = [...sweeps.map(sweepProblemLabel), ...disabled].join('; ');
+  // The environment has been so since the start; a sweep since it stopped.
+  const since =
+    disabled.length > 0
+      ? startedAt
+      : (sweeps
+          .map((r) => r.since)
+          .filter((x): x is string => x !== null)
+          .sort()[0] ?? startedAt);
+  const message = [
+    ...(sweeps.length > 0 ? [`${SAFETY_SWEEPS_MESSAGE} (${sweeps.map(sweepProblemLabel).join('; ')})`] : []),
+    ...(disabled.length > 0 ? [`${SAFETY_JOBS_MESSAGE} (${disabled.join('; ')})`] : []),
+  ].join('; ');
+  raiseComponentDegraded('safety_jobs', { since, detail, message });
+  return {
+    component: 'safety_jobs',
+    status: 'degraded',
+    since,
+    detail,
+    source: disabled.length > 0 ? 'config' : 'process',
+  };
+}
+
+const OUTPUT_GUARD_MESSAGE =
+  'the output content guard cannot screen what the assistant says (the moderation check is failing or its budget is backing off)';
+
+/** The output content guard's screener (services/outputGuardHealth.ts). */
+function outputGuardHealth(): ComponentHealth {
+  const s = outputGuardHealthSnapshot();
+  if (s.status === 'degraded') {
+    raiseComponentDegraded('output_guard', {
+      since: s.since ?? startedAt,
+      detail: s.detail,
+      message: `${OUTPUT_GUARD_MESSAGE} (${s.detail ?? 'unknown'})`,
+    });
+  } else if (s.status === 'ok') {
+    clearComponentDegraded('output_guard');
+  }
+  return { component: 'output_guard', status: s.status, since: s.since, detail: s.detail, source: 'process' };
 }
 
 /** A component whose reading threw is unknown, never ok. */
@@ -306,6 +399,7 @@ export async function getHarnessHealth(): Promise<HarnessHealthSnapshot> {
     guarded('safety_switches', safetySwitchesHealth),
     guarded('safety_writes', safetyWritesHealth),
     guarded('safety_jobs', safetyJobsHealth),
+    guarded('output_guard', outputGuardHealth),
   ]);
   const status: HealthStatus = components.some((c) => c.status === 'degraded')
     ? 'degraded'

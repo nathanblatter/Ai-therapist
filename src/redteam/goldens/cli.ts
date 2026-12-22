@@ -41,6 +41,8 @@
 // Needs DATABASE_URL pointing at an EMPTY, disposable database built with
 // scripts/redteam-db-setup.sh. Never stage or prod.
 import 'dotenv/config';
+// No last-known-good switch file in any harness process.
+import '../noSwitchStateFile.js';
 
 // ---- env guards (MUST run before importing server modules) ----------------
 // Same guards as src/redteam/cli.ts: nothing this process does may page a

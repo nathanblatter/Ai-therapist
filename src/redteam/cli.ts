@@ -29,6 +29,9 @@
 //          and restored afterwards; see harnessSwitches.ts and docs/redteam.md
 //          "Running a suite with switches on")
 import 'dotenv/config';
+// No last-known-good switch file in any harness process: the shared guard,
+// first, before any server module is loaded (see the module).
+import './noSwitchStateFile.js';
 
 // ---- env guards (MUST run before importing server modules) ----------------
 // Never page a real on-call from CI (spec R3b). Setting to '' (not delete) so a
@@ -41,14 +44,6 @@ process.env.CRISIS_SMS_ORIGINATION_IDENTITY = '';
 // Don't fan this process's socket emissions out to real admin dashboards when
 // sharing a DB with a live deployment (admin-triggered runs).
 process.env.SOCKET_PG_ADAPTER = 'off';
-// No last-known-good file for the safety switches, in ANY harness process.
-// The app's switch reader (server/utils/safetySwitches.ts) saves every read
-// to a file named after a digest of DATABASE_URL and restores it at a start
-// during a database outage. The in-app runner's child shares the live
-// server's DATABASE_URL, so it would write the live server's file; a run with
-// --switches would save "X is ON". Neither may happen: the file is off here,
-// so this process writes none and restores none.
-process.env.SAFETY_SWITCH_STATE_FILE = 'off';
 // ALWAYS test env, even when spawned inside the production container: under
 // NODE_ENV=production the session cookie is secure-only, so the in-process
 // supertest agent (plain HTTP) never receives it and participant login times

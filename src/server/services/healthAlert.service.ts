@@ -25,7 +25,13 @@ import { broadcastSystemAlert } from '../utils/researcherRooms.js';
 
 const log = createLogger('healthAlert');
 
-export type AlertingComponent = 'paging' | 'vendor' | 'safety_switches' | 'safety_writes' | 'safety_jobs';
+export type AlertingComponent =
+  | 'paging'
+  | 'vendor'
+  | 'safety_switches'
+  | 'safety_writes'
+  | 'safety_jobs'
+  | 'output_guard';
 
 const LABEL: Record<AlertingComponent, string> = {
   paging: 'On-call paging',
@@ -33,6 +39,7 @@ const LABEL: Record<AlertingComponent, string> = {
   safety_switches: 'Safety switches',
   safety_writes: 'Background safety records',
   safety_jobs: 'Background safety jobs',
+  output_guard: 'Output content guard',
 };
 
 const open = new Map<AlertingComponent, { since: string }>();

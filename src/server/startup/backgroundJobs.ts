@@ -21,12 +21,32 @@ import { startSurveyReminderScheduler } from '../services/qualtricsReminders.ser
 import { startMessageScanSweeper } from '../services/messageSafety.service.js';
 import { startAbandonedSessionSweeper } from '../services/sessionLifecycle.service.js';
 import { createLogger } from '../utils/logger.js';
+import { requireSweeps } from '../utils/sweepLiveness.js';
 
 // Same logger name as src/server/index.ts, where this code lived: log
 // filters and alerts keyed on module "server" keep matching.
 const log = createLogger('server');
 
 export async function startBackgroundJobs(): Promise<void> {
+  // Liveness (utils/sweepLiveness.ts): what THIS server is supposed to run.
+  // A sweep named here that is never started, stops finishing its passes or
+  // fails every pass turns the "Safety jobs" pill of the health strip to
+  // degraded, by name. The entrypoint starts the switch refresh and the card
+  // sweep before this runs; the rest are started below. Harness children
+  // (SOCKET_PG_ADAPTER=off) do not run the backstop tick or the gap watch,
+  // which the same pill already says from the environment.
+  requireSweeps(['switch_refresh', 'card_delivery_sweep']);
+  if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+    requireSweeps([
+      'message_safety_scan',
+      'page_retry',
+      'unknown_turn_rescore',
+      'owed_response_backstop',
+      'sideband_gap_watch',
+      'owed_steer_sweep',
+    ]);
+  }
+
   // Start the content wipe scheduler
   try {
     await startContentWipeScheduler();

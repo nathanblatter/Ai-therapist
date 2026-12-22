@@ -67,6 +67,7 @@
 //     live turn, with the flag, the alert and the page marked as scored late;
 //   - a none or low result changes the record only. The session's medium
 //     flag from the floor stays: clearing risk is a person's decision.
+import { beginSweepTick } from '../utils/sweepLiveness.js';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { createLogger } from '../utils/logger.js';
@@ -200,6 +201,9 @@ export async function sweepUnknownTurnRescores(): Promise<RescoreSweep> {
   if (running) return running;
   running = (async () => {
     const done: RescoreSweep = { ...NOTHING };
+    // Liveness (utils/sweepLiveness.ts): a pass that could not read its work
+    // is a failed pass, said at each catch that swallows the error.
+    const tick = beginSweepTick('unknown_turn_rescore');
     try {
       // Whatever the switch says: the responses owed to turns that WERE
       // scored (audit row 16, path a), and the staff record of turns that
@@ -248,6 +252,7 @@ export async function sweepUnknownTurnRescores(): Promise<RescoreSweep> {
           }
         }
       } catch (err) {
+        tick.fail();
         log.error({ err }, '[rescore] could not look for responses still owed');
       }
       try {
@@ -264,6 +269,7 @@ export async function sweepUnknownTurnRescores(): Promise<RescoreSweep> {
           );
         }
       } catch (err) {
+        tick.fail();
         log.error({ err }, '[rescore] could not expire old re-scores');
       }
       // The expiry above is log-only by itself; this is its durable outcome.
@@ -325,7 +331,10 @@ export async function sweepUnknownTurnRescores(): Promise<RescoreSweep> {
       // not due yet), or the rest of a full batch.
       await scheduleForNextDue(db, done.stillUnknown > 0);
     } catch (err) {
+      tick.fail();
       log.error({ err }, '[rescore] pass failed; the debts stay on their rows for the next one');
+    } finally {
+      tick.end();
     }
     return done;
   })();
@@ -1072,8 +1081,9 @@ async function noteResponseWithdrawn(
  */
 export async function completeOwedResponses(): Promise<number> {
   let finished = 0;
+  if (isPagerBlankedHarnessProcess()) return 0;
+  const tick = beginSweepTick('owed_response_backstop');
   try {
-    if (isPagerBlankedHarnessProcess()) return 0;
     const db = await import('../db/unknownTurns.queries.js');
     try {
       // Two phases: claimed ('abandoning'), recorded for staff, then closed
@@ -1089,6 +1099,7 @@ export async function completeOwedResponses(): Promise<number> {
         if (await noteResponseAbandoned(turn, 'turn')) await db.finishResponseAbandon(turn.historyId);
       }
     } catch (err) {
+      tick.fail();
       log.error({ err }, '[response] could not end the responses nobody finished');
     }
     const owed = await db.claimResponseActs(
@@ -1107,7 +1118,10 @@ export async function completeOwedResponses(): Promise<number> {
       }
     }
   } catch (err) {
+    tick.fail();
     log.error({ err }, '[response] could not look for responses still owed to scored turns');
+  } finally {
+    tick.end();
   }
   return finished;
 }
