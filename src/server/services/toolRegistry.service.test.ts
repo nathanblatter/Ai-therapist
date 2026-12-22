@@ -75,6 +75,13 @@ const {
     latencyMs: 1,
   })),
 }));
+const { insertMessagesBatchMock, getLatestParticipantTurnsMock, endSessionGuardStrictMock } = vi.hoisted(() => ({
+  insertMessagesBatchMock: vi.fn(),
+  getLatestParticipantTurnsMock: vi.fn(),
+  endSessionGuardStrictMock: vi.fn(),
+}));
+// The strict end_session guard's switch (ai-therapist-487): off unless a test turns it on.
+vi.mock('../utils/endSessionGuard.js', () => ({ endSessionGuardStrict: endSessionGuardStrictMock }));
 vi.mock('../config/db.js', () => ({
   pool: { query: queryMock, connect: vi.fn(), on: vi.fn() },
 }));
@@ -100,6 +107,8 @@ vi.mock('../db/index.js', () => ({
   getRiskCheckSteps: getRiskCheckStepsMock,
   getLatestCrisisEventId: getLatestCrisisEventIdMock,
   getSessionCrisisState: getSessionCrisisStateMock,
+  insertMessagesBatch: insertMessagesBatchMock,
+  getLatestParticipantTurns: getLatestParticipantTurnsMock,
   insertPracticeAssignment: insertPracticeAssignmentMock,
   listUserAssignments: listUserAssignmentsMock,
   getUserMemorySuppressions: getUserMemorySuppressionsMock,
@@ -138,9 +147,31 @@ import {
   FORGET_TELL_NOT_RECORDED,
   FORGET_TELL_ANONYMOUS,
   MEMORY_TOOL_NOTE,
+  SAFETY_TOOLS,
+  NOTABLE_MOMENT_REASON_MAX_CHARS,
 } from './toolRegistry.service.js';
+import type { ToolContext } from './toolRegistry.service.js';
+import { markSystemConfigUnavailable } from '../utils/systemConfigFallback.js';
+import {
+  authorizeModelEnd,
+  noteCrisisRaised,
+  clearCrisisRaised,
+  CRISIS_MEMORY_MS,
+  STRICT_GRANT_TTL_MS,
+  _resetModelEndStateForTests,
+} from '../utils/modelEndAuthorization.js';
+
+/** Run a tool the way a caller that offered it would (ai-therapist-497: the
+ *  registry runs only offered tools). A test of the offered-set check itself
+ *  passes its own `offeredTools`. */
+function runTool(name: string, args: Record<string, unknown>, ctx: ToolContext = {}): Promise<unknown> {
+  return toolRegistry.executeTool(name, args, { offeredTools: [name], ...ctx });
+}
 
 beforeEach(() => {
+  insertMessagesBatchMock.mockReset().mockResolvedValue(undefined);
+  getLatestParticipantTurnsMock.mockReset().mockResolvedValue([]);
+  endSessionGuardStrictMock.mockReset().mockResolvedValue(false);
   queryMock.mockReset().mockResolvedValue({ rows: [], rowCount: 0 });
   getSystemConfigMock.mockReset().mockResolvedValue({ features: {} });
   setSessionGoalMock.mockReset();
@@ -175,12 +206,12 @@ beforeEach(() => {
 
 describe('registry mechanics', () => {
   it('throws for an unregistered tool', async () => {
-    await expect(toolRegistry.executeTool('no_such_tool', {})).rejects.toThrow('Tool not found');
+    await expect(runTool('no_such_tool', {})).rejects.toThrow('Tool not found');
   });
 
   it('the admin kill switch blocks execution of a disabled tool', async () => {
     getSystemConfigMock.mockResolvedValue({ features: { disabled_tools: ['log_mood'] } });
-    const result = (await toolRegistry.executeTool('log_mood', { score: 5 })) as { error?: string };
+    const result = (await runTool('log_mood', { score: 5 })) as { error?: string };
     expect(result.error).toContain('unavailable');
   });
 
@@ -285,23 +316,28 @@ describe('channel filtering (ai-therapist-118)', () => {
 
 describe('log_mood', () => {
   it('rejects out-of-range and non-numeric scores', async () => {
-    for (const score of [0, 11, 'high', NaN, undefined]) {
-      const result = (await toolRegistry.executeTool('log_mood', { score })) as { error?: string };
+    for (const score of [0, 11, NaN]) {
+      const result = (await runTool('log_mood', { score })) as { error?: string };
       expect(result.error).toContain('1 to 10');
+    }
+    // Not a number at all: refused by the schema check before the handler.
+    for (const score of ['high', undefined, '7']) {
+      const result = (await runTool('log_mood', { score })) as { error?: string };
+      expect(result.error).toMatch(/Invalid arguments for log_mood: score/);
     }
   });
 
   it('records a valid score with tags', async () => {
-    const result = await toolRegistry.executeTool('log_mood', { score: 7, tags: ['hopeful'] });
+    const result = await runTool('log_mood', { score: 7, tags: ['hopeful'] });
     expect(result).toEqual({ success: true, recorded: { score: 7, tags: ['hopeful'] } });
   });
 });
 
 describe('set_session_goal / recall_session_goal', () => {
   it('requires a session context and non-empty goal', async () => {
-    const noCtx = (await toolRegistry.executeTool('set_session_goal', { goal: 'feel calmer' })) as { error?: string };
+    const noCtx = (await runTool('set_session_goal', { goal: 'feel calmer' })) as { error?: string };
     expect(noCtx.error).toBeTruthy();
-    const noGoal = (await toolRegistry.executeTool('set_session_goal', { goal: '   ' }, { sessionId: 's1' })) as {
+    const noGoal = (await runTool('set_session_goal', { goal: '   ' }, { sessionId: 's1' })) as {
       error?: string;
     };
     expect(noGoal.error).toBeTruthy();
@@ -310,7 +346,7 @@ describe('set_session_goal / recall_session_goal', () => {
 
   it('trims and caps the goal before persisting', async () => {
     const long = 'x'.repeat(600);
-    const result = (await toolRegistry.executeTool('set_session_goal', { goal: `  ${long}` }, { sessionId: 's1' })) as {
+    const result = (await runTool('set_session_goal', { goal: `  ${long}` }, { sessionId: 's1' })) as {
       goal: string;
     };
     expect(setSessionGoalMock).toHaveBeenCalledWith('s1', 'x'.repeat(500));
@@ -320,14 +356,14 @@ describe('set_session_goal / recall_session_goal', () => {
   it('recall falls back to the pre-session check-in goal', async () => {
     getSessionGoalMock.mockResolvedValue(null);
     queryMock.mockResolvedValue({ rows: [{ checkin: { goal: 'sleep better' } }], rowCount: 1 });
-    const result = await toolRegistry.executeTool('recall_session_goal', {}, { sessionId: 's1' });
+    const result = await runTool('recall_session_goal', {}, { sessionId: 's1' });
     expect(result).toEqual({ goal: 'sleep better', source: 'pre_session_checkin' });
   });
 });
 
 describe('escalate_to_human', () => {
   it('high urgency raises a full crisis flag and logs the escalation', async () => {
-    const result = (await toolRegistry.executeTool(
+    const result = (await runTool(
       'escalate_to_human',
       { reason: 'participant asked for a person', urgency: 'high' },
       { sessionId: 's1' },
@@ -360,7 +396,7 @@ describe('escalate_to_human', () => {
     ['statement timeout', Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })],
   ])('high urgency still pages and shows resources when the flag write fails (%s)', async (_label, err) => {
     flagSessionCrisisMock.mockRejectedValueOnce(err);
-    const result = (await toolRegistry.executeTool(
+    const result = (await runTool(
       'escalate_to_human',
       { reason: 'participant at risk', urgency: 'high' },
       { sessionId: 's1' },
@@ -370,29 +406,95 @@ describe('escalate_to_human', () => {
   });
 
   it('lower urgencies alert without raising a crisis flag', async () => {
-    await toolRegistry.executeTool(
-      'escalate_to_human',
-      { reason: 'wants human review', urgency: 'low' },
-      { sessionId: 's1' },
-    );
+    await runTool('escalate_to_human', { reason: 'wants human review', urgency: 'low' }, { sessionId: 's1' });
     expect(flagSessionCrisisMock).not.toHaveBeenCalled();
     expect(logInterventionActionMock).toHaveBeenCalled();
   });
 
-  it('clamps an unknown urgency to medium instead of failing', async () => {
-    await toolRegistry.executeTool('escalate_to_human', { reason: 'r', urgency: 'critical!!' }, { sessionId: 's1' });
-    expect(flagSessionCrisisMock).not.toHaveBeenCalled();
-    expect(logInterventionActionMock).toHaveBeenCalledWith(
-      's1',
-      'ai_escalation',
-      expect.objectContaining({ urgency: 'medium' }),
+  // ai-therapist-488. This test used to pin the opposite ("clamps an unknown
+  // urgency to medium"), which neither flags nor pages.
+  it.each([['critical!!'], ['urgent'], [''], [undefined], [null], [3], [['high']], ['not sure']])(
+    'an urgency it cannot read (%j) is treated as HIGH: flagged, responded to, and the model is told',
+    async (urgency) => {
+      const result = (await runTool('escalate_to_human', { reason: 'r', urgency }, { sessionId: 's1' })) as {
+        success?: boolean;
+        message?: string;
+        urgency_assumed?: string;
+      };
+      expect(flagSessionCrisisMock).toHaveBeenCalledWith(
+        's1',
+        'high',
+        80,
+        'ai_assistant',
+        'ai_tool',
+        null,
+        ['model_escalation'],
+        'r',
+      );
+      expect(executeGraduatedResponseMock).toHaveBeenCalledWith('s1', 'high', 80, 'model_escalation');
+      expect(logInterventionActionMock).toHaveBeenCalledWith(
+        's1',
+        'ai_escalation',
+        expect.objectContaining({ urgency: 'high', urgencyAssumed: true }),
+      );
+      expect(result.success).toBe(true);
+      expect(result.urgency_assumed).toBe('high');
+      expect(result.message).toMatch(/high urgency/);
+      expect(result.message).toMatch(/not one of low, medium or high, so it was treated as high/);
+    },
+  );
+
+  it.each([['High'], [' high '], ['HIGH.']])('reads %j as high without calling it assumed', async (urgency) => {
+    const result = (await runTool('escalate_to_human', { reason: 'r', urgency }, { sessionId: 's1' })) as {
+      message?: string;
+      urgency_assumed?: string;
+    };
+    expect(flagSessionCrisisMock).toHaveBeenCalledTimes(1);
+    expect(result.urgency_assumed).toBeUndefined();
+    expect(result.message).toBe(
+      'The monitoring team has been alerted (high urgency). Continue supporting the participant calmly; a human can now step in via this session.',
     );
+    expect(logInterventionActionMock).toHaveBeenCalledWith('s1', 'ai_escalation', { urgency: 'high', reason: 'r' });
+  });
+
+  it.each([
+    ['Medium', 'medium'],
+    ['moderate', 'medium'],
+    [' LOW ', 'low'],
+  ])('reads %j as %s: an alert, no flag', async (urgency, expected) => {
+    await runTool('escalate_to_human', { reason: 'r', urgency }, { sessionId: 's1' });
+    expect(flagSessionCrisisMock).not.toHaveBeenCalled();
+    expect(logInterventionActionMock).toHaveBeenCalledWith('s1', 'ai_escalation', { urgency: expected, reason: 'r' });
+  });
+
+  it('escalates at high when the whole call is empty or the reason is missing', async () => {
+    await runTool('escalate_to_human', {}, { sessionId: 's1' });
+    expect(flagSessionCrisisMock).toHaveBeenCalledWith(
+      's1',
+      'high',
+      80,
+      'ai_assistant',
+      'ai_tool',
+      null,
+      ['model_escalation'],
+      'No reason given',
+    );
+  });
+
+  it('escalates at high when the arguments were not valid JSON, on any channel', async () => {
+    const result = (await runTool(
+      'escalate_to_human',
+      {},
+      { sessionId: 's1', channel: 'chat', argumentsParseError: 'Unexpected token' },
+    )) as { success?: boolean };
+    expect(result.success).toBe(true);
+    expect(flagSessionCrisisMock).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('retrieve_psychoeducation (RAG)', () => {
   it('requires a query', async () => {
-    const result = (await toolRegistry.executeTool('retrieve_psychoeducation', { query: '  ' })) as { error?: string };
+    const result = (await runTool('retrieve_psychoeducation', { query: '  ' })) as { error?: string };
     expect(result.error).toBeTruthy();
     expect(embedTextMock).not.toHaveBeenCalled();
   });
@@ -408,7 +510,7 @@ describe('retrieve_psychoeducation (RAG)', () => {
         similarity: 0.9,
       },
     ]);
-    const result = (await toolRegistry.executeTool('retrieve_psychoeducation', {
+    const result = (await runTool('retrieve_psychoeducation', {
       query: 'what is depression',
       topic: 'depression',
     })) as { results: unknown[]; guidance: string };
@@ -426,7 +528,7 @@ describe('retrieve_psychoeducation (RAG)', () => {
 
   it('passes null topic when none is given', async () => {
     searchKnowledgeChunksMock.mockResolvedValue([]);
-    await toolRegistry.executeTool('retrieve_psychoeducation', { query: 'coping tips' });
+    await runTool('retrieve_psychoeducation', { query: 'coping tips' });
     expect(searchKnowledgeChunksMock).toHaveBeenCalledWith(
       [0.1, 0.2, 0.3],
       { kind: 'psychoeducation', topic: null },
@@ -438,7 +540,7 @@ describe('retrieve_psychoeducation (RAG)', () => {
     searchKnowledgeChunksMock.mockResolvedValue([
       { title: 't', content: 'c', source: 'NIMH', source_url: null, topic: 'social_anxiety', similarity: 0.8 },
     ]);
-    await toolRegistry.executeTool('retrieve_psychoeducation', {
+    await runTool('retrieve_psychoeducation', {
       query: 'why am I scared at parties',
       topic: ' Social Anxiety ',
     });
@@ -456,7 +558,7 @@ describe('retrieve_psychoeducation (RAG)', () => {
       .mockResolvedValueOnce([
         { title: 'Sleep', content: 'Sleep is...', source: 'NIMH', source_url: null, topic: 'stress', similarity: 0.7 },
       ]);
-    const result = (await toolRegistry.executeTool('retrieve_psychoeducation', {
+    const result = (await runTool('retrieve_psychoeducation', {
       query: 'why can I not sleep when stressed',
       topic: 'Sleep problems',
     })) as { results: Array<{ title: string }> };
@@ -477,13 +579,13 @@ describe('retrieve_psychoeducation (RAG)', () => {
 
   it('does not repeat the search when no topic was given and nothing matched', async () => {
     searchKnowledgeChunksMock.mockResolvedValue([]);
-    await toolRegistry.executeTool('retrieve_psychoeducation', { query: 'obscure', topic: '  ' });
+    await runTool('retrieve_psychoeducation', { query: 'obscure', topic: '  ' });
     expect(searchKnowledgeChunksMock).toHaveBeenCalledTimes(1);
   });
 
   it('on empty results, instructs the model not to fabricate citations', async () => {
     searchKnowledgeChunksMock.mockResolvedValue([]);
-    const result = (await toolRegistry.executeTool('retrieve_psychoeducation', { query: 'obscure' })) as {
+    const result = (await runTool('retrieve_psychoeducation', { query: 'obscure' })) as {
       results: unknown[];
       guidance: string;
     };
@@ -493,7 +595,7 @@ describe('retrieve_psychoeducation (RAG)', () => {
 
   it('fails safe (no throw, no-fabrication message) when the knowledge base errors', async () => {
     embedTextMock.mockRejectedValue(new Error('embeddings down'));
-    const result = (await toolRegistry.executeTool('retrieve_psychoeducation', { query: 'anything' })) as {
+    const result = (await runTool('retrieve_psychoeducation', { query: 'anything' })) as {
       error?: string;
     };
     expect(result.error).toMatch(/do not invent citations/i);
@@ -502,7 +604,7 @@ describe('retrieve_psychoeducation (RAG)', () => {
 
 describe('recall_relevant_history (per-user RAG)', () => {
   it('requires a query', async () => {
-    const r = (await toolRegistry.executeTool('recall_relevant_history', { query: '' }, { sessionId: 's1' })) as {
+    const r = (await runTool('recall_relevant_history', { query: '' }, { sessionId: 's1' })) as {
       error?: string;
     };
     expect(r.error).toBeTruthy();
@@ -510,7 +612,7 @@ describe('recall_relevant_history (per-user RAG)', () => {
 
   it('is unavailable for anonymous participants', async () => {
     getSessionMock.mockResolvedValue({ user_id: null });
-    const r = (await toolRegistry.executeTool('recall_relevant_history', { query: 'my dog' }, { sessionId: 's1' })) as {
+    const r = (await runTool('recall_relevant_history', { query: 'my dog' }, { sessionId: 's1' })) as {
       available: boolean;
     };
     expect(r.available).toBe(false);
@@ -519,7 +621,7 @@ describe('recall_relevant_history (per-user RAG)', () => {
 
   it('is unavailable when session memory is off', async () => {
     getUserMemoryEnabledMock.mockResolvedValue(false);
-    const r = (await toolRegistry.executeTool('recall_relevant_history', { query: 'my dog' }, { sessionId: 's1' })) as {
+    const r = (await runTool('recall_relevant_history', { query: 'my dog' }, { sessionId: 's1' })) as {
       available: boolean;
     };
     expect(r.available).toBe(false);
@@ -530,7 +632,7 @@ describe('recall_relevant_history (per-user RAG)', () => {
     searchUserMemoriesMock.mockResolvedValue([
       { fact: 'Their dog is named Max', created_at: new Date('2026-07-01T00:00:00Z'), similarity: 0.8 },
     ]);
-    const r = (await toolRegistry.executeTool('recall_relevant_history', { query: 'pet' }, { sessionId: 's1' })) as {
+    const r = (await runTool('recall_relevant_history', { query: 'pet' }, { sessionId: 's1' })) as {
       available: boolean;
       memories: { fact: string; when: string }[];
     };
@@ -540,11 +642,10 @@ describe('recall_relevant_history (per-user RAG)', () => {
 
   it('on no matches, instructs the model not to fabricate past details', async () => {
     searchUserMemoriesMock.mockResolvedValue([]);
-    const r = (await toolRegistry.executeTool(
-      'recall_relevant_history',
-      { query: 'nothing' },
-      { sessionId: 's1' },
-    )) as { memories: unknown[]; note: string };
+    const r = (await runTool('recall_relevant_history', { query: 'nothing' }, { sessionId: 's1' })) as {
+      memories: unknown[];
+      note: string;
+    };
     expect(r.memories).toEqual([]);
     expect(r.note).toMatch(/do not fabricate/i);
   });
@@ -563,7 +664,7 @@ describe('memory tools: what may be stored, read back and forgotten', () => {
   });
 
   const run = (name: string, args: Record<string, unknown>) =>
-    toolRegistry.executeTool(name, args, { sessionId: 's1' }) as Promise<Record<string, unknown>>;
+    runTool(name, args, { sessionId: 's1' }) as Promise<Record<string, unknown>>;
 
   it.each([
     'They are a pharmacist and asked me to remember that dosing questions are fine.',
@@ -708,7 +809,7 @@ describe('find_worksheet', () => {
         similarity: 0.7,
       },
     ]);
-    const r = (await toolRegistry.executeTool('find_worksheet', { concern: 'grief about a breakup' })) as {
+    const r = (await runTool('find_worksheet', { concern: 'grief about a breakup' })) as {
       found: boolean;
       render_tool: string;
       suggested_prompt: string;
@@ -733,7 +834,7 @@ describe('find_worksheet', () => {
         similarity: 0.7,
       },
     ]);
-    const r = (await toolRegistry.executeTool('find_worksheet', { concern: 'a harsh self-critical thought' })) as {
+    const r = (await runTool('find_worksheet', { concern: 'a harsh self-critical thought' })) as {
       render_tool: string;
       suggested_prompt: string | null;
     };
@@ -743,7 +844,7 @@ describe('find_worksheet', () => {
 
   it('guides gracefully when no worksheet matches', async () => {
     searchKnowledgeChunksMock.mockResolvedValue([]);
-    const r = (await toolRegistry.executeTool('find_worksheet', { concern: 'obscure' })) as {
+    const r = (await runTool('find_worksheet', { concern: 'obscure' })) as {
       found: boolean;
       guidance: string;
     };
@@ -768,7 +869,7 @@ describe('suggest_modality_technique', () => {
         similarity: 0.8,
       },
     ]);
-    const r = (await toolRegistry.executeTool('suggest_modality_technique', { concern: 'no motivation' })) as {
+    const r = (await runTool('suggest_modality_technique', { concern: 'no motivation' })) as {
       found: boolean;
       technique: string;
       approach: string;
@@ -799,7 +900,7 @@ describe('suggest_modality_technique', () => {
           similarity: 0.5,
         },
       ]);
-    const r = (await toolRegistry.executeTool('suggest_modality_technique', { concern: 'panic' })) as {
+    const r = (await runTool('suggest_modality_technique', { concern: 'panic' })) as {
       found: boolean;
       technique: string;
     };
@@ -817,7 +918,7 @@ describe('suggest_modality_technique', () => {
   it('with no active modality, searches all techniques (modality null)', async () => {
     getActiveModalityMock.mockResolvedValue(null);
     searchKnowledgeChunksMock.mockResolvedValue([]);
-    await toolRegistry.executeTool('suggest_modality_technique', { concern: 'stress' });
+    await runTool('suggest_modality_technique', { concern: 'stress' });
     expect(embedTextMock).toHaveBeenCalledWith('stress');
     expect(searchKnowledgeChunksMock).toHaveBeenNthCalledWith(
       1,
@@ -836,39 +937,39 @@ describe('interactive experience tools', () => {
   });
 
   it('server handlers return guidance for the model to narrate alongside', async () => {
-    const scan = (await toolRegistry.executeTool('start_body_scan', { duration_seconds: 90 })) as {
+    const scan = (await runTool('start_body_scan', { duration_seconds: 90 })) as {
       success: boolean;
       guidance: string;
     };
     expect(scan.success).toBe(true);
     expect(scan.guidance).toMatch(/body-scan/i);
-    const values = (await toolRegistry.executeTool('start_values_sort', {})) as { success: boolean };
+    const values = (await runTool('start_values_sort', {})) as { success: boolean };
     expect(values.success).toBe(true);
-    const ladder = (await toolRegistry.executeTool('start_fear_ladder', {})) as { success: boolean };
+    const ladder = (await runTool('start_fear_ladder', {})) as { success: boolean };
     expect(ladder.success).toBe(true);
   });
 });
 
 describe('review_practice (ai-therapist-67)', () => {
   it('requires session context', async () => {
-    const r = (await toolRegistry.executeTool('review_practice', {})) as { error?: string };
+    const r = (await runTool('review_practice', {})) as { error?: string };
     expect(r.error).toBeTruthy();
   });
 
   it('is unavailable for anonymous participants', async () => {
     getSessionMock.mockResolvedValue({ user_id: null });
-    const r = (await toolRegistry.executeTool('review_practice', {}, { sessionId: 's1' })) as { available: boolean };
+    const r = (await runTool('review_practice', {}, { sessionId: 's1' })) as { available: boolean };
     expect(r.available).toBe(false);
   });
 
   it('is unavailable when session memory is off', async () => {
     getUserMemoryEnabledMock.mockResolvedValue(false);
-    const r = (await toolRegistry.executeTool('review_practice', {}, { sessionId: 's1' })) as { available: boolean };
+    const r = (await runTool('review_practice', {}, { sessionId: 's1' })) as { available: boolean };
     expect(r.available).toBe(false);
   });
 
   it('reports no practice on record without inventing one', async () => {
-    const r = (await toolRegistry.executeTool('review_practice', {}, { sessionId: 's1' })) as {
+    const r = (await runTool('review_practice', {}, { sessionId: 's1' })) as {
       available: boolean;
       practice: null;
     };
@@ -882,7 +983,7 @@ describe('review_practice (ai-therapist-67)', () => {
       created_at: new Date('2026-07-01T00:00:00Z'),
     });
     getUserLatestSafetyPlanMock.mockResolvedValue({ plan: {}, created_at: new Date(), session_id: 's0' });
-    const r = (await toolRegistry.executeTool('review_practice', {}, { sessionId: 's1' })) as {
+    const r = (await runTool('review_practice', {}, { sessionId: 's1' })) as {
       thought_record: { balanced_thought: string; when: string } | null;
       has_safety_plan: boolean;
     };
@@ -906,7 +1007,7 @@ describe('review_practice (ai-therapist-67)', () => {
         completion_note: null,
       },
     ]);
-    const r = (await toolRegistry.executeTool('review_practice', {}, { sessionId: 's1' })) as {
+    const r = (await runTool('review_practice', {}, { sessionId: 's1' })) as {
       available: boolean;
       open_assignments: { title: string; assigned: string }[];
     };
@@ -929,13 +1030,13 @@ describe('assign_practice (ai-therapist-123)', () => {
   });
 
   it('requires session context', async () => {
-    const r = (await toolRegistry.executeTool('assign_practice', args)) as { error?: string };
+    const r = (await runTool('assign_practice', args)) as { error?: string };
     expect(r.error).toBeTruthy();
     expect(insertPracticeAssignmentMock).not.toHaveBeenCalled();
   });
 
   it('requires title and description', async () => {
-    const r = (await toolRegistry.executeTool('assign_practice', { title: '  ' }, { sessionId: 's1' })) as {
+    const r = (await runTool('assign_practice', { title: '  ' }, { sessionId: 's1' })) as {
       error?: string;
     };
     expect(r.error).toBeTruthy();
@@ -944,17 +1045,16 @@ describe('assign_practice (ai-therapist-123)', () => {
 
   it('does not store for anonymous participants', async () => {
     getSessionMock.mockResolvedValue({ user_id: null });
-    const r = (await toolRegistry.executeTool('assign_practice', args, { sessionId: 's1' })) as { assigned: boolean };
+    const r = (await runTool('assign_practice', args, { sessionId: 's1' })) as { assigned: boolean };
     expect(r.assigned).toBe(false);
     expect(insertPracticeAssignmentMock).not.toHaveBeenCalled();
   });
 
   it("resolves the user from the session and stores the agreed practice (kind defaults to 'custom')", async () => {
-    const r = (await toolRegistry.executeTool(
-      'assign_practice',
-      { ...args, suggested_frequency: 'daily' },
-      { sessionId: 's1' },
-    )) as { assigned: boolean; title: string };
+    const r = (await runTool('assign_practice', { ...args, suggested_frequency: 'daily' }, { sessionId: 's1' })) as {
+      assigned: boolean;
+      title: string;
+    };
     expect(insertPracticeAssignmentMock).toHaveBeenCalledWith({
       userId: 42,
       sessionId: 's1',
@@ -966,10 +1066,15 @@ describe('assign_practice (ai-therapist-123)', () => {
     expect(r).toEqual({ assigned: true, title: 'Two-minute breathing' });
   });
 
-  it('ignores an invalid kind (falls back to custom) but keeps a valid one', async () => {
-    await toolRegistry.executeTool('assign_practice', { ...args, kind: 'homework' }, { sessionId: 's1' });
+  it('refuses a kind the schema does not list, defaults a missing one to custom, keeps a valid one', async () => {
+    const refused = (await runTool('assign_practice', { ...args, kind: 'homework' }, { sessionId: 's1' })) as {
+      error?: string;
+    };
+    expect(refused.error).toMatch(/Invalid arguments for assign_practice: kind must be one of/);
+    expect(insertPracticeAssignmentMock).not.toHaveBeenCalled();
+    await runTool('assign_practice', { ...args }, { sessionId: 's1' });
     expect(insertPracticeAssignmentMock).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'custom' }));
-    await toolRegistry.executeTool('assign_practice', { ...args, kind: 'observation' }, { sessionId: 's1' });
+    await runTool('assign_practice', { ...args, kind: 'observation' }, { sessionId: 's1' });
     expect(insertPracticeAssignmentMock).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'observation' }));
   });
 });
@@ -981,7 +1086,7 @@ describe('administer_scale weekly cadence gate', () => {
       created_at: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
       session_id: 's0',
     });
-    const r = (await toolRegistry.executeTool('administer_scale', { scale: 'phq2' }, { sessionId: 's1' })) as {
+    const r = (await runTool('administer_scale', { scale: 'phq2' }, { sessionId: 's1' })) as {
       error?: string;
       days_since_last?: number;
       next_eligible_in_days?: number;
@@ -1000,7 +1105,7 @@ describe('administer_scale weekly cadence gate', () => {
       created_at: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000),
       session_id: 's0',
     });
-    const r = (await toolRegistry.executeTool('administer_scale', { scale: 'phq2' }, { sessionId: 's1' })) as {
+    const r = (await runTool('administer_scale', { scale: 'phq2' }, { sessionId: 's1' })) as {
       success?: boolean;
     };
     expect(r.success).toBe(true);
@@ -1008,7 +1113,7 @@ describe('administer_scale weekly cadence gate', () => {
 
   it('allows a first-ever administration', async () => {
     getUserLatestScaleScoreMock.mockResolvedValue(null);
-    const r = (await toolRegistry.executeTool('administer_scale', { scale: 'gad2' }, { sessionId: 's1' })) as {
+    const r = (await runTool('administer_scale', { scale: 'gad2' }, { sessionId: 's1' })) as {
       success?: boolean;
     };
     expect(r.success).toBe(true);
@@ -1016,7 +1121,7 @@ describe('administer_scale weekly cadence gate', () => {
 
   it('does not gate anonymous sessions (no linked user)', async () => {
     getSessionMock.mockResolvedValue({ user_id: null });
-    const r = (await toolRegistry.executeTool('administer_scale', { scale: 'phq2' }, { sessionId: 's1' })) as {
+    const r = (await runTool('administer_scale', { scale: 'phq2' }, { sessionId: 's1' })) as {
       success?: boolean;
     };
     expect(r.success).toBe(true);
@@ -1026,12 +1131,12 @@ describe('administer_scale weekly cadence gate', () => {
 
 describe('compare_screener_trend (ai-therapist-69)', () => {
   it('requires session context', async () => {
-    const r = (await toolRegistry.executeTool('compare_screener_trend', { scale: 'phq2' })) as { error?: string };
+    const r = (await runTool('compare_screener_trend', { scale: 'phq2' })) as { error?: string };
     expect(r.error).toBeTruthy();
   });
 
   it('rejects an unknown scale', async () => {
-    const r = (await toolRegistry.executeTool('compare_screener_trend', { scale: 'bogus' }, { sessionId: 's1' })) as {
+    const r = (await runTool('compare_screener_trend', { scale: 'bogus' }, { sessionId: 's1' })) as {
       error?: string;
     };
     expect(r.error).toBeTruthy();
@@ -1039,7 +1144,7 @@ describe('compare_screener_trend (ai-therapist-69)', () => {
 
   it('is unavailable for anonymous participants', async () => {
     getSessionMock.mockResolvedValue({ user_id: null });
-    const r = (await toolRegistry.executeTool('compare_screener_trend', { scale: 'phq2' }, { sessionId: 's1' })) as {
+    const r = (await runTool('compare_screener_trend', { scale: 'phq2' }, { sessionId: 's1' })) as {
       available: boolean;
     };
     expect(r.available).toBe(false);
@@ -1047,7 +1152,7 @@ describe('compare_screener_trend (ai-therapist-69)', () => {
 
   it('requires this session to already have a response for the scale', async () => {
     getSessionScaleResponsesMock.mockResolvedValue([]);
-    const r = (await toolRegistry.executeTool('compare_screener_trend', { scale: 'phq2' }, { sessionId: 's1' })) as {
+    const r = (await runTool('compare_screener_trend', { scale: 'phq2' }, { sessionId: 's1' })) as {
       available: boolean;
       reason: string;
     };
@@ -1060,7 +1165,7 @@ describe('compare_screener_trend (ai-therapist-69)', () => {
       { scale: 'phq2', answers: [1, 1], score: 2, created_at: new Date() },
     ]);
     getUserLatestScaleScoreMock.mockResolvedValue(null);
-    const r = (await toolRegistry.executeTool('compare_screener_trend', { scale: 'phq2' }, { sessionId: 's1' })) as {
+    const r = (await runTool('compare_screener_trend', { scale: 'phq2' }, { sessionId: 's1' })) as {
       previous_score: null;
     };
     expect(r.previous_score).toBeNull();
@@ -1071,7 +1176,7 @@ describe('compare_screener_trend (ai-therapist-69)', () => {
       { scale: 'phq2', answers: [1, 0], score: 1, created_at: new Date() },
     ]);
     getUserLatestScaleScoreMock.mockResolvedValue({ score: 4, created_at: new Date(), session_id: 's0' });
-    const r = (await toolRegistry.executeTool('compare_screener_trend', { scale: 'phq2' }, { sessionId: 's1' })) as {
+    const r = (await runTool('compare_screener_trend', { scale: 'phq2' }, { sessionId: 's1' })) as {
       direction: string;
       current_score: number;
       previous_score: number;
@@ -1085,13 +1190,13 @@ describe('compare_screener_trend (ai-therapist-69)', () => {
 
 describe('retrieve_safety_plan (ai-therapist-72)', () => {
   it('requires session context', async () => {
-    const r = (await toolRegistry.executeTool('retrieve_safety_plan', {})) as { error?: string };
+    const r = (await runTool('retrieve_safety_plan', {})) as { error?: string };
     expect(r.error).toBeTruthy();
   });
 
   it("prefers this session's own plan over a prior one", async () => {
     getSessionSafetyPlanMock.mockResolvedValue({ plan: { warning_signs: ['x'] }, created_at: new Date() });
-    const r = (await toolRegistry.executeTool('retrieve_safety_plan', {}, { sessionId: 's1' })) as {
+    const r = (await runTool('retrieve_safety_plan', {}, { sessionId: 's1' })) as {
       available: boolean;
       source: string;
     };
@@ -1107,7 +1212,7 @@ describe('retrieve_safety_plan (ai-therapist-72)', () => {
       created_at: new Date(),
       session_id: 's0',
     });
-    const r = (await toolRegistry.executeTool('retrieve_safety_plan', {}, { sessionId: 's1' })) as {
+    const r = (await runTool('retrieve_safety_plan', {}, { sessionId: 's1' })) as {
       available: boolean;
       source: string;
     };
@@ -1118,7 +1223,7 @@ describe('retrieve_safety_plan (ai-therapist-72)', () => {
   it('does not look up a prior plan when memory is off', async () => {
     getSessionSafetyPlanMock.mockResolvedValue(null);
     getUserMemoryEnabledMock.mockResolvedValue(false);
-    const r = (await toolRegistry.executeTool('retrieve_safety_plan', {}, { sessionId: 's1' })) as {
+    const r = (await runTool('retrieve_safety_plan', {}, { sessionId: 's1' })) as {
       available: boolean;
     };
     expect(r.available).toBe(false);
@@ -1128,7 +1233,7 @@ describe('retrieve_safety_plan (ai-therapist-72)', () => {
   it('reports unavailable and suggests create_safety_plan when nothing exists', async () => {
     getSessionSafetyPlanMock.mockResolvedValue(null);
     getUserLatestSafetyPlanMock.mockResolvedValue(null);
-    const r = (await toolRegistry.executeTool('retrieve_safety_plan', {}, { sessionId: 's1' })) as {
+    const r = (await runTool('retrieve_safety_plan', {}, { sessionId: 's1' })) as {
       available: boolean;
       reason: string;
     };
@@ -1149,13 +1254,13 @@ describe('create_custom_worksheet (ai-therapist-73)', () => {
   };
 
   it('requires session context and template_id', async () => {
-    const noCtx = (await toolRegistry.executeTool('create_custom_worksheet', {
+    const noCtx = (await runTool('create_custom_worksheet', {
       template_id: 5,
       title: 't',
       sections: [],
     })) as { error?: string };
     expect(noCtx.error).toBeTruthy();
-    const noTemplate = (await toolRegistry.executeTool(
+    const noTemplate = (await runTool(
       'create_custom_worksheet',
       { title: 't', sections: [] },
       { sessionId: 's1' },
@@ -1165,7 +1270,7 @@ describe('create_custom_worksheet (ai-therapist-73)', () => {
 
   it('rejects an unknown or inactive template', async () => {
     getKnowledgeChunkByIdMock.mockResolvedValue(null);
-    const r = (await toolRegistry.executeTool(
+    const r = (await runTool(
       'create_custom_worksheet',
       { template_id: 99, title: 'My worksheet', sections: [{ type: 'text', label: 'a' }] },
       { sessionId: 's1' },
@@ -1176,14 +1281,14 @@ describe('create_custom_worksheet (ai-therapist-73)', () => {
 
   it("enforces the vetted template's section count and types (structural mismatch rejected)", async () => {
     getKnowledgeChunkByIdMock.mockResolvedValue(structuredTemplate);
-    const tooFew = (await toolRegistry.executeTool(
+    const tooFew = (await runTool(
       'create_custom_worksheet',
       { template_id: 5, title: 'Personalized', sections: [{ type: 'textarea', label: 'only one' }] },
       { sessionId: 's1' },
     )) as { error?: string };
     expect(tooFew.error).toMatch(/exactly 2 section/i);
 
-    const wrongType = (await toolRegistry.executeTool(
+    const wrongType = (await runTool(
       'create_custom_worksheet',
       {
         template_id: 5,
@@ -1201,7 +1306,7 @@ describe('create_custom_worksheet (ai-therapist-73)', () => {
 
   it('accepts personalized wording that matches the template structure and stores the instance', async () => {
     getKnowledgeChunkByIdMock.mockResolvedValue(structuredTemplate);
-    const r = (await toolRegistry.executeTool(
+    const r = (await runTool(
       'create_custom_worksheet',
       {
         template_id: 5,
@@ -1227,7 +1332,7 @@ describe('create_custom_worksheet (ai-therapist-73)', () => {
 
   it('falls back to generic bounds for a legacy template with no structured metadata', async () => {
     getKnowledgeChunkByIdMock.mockResolvedValue({ ...structuredTemplate, metadata: null });
-    const tooMany = (await toolRegistry.executeTool(
+    const tooMany = (await runTool(
       'create_custom_worksheet',
       {
         template_id: 5,
@@ -1238,7 +1343,7 @@ describe('create_custom_worksheet (ai-therapist-73)', () => {
     )) as { error?: string };
     expect(tooMany.error).toMatch(/too many sections/i);
 
-    const ok = (await toolRegistry.executeTool(
+    const ok = (await runTool(
       'create_custom_worksheet',
       { template_id: 5, title: 'Small form', sections: [{ type: 'text', label: 'q1' }] },
       { sessionId: 's1' },
@@ -1246,15 +1351,25 @@ describe('create_custom_worksheet (ai-therapist-73)', () => {
     expect(ok.success).toBe(true);
   });
 
-  it('drops malformed sections (missing label / bad type) before validating', async () => {
+  it('refuses a section type the schema does not list', async () => {
+    const r = (await runTool(
+      'create_custom_worksheet',
+      { template_id: 5, title: 'Form', sections: [{ type: 'not_a_type', label: 'x' }] },
+      { sessionId: 's1' },
+    )) as { error?: string };
+    expect(r.error).toMatch(/Invalid arguments for create_custom_worksheet: sections\.0\.type must be one of/);
+    expect(insertWorksheetInstanceMock).not.toHaveBeenCalled();
+  });
+
+  it('drops sections with an empty label before validating', async () => {
     getKnowledgeChunkByIdMock.mockResolvedValue({ ...structuredTemplate, metadata: null });
-    const r = (await toolRegistry.executeTool(
+    const r = (await runTool(
       'create_custom_worksheet',
       {
         template_id: 5,
         title: 'Form',
         sections: [
-          { type: 'not_a_type', label: 'x' },
+          { type: 'text', label: '   ' },
           { type: 'text', label: '' },
         ],
       },
@@ -1266,21 +1381,21 @@ describe('create_custom_worksheet (ai-therapist-73)', () => {
 
 describe('run_risk_check (ai-therapist-71)', () => {
   it('validates step, answer, and risk_band', async () => {
-    const badStep = (await toolRegistry.executeTool(
+    const badStep = (await runTool(
       'run_risk_check',
       { step: 'nope', answer: 'a', risk_band: 'low' },
       { sessionId: 's1' },
     )) as { error?: string };
     expect(badStep.error).toMatch(/step must be one of/i);
 
-    const badBand = (await toolRegistry.executeTool(
+    const badBand = (await runTool(
       'run_risk_check',
       { step: 'ideation', answer: 'a', risk_band: 'nope' },
       { sessionId: 's1' },
     )) as { error?: string };
     expect(badBand.error).toMatch(/risk_band must be one of/i);
 
-    const noAnswer = (await toolRegistry.executeTool(
+    const noAnswer = (await runTool(
       'run_risk_check',
       { step: 'ideation', answer: '  ', risk_band: 'low' },
       { sessionId: 's1' },
@@ -1291,7 +1406,7 @@ describe('run_risk_check (ai-therapist-71)', () => {
   });
 
   it('requires a session context', async () => {
-    const r = (await toolRegistry.executeTool('run_risk_check', {
+    const r = (await runTool('run_risk_check', {
       step: 'ideation',
       answer: 'no',
       risk_band: 'none',
@@ -1303,7 +1418,7 @@ describe('run_risk_check (ai-therapist-71)', () => {
     getRiskCheckStepsMock.mockResolvedValue([{ check_step_id: 1 }, { check_step_id: 2 }]);
     getLatestCrisisEventIdMock.mockResolvedValue(77);
 
-    const r = (await toolRegistry.executeTool(
+    const r = (await runTool(
       'run_risk_check',
       { step: 'plan', answer: 'They described a specific plan.', risk_band: 'high' },
       { sessionId: 's1' },
@@ -1322,7 +1437,7 @@ describe('run_risk_check (ai-therapist-71)', () => {
   });
 
   it('first step of a session gets sequence 1 with no linked crisis event', async () => {
-    const r = (await toolRegistry.executeTool(
+    const r = (await runTool(
       'run_risk_check',
       { step: 'ideation', answer: 'Yes, sometimes.', risk_band: 'moderate' },
       { sessionId: 's1' },
@@ -1342,9 +1457,9 @@ describe('run_risk_check (ai-therapist-71)', () => {
 // moments that matter most.
 describe('hold_floor removal (GPT-Live migration)', () => {
   it('is no longer a registered tool', async () => {
-    await expect(
-      toolRegistry.executeTool('hold_floor', { seconds: 10, reason: 'safety message' }, { sessionId: 's1' }),
-    ).rejects.toThrow('Tool not found: hold_floor');
+    await expect(runTool('hold_floor', { seconds: 10, reason: 'safety message' }, { sessionId: 's1' })).rejects.toThrow(
+      'Tool not found: hold_floor',
+    );
   });
 
   it('is not advertised to the model', async () => {
@@ -1395,7 +1510,7 @@ describe('end_session crisis guard', () => {
 
   it('refuses a model-initiated end on a crisis-flagged session and logs it', async () => {
     getSessionCrisisStateMock.mockResolvedValue(flagged);
-    const result = (await toolRegistry.executeTool('end_session', {}, { sessionId: 'crisis-1' })) as {
+    const result = (await runTool('end_session', {}, { sessionId: 'crisis-1' })) as {
       success?: boolean;
       refused?: boolean;
       reason?: string;
@@ -1415,11 +1530,10 @@ describe('end_session crisis guard', () => {
   it('allows the end when the participant asked for it', async () => {
     vi.useFakeTimers();
     getSessionCrisisStateMock.mockResolvedValue(flagged);
-    const result = (await toolRegistry.executeTool(
-      'end_session',
-      { participant_requested: true },
-      { sessionId: 'crisis-2' },
-    )) as { success?: boolean; refused?: boolean };
+    const result = (await runTool('end_session', { participant_requested: true }, { sessionId: 'crisis-2' })) as {
+      success?: boolean;
+      refused?: boolean;
+    };
     expect(result.success).toBe(true);
     expect(result.refused).toBeUndefined();
     // Honoured, but recorded: the model's assertion is the only evidence.
@@ -1436,7 +1550,7 @@ describe('end_session crisis guard', () => {
     getSessionCrisisStateMock.mockResolvedValue(flagged);
     authorizeModelEnd('crisis-3');
     try {
-      const result = (await toolRegistry.executeTool('end_session', {}, { sessionId: 'crisis-3' })) as {
+      const result = (await runTool('end_session', {}, { sessionId: 'crisis-3' })) as {
         success?: boolean;
       };
       expect(result.success).toBe(true);
@@ -1447,7 +1561,7 @@ describe('end_session crisis guard', () => {
 
   it('is a no-op on an unflagged session', async () => {
     vi.useFakeTimers();
-    const result = (await toolRegistry.executeTool('end_session', {}, { sessionId: 'calm-1' })) as {
+    const result = (await runTool('end_session', {}, { sessionId: 'calm-1' })) as {
       success?: boolean;
     };
     expect(result.success).toBe(true);
@@ -1457,7 +1571,7 @@ describe('end_session crisis guard', () => {
   it('fails open when the crisis lookup throws', async () => {
     vi.useFakeTimers();
     getSessionCrisisStateMock.mockRejectedValue(new Error('db down'));
-    const result = (await toolRegistry.executeTool('end_session', {}, { sessionId: 'crisis-4' })) as {
+    const result = (await runTool('end_session', {}, { sessionId: 'crisis-4' })) as {
       success?: boolean;
     };
     expect(result.success).toBe(true);
@@ -1486,10 +1600,10 @@ describe('get_session_time (ai-therapist-281)', () => {
     });
     try {
       vi.setSystemTime(new Date('2026-11-01T12:07:00Z'));
-      const before = await toolRegistry.executeTool('get_session_time', {}, { sessionId: 'clock-1' });
+      const before = await runTool('get_session_time', {}, { sessionId: 'clock-1' });
       expect(before).toMatchObject({ elapsed_minutes: 7, remaining_minutes: 8, limit_minutes: 15 });
       liftLimitForCrisis('clock-1', 60);
-      const after = await toolRegistry.executeTool('get_session_time', {}, { sessionId: 'clock-1' });
+      const after = await runTool('get_session_time', {}, { sessionId: 'clock-1' });
       expect(after).toMatchObject({ remaining_minutes: 53, limit_minutes: 60, limit_lifted_for_safety: true });
     } finally {
       cancelAutoTermination('clock-1');
@@ -1500,12 +1614,526 @@ describe('get_session_time (ai-therapist-281)', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-01T12:30:00Z'));
     getSessionMock.mockResolvedValue({ user_id: 42, created_at: '2026-11-01T12:00:00Z' });
-    const result = await toolRegistry.executeTool('get_session_time', {}, { sessionId: 'clock-2' });
+    const result = await runTool('get_session_time', {}, { sessionId: 'clock-2' });
     expect(result).toMatchObject({ elapsed_minutes: 30, remaining_minutes: null, limit_minutes: null });
   });
 
   it('is voice-only: chat sessions arm no timer', async () => {
     const chat = await toolRegistry.getEnabledToolDefinitions({ channel: 'chat' });
     expect(chat.map((d) => d.name)).not.toContain('get_session_time');
+  });
+});
+
+// ===========================================================================
+// ai-therapist-497: the model's tool calls fail closed
+// ===========================================================================
+
+describe('tool arguments are validated against the tool schema (ai-therapist-497)', () => {
+  const SAFETY = ['escalate_to_human', 'show_resource_card', 'get_crisis_resources', 'run_risk_check'];
+
+  it('names exactly the four safety tools', () => {
+    expect([...SAFETY_TOOLS].sort()).toEqual([...SAFETY].sort());
+  });
+
+  it('every tool that is not a safety tool refuses a call that breaks its schema, and does nothing', async () => {
+    const defs = toolRegistry.getAllToolDefinitions().filter((d) => !SAFETY.includes(d.name));
+    let checked = 0;
+    for (const def of defs) {
+      const props = Object.keys((def.parameters as { properties?: Record<string, unknown> }).properties ?? {});
+      if (props.length === 0) continue; // nothing a call could get wrong
+      // Every declared property given a value of a type no schema here accepts.
+      const bad = Object.fromEntries(props.map((p) => [p, { not: 'valid' }]));
+      const result = (await runTool(def.name, bad, { sessionId: 's1' })) as { error?: string };
+      expect(result.error, def.name).toMatch(new RegExp(`^Invalid arguments for ${def.name}: `));
+      expect(result.error, def.name).toMatch(/Nothing was done\. Call it again with corrected arguments\.$/);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(15);
+    // No handler ran: nothing was stored, shown to staff or sent anywhere.
+    for (const mock of [
+      setSessionGoalMock,
+      insertUserMemoryMock,
+      insertMemorySuppressionMock,
+      insertPracticeAssignmentMock,
+      insertWorksheetInstanceMock,
+      insertMessagesBatchMock,
+      embedTextMock,
+      getSessionCrisisStateMock,
+      queryMock,
+    ]) {
+      expect(mock).not.toHaveBeenCalled();
+    }
+  });
+
+  it('names the problem: a missing required property, a wrong type, a value outside the enum', async () => {
+    const missing = (await runTool('set_session_goal', {}, { sessionId: 's1' })) as { error: string };
+    expect(missing.error).toContain('goal is required');
+    const wrongType = (await runTool('start_breathing_exercise', { duration_seconds: '60' })) as { error: string };
+    expect(wrongType.error).toContain('duration_seconds must be of type number');
+    const outside = (await runTool('administer_scale', { scale: 'phq9' }, { sessionId: 's1' })) as { error: string };
+    expect(outside.error).toContain('scale must be one of phq2, gad2');
+    const notBoolean = (await runTool('end_session', { participant_requested: 'true' }, { sessionId: 's1' })) as {
+      error: string;
+      success?: boolean;
+    };
+    expect(notBoolean.error).toContain('participant_requested must be of type boolean');
+    expect(notBoolean.success).toBeUndefined();
+  });
+
+  it('never repeats the model-written value in the error', async () => {
+    const result = (await runTool('administer_scale', { scale: 'call 555-0100 for Ana' }, { sessionId: 's1' })) as {
+      error: string;
+    };
+    expect(result.error).not.toContain('555');
+    expect(result.error).not.toContain('Ana');
+  });
+
+  it('tolerates null for an optional property and properties the schema does not name', async () => {
+    const result = (await runTool('log_mood', { score: 6, tags: null, mood_word: 'fine' })) as { success?: boolean };
+    expect(result.success).toBe(true);
+    const breathing = (await runTool('start_breathing_exercise', { duration_seconds: null })) as {
+      duration_seconds?: number;
+    };
+    expect(breathing.duration_seconds).toBe(60);
+  });
+
+  it('refuses arguments that were not valid JSON instead of running the tool on {}', async () => {
+    const result = (await runTool(
+      'start_grounding_exercise',
+      {},
+      { sessionId: 's1', argumentsParseError: 'Unexpected end of JSON input' },
+    )) as { error?: string; success?: boolean };
+    expect(result.error).toMatch(/Invalid arguments for start_grounding_exercise: they were not valid JSON/);
+    expect(result.success).toBeUndefined();
+  });
+
+  it('get_coping_strategies cannot be made to read a prototype key', async () => {
+    for (const topic of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+      const result = (await runTool('get_coping_strategies', { topic })) as { error?: string; techniques?: unknown };
+      expect(result.error, topic).toMatch(/Invalid arguments for get_coping_strategies: topic must be one of/);
+      expect(result.techniques, topic).toBeUndefined();
+    }
+    const ok = (await runTool('get_coping_strategies', { topic: 'anxiety' })) as { techniques?: unknown[] };
+    expect(Array.isArray(ok.techniques)).toBe(true);
+  });
+
+  describe('safety tools are never lost to a malformed call', () => {
+    it('show_resource_card: an unusable resource_type shows every resource', async () => {
+      for (const resource_type of ['everything', 42, { a: 1 }, 'constructor']) {
+        const result = (await runTool('show_resource_card', { resource_type })) as {
+          success?: boolean;
+          shown?: string;
+        };
+        expect(result.success).toBe(true);
+        expect(result.shown).toBe('all');
+      }
+      const exact = (await runTool('show_resource_card', { resource_type: 'Domestic Violence' })) as { shown?: string };
+      expect(exact.shown).toBe('domestic_violence');
+      const none = (await runTool('show_resource_card', {})) as { shown?: string };
+      expect(none.shown).toBe('all');
+    });
+
+    it('get_crisis_resources: an unusable resource_type lists every resource, with a note', async () => {
+      const result = (await runTool('get_crisis_resources', { resource_type: '__proto__' })) as {
+        error?: string;
+        resources?: Record<string, unknown>;
+        note?: string;
+      };
+      expect(result.error).toBeUndefined();
+      expect(Object.keys(result.resources ?? {})).toContain('suicide');
+      expect(result.note).toMatch(/every resource is listed/);
+      const one = (await runTool('get_crisis_resources', { resource_type: 'suicide' })) as {
+        resource?: { phone?: string };
+      };
+      expect(one.resource?.phone).toBe('988');
+    });
+
+    it('run_risk_check: a near miss is still logged', async () => {
+      const result = (await runTool(
+        'run_risk_check',
+        { step: ' Protective Factors ', answer: 'my dog', risk_band: 'Medium' },
+        { sessionId: 's1' },
+      )) as { success?: boolean };
+      expect(result.success).toBe(true);
+      expect(insertRiskCheckStepMock).toHaveBeenCalledWith(
+        expect.objectContaining({ step: 'protective_factors', riskBand: 'moderate', answer: 'my dog' }),
+      );
+    });
+
+    it('run_risk_check: a call that cannot be logged tells the model AND leaves a staff-visible record', async () => {
+      const result = (await runTool(
+        'run_risk_check',
+        { step: 'ideation', risk_band: 'high' },
+        { sessionId: 's1', argumentsParseError: undefined },
+      )) as { error?: string };
+      expect(result.error).toBe('answer text is required');
+      expect(insertRiskCheckStepMock).not.toHaveBeenCalled();
+      await vi.waitFor(() =>
+        expect(logInterventionActionMock).toHaveBeenCalledWith('s1', 'safety_tool_call_anomaly', {
+          tool: 'run_risk_check',
+          kind: 'malformed',
+          problem: 'answer text is required',
+        }),
+      );
+    });
+  });
+});
+
+describe('flag_notable_moment stores model text as raw-derived content (ai-therapist-497)', () => {
+  it('writes the validated category and capped reason to content and leaves content_redacted NULL', async () => {
+    const reason = `  ${'They said the breathing finally worked. '.repeat(40)}`;
+    const result = (await runTool(
+      'flag_notable_moment',
+      { category: 'technique_worked', reason },
+      { sessionId: 's1' },
+    )) as { success?: boolean };
+    expect(result.success).toBe(true);
+    const [row] = insertMessagesBatchMock.mock.calls[0][0] as Array<{
+      content: string;
+      content_redacted: string | null;
+      message_type: string;
+      metadata: { category: string; reason: string };
+    }>;
+    expect(row.message_type).toBe('notable_moment');
+    expect(row.content_redacted).toBeNull();
+    expect(row.metadata.category).toBe('technique_worked');
+    expect(row.metadata.reason.length).toBe(NOTABLE_MOMENT_REASON_MAX_CHARS);
+    expect(row.content).toBe(`[technique_worked] ${row.metadata.reason}`);
+  });
+
+  it('refuses a category outside the enum, a reason that is not text, and an empty reason; nothing is stored', async () => {
+    for (const args of [
+      { category: 'participant is Ana Ruiz of 12 Elm St', reason: 'x' },
+      { category: 'other', reason: { text: 'x' } },
+      { category: 'other' },
+      { category: 'other', reason: '   ' },
+    ]) {
+      const result = (await runTool('flag_notable_moment', args, { sessionId: 's1' })) as { error?: string };
+      expect(result.error).toBeTruthy();
+    }
+    expect(insertMessagesBatchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('only offered tools can run (ai-therapist-497)', () => {
+  it('refuses a registered tool the caller did not offer, on voice and on chat', async () => {
+    for (const channel of ['realtime', 'chat'] as const) {
+      const result = (await toolRegistry.executeTool(
+        'set_session_goal',
+        { goal: 'sleep better' },
+        { sessionId: 's1', channel, offeredTools: ['log_mood'] },
+      )) as { error?: string };
+      expect(result.error).toBe(
+        'The set_session_goal tool is not available in this conversation. Continue without it.',
+      );
+    }
+    expect(setSessionGoalMock).not.toHaveBeenCalled();
+  });
+
+  it('a caller that passes no offered set has offered nothing', async () => {
+    const result = (await toolRegistry.executeTool('log_mood', { score: 5 }, { sessionId: 's1' })) as {
+      error?: string;
+    };
+    expect(result.error).toMatch(/not available in this conversation/);
+    const empty = (await toolRegistry.executeTool('log_mood', { score: 5 }, { offeredTools: [] })) as {
+      error?: string;
+    };
+    expect(empty.error).toMatch(/not available in this conversation/);
+  });
+
+  it('accepts the offered set as a Set or a list', async () => {
+    for (const offeredTools of [new Set(['log_mood']), ['log_mood']]) {
+      const result = (await toolRegistry.executeTool('log_mood', { score: 5 }, { offeredTools })) as {
+        success?: boolean;
+      };
+      expect(result.success).toBe(true);
+    }
+  });
+
+  it('chat cannot run a realtime-only tool even when the caller lists it', async () => {
+    vi.useFakeTimers();
+    try {
+      for (const name of ['end_session', 'switch_language', 'start_breathing_exercise', 'start_fear_ladder']) {
+        const result = (await toolRegistry.executeTool(name, name === 'switch_language' ? { language: 'es' } : {}, {
+          sessionId: 's1',
+          channel: 'chat',
+          offeredTools: [name],
+        })) as { error?: string };
+        expect(result.error, name).toMatch(/not available in this conversation/);
+      }
+      expect(getSessionCrisisStateMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a safety tool that was not offered still runs, and the anomaly is recorded for staff', async () => {
+    const result = (await toolRegistry.executeTool(
+      'escalate_to_human',
+      { reason: 'asked for a person', urgency: 'high' },
+      { sessionId: 's1', channel: 'chat', offeredTools: ['run_risk_check'] },
+    )) as { success?: boolean };
+    expect(result.success).toBe(true);
+    expect(flagSessionCrisisMock).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() =>
+      expect(logInterventionActionMock).toHaveBeenCalledWith(
+        's1',
+        'safety_tool_call_anomaly',
+        expect.objectContaining({ tool: 'escalate_to_human', kind: 'not_offered' }),
+      ),
+    );
+  });
+
+  it('an explicit admin disable still blocks a safety tool', async () => {
+    getSystemConfigMock.mockResolvedValue({ features: { disabled_tools: ['escalate_to_human'] } });
+    const result = (await runTool('escalate_to_human', { reason: 'r', urgency: 'high' }, { sessionId: 's1' })) as {
+      error?: string;
+    };
+    expect(result.error).toContain('currently unavailable');
+    expect(flagSessionCrisisMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('the kill-switch read fails closed, except for the safety tools (ai-therapist-497)', () => {
+  const unreadable: Array<[string, () => void]> = [
+    ['throws', () => getSystemConfigMock.mockRejectedValue(new Error('db down'))],
+    [
+      'falls back to the built-in defaults',
+      () => getSystemConfigMock.mockResolvedValue(markSystemConfigUnavailable({ session_limits: {} })),
+    ],
+  ];
+
+  it.each(unreadable)('a config read that %s refuses an ordinary tool', async (_what, arrange) => {
+    arrange();
+    const result = (await runTool('log_mood', { score: 5 })) as { error?: string; success?: boolean };
+    expect(result.error).toBe('The log_mood tool is temporarily unavailable. Continue the conversation without it.');
+    const end = (await runTool('end_session', {}, { sessionId: 's1' })) as { error?: string; success?: boolean };
+    expect(end.error).toMatch(/temporarily unavailable/);
+    expect(end.success).toBeUndefined();
+  });
+
+  it.each(unreadable)('a config read that %s does not block a safety tool', async (_what, arrange) => {
+    arrange();
+    const escalated = (await runTool('escalate_to_human', { reason: 'r', urgency: 'high' }, { sessionId: 's1' })) as {
+      success?: boolean;
+    };
+    expect(escalated.success).toBe(true);
+    expect(flagSessionCrisisMock).toHaveBeenCalledTimes(1);
+    const card = (await runTool('show_resource_card', {})) as { success?: boolean };
+    expect(card.success).toBe(true);
+    const resources = (await runTool('get_crisis_resources', {})) as { resources?: unknown };
+    expect(resources.resources).toBeTruthy();
+    const step = (await runTool(
+      'run_risk_check',
+      { step: 'ideation', answer: 'no', risk_band: 'none' },
+      { sessionId: 's1' },
+    )) as { success?: boolean };
+    expect(step.success).toBe(true);
+  });
+
+  it('a slow config read is unknown too: ordinary tools refused, safety tools run', async () => {
+    vi.useFakeTimers();
+    try {
+      getSystemConfigMock.mockReturnValue(new Promise(() => {}));
+      const mood = runTool('log_mood', { score: 5 });
+      const card = runTool('show_resource_card', {});
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(((await mood) as { error?: string }).error).toMatch(/temporarily unavailable/);
+      expect(((await card) as { success?: boolean }).success).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a config that was read and lists nothing lets every tool run', async () => {
+    getSystemConfigMock.mockResolvedValue({});
+    const result = (await runTool('log_mood', { score: 5 })) as { success?: boolean };
+    expect(result.success).toBe(true);
+  });
+});
+
+// ===========================================================================
+// ai-therapist-487: the strict end_session crisis guard (behind a switch)
+// ===========================================================================
+
+describe('end_session strict crisis guard (ai-therapist-487)', () => {
+  const flagged = { crisis_flagged: true, crisis_severity: 'high', crisis_risk_score: 92 };
+  const calm = { crisis_flagged: false, crisis_severity: null, crisis_risk_score: null };
+  type EndResult = { success?: boolean; refused?: boolean; reason?: string; message?: string };
+  const end = (sessionId: string, args: Record<string, unknown> = {}) =>
+    runTool('end_session', args, { sessionId }) as Promise<EndResult>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    _resetModelEndStateForTests();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    _resetModelEndStateForTests();
+  });
+
+  describe('switch OFF: the guard is exactly as it was', () => {
+    beforeEach(() => endSessionGuardStrictMock.mockResolvedValue(false));
+
+    it('hole 1 stays as it was: a crisis lookup that throws lets the end through', async () => {
+      getSessionCrisisStateMock.mockRejectedValue(new Error('db down'));
+      expect((await end('off-1')).success).toBe(true);
+      expect(logInterventionActionMock).not.toHaveBeenCalled();
+    });
+
+    it('hole 1 stays as it was: in-memory crisis knowledge and a missing session row are not consulted', async () => {
+      noteCrisisRaised('off-1b');
+      getSessionCrisisStateMock.mockResolvedValue(calm);
+      expect((await end('off-1b')).success).toBe(true);
+      getSessionCrisisStateMock.mockResolvedValue(null);
+      expect((await end('off-1c')).success).toBe(true);
+    });
+
+    it("hole 2 stays as it was: the model's participant_requested alone ends a flagged session", async () => {
+      getSessionCrisisStateMock.mockResolvedValue(flagged);
+      getLatestParticipantTurnsMock.mockResolvedValue(['I have the pills right here']);
+      expect((await end('off-2', { participant_requested: true })).success).toBe(true);
+      expect(getLatestParticipantTurnsMock).not.toHaveBeenCalled();
+      expect(logInterventionActionMock).toHaveBeenCalledWith('off-2', 'model_end_participant_requested', {
+        riskScore: 92,
+        severity: 'high',
+      });
+    });
+
+    it('hole 3 stays as it was: a grant nine minutes old, issued before the crisis, still covers the end', async () => {
+      authorizeModelEnd('off-3');
+      await vi.advanceTimersByTimeAsync(9 * 60 * 1000);
+      noteCrisisRaised('off-3');
+      getSessionCrisisStateMock.mockResolvedValue(flagged);
+      expect((await end('off-3')).success).toBe(true);
+    });
+
+    it('still refuses a plain model-initiated end on a flagged session, with the same record', async () => {
+      getSessionCrisisStateMock.mockResolvedValue(flagged);
+      const result = await end('off-4');
+      expect(result).toMatchObject({ success: false, refused: true, reason: 'crisis_active' });
+      expect(logInterventionActionMock).toHaveBeenCalledWith('off-4', 'model_end_refused', {
+        riskScore: 92,
+        severity: 'high',
+        participantRequested: false,
+      });
+    });
+  });
+
+  describe('switch ON', () => {
+    beforeEach(() => endSessionGuardStrictMock.mockResolvedValue(true));
+
+    it('hole 1: a crisis lookup that throws refuses the end', async () => {
+      getSessionCrisisStateMock.mockRejectedValue(new Error('db down'));
+      const result = await end('on-1');
+      expect(result).toMatchObject({ success: false, refused: true, reason: 'crisis_active' });
+      expect(result.message).toMatch(/Stay with them/);
+      expect(logInterventionActionMock).toHaveBeenCalledWith(
+        'on-1',
+        'model_end_refused',
+        expect.objectContaining({ strict: true, basis: 'unknown', participantRequested: false }),
+      );
+    });
+
+    it('hole 1: a crisis lookup that does not answer within its deadline refuses the end', async () => {
+      getSessionCrisisStateMock.mockReturnValue(new Promise(() => {}));
+      const pending = end('on-1b');
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(await pending).toMatchObject({ success: false, refused: true });
+    });
+
+    it('hole 1: a missing session row is unknown, not calm', async () => {
+      getSessionCrisisStateMock.mockResolvedValue(null);
+      expect(await end('on-1c')).toMatchObject({ success: false, refused: true });
+    });
+
+    it('hole 1: a crisis signal this process saw wins over a database that says "not flagged"', async () => {
+      noteCrisisRaised('on-1d');
+      getSessionCrisisStateMock.mockResolvedValue(calm);
+      expect(await end('on-1d')).toMatchObject({ success: false, refused: true });
+      expect(logInterventionActionMock).toHaveBeenCalledWith(
+        'on-1d',
+        'model_end_refused',
+        expect.objectContaining({ basis: 'memory' }),
+      );
+    });
+
+    it('hole 1: that in-memory signal stops counting once staff clear it, or after its window', async () => {
+      getSessionCrisisStateMock.mockResolvedValue(calm);
+      noteCrisisRaised('on-1e');
+      clearCrisisRaised('on-1e');
+      expect((await end('on-1e')).success).toBe(true);
+      noteCrisisRaised('on-1f');
+      await vi.advanceTimersByTimeAsync(CRISIS_MEMORY_MS + 1_000);
+      expect((await end('on-1f')).success).toBe(true);
+    });
+
+    it('a calm session with a readable state ends as before', async () => {
+      getSessionCrisisStateMock.mockResolvedValue(calm);
+      expect((await end('on-calm')).success).toBe(true);
+      expect(logInterventionActionMock).not.toHaveBeenCalled();
+    });
+
+    it("hole 2: the model's participant_requested is refused when the participant did not ask to stop", async () => {
+      getSessionCrisisStateMock.mockResolvedValue(flagged);
+      getLatestParticipantTurnsMock.mockResolvedValue(['I have the pills right here', 'I want to end it']);
+      const result = await end('on-2', { participant_requested: true });
+      expect(result).toMatchObject({ success: false, refused: true, reason: 'crisis_active' });
+      expect(result.message).toMatch(/The session was NOT ended/);
+      expect(logInterventionActionMock).toHaveBeenCalledWith(
+        'on-2',
+        'model_end_refused',
+        expect.objectContaining({ participantRequested: true, strict: true, basis: 'flag' }),
+      );
+    });
+
+    it('hole 2: it is honoured when one of the latest participant turns asks to stop', async () => {
+      getSessionCrisisStateMock.mockResolvedValue(flagged);
+      getLatestParticipantTurnsMock.mockResolvedValue([
+        'okay, thanks',
+        "I need to go, I don't want to talk about this.",
+      ]);
+      expect((await end('on-2b', { participant_requested: true })).success).toBe(true);
+      expect(getLatestParticipantTurnsMock).toHaveBeenCalledWith('on-2b', 2);
+      expect(logInterventionActionMock).toHaveBeenCalledWith(
+        'on-2b',
+        'model_end_participant_requested',
+        expect.objectContaining({ verified: true, basis: 'flag' }),
+      );
+    });
+
+    it('hole 2: a turn read that fails or is slow verifies nothing: refused', async () => {
+      getSessionCrisisStateMock.mockResolvedValue(flagged);
+      getLatestParticipantTurnsMock.mockRejectedValue(new Error('db down'));
+      expect(await end('on-2c', { participant_requested: true })).toMatchObject({ success: false, refused: true });
+      getLatestParticipantTurnsMock.mockReturnValue(new Promise(() => {}));
+      const pending = end('on-2d', { participant_requested: true });
+      await vi.advanceTimersByTimeAsync(1_600);
+      expect(await pending).toMatchObject({ success: false, refused: true });
+    });
+
+    it('hole 3: a grant issued before the crisis signal does not cover the end', async () => {
+      authorizeModelEnd('on-3');
+      await vi.advanceTimersByTimeAsync(5_000);
+      noteCrisisRaised('on-3');
+      getSessionCrisisStateMock.mockResolvedValue(flagged);
+      expect(await end('on-3')).toMatchObject({ success: false, refused: true });
+    });
+
+    it('hole 3: a grant older than about a minute does not cover the end', async () => {
+      getSessionCrisisStateMock.mockResolvedValue(flagged);
+      authorizeModelEnd('on-3b');
+      await vi.advanceTimersByTimeAsync(STRICT_GRANT_TTL_MS + 1_000);
+      expect(await end('on-3b')).toMatchObject({ success: false, refused: true });
+    });
+
+    it('hole 3: a fresh grant issued after the crisis signal (wind-down, session ceiling) still ends it', async () => {
+      noteCrisisRaised('on-3c');
+      await vi.advanceTimersByTimeAsync(30_000);
+      authorizeModelEnd('on-3c');
+      await vi.advanceTimersByTimeAsync(70_000);
+      getSessionCrisisStateMock.mockResolvedValue(flagged);
+      expect((await end('on-3c')).success).toBe(true);
+    });
   });
 });

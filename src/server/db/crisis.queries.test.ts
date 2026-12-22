@@ -9,7 +9,12 @@ vi.mock('../config/db.js', () => ({
   pool: { query: queryMock, on: vi.fn() },
 }));
 
-import { getAllCrisisData, getAllCrisisEvents, getRecentSessionMessages } from './crisis.queries.js';
+import {
+  getAllCrisisData,
+  getAllCrisisEvents,
+  getRecentSessionMessages,
+  getLatestParticipantTurns,
+} from './crisis.queries.js';
 
 beforeEach(() => {
   queryMock.mockReset().mockResolvedValue({ rows: [] });
@@ -114,5 +119,23 @@ describe('getRecentSessionMessages crisis window', () => {
     });
     const rows = await getRecentSessionMessages('sess-1', 2);
     expect(rows.map((r) => r.content)).toEqual(['older', 'newest']);
+  });
+});
+
+// ai-therapist-487: the turns the end_session guard screens for a request to stop.
+describe('getLatestParticipantTurns', () => {
+  it("reads the participant's own conversational turns, newest first, leaving out bookkeeping and unverified speech", async () => {
+    queryMock.mockResolvedValue({ rows: [{ content: 'okay' }, { content: 'I need to go' }, { content: null }] });
+    const turns = await getLatestParticipantTurns('s1', 2);
+    expect(turns).toEqual(['okay', 'I need to go', '']);
+    const [sql, params] = queryMock.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain("role = 'user'");
+    expect(sql).toContain('message_type <> ALL($3::text[])');
+    expect(sql).toContain('unverified_speech');
+    expect(sql).toMatch(/ORDER BY created_at DESC, message_id DESC\s+LIMIT \$2/);
+    expect(params[0]).toBe('s1');
+    expect(params[1]).toBe(2);
+    expect(params[2]).toContain('tool_call');
+    expect(params[2]).toContain('notable_moment');
   });
 });

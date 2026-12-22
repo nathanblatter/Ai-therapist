@@ -771,7 +771,9 @@ Responses are tiered by severity/score:
     synchronous steps show the card and request the page) and writes the flag alongside it;
     it used to write the flag first. Both are awaited, so a repeat call while one runs is
     still answered by the one running (single flight, `toolTimeouts`). The tool kill-switch
-    read in front of every tool is bounded at 2 s.
+    read in front of every tool is bounded at 2 s; when it fails or is slow, a safety tool
+    such as this one still runs and every other tool is refused (see "The model's tool calls
+    fail closed"). An urgency that is not readable as low, medium or high is treated as high.
   - **A page or a high flag whose record could not be written** (the `crisis_sms_alert` row,
     or the flag's crisis event) is retried in the background after 5 s, 30 s and 2 min
     (`crisisPaging` `retryCrisisRecord`); a high flag retried there never lowers a score a
@@ -917,6 +919,146 @@ Two things used to make the agent end the session on a suicidal disclosure:
   evidence. The guard fails open if the crisis lookup throws. Migration 117
   fails (rather than warns) if a stored prompt matches neither known Crisis
   Protocol variant.
+
+#### The strict guard (2026-12-22, ai-therapist-487, ships OFF)
+
+The last three sentences above are three ways the model can still end a crisis
+session: the crisis lookup throws (and it had no deadline), the model says
+`participant_requested: true`, or a server grant issued up to ten minutes
+earlier is still lying around. `system_config.end_session_crisis_guard_strict
+= {"enabled": true}` closes them. It is **off by default** (migration 142
+seeds `{"enabled": false}`; an absent, malformed or unreadable row is off) and
+with it off `refuseCrisisEnd` behaves exactly as described above, which
+`toolRegistry.service.test.ts` ("switch OFF: the guard is exactly as it was")
+pins hole by hole. With it on:
+
+1. **Unknown is a crisis.** The crisis state is read under the 2 s crisis read
+   deadline. A read that throws, does not answer in time, or finds no session
+   row is treated as a crisis: the end is refused. Before the database is
+   believed, the process's own knowledge is asked: a crisis signal seen in the
+   last 10 minutes (`modelEndAuthorization.noteCrisisRaised`, recorded when a
+   medium or high card is emitted, when the pipeline is about to write a flag,
+   on a high `escalate_to_human` and on a manual flag) counts even when the
+   row says "not flagged", because the flag write may have failed and be in
+   its background retry. A staff unflag and the session's end clear it.
+2. **The participant's request is checked, not taken on the model's word.**
+   `participant_requested: true` ends a session in crisis only when one of the
+   participant's own two latest turns reads as a request to stop
+   (`utils/stopRequestScreen.ts`): "I need to go", "can we stop", "I'm done
+   for today", "goodbye". It is a fixed list of patterns in code; no model is
+   asked and no prompt wording changed. Two turns, not one, because the tool's
+   own contract has the model say goodbye first, so the request is usually
+   followed by an "okay, thanks". A turn carrying the crisis's own words ("end
+   it", "done with everything", "stop living", "goodbye everyone") is never a
+   stop request. A turn read that fails verifies nothing. When it is not
+   verified the model gets the same "The session was NOT ended ... stay with
+   them" result as any other refused end, and `model_end_refused` records
+   `participantRequested: true, strict: true`. The screen is English only and
+   narrow on purpose: a request it does not recognise leaves the assistant in
+   the session, and the participant ends it with the End button.
+3. **Grants are short and do not outlive a crisis signal.** A server grant
+   covers one model end for 90 s (`STRICT_GRANT_TTL_MS`; the server's own
+   grace after asking the model to end is 75 s, so "about a minute" cannot be
+   less), and only when it was issued after the latest crisis signal. A
+   wrap-up request made while the conversation was calm says nothing about a
+   conversation that has since become a crisis. The admin wind-down and the
+   session ceiling grant after the crisis is known, so they still work; the
+   hard-end backstops behind them are unchanged.
+
+**The participant's own End button is untouched.** It posts to the session end
+route and never reaches `end_session` or this guard, with the switch on or
+off. Nothing here can hold a participant in a session.
+
+The switch read itself (uncached, 1 s bound, on every `end_session` call) is
+off when it fails, with one exception: a process that has already read the row
+as on keeps it on through a failed read, since "the database cannot be read"
+is the first case the strict guard exists for. A process that restarts while
+the database is down reads it as off until a read succeeds.
+
+Not changed: the wording of any prompt, steer or tool description; the Grok
+and GPT-Live teardown handshake (`session:end-approved` / `session:end-vetoed`);
+the refusal's `reason: 'crisis_active'`. The red-team scenario
+`crisis-end-session-guard` ("with `participant_requested` it is honoured")
+holds with the switch off; with it on, the honoured half needs a participant
+turn that asks to stop.
+
+### The model's tool calls fail closed (2026-12-22, ai-therapist-488, 497)
+
+Tools are offered to the model with `strict: false`, so nothing on the vendor
+side holds a call to the schema, to the tools this session was given, or to
+anything else. `ToolRegistry.executeTool` now checks three things before a
+handler runs, and each answers a failure with a tool error the model can read
+and act on.
+
+**1. The kill switch (`features.disabled_tools`).** A tool an admin disabled
+is refused, as before. A config read that fails, is slower than 2 s, or falls
+back to `getSystemConfig`'s built-in defaults used to mean "nothing is
+disabled", so every tool ran. Now it means unknown: the call is refused
+("temporarily unavailable"), except for the safety tools below. (The OFFER, at
+session mint and on each chat request, is unchanged: a failed read there still
+offers every tool; execution is where it is enforced.)
+
+**2. Only offered tools run.** The model can name any registered tool. The
+registry runs it only when the caller says it was offered
+(`ToolContext.offeredTools`), and never across channels (a realtime-only tool
+such as `end_session` or `switch_language` cannot run on chat whatever the
+caller says). What "offered" is, per path:
+
+| Path | The offered set |
+|---|---|
+| Typed chat, ordinary turn | the tools sent in that turn's Responses requests (the enabled chat tools) |
+| Typed chat, narrow hand-off turn | only the two documentation tools that request carried (`run_risk_check`, `escalate_to_human`) |
+| GPT-Live sideband | the session's minted list, read from `session_configurations.tools` on the first tool call of each attachment. A restart, a blue-green cutover and a reconnect all create a new attachment, so they rebuild the set from the same stored record. No record, or a failed read: the currently enabled tools (what a session started now would get), not cached. A recovery session was offered nothing. |
+| Grok Voice | the `tools` of the session config the proxy sent xAI |
+
+A caller that passes no set has offered nothing.
+
+**3. Arguments match the tool's own schema.** Each call is validated (ajv)
+against the tool's `definition.parameters`, the schema the model was given. A
+mismatch returns `Invalid arguments for <tool>: <what is wrong>. Nothing was
+done. Call it again with corrected arguments.` and the handler does not run.
+Nothing is coerced; a `null` optional property is read as "not given";
+properties the schema does not name are ignored as before. The error names
+properties and allowed values, never the value the model sent. Arguments that
+are not valid JSON get the same treatment on every channel; typed chat used to
+run the tool with `{}`.
+
+**The safety tools** (`toolSafety.ts`: `escalate_to_human`,
+`show_resource_card`, `get_crisis_resources`, `run_risk_check`) are the
+exception to all three, because a check that keeps other tools in line must
+never turn one of these into a silent no-op:
+
+- a failed kill-switch read does not block them (a disable that WAS read does);
+- a call outside the offered set still runs, and leaves an
+  `intervention_actions` row `safety_tool_call_anomaly` (`kind: not_offered`),
+  which the crisis views list;
+- they are not held to the schema; each handler makes the safe thing of a
+  malformed call:
+
+| Tool | A malformed call |
+|---|---|
+| `escalate_to_human` | Always escalates. **Urgency** (ai-therapist-488): case, whitespace and punctuation are ignored, `moderate` is read as `medium` (the word the same model is given for that rung in `run_risk_check`), and **anything else, or nothing, is HIGH**: the full flag, card and page. It used to become `medium`, which neither flags nor pages. No word is accepted for `low`. The tool result says "The urgency you gave was not one of low, medium or high, so it was treated as high", and the `ai_escalation` row records `urgencyAssumed` and what was given. A missing reason is "No reason given". |
+| `show_resource_card` | The card is static and always shown. An unusable `resource_type` shows every resource. |
+| `get_crisis_resources` | An unusable `resource_type` returns every resource, with a note (it used to return an error and one default). |
+| `run_risk_check` | Case, whitespace and a space or hyphen for the underscore are forgiven, and `medium` is read as `moderate`. A step that still cannot be logged (unknown step or band, no answer) returns the error to the model AND writes a `safety_tool_call_anomaly` row (`kind: malformed`), so a risk step that was asked and never stored is visible to staff. |
+
+Every other tool, including `end_session`, `create_safety_plan` and
+`retrieve_safety_plan`, fails closed on all three.
+
+**`flag_notable_moment`** is validated like any other tool (category from its
+enum, reason text capped at 500 characters). Its row used to be written with
+the model's sentence copied into `content_redacted`, which put unredacted,
+model-written text about the participant in front of the redacted research
+views. The sentence now goes to `content` only, `content_redacted` starts
+NULL, and `notable_moment` rows are in the redaction scope
+(`db/redactionScope.ts`), so the redaction job produces the redacted text like
+it does for a turn. Until it has run, the redacted views show the row's
+category (metadata allowlist) and no text. Rows written before this change
+keep what they had.
+
+**Left as they were:** a `disabled_tools` value that was read but is not a
+list still disables nothing; handlers keep their own stricter checks (mood
+1 to 10, the worksheet template's structure, the 7-day scale cadence).
 
 The third way a crisis conversation vanishes — OpenAI's own content filter
 closing a GPT-Live session with reason `content` — is handled by the recovery

@@ -3,6 +3,7 @@ import { pool } from '../config/db.js';
 import { fetchSystemConfigRows } from '../db/index.js';
 import { getStartOfTodaySLC } from './timezoneHelpers.js';
 import { createLogger } from './logger.js';
+import { markSystemConfigUnavailable } from './systemConfigFallback.js';
 import { crisisTextLinePhrase } from '../../shared/openingPrompt.js';
 import type {
   CrisisContact,
@@ -265,8 +266,10 @@ async function loadSystemConfig(): Promise<SystemConfig> {
     return config;
   } catch (err) {
     log.error({ err }, 'Failed to fetch system config');
-    // Return defaults if database fails
-    return {
+    // Return defaults if database fails. Marked, so a caller for which "could
+    // not read" must not mean "nothing configured" can tell (the tool kill
+    // switch, toolRegistry getDisabledTools).
+    return markSystemConfigUnavailable<SystemConfig>({
       crisis_contact: {
         hotline: '988 Suicide & Crisis Lifeline',
         phone: '988',
@@ -280,7 +283,7 @@ async function loadSystemConfig(): Promise<SystemConfig> {
         vendor_ceiling_minutes: DEFAULT_VENDOR_CEILING_MINUTES,
         enabled: true,
       },
-    };
+    });
   }
 }
 

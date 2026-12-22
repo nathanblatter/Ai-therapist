@@ -10,7 +10,11 @@
 // Scope rule: role='user'/'assistant' rows are participant/model turns. Other
 // role='system' rows are machine-authored (steering, tool calls) and need no
 // redaction — EXCEPT message_type LIKE 'tool_event_%', whose body is verbatim
-// participant-typed free text carrying names, places and dates.
+// participant-typed free text carrying names, places and dates, and
+// message_type = 'notable_moment' (ai-therapist-497), whose body is the
+// model's own sentence about what the participant just said or did. That one
+// used to be written straight into content_redacted by the flag_notable_moment
+// tool; it now waits for the redaction job like any other raw-derived text.
 //
 // Every query that answers "does this row still need redaction / has it been
 // redacted / how many are outstanding" must build its filter from here.
@@ -22,7 +26,7 @@
  */
 export function redactableRowsSql(alias?: string): string {
   const q = alias ? `${alias}.` : '';
-  return `(${q}role IN ('user', 'assistant') OR ${q}message_type LIKE 'tool_event_%')`;
+  return `(${q}role IN ('user', 'assistant') OR ${q}message_type LIKE 'tool_event_%' OR ${q}message_type = 'notable_moment')`;
 }
 
 /** Unqualified form, for queries with a single (unaliased) `messages` table. */

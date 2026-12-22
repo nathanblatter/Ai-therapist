@@ -80,3 +80,28 @@ describe('the therapy sessions open right now', () => {
     expect(sql).toContain("status = 'active' AND user_id IS NOT NULL");
   });
 });
+
+// ai-therapist-497: the durable record of what a voice session's model was offered.
+describe('getSessionOfferedToolNames', () => {
+  it('returns the names in the stored tool list', async () => {
+    queryMock.mockResolvedValue({
+      rows: [{ tools: [{ type: 'function', name: 'log_mood' }, { name: 'end_session' }, { name: '' }, 'x', null, {}] }],
+    });
+    const { getSessionOfferedToolNames } = await import('./sessions.queries.js');
+    expect(await getSessionOfferedToolNames('s1')).toEqual(['log_mood', 'end_session']);
+    expect(queryMock.mock.calls[0][0]).toContain('FROM session_configurations WHERE session_id = $1');
+    expect(queryMock.mock.calls[0][1]).toEqual(['s1']);
+  });
+
+  it('is an empty list when nothing was offered, and null when there is no record to read', async () => {
+    const { getSessionOfferedToolNames } = await import('./sessions.queries.js');
+    queryMock.mockResolvedValue({ rows: [{ tools: [] }] });
+    expect(await getSessionOfferedToolNames('s1')).toEqual([]);
+    queryMock.mockResolvedValue({ rows: [] });
+    expect(await getSessionOfferedToolNames('s1')).toBeNull();
+    queryMock.mockResolvedValue({ rows: [{ tools: null }] });
+    expect(await getSessionOfferedToolNames('s1')).toBeNull();
+    queryMock.mockResolvedValue({ rows: [{ tools: 'log_mood' }] });
+    expect(await getSessionOfferedToolNames('s1')).toBeNull();
+  });
+});

@@ -45,6 +45,12 @@ const {
   safetyIdentifierMock: vi.fn(),
 }));
 
+// The minted tool names a session's stored config holds (ai-therapist-497).
+const offered = vi.hoisted(() => ({
+  getSessionOfferedToolNames: vi.fn(),
+  getEnabledToolDefinitions: vi.fn(),
+}));
+
 const openingDbMocks = vi.hoisted(() => ({
   insertMessage: vi.fn().mockResolvedValue({}),
   insertClientEvent: vi.fn().mockResolvedValue(undefined),
@@ -92,13 +98,16 @@ vi.mock('../db/index.js', () => ({
   markMessageUnverifiedSpeech: markUnverifiedMock,
   insertToolInvocation: insertToolInvocationMock,
   recordLlmUsage: recordLlmUsageMock,
+  getSessionOfferedToolNames: offered.getSessionOfferedToolNames,
   // The opening's records (liveOpening.service.ts, ai-therapist-315).
   insertMessage: openingDbMocks.insertMessage,
   insertClientEvent: openingDbMocks.insertClientEvent,
 }));
 vi.mock('../db/liveUsage.queries.js', () => ({ recordLiveUsage: recordLiveUsageMock }));
 vi.mock('./crisisPipeline.service.js', () => ({ runCrisisPipeline: runCrisisPipelineMock }));
-vi.mock('./toolRegistry.service.js', () => ({ toolRegistry: { executeTool: executeToolMock } }));
+vi.mock('./toolRegistry.service.js', () => ({
+  toolRegistry: { executeTool: executeToolMock, getEnabledToolDefinitions: offered.getEnabledToolDefinitions },
+}));
 vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: broadcastMock }));
 vi.mock('../utils/safetyIdentifier.js', () => ({ safetyIdentifierForSession: safetyIdentifierMock }));
 vi.mock('../utils/sessionHelpers.js', () => ({
@@ -195,6 +204,8 @@ beforeEach(() => {
   recordLiveUsageMock.mockReset().mockResolvedValue(undefined);
   runCrisisPipelineMock.mockReset().mockResolvedValue({ severity: 'none' });
   executeToolMock.mockReset().mockResolvedValue({ ok: true });
+  offered.getSessionOfferedToolNames.mockReset().mockResolvedValue(['find_worksheet', 'log_mood', 'escalate_to_human']);
+  offered.getEnabledToolDefinitions.mockReset().mockResolvedValue([{ name: 'log_mood' }, { name: 'end_session' }]);
   broadcastMock.mockReset().mockResolvedValue(undefined);
   safetyIdentifierMock.mockReset().mockResolvedValue('sid-test');
   getSystemConfigMock.mockReset().mockResolvedValue({
@@ -876,7 +887,8 @@ describe('delegated tool calls (nested response.event)', () => {
     expect(executeToolMock).toHaveBeenCalledWith(
       'find_worksheet',
       { topic: 'anxiety' },
-      { sessionId, channel: 'realtime' },
+      // The offered set is the session's stored minted tool list (ai-therapist-497).
+      { sessionId, channel: 'realtime', offeredTools: new Set(['find_worksheet', 'log_mood', 'escalate_to_human']) },
     );
 
     const events = sentEvents(ws);
@@ -2165,6 +2177,126 @@ describe('opening attach', () => {
 // ---------------------------------------------------------------------------
 // Re-attach sweep
 // ---------------------------------------------------------------------------
+
+// ai-therapist-497: only what the session was minted with can run, and a
+// process that did not mint it (restart, blue-green) enforces the same set.
+describe('offered tools on the voice sideband', () => {
+  const callDone = (callId: string, name: string, args = '{}') => ({
+    type: 'response.event',
+    delegation_id: 'dg_o',
+    event: {
+      type: 'response.output_item.done',
+      item: { type: 'function_call', call_id: callId, name, arguments: args },
+    },
+  });
+  const offeredOf = (n: number) => (executeToolMock.mock.calls[n][2] as { offeredTools?: Set<string> }).offeredTools;
+
+  it('reads the stored tool list once per attachment and passes it with every call', async () => {
+    const sessionId = 's-offer-1';
+    await attach(sessionId);
+    await fire(sessionId, callDone('o1', 'log_mood', '{"score":5}'));
+    await flush();
+    await fire(sessionId, callDone('o2', 'end_session'));
+    await flush();
+    expect(offered.getSessionOfferedToolNames).toHaveBeenCalledTimes(1);
+    expect(offered.getSessionOfferedToolNames).toHaveBeenCalledWith(sessionId);
+    expect(offeredOf(0)).toEqual(new Set(['find_worksheet', 'log_mood', 'escalate_to_human']));
+    // end_session is registered but was not minted for this session: the
+    // registry is told so (and refuses it; toolRegistry.service.test.ts).
+    expect(executeToolMock.mock.calls[1][0]).toBe('end_session');
+    expect(offeredOf(1)?.has('end_session')).toBe(false);
+  });
+
+  it('a session re-attached after a restart rebuilds the same set from the stored record', async () => {
+    queryMock.mockImplementation((sql: string) =>
+      Promise.resolve({
+        rows: sql.includes('openai_live_session_id')
+          ? [{ session_id: 's-offer-re', openai_live_session_id: 'live_re', ai_model: 'gpt-live-1' }]
+          : [],
+      }),
+    );
+    await sidebandManager.reattachActiveSessions('sk-standard');
+    expect(sb.sessions.get('s-offer-re').offeredTools).toBeNull();
+
+    await fire('s-offer-re', callDone('r1', 'log_mood', '{"score":5}'));
+    await flush();
+    expect(offered.getSessionOfferedToolNames).toHaveBeenCalledWith('s-offer-re');
+    expect(offeredOf(0)).toEqual(new Set(['find_worksheet', 'log_mood', 'escalate_to_human']));
+    expect(executeToolMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['there is no stored record', () => offered.getSessionOfferedToolNames.mockResolvedValue(null)],
+    [
+      'the stored record cannot be read',
+      () => offered.getSessionOfferedToolNames.mockRejectedValue(new Error('db down')),
+    ],
+  ])('when %s the set is what would be minted now, and the record is read again next time', async (_w, arrange) => {
+    const sessionId = 's-offer-fallback';
+    arrange();
+    await attach(sessionId);
+    await fire(sessionId, callDone('f1', 'log_mood', '{"score":5}'));
+    await flush();
+    expect(offeredOf(0)).toEqual(new Set(['log_mood', 'end_session']));
+
+    offered.getSessionOfferedToolNames.mockResolvedValue(['log_mood']);
+    await fire(sessionId, callDone('f2', 'log_mood', '{"score":5}'));
+    await flush();
+    expect(offeredOf(1)).toEqual(new Set(['log_mood']));
+  });
+
+  it('when nothing can be established the registry is given no set at all (it refuses all but safety tools)', async () => {
+    const sessionId = 's-offer-none';
+    offered.getSessionOfferedToolNames.mockRejectedValue(new Error('db down'));
+    offered.getEnabledToolDefinitions.mockRejectedValue(new Error('config down'));
+    await attach(sessionId);
+    await fire(sessionId, callDone('n1', 'log_mood', '{"score":5}'));
+    await flush();
+    expect(executeToolMock).toHaveBeenCalledTimes(1);
+    expect(offeredOf(0)).toBeUndefined();
+  });
+
+  it('a recovery session (client-delegated, no tools) was offered nothing', async () => {
+    const sessionId = 's-offer-recovery';
+    await sidebandManager.connect(sessionId, `live_${sessionId}`, 'sk-test', {
+      model: MODEL,
+      backendModel: BACKEND_MODEL,
+      delegationMode: 'client',
+    });
+    await fire(sessionId, callDone('c1', 'log_mood', '{"score":5}'));
+    await flush();
+    expect(offered.getSessionOfferedToolNames).not.toHaveBeenCalled();
+    expect(offeredOf(0)).toEqual(new Set());
+  });
+
+  it('unparseable arguments on a safety tool still reach the registry, flagged as a parse error', async () => {
+    const sessionId = 's-offer-parse';
+    const ws = await attach(sessionId);
+    executeToolMock.mockResolvedValue({ success: true, message: 'alerted' });
+    await fire(sessionId, callDone('p1', 'escalate_to_human', '{"urgency": "hi'));
+    await flush();
+    expect(executeToolMock).toHaveBeenCalledWith(
+      'escalate_to_human',
+      {},
+      expect.objectContaining({ sessionId, channel: 'realtime', argumentsParseError: expect.any(String) }),
+    );
+    expect(JSON.parse(sentEvents(ws)[0].item.output)).toEqual({ success: true, message: 'alerted' });
+  });
+
+  it("a safety tool's call does not wait for the stored tool list (the page is behind it)", async () => {
+    const sessionId = 's-offer-safety';
+    await attach(sessionId);
+    // The stored list never answers.
+    offered.getSessionOfferedToolNames.mockReturnValue(new Promise(() => {}));
+    await fire(sessionId, callDone('s1', 'escalate_to_human', '{"reason":"r","urgency":"high"}'));
+    await flush();
+    expect(executeToolMock).toHaveBeenCalledWith(
+      'escalate_to_human',
+      { reason: 'r', urgency: 'high' },
+      { sessionId, channel: 'realtime', offeredTools: new Set(['escalate_to_human']) },
+    );
+  });
+});
 
 describe('reattachActiveSessions', () => {
   it('re-attaches orphaned live sessions, skipping connected and non-live ones', async () => {

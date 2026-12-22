@@ -166,6 +166,26 @@ export async function getSessionCrisisState(sessionId: string): Promise<SessionC
 }
 
 /**
+ * The participant's own latest turns in a session, NEWEST FIRST: the text the
+ * end_session guard screens for a request to stop (ai-therapist-487,
+ * utils/stopRequestScreen.ts). Same rows as getRecentSessionMessages, the
+ * participant's side only: bookkeeping rows and unverified speech are left out.
+ */
+export async function getLatestParticipantTurns(sessionId: string, limit = 2): Promise<string[]> {
+  const result = await pool.query<{ content: string | null }>(
+    `SELECT content FROM messages
+     WHERE session_id = $1
+       AND role = 'user'
+       AND message_type <> ALL($3::text[])
+       AND ${notUnverifiedSpeechSql()}
+     ORDER BY created_at DESC, message_id DESC
+     LIMIT $2`,
+    [sessionId, limit, BOOKKEEPING_MESSAGE_TYPES],
+  );
+  return result.rows.map((r) => r.content ?? '');
+}
+
+/**
  * Who each automatic HIGH flag of a session was about, oldest first: the
  * `subject` the crisis pipeline wrote on its 'auto_flag' row ('third_party',
  * 'harm_to_others'), or null for the participant's own risk. Empty when the

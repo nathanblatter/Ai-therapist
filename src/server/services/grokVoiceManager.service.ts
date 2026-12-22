@@ -59,6 +59,7 @@ import WebSocket from 'ws';
 import { pool } from '../config/db.js';
 import { insertMessagesBatch } from '../db/index.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
+import { SAFETY_TOOLS } from './toolSafety.js';
 import { isToolTimeoutError } from './toolTimeouts.js';
 import { reportVoiceToolOutcome, voiceOverlayEvent, withScreenNote } from './toolOverlays.js';
 import { grokRealtimeUrl } from '../utils/grokVoiceConfig.js';
@@ -88,6 +89,15 @@ export interface PendingGrokSession {
   recoveryLine?: string;
   /** How long a lost socket (either side) may be recovered; 0 disables. */
   reconnectWindowMs?: number;
+}
+
+/** The tool names a Grok session config offers the model (ai-therapist-497). */
+function offeredToolNamesOf(sessionConfig: Record<string, unknown>): string[] {
+  const tools = sessionConfig['tools'];
+  if (!Array.isArray(tools)) return [];
+  return tools
+    .map((t: unknown) => (t && typeof t === 'object' ? (t as { name?: unknown }).name : undefined))
+    .filter((n): n is string => typeof n === 'string');
 }
 
 interface GrokSessionState {
@@ -1136,12 +1146,21 @@ export class GrokVoiceManager implements VoiceSidebandDelegate {
     }
 
     let result: unknown;
-    let failure: string | null = parseError;
+    // Unparseable arguments are refused here, as before, except for a safety
+    // tool: that call still goes to the registry, which acts on it
+    // (ai-therapist-497, toolRegistry SAFETY_TOOLS).
+    let failure: string | null = parseError !== null && !SAFETY_TOOLS.has(call.name) ? parseError : null;
     let timedOut = false;
     if (!failure) {
       try {
         const { toolRegistry } = await import('./toolRegistry.service.js');
-        result = await toolRegistry.executeTool(call.name, args, { sessionId, channel: 'realtime' });
+        result = await toolRegistry.executeTool(call.name, args, {
+          sessionId,
+          channel: 'realtime',
+          // Only what this session's config offered the model can run.
+          offeredTools: offeredToolNamesOf(state.sessionConfig),
+          ...(parseError !== null ? { argumentsParseError: parseError } : {}),
+        });
       } catch (err) {
         failure = err instanceof Error ? err.message : String(err);
         timedOut = isToolTimeoutError(err);

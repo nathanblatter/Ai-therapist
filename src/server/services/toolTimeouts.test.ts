@@ -181,10 +181,12 @@ describe('ToolRegistry.executeTool', () => {
       handler,
     );
     const outcomes: unknown[] = [];
-    const call = toolRegistry.executeTool('test_hung_tool', {}, { sessionId: 's1', channel: 'realtime' }).then(
-      (v) => outcomes.push({ resolved: v }),
-      (e: unknown) => outcomes.push({ rejected: isToolTimeoutError(e) ? 'timeout' : String(e) }),
-    );
+    const call = toolRegistry
+      .executeTool('test_hung_tool', {}, { sessionId: 's1', channel: 'realtime', offeredTools: ['test_hung_tool'] })
+      .then(
+        (v) => outcomes.push({ resolved: v }),
+        (e: unknown) => outcomes.push({ rejected: isToolTimeoutError(e) ? 'timeout' : String(e) }),
+      );
     await vi.advanceTimersByTimeAsync(TOOL_TIMEOUT_DEFAULT_MS);
     await call;
     expect(outcomes).toEqual([{ rejected: 'timeout' }]);
@@ -197,10 +199,14 @@ describe('ToolRegistry.executeTool', () => {
   it('the chat channel shares the same wrapper, so the same bound', async () => {
     toolRegistry.registerTool(
       'test_hung_chat_tool',
-      { type: 'function', name: 'test_hung_chat_tool', description: 'test', parameters: {} },
+      { type: 'function', name: 'test_hung_chat_tool', description: 'test', parameters: {}, channel: 'both' },
       () => new Promise(() => {}),
     );
-    const call = toolRegistry.executeTool('test_hung_chat_tool', {}, { sessionId: 's1', channel: 'chat' });
+    const call = toolRegistry.executeTool(
+      'test_hung_chat_tool',
+      {},
+      { sessionId: 's1', channel: 'chat', offeredTools: ['test_hung_chat_tool'] },
+    );
     const settled = call.catch((e: unknown) => e);
     await vi.advanceTimersByTimeAsync(TOOL_TIMEOUT_DEFAULT_MS);
     expect(isToolTimeoutError(await settled)).toBe(true);
