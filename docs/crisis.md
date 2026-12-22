@@ -520,7 +520,8 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   | --- | --- | --- |
   | `turn_unscored` | `analyzeMessageRisk` threw (`scorer_exception`), or `runCrisisPipeline` threw before the turn was scored (`pipeline_exception`), on chat or realtime | as named |
   | `score_not_recorded` | The turn was scored and acted on, but its `risk_score_history` insert failed | `insert_failed` |
-  | `pipeline_error_after_scoring` | The pipeline threw after scoring (flagging, steering, paging or the risk ladder may not have run) | none |
+  | `pipeline_error_after_scoring` | A step of the response to a scored turn failed (`detail.steps` names them; `unexpected` is a throw outside the guarded steps; `detail.response_owed` says the response is being finished, see "A scored turn whose response did not complete"). With reason `response_never_completed`: the response was abandoned after 5 attempts or 2 hours, and a care-team work item was filed. With reason `response_not_finished_staff_unflagged`: staff unflagged the session after the turn, so the rest of its late response was not carried out | none, `response_never_completed`, `response_not_finished_staff_unflagged` or `steer_not_delivered_resumed_too_late` (the response was finished, but too late to steer the model about the turn, and no steer for it is on record) |
+  | `turn_never_assessed` (migration 152) | A turn the assessor could not score ended without a score: its 2-hour re-score window closed (`not_rescored_in_time`) or its words are not stored (`words_not_stored`). One event per turn; one care-team work item per session, with the count. See "Every path where a turn can end unscored" | as named |
   | `handoff_incomplete_read` | A voice-cut text hand-off chose its message while the cut call's risk read was incomplete: the wait for in-flight scoring timed out (`wait_timed_out`) or threw (`wait_failed`), the chain risk read failed (`risk_read_failed`), or this server process never held the call, so "nothing pending" was not knowledge (`not_this_process`). Written on both the cut call and the chat | as named |
   | `risk_check_undelivered` | The risk-check requirement could not be injected into the live model (`injection_failed`), or deciding it threw (`requirement_error`) | as named |
   | `vendor_cut_assistant_turn` | The vendor's content filter stopped the assistant (`content_filter_error`) or closed the call (`content_close`); one per cut | as named |
@@ -612,6 +613,23 @@ During an outage the sweep stays due on every keyword-free turn of every calm se
 flooring those would flag every session and steer every participant at once. The outage is
 **one incident** (one page, the health strip, each affected session marked `assessor_degraded`
 / `unscored_turn` for researchers, as above), not a medium flag per benign turn.
+
+**Not floored, but not read as assessed either (2026-12-22, audit row 16 path b).** Such a
+turn is marked `unknown_turn = { need: 'sweep_only', floored: false, rescore: 'pending' }`.
+It still gets no flag, steer, card or page of its own. What the mark does:
+
+- **It is owed a re-score**, by the same claim, guards and two-hour window as any unknown
+  turn (below). Before this change a failed sweep carried no mark and was never re-scored.
+- **While it is not re-scored, its SESSION reads as unknown** where that decides something
+  for the participant: the hand-off after a vendor cut and the vendor-cut page (the incident
+  reads `unknown`, which takes the existing path for unknown), and the return to voice from a
+  hand-off chat (`db/unknownTurns.queries.ts`, `UNASSESSED_FOR_SESSION_SQL`). A re-score at
+  none or low clears it; one at medium or high is acted on as a late score.
+- If it expires unscored it gets the "never assessed" record below, like any unknown turn.
+
+The mark is written only with the switch on, so with it off a failed sweep is stored and read
+exactly as before. Staff-side, without the switch: the trace's "N participant turns have no
+usable risk score", the `unscored_turn` integrity flag, and the end-of-session count below.
 
 **What a floored turn gets** is what a turn scored 50 gets, with the existing wordings:
 
@@ -763,6 +781,167 @@ unknown on record and is marked `expired` after the window: a paid assessor call
 session that is not a participant's is not wanted. **Trying the re-score on stage therefore
 needs an account that is not sandbox, not demo and not named `redteam_...`.** A pager-blanked
 harness process never re-scores.
+
+### A scored turn whose response did not complete (2026-12-22, audit row 16 path a; UNCONDITIONAL)
+
+Not behind a switch: it acts only when something failed, and only to finish what the pipeline
+was already doing. Code: `services/crisisPipeline.service.ts` (the guarded steps,
+`settleResponse`, `options.completing`), `services/unknownTurnRescore.service.ts`
+(`completeResponseNow`, `completeOwedResponses`), `db/unknownTurns.queries.ts`.
+
+**Before.** One `try` wrapped everything after the score. A throw in any step (the steer, a
+log write, the ladder) skipped every step after it, and what was left was one
+`pipeline_error_after_scoring` event. A medium flag write that failed was a log line.
+
+**Now.**
+
+1. **Each step after the score is guarded on its own**: the card, the dashboard update, the
+   steer, the risk-ladder requirement, the flag decision, the flag write, the `auto_flag` row,
+   the graduated response, the work item, the page, the age check. One that throws is named in
+   the event (`detail.steps`) and the others still run.
+2. **The response is owed until it is made.** A turn that scores medium or high, or is floored
+   at medium (a scorer or pipeline exception included: its unknown row carries the same mark),
+   has its verdict stored **in the same INSERT as its score**:
+   `score_factors.response = { state: 'acting', severity, act }`. When every step ran, the
+   pipeline marks it `done` and the stored verdict is dropped. When a step failed, or the
+   process stopped, the row stays `acting`.
+3. **A debt belongs to one risk row, named by its id.** The insert returns the row's
+   `history_id`; the pipeline closes the debt, and the prompt retry claims it, by that id and
+   nothing else. Never by (session, message id): a re-sent transcript batch scores one message
+   twice, and check-ins and unsaved voice turns have no message id at all, so several rows can
+   share those and closing one must not close another's.
+4. **Somebody finishes it, exactly once.** The process that saw the failure tries again 5 s
+   later; any instance's backstop pass (every 3 minutes and at startup, the pass that
+   re-scores unknown turns) takes a row still `acting` 3 minutes after its last sign of life:
+   its write, the last heartbeat of the pass that scored it, or the last claim. Both claim the
+   row with one conditional UPDATE first, so two instances cannot finish the same response.
+   **The pass that scored the turn holds its own row while it is still responding**: from 45 s
+   after the score it stamps `response.actingAt` every 45 s (`touchResponseAct`, a background
+   timer, nothing awaited, stopped when the pass settles and after about 10 minutes at most),
+   so a pass slowed by the database past 3 minutes is not redone beside itself by the backstop.
+   An ordinary turn, done in a second or two, writes nothing extra.
+5. **A resumed pass reads its own record, and acts only on what it read.** The response is
+   made by the ordinary pipeline from the stored verdict (no second assessor call), told what
+   is already on record for that turn, each read from the row the step itself writes
+   (`getResponseRecord`):
+
+   | Step | On record when | If on record |
+   | --- | --- | --- |
+   | Flag | a `crisis_events` `flagged` row for the turn's message, or the row's own mark `response.flagAt` (below) | not written again; what follows a flag (alert row, work item, graduated response) still runs if missing |
+   | Steer | a delivered `risk_steering` / `safety_protocol` row since the turn | not steered again |
+   | Risk-ladder requirement | a delivered `risk_check_required` row since the turn | not required again |
+   | `auto_flag` row | one for the turn's message | not written again |
+   | High-risk response | a `high_risk_emergency` row since the turn | not run again |
+   | ...its own actions, when that row is missing | its `monitoring_increased` (critical) row since the turn, a delivered steer row, or this process's own memory of having made them seconds ago (`highRiskResponseRecord.ts`) | **step by step** (`executeHighRiskResponse` `resumed`): the card only if none is on record; the safety protocol only if no steer is on record **and** the turn is at most 60 s old **and** the session is live; the dashboard emergency alert, the monitoring change and the timer lift only if not already made; the page only if none is on record (it then says it is late); the missing row is simply written |
+   | Page | a risk page row (sent, folded, owed a retry or suppressed) that names the turn: its message id (`paging.turnMessageId`, the page asked for when the turn scored) or its risk row (`paging.responseHistoryId`, a page asked for while finishing) | not asked for again; a second ask would also be folded by the paging layer |
+   | Crisis card | a `crisis_resource_emits` row from 30 s before the turn's row (migration 149) | not sent again; the card's own once-per-session rule holds too |
+   | Work item | (not read) one conditional insert: nothing when an open item exists; a closed item is reopened only if it was closed **before** the turn | an item a person closed after the turn stays closed |
+
+   If the record **cannot be read, the pass does nothing** and the row stays `acting` for the
+   next pass (counted against the cap). It used to repeat every step on a guess.
+   A flag written while finishing goes through `flagSessionCrisis({ retry: true, historyId })`,
+   which does not write a second event for the same message. **One flag event per risk row:**
+   every flag writer that is not the turn's own first write (the background retry of a failed
+   high flag, a pass finishing the response, the response to a late score) names the turn's
+   risk row; the write locks that row, writes nothing if it carries `response.flagAt`
+   (`response.rescoreFlagAt` for a late score's flag), and sets the mark in the same
+   transaction as the event. So a high turn with **no message id** whose first flag write
+   failed gets exactly one flag event and one adverse-event draft, whichever of its two later
+   writers gets there first.
+   **A resumed pass pages only where the turn's own pass would have.** The stored verdict keeps
+   what was known of the session when the turn was said (`sessionFlaggedHigh`); an ordinary
+   high turn in a session that was already flagged high, whose response was complete and whose
+   "done" mark was lost, is closed with no page and no SMS.
+6. **A person's unflag after the turn ends the debt.** Every resumed pass reads
+   `therapy_sessions.crisis_unflagged_at` against the turn's time, whether or not the turn's
+   flag is on record. If staff unflagged the session after the turn, nothing more is done for
+   it (no alert row, no dashboard alert, no page, no steer, no work item): the row becomes
+   `withdrawn` with reason `staff_unflagged_after_turn`, and the session gets a
+   `pipeline_error_after_scoring` event with reason `response_not_finished_staff_unflagged`.
+   The record is read first: a response that is in fact fully on record (its flag, its alert
+   row and, for a high turn, its high-risk response) is closed as `done` with no such event.
+   An unflag from **before** the turn does not count: the turn is a new matter.
+7. **A stale turn is never steered.** A steer tells the model how to answer what was just
+   said. A resumed pass steers, and requires the risk ladder, only within **60 seconds** of
+   the turn (`RESUMED_STEER_MAX_AGE_S`): that covers the 5 s prompt retry and nothing else.
+   The backstop, minutes later, never steers, **including the safety protocol of the high-risk
+   response**; everything for staff (flag, alert row, record row, dashboard alert, page, work
+   item) is still finished however late. When a steer was owed, none is on record and the
+   response is closed without one, the session gets a `pipeline_error_after_scoring` event
+   with reason `steer_not_delivered_resumed_too_late` (once, when the response is closed).
+8. **The on-call is told the page is late**: "LATE PAGE: the participant said this N ago. It
+   was scored then, but the system's response to it did not complete, so this page is late.
+   Check the session's current state."
+9. **A response nobody could finish is put in front of a person, in two phases.** After 5
+   attempts, or 2 hours, the row is claimed (`abandoning`, no more resumes); the session gets
+   `pipeline_error_after_scoring` with reason `response_never_completed` and the care team an
+   urgent work item; only then is the row closed (`abandoned`). If neither record could be
+   written the claim stays open and the next pass writes it, so an abandonment is never only a
+   log line.
+
+Never for a demo, sandbox or harness session and never in a pager-blanked harness process
+(the guards of the re-score). `response` states: `acting`, `done`, `withdrawn`, `abandoning`,
+`abandoned`.
+
+**The response to a late score is under the same rules.** A re-scored unknown turn whose late
+score is medium or high is `unknown_turn.rescore = 'acting'` until its response is made. When
+that response has to be resumed (the process stopped, or a step failed) it is capped exactly
+as above (5 resumes, 2 hours from the late score, then given up in two phases with the same
+event and work item), reads its own record counted **from the late score** (so the floor's
+earlier medium flag and steer are not mistaken for it), never steers, never reopens a work
+item closed after the late score, and is closed without acting if staff unflagged the session
+after the late score (`unknown_turn.actNotMade`).
+
+**What "a step failed" covers, exactly.** The pipeline keeps a response owed only for a
+failure it can see.
+
+| Step | How its failure is seen | Keeps the response owed? |
+| --- | --- | --- |
+| Session state read, flag rules | they throw | yes |
+| Flag write | `flagSessionCrisis` throws | yes (a high flag also keeps its own background retry on the first pass) |
+| `auto_flag` row | `logInterventionAction` swallows the error and returns `false`; the pipeline reads it | yes |
+| Graduated (high-risk) response | `executeGraduatedResponse` swallows the error and returns `false` when it threw or its `high_risk_emergency` row was not written; the pipeline reads it | yes |
+| A throw outside the guarded steps; the process stopping | the catch; the mark simply stays | yes |
+| Voice steer **delivery** | `maybeSteerSession` returns `false` for a cooldown and a held steer as well as a failed send, so `false` is not "failed" | **no**. Only a throw. Steer delivery debt is the sideband's (PR #190, not merged when this was written) |
+| Risk-ladder requirement delivery | `maybeRequireRiskCheck` never throws; it records `risk_check_undelivered` itself | **no** |
+| Crisis card | the emit is synchronous; delivery has its own record (migration 149) | **no**. Only a throw |
+| Chat steer's log rows, dashboard broadcasts, care-team work item | fire-and-forget (awaiting them would put new waits in front of the reply) | **no**. Each is attempted again whenever the response is resumed for another reason |
+
+Residuals: a turn whose risk row could not be written has no stored debt, so only the process
+that scored it can finish its response (it retries once from memory, taking as done only the
+steps that pass actually carried out; a failure there is logged `LOST SAFETY RESPONSE`). A
+turn with **no message id** cannot have a page tied to it: any risk page of its session from
+30 s before its row counts as its page. The graduated response is "on record" when the
+session has a `high_risk_emergency` row since the turn, which a later high turn of the same
+session also writes; the same holds for "its own actions" (the monitoring row is the
+session's). A turn with neither a risk row nor a message id has only this process's memory
+between its flag retry and the pass finishing its response. For a chat turn the late steer rides with the participant's next
+message, since chat has no channel to the model between turns.
+
+### Every path where a turn can end unscored (2026-12-22, audit row 16)
+
+"Unscored" here means the participant said something and no assessment of it stands. Each
+path, what code now enforces for it, and what stays open. `floor` is
+`system_config.unknown_turn_floor`.
+
+| # | Path | With `floor` off | With `floor` on | Closed? |
+| --- | --- | --- | --- | --- |
+| 1 | The assessor fails on a turn that needed it (keyword, safety-question reply, context signal, moderation, a session holding risk) and the screens leave it below medium | Stored as score 0 with `unscored_*` status; `unscored_turn` integrity flag; health strip; counted in the end record. No response | Floored at medium (steer, ladder, flag, card, at most one page), re-scored for 2 hours, late score acted on | **Only with the switch on.** Off, it is recorded and staff-visible but nothing acts on the turn. That is the owner's switch decision |
+| 2 | The scorer or the pipeline throws before the turn has a score | `turn_unscored` event (staff-visible). No response | A risk row marked unknown, floored, re-scored | Same as 1 |
+| 3 | The assessor fails on a turn only the periodic sweep sent to it (path b) | As 1: recorded, staff-visible, counted in the end record | Marked `sweep_only`: no per-turn response; the session reads unknown at a hand-off, a vendor cut and the return to voice; re-scored for 2 hours | Per-turn response is not given **by design** (an outage would flag every calm session). The session-level read is closed with the switch on |
+| 4 | The unknown turn's own row cannot be written (path c) | (the row is only written with the switch on; the `turn_unscored` event write is retried by its own layer or lost with a log line) | Kept in the memory of the process: hand-off and paging there read the session as unknown; the write is retried at 2 s, 10 s, 30 s, 2 min, 5 min; each failure is counted and logged `LOST SAFETY WRITE` | **Partly.** Another app instance does not see the turn until the row lands, and a restart loses the memory. A turn whose row never lands is never re-scored. Closing this fully needs a store that works when Postgres does not |
+| 5 | The re-score window (2 hours) closes on a turn still unscored, or its words are not stored (path d) | (no marks, so nothing to expire; path 1's record stands) | One `turn_never_assessed` integrity event per turn, and **one** urgent care-team work item per **session** saying how many of its turns were never risk-assessed (updated in place while open, reopened with the new count if more expire after a person closed it); counted in the end record | Closed: a person is asked to read the session. The event needs migration 152; the work item does not |
+| 6 | The turn was scored medium or high and the response to it did not complete (path a) | Finished by the backstop, exactly once per risk row; abandoned responses get an event and a work item | Same; with the switch on a turn floored by a scorer or pipeline exception carries the same debt | Closed, unconditionally, **for the failures the pipeline can see** (the table "What a step failed covers" above): throws, a flag write, a lost `auto_flag` row, a high-risk response that did not complete, a stopped process. **Not** closed here: a voice steer or ladder requirement that was not delivered, a card that was not shown, a work item that was not filed. Not an unscored turn, listed because it was the fourth "reads as clean" path of the audit row |
+| 7 | The vendor's filter acted on speech the server has no transcript for | `vendor_cut_participant_turn` (`untranscribed`) event; `unscored_turn` flag | Same, and with `vendor_cut_screening_floor` on the cut is floored at medium (the cut itself is a signal; `docs/gpt-live.md` "Screening floor") | With `vendor_cut_screening_floor` on. The words themselves cannot be recovered |
+| 8 | A demo, sandbox or red-team harness session's turn cannot be scored | Recorded | Recorded, marked, never re-scored, never a work item | Not closed **by design**: no paid assessor call and no real pager for a session that is not a participant's |
+| 9 | A turn said while the sideband was away from the call longer than the vendor replays | `sideband_gap` event and flag | Same | Not closed here (audit row 18; the words never reached the server) |
+| 10 | Grok voice | Its turns go through the same pipeline; Grok has no vendor-cut path | Same | n/a |
+
+**The session's end record says how many.** `session_endings.detail.risk_not_assessed_turns`
+is the number of the session's turns with no assessment on record when it ended (an
+`unscored_*` row, or an unknown-turn mark not yet re-scored): unconditional, staff-facing,
+absent when it could not be counted (never 0 for "not known"). The session trace's ending
+line reads "...; risk not assessed for N turns".
 
 ### Passive logging
 
@@ -978,10 +1157,12 @@ Responses are tiered by severity/score:
     `false`; absent, malformed or unreadable is off), a content cut whose peak reads as
     **none** is paged as **medium** when the cut call's record shows the assistant was
     screening the participant: `escalate_to_human` at any urgency, a `run_risk_check` step,
-    a delivered risk steer, a participant turn scored 25 or more, or (in the app instance that
-    saw the cut) no transcript of the participant's last turn when the filter acted
-    (`services/screeningFloor.ts`; the same rule picks the hand-off wording, `docs/gpt-live.md`
-    "Screening floor"). Before reading the evidence the page waits up to 3 s for the cut
+    a delivered risk steer, a participant turn scored 25 or more, or no transcript of the
+    participant's last turn when the filter acted (stored in `vendor_cut_evidence` since
+    migration 152, so every app instance reads it). **Since 2026-12-22 (audit row 25) the
+    vendor's safety cut is itself a signal**: with the switch on, a content cut with nothing
+    else known is paged as medium too (`services/screeningFloor.ts`; the same rule picks the
+    hand-off wording, `docs/gpt-live.md` "Screening floor"). Before reading the evidence the page waits up to 3 s for the cut
     call's last participant turn to be scored, as the hand-off does, so a turn that scores
     high in that time is paged as a high vendor cut, never as a medium one first (the risk
     pipeline's own high page for that turn is a separate text, as on main).
@@ -989,7 +1170,8 @@ Responses are tiered by severity/score:
     | Content cut, peak none | Switch off (today) | Switch on |
     |---|---|---|
     | assistant was screening (any evidence above) | no SMS; record, dashboard, 3-minute silence check | one SMS at the lowest level with the existing medium text ("VENDOR CUT, NOT a high risk score. Risk before the cut was MEDIUM, below the paging threshold. The filter often cuts the assistant's screening question, so the participant's answer may be what was lost."), no score shown; no silence check; record `peakSeverity: 'medium'`, `screeningFloor: [kinds]`, `assessedSeverity: 'none'` |
-    | no evidence (the "wait, stop" cut of ai-therapist-349) | no SMS; silence check | unchanged |
+    | no other evidence (the "wait, stop" cut of ai-therapist-349) | no SMS; silence check | **changed 2026-12-22**: the same one SMS at the lowest level, `screeningFloor: ['vendor_safety_cut']` (or `['cut_reason_unknown']` when the cut's stored record is missing or its close reason is not recognised); no silence check |
+    | a 4th cut-only floor (no other evidence) across participants inside 30 min | (no SMS) | **capped**: one summary SMS for the window ("the vendor filter is cutting calls: K voice sessions ..."), and this cut and every later one in the window is handled as with the switch off: `no_page` record with `floorCapped`, dashboard alert, silence check (`docs/gpt-live.md` "The cap on cut-only pages") |
     | evidence unreadable | (not read) | floored: one lowest-level SMS (`evidence_unreadable`) |
     | a second floored cut in the same incident within 15 min | (no SMS) | folded into the first |
     | a later high turn | pages | pages (a higher level), once |
@@ -1875,6 +2057,20 @@ view derived from it. See "Fallback behavior" for the kinds and the flags.
 `method` values: `keyword_only` (no assessment was called for), `llm_assessed` (keyword hit),
 `llm_context` (context wake), `llm_sweep`, `llm_moderation_wake`, `keyword_fallback` (the
 assessor was called and failed).
+
+### `vendor_cut_evidence` (migration 152)
+
+One row per time the voice vendor cut a call (its content filter stopped a reply, or it closed
+the session for its safety filter or for a reason the app does not recognise): `cut_at`,
+`vendor_signal` (`content_filter_error` / `session_closed`), `vendor_reason` (the close reason
+as a token), `cut_class` (`safety` / `unknown`; `not_safety` closes are not cuts and are not
+stored), `participant_transcript_arrived` (false: the filter acted on speech the server has no
+text for; NULL: not known), `participant_mid_turn`, `last_screen` (the session's newest risk
+row at that moment: ids, score, severity, method; no text), `recorded_by`. Written by the
+sideband the moment it sees the cut (`services/vendorCutEvidence.ts`, unconditional, retried
+at 1 s, 5 s and 30 s, a write that never lands is logged `LOST SAFETY WRITE`). Read by the
+screening floor so that any app instance decides it from the same facts (`docs/gpt-live.md`,
+"Screening floor"). No message text.
 
 ### `crisis_resource_emits` (migration 149)
 

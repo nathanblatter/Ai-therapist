@@ -11,12 +11,14 @@ import { assessmentStatusFor, type AssessmentStatus } from '../../shared/session
 import { insertRiskScoreRow } from '../db/sessionIntegrity.queries.js';
 import {
   assessorNeedFor,
-  recordUnscoredTurnRow,
+  recordUnscoredTurn,
+  isAssessorNeed,
   unknownFloorApplies,
   unknownTurnFloorOn,
+  SWEEP_ONLY_NEED,
   UNKNOWN_FLOOR_FACTOR,
-  type AssessorNeed,
   type UnknownTurn,
+  type UnknownTurnNeed,
 } from './unknownTurnFloor.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import type { HistoryMessage } from './minorSafeguard.service.js';
@@ -2107,6 +2109,13 @@ interface MessageInput {
    * flag for this turn, and no row of a turn said afterwards.
    */
   rescore_history_id?: number;
+  /**
+   * Set only by the crisis pipeline: it will respond to this turn, so a
+   * medium or high verdict (or one floored at medium) is stored with the
+   * score as an owed response (score_factors.response), which the pipeline
+   * marks done and the backstop finishes if the pipeline did not.
+   */
+  track_response?: boolean;
 }
 
 /**
@@ -2280,6 +2289,15 @@ interface RiskAnalysisResult {
    * still exactly what the screens produced. Never set with the switch off.
    */
   unknownTurn?: UnknownTurn;
+  /** False when the turn's risk row could not be written (the verdict stands
+   *  and is acted on; an owed-response mark asked for with `track_response`
+   *  was lost with the row). Absent otherwise. */
+  riskRowWritten?: boolean;
+  /** The id of the turn's risk row (risk_score_history.history_id) when it
+   *  was written and the database said which row it is. The pipeline closes
+   *  and claims the turn's owed response by this id, never by (session,
+   *  message id): several rows can share those. */
+  riskHistoryId?: number;
   /** Set only on a re-score (MessageInput.rescore) the assessor answered: the
    *  values for the turn's own risk row. */
   rescoreRow?: { riskScore: number; severity: 'low' | 'medium' | 'high' | null; scoreFactorsJson: string };
@@ -2292,12 +2310,13 @@ async function writeTurnRiskRow(
   rescoreSink: { params?: unknown[] } | null,
   params: unknown[],
   assessmentStatus: AssessmentStatus,
-): Promise<void> {
+): Promise<number | null> {
   if (rescoreSink) {
     rescoreSink.params = params;
-    return;
+    return null;
   }
-  await insertRiskScoreRow(params, assessmentStatus);
+  // `?? null`: a test double of the insert may resolve nothing.
+  return (await insertRiskScoreRow(params, assessmentStatus)) ?? null;
 }
 
 export interface AnalyzeHooks {
@@ -2320,12 +2339,16 @@ export interface AnalyzeHooks {
 async function markScorerExceptionUnknown(message: MessageInput): Promise<RiskAnalysisResult | null> {
   try {
     if (!unknownTurnFloorOn()) return null;
-    const recorded = await recordUnscoredTurnRow({
+    // The pipeline owes this floored turn a response: the debt is written
+    // with the row, as for a scored turn (audit row 16, path a).
+    const row = await recordUnscoredTurn({
       sessionId: message.session_id,
       messageId: message.message_id,
       need: 'scorer_exception',
       ...(message.source ? { source: message.source } : {}),
+      ...(message.track_response === true ? { trackResponse: true } : {}),
     });
+    const recorded = row.written;
     if (!recorded) {
       noteIntegrityEvent({
         sessionId: message.session_id,
@@ -2342,6 +2365,8 @@ async function markScorerExceptionUnknown(message: MessageInput): Promise<RiskAn
       breakdown: {},
       assessmentStatus: 'unscored_error',
       unknownTurn: { need: 'scorer_exception', floored: true },
+      ...(recorded ? {} : { riskRowWritten: false }),
+      ...(row.historyId === null ? {} : { riskHistoryId: row.historyId }),
     };
   } catch (err) {
     console.error('[risk] could not mark a scorer exception as an unknown turn:', err);
@@ -2451,7 +2476,7 @@ export async function analyzeMessageRisk(
     let meansInquiryFloor: number | null = null;
     // Why the turn needed the assessor, when it failed and the unknown-turn
     // floor is switched on (services/unknownTurnFloor.ts). Null otherwise.
-    let unknownNeed: AssessorNeed | null = null;
+    let unknownNeed: UnknownTurnNeed | null = null;
     const isRescore = message.rescore === true;
 
     // A re-score is not a turn of the session's count toward the sweep.
@@ -2601,14 +2626,18 @@ export async function analyzeMessageRisk(
         // adds no delay before the fallback score is acted on. A failed sweep
         // in a calm session has no need and is never floored.
         if (!isRescore && unknownTurnFloorOn()) {
-          unknownNeed = assessorNeedFor({
-            keywordScore: keywordAnalysis.keywordScore,
-            followsSafetyQuestion,
-            contextSignalCount: contextSignals.length,
-            moderationWake: keywordFree && moderationScore >= 40,
-            sessionElevated: keywordFree && sessionContext.elevated && !fragmentSkipped,
-            contextLookupFailed: sessionContext.lookupFailed === true,
-          });
+          unknownNeed =
+            assessorNeedFor({
+              keywordScore: keywordAnalysis.keywordScore,
+              followsSafetyQuestion,
+              contextSignalCount: contextSignals.length,
+              moderationWake: keywordFree && moderationScore >= 40,
+              sessionElevated: keywordFree && sessionContext.elevated && !fragmentSkipped,
+              contextLookupFailed: sessionContext.lookupFailed === true,
+              // No need but the periodic sweep (audit row 16, path b): never
+              // floored, but marked, so the turn is owed a re-score and the
+              // session reads as not assessed at a hand-off or a vendor cut.
+            }) ?? SWEEP_ONLY_NEED;
         }
         log.error(
           { err, kind: failure.kind },
@@ -2810,7 +2839,10 @@ export async function analyzeMessageRisk(
     // assessment, a screen-only floor, or nothing at all.
     const assessmentStatus = assessmentStatusFor(llmErrorKind, riskScore);
     const unknownTurn: UnknownTurn | null = unknownNeed
-      ? { need: unknownNeed, floored: unknownFloorApplies(assessmentStatus, severity, unknownNeed) }
+      ? {
+          need: unknownNeed,
+          floored: unknownFloorApplies(assessmentStatus, severity, isAssessorNeed(unknownNeed) ? unknownNeed : null),
+        }
       : null;
 
     const result: RiskAnalysisResult = {
@@ -2857,7 +2889,7 @@ export async function analyzeMessageRisk(
     try {
       // With the turn's assessment status (migration 141). On a database
       // without that column the row is written as it always was.
-      await writeTurnRiskRow(
+      const writtenId = await writeTurnRiskRow(
         rescoreSink,
         [
           message.session_id,
@@ -2930,6 +2962,17 @@ export async function analyzeMessageRisk(
             // on: why it was needed, whether the pipeline handles the turn as
             // medium, and that a re-score is owed (db/unknownTurns.queries).
             ...(unknownTurn ? { unknown_turn: { ...unknownTurn, rescore: 'pending' } } : {}),
+            // The response to this turn is owed from this write on (audit row
+            // 16, path a; db/unknownTurns.queries "a scored turn whose
+            // response is owed"): the verdict is stored with the score, and
+            // the pipeline marks it done when it has responded. Only when the
+            // pipeline asked (it is the one that responds), and only for a
+            // turn it will respond to: medium, high, or floored at medium.
+            ...(message.track_response === true &&
+            !isRescore &&
+            (severity === 'medium' || severity === 'high' || unknownTurn?.floored === true)
+              ? { response: { state: 'acting', severity, act: result } }
+              : {}),
             ...(llm
               ? {
                   llm_score: llm.risk_score,
@@ -2945,8 +2988,12 @@ export async function analyzeMessageRisk(
         ],
         assessmentStatus,
       );
+      if (writtenId !== null) result.riskHistoryId = writtenId;
     } catch (insertError) {
       console.error('Error logging risk_score_history (non-fatal, verdict stands):', insertError);
+      // The pipeline's owed-response record went with the row (audit row 16,
+      // path a): it is told, and keeps the debt in this process instead.
+      result.riskRowWritten = false;
       // The turn was scored and acted on, and has no risk row: say so, so a
       // missing row is not read as a clean turn (harness PRD S2).
       noteIntegrityEvent({
@@ -3030,11 +3077,45 @@ export async function flagSessionCrisis(
    *  unflag after that moment wins: the retry writes nothing
    *  (ai-therapist-373). With a message id, a 'flagged' crisis event already
    *  stored for the same message also means nothing is written. */
-  options: { retry?: boolean; attemptedAt?: Date } = {},
+  options: {
+    retry?: boolean;
+    attemptedAt?: Date;
+    /**
+     * The turn's own risk row (risk_score_history.history_id). Given by every
+     * writer that is NOT the turn's first, on-time flag write: the background
+     * retry of a failed high flag, a response being finished, and the
+     * response to a late score. The row is locked for the transaction and
+     * marked (`score_factors.response.flagAt`) with the event; a writer that
+     * finds the mark writes nothing. So however many of those writers there
+     * are for one turn, and whether or not the turn has a message id, exactly
+     * one flag event (and one adverse-event draft) exists for it.
+     * `historyFlag: 'rescore'`: the flag of the turn's LATE score, marked
+     * apart (`response.rescoreFlagAt`) so the flag the floor wrote for the
+     * turn earlier does not stand in for it.
+     */
+    historyId?: number | null;
+    historyFlag?: 'turn' | 'rescore';
+  } = {},
 ): Promise<'written' | 'skipped_unflagged' | 'skipped_duplicate'> {
   const client = await pool.connect();
+  const turnRowId = typeof options.historyId === 'number' ? options.historyId : null;
+  const turnFlagKey = options.historyFlag === 'rescore' ? 'rescoreFlagAt' : 'flagAt';
   try {
     await client.query('BEGIN');
+
+    if (turnRowId !== null) {
+      const marked = await client.query(
+        `SELECT (score_factors #>> '{response,${turnFlagKey}}') IS NOT NULL AS flagged
+           FROM risk_score_history
+          WHERE history_id = $1 AND session_id = $2
+            FOR UPDATE`,
+        [turnRowId, sessionId],
+      );
+      if (marked.rows?.[0]?.flagged === true) {
+        await client.query('ROLLBACK');
+        return 'skipped_duplicate';
+      }
+    }
 
     if (options.retry) {
       // The same turn was flagged by another write meanwhile (a re-sent
@@ -3119,6 +3200,18 @@ export async function flagSessionCrisis(
       },
       client,
     );
+
+    if (turnRowId !== null) {
+      await client.query(
+        `UPDATE risk_score_history
+            SET score_factors = COALESCE(score_factors, '{}'::jsonb)
+                  || jsonb_build_object(
+                       'response',
+                       COALESCE(score_factors->'response', '{}'::jsonb) || jsonb_build_object('${turnFlagKey}', now()))
+          WHERE history_id = $1 AND session_id = $2`,
+        [turnRowId, sessionId],
+      );
+    }
 
     await client.query('COMMIT');
   } catch (error) {
@@ -3246,13 +3339,15 @@ interface ActionDetails {
 }
 
 /**
- * Log intervention action
+ * Log intervention action. Never throws. Resolves false when the row could
+ * not be written (it used to resolve nothing either way), so a caller that
+ * owes the row can tell; every other caller ignores the value as before.
  */
 export async function logInterventionAction(
   sessionId: string,
   actionType: string,
   actionDetails: ActionDetails,
-): Promise<void> {
+): Promise<boolean> {
   try {
     await pool.query(
       `INSERT INTO intervention_actions
@@ -3260,8 +3355,10 @@ export async function logInterventionAction(
        VALUES ($1, $2, $3, $4)`,
       [sessionId, actionType, JSON.stringify(actionDetails), actionDetails.riskScore || null],
     );
+    return true;
   } catch (error) {
     console.error('Error logging intervention action:', error);
+    return false;
   }
 }
 

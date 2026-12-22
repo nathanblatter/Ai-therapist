@@ -15,6 +15,13 @@ vi.mock('../utils/sessionHelpers.js', () => ({ getSystemConfig: vi.fn(async () =
 vi.mock('./crisisDetection.service.js', () => ({ logInterventionAction: vi.fn(async () => undefined) }));
 vi.mock('./crisisAlert.service.js', () => ({ sendCrisisAlert: vi.fn() }));
 vi.mock('./crisisPaging.service.js', () => ({ pageVendorTermination: vi.fn() }));
+// The stored record of a cut (migration 152; services/vendorCutEvidence.ts).
+const cutStore = vi.hoisted(() => ({ recordVendorCut: vi.fn(), unrecognisedCloseIsSafetyCut: vi.fn() }));
+vi.mock('./vendorCutEvidence.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./vendorCutEvidence.js')>()),
+  recordVendorCut: cutStore.recordVendorCut,
+  unrecognisedCloseIsSafetyCut: cutStore.unrecognisedCloseIsSafetyCut,
+}));
 
 import { sidebandManager, TranscriptAssembler, VENDOR_CUT_STATE_REUSE_MS } from './sidebandManager.service.js';
 
@@ -46,6 +53,8 @@ function attach(id: string, f: Fixture): { user: TranscriptAssembler; assistant:
 
 beforeEach(() => {
   sb.cutTurnStates.clear();
+  cutStore.recordVendorCut.mockReset().mockResolvedValue(true);
+  cutStore.unrecognisedCloseIsSafetyCut.mockReset().mockResolvedValue(false);
 });
 afterEach(() => {
   for (const id of ['a', 'b', 'c', 'd', 'e', 'f']) {
@@ -119,5 +128,99 @@ describe('untranscribedTurnAtCut', () => {
       },
     });
     expect(sidebandManager.untranscribedTurnAtCut('a')).toBe(true);
+  });
+});
+
+// Audit row 25 of the ai-therapist-484 enforcement audit: what the sideband
+// reads at a cut is also STORED, so an instance that did not see the cut
+// decides the screening floor from the same facts.
+describe('the cut is stored when it is seen (vendor_cut_evidence)', () => {
+  it('the content_filter error: stored with the reading taken before anything is flushed', () => {
+    attach('d', {});
+    sb.noteCutTurnState('d', 'error');
+    expect(cutStore.recordVendorCut).toHaveBeenCalledExactlyOnceWith({
+      sessionId: 'd',
+      vendorSignal: 'content_filter_error',
+      reason: undefined,
+      untranscribed: true,
+      participantMidTurn: false,
+      participantHeard: true,
+    });
+  });
+
+  it('participant words still arriving are stored as such', () => {
+    attach('b', { userPending: 'I have been thinking', lastUserDeltaAt: 3_000 });
+    sb.noteCutTurnState('b', 'closed', 'content');
+    expect(cutStore.recordVendorCut).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        vendorSignal: 'session_closed',
+        reason: 'content',
+        untranscribed: false,
+        participantMidTurn: true,
+      }),
+    );
+  });
+
+  it('a session this process does not hold stores nothing (it has nothing to say)', () => {
+    sb.noteCutTurnState('never-seen', 'error');
+    expect(cutStore.recordVendorCut).not.toHaveBeenCalled();
+  });
+});
+
+describe('session.closed: which closes are cuts', () => {
+  const closed = async (id: string, reason?: string) => {
+    attach(id, {});
+    const state = sb.sessions.get(id);
+    const persist = vi.spyOn(sb, 'persistUsage').mockResolvedValue(undefined);
+    const terminate = vi.spyOn(sb, 'handleModerationTermination').mockResolvedValue(undefined);
+    try {
+      await sb.handleEvent(id, { type: 'session.closed', ...(reason === undefined ? {} : { reason }) });
+      return { calls: terminate.mock.calls.map((c) => c.slice(0, 2)), state };
+    } finally {
+      persist.mockRestore();
+      terminate.mockRestore();
+    }
+  };
+
+  it.each(['close_requested', 'remote_hangup', 'connection_lost'])(
+    '%s is not a cut: nothing stored, the switch is not consulted, the call ends as it always did',
+    async (reason) => {
+      // unrecognisedCloseIsSafetyCut is asked and answers false for a known
+      // reason without reading the switch (vendorCutEvidence.test.ts).
+      const { calls } = await closed('a', reason);
+      expect(cutStore.recordVendorCut).not.toHaveBeenCalled();
+      expect(sidebandManager.untranscribedTurnAtCut('a')).toBeNull();
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it("the vendor's content close is stored as a cut and gets the content-cut recovery, as before", async () => {
+    const { calls } = await closed('b', 'content');
+    expect(cutStore.recordVendorCut).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ sessionId: 'b', vendorSignal: 'session_closed', reason: 'content' }),
+    );
+    expect(calls).toEqual([['b', 'content_filter']]);
+    expect(cutStore.unrecognisedCloseIsSafetyCut).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a reason the app does not recognise', 'policy_v2'],
+    ['no reason at all', undefined],
+  ])(
+    '%s, screening floor OFF: stored as a cut of unknown class; the call ends exactly as it always did',
+    async (_label, reason) => {
+      const { calls } = await closed('c', reason);
+      expect(cutStore.recordVendorCut).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sessionId: 'c', vendorSignal: 'session_closed', reason }),
+      );
+      expect(cutStore.unrecognisedCloseIsSafetyCut).toHaveBeenCalledWith('c', reason);
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it("a reason the app does not recognise, screening floor ON: handled as the vendor's safety cut", async () => {
+    cutStore.unrecognisedCloseIsSafetyCut.mockResolvedValue(true);
+    const { calls } = await closed('e', 'policy_v2');
+    expect(calls).toEqual([['e', 'content_filter']]);
   });
 });

@@ -622,6 +622,11 @@ function buildDrafts(records: TraceRecords): Built {
     } else {
       const label = endingLabel(ending);
       const actor: TraceActor = endingActor(ending.reason);
+      // The end record's count of turns with no risk assessment (audit row
+      // 16, path b). Absent from the record: not counted, which is not "none".
+      const notAssessed = num(obj(ending.detail).risk_not_assessed_turns) ?? 0;
+      const notAssessedNote =
+        notAssessed > 0 ? `; risk not assessed for ${notAssessed} ${notAssessed === 1 ? 'turn' : 'turns'}` : '';
       push({
         id: `session_endings:${sid}`,
         sessionId: sid,
@@ -634,7 +639,7 @@ function buildDrafts(records: TraceRecords): Built {
         certainty: ending.recorded ? 'recorded' : 'not_recorded',
         unknown: !ending.recorded,
         summary: ending.recorded
-          ? `${what} ended: ${label}${ending.source === 'client' ? ' (as the browser named it)' : ''}`
+          ? `${what} ended: ${label}${ending.source === 'client' ? ' (as the browser named it)' : ''}${notAssessedNote}`
           : `${what} ended; why it ended was not recorded (ended_by: ${ending.endedBy ?? 'nothing stored'})`,
         detail: {
           category: ending.category,

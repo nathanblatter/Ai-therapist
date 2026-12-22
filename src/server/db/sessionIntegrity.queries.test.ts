@@ -257,6 +257,23 @@ describe('insertRiskScoreRow', () => {
     expect(queryMock.mock.calls[0]).toEqual([RISK_HISTORY_INSERT_SQL, [...legacy, 'unscored_error']]);
   });
 
+  it('says WHICH row it wrote (the owed response is closed by that id), and null when the database does not', async () => {
+    expect(RISK_HISTORY_INSERT_SQL).toContain('RETURNING history_id');
+    expect(RISK_HISTORY_LEGACY_INSERT_SQL).toContain('RETURNING history_id');
+    queryMock.mockResolvedValueOnce({ rows: [{ history_id: '4711' }] });
+    expect(await insertRiskScoreRow(legacy, 'scored')).toBe(4711);
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    expect(await insertRiskScoreRow(legacy, 'scored')).toBeNull();
+    queryMock.mockResolvedValueOnce(undefined);
+    expect(await insertRiskScoreRow(legacy, 'scored')).toBeNull();
+    // The old way says so too.
+    queryMock.mockImplementation(async (sql: unknown) => {
+      if (sql === RISK_HISTORY_INSERT_SQL) throw missingColumn();
+      return { rows: [{ history_id: 12 }] };
+    });
+    expect(await insertRiskScoreRow(legacy, 'scored')).toBe(12);
+  });
+
   it('no column yet: the row is written the old way, loudly, and later turns skip the failing attempt', async () => {
     queryMock.mockImplementation(async (sql: unknown) => {
       if (sql === RISK_HISTORY_INSERT_SQL) throw missingColumn();
@@ -350,6 +367,19 @@ describe('migration 141 agrees with the code', () => {
         /RAISE EXCEPTION 'migration 153: session_integrity_events_kind_check has an unexpected form/,
       );
     }
+  });
+
+  it("'turn_never_assessed' is added by migration 152, as a union with whatever the CHECK holds", () => {
+    const m152 = readFileSync(
+      fileURLToPath(new URL('../../database/migrations/152_crisis_pipeline_fail_closed.sql', import.meta.url)),
+      'utf8',
+    );
+    expect(INTEGRITY_EVENT_KINDS).toContain('turn_never_assessed');
+    expect(m152).toContain("kinds := kinds || 'turn_never_assessed'::text;");
+    // It reads the kinds the constraint allows today rather than listing them,
+    // so it cannot drop a kind another migration added.
+    expect(m152).toContain('pg_get_constraintdef(c.oid)');
+    expect(m152).not.toMatch(/CHECK \(kind IN \('/);
   });
 
   it('the view has one column per shared flag, in order, then any_flag and the counts', () => {

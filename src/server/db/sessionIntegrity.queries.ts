@@ -215,10 +215,12 @@ export class IntegrityFilterUnavailableError extends Error {
  */
 export const RISK_HISTORY_INSERT_SQL = `INSERT INTO risk_score_history
          (session_id, message_id, risk_score, severity, score_factors, calculated_at, assessment_status)
-         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, $6)`;
+         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, $6)
+         RETURNING history_id`;
 export const RISK_HISTORY_LEGACY_INSERT_SQL = `INSERT INTO risk_score_history
          (session_id, message_id, risk_score, severity, score_factors, calculated_at)
-         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)`;
+         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
+         RETURNING history_id`;
 
 // While the column is known to be missing, go straight to the old INSERT
 // instead of failing first on every turn; look again after a while, so an
@@ -230,11 +232,21 @@ export function _resetAssessmentStatusColumnForTests(): void {
   statusColumnMissingUntil = 0;
 }
 
-export async function insertRiskScoreRow(legacyParams: unknown[], assessmentStatus: string): Promise<void> {
+/** The id of the row an INSERT ... RETURNING history_id wrote, or null. */
+function writtenHistoryId(result: unknown): number | null {
+  const raw = (result as { rows?: Array<{ history_id?: number | string | null }> } | null | undefined)?.rows?.[0]
+    ?.history_id;
+  if (raw === null || raw === undefined) return null;
+  const id = Number(raw);
+  return Number.isInteger(id) ? id : null;
+}
+
+/** Returns the new row's `history_id` (null if the database did not say), so
+ *  a caller that owes something to this exact row can name it. */
+export async function insertRiskScoreRow(legacyParams: unknown[], assessmentStatus: string): Promise<number | null> {
   if (Date.now() >= statusColumnMissingUntil) {
     try {
-      await pool.query(RISK_HISTORY_INSERT_SQL, [...legacyParams, assessmentStatus]);
-      return;
+      return writtenHistoryId(await pool.query(RISK_HISTORY_INSERT_SQL, [...legacyParams, assessmentStatus]));
     } catch (err) {
       if (pgCode(err) !== UNDEFINED_COLUMN) throw err;
       statusColumnMissingUntil = Date.now() + STATUS_COLUMN_RECHECK_MS;
@@ -243,5 +255,5 @@ export async function insertRiskScoreRow(legacyParams: unknown[], assessmentStat
   } else if (assessmentStatus !== 'scored') {
     logIntegrityRecordMissing('risk_score_history.assessment_status', 'column known to be missing');
   }
-  await pool.query(RISK_HISTORY_LEGACY_INSERT_SQL, legacyParams);
+  return writtenHistoryId(await pool.query(RISK_HISTORY_LEGACY_INSERT_SQL, legacyParams));
 }

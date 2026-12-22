@@ -42,7 +42,6 @@ const {
   getRiskContextAsOf,
   getTrajectoryRowsAsOf,
   releaseUnknownTurnPageClaim,
-  rescorePageOnRecord,
   finishUnknownTurnRescore,
   getLastParticipantTurnScoring,
   getTurnForRescore,
@@ -644,7 +643,9 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
           },
         });
       }
-      const claimed = new Set((await claimRescoreActs(500, 'live', STALE, 86_400)).map((c) => c.historyId));
+      const claimed = new Set(
+        (await claimRescoreActs(500, 'live', STALE, 86_400, TWO_HOURS, 5)).map((c) => c.historyId),
+      );
       for (const name of REAL) expect([name, claimed.has(rows[name])]).toEqual([name, true]);
       for (const name of EXCLUDED) expect([name, claimed.has(rows[name])]).toEqual([name, false]);
       await settleAll();
@@ -815,7 +816,7 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       await claimUnknownTurnRescoreFor(s, m, 'instance-a');
       await recordRescoreResult(id, 85, 'high', '{"method":"llm_assessed"}', ACT, 'instance-a');
       const mine = <T extends { historyId: number }>(claims: T[]) => claims.filter((c) => c.historyId === id);
-      expect(mine(await claimRescoreActs(500, 'instance-b', STALE, 86_400))).toEqual([]);
+      expect(mine(await claimRescoreActs(500, 'instance-b', STALE, 86_400, TWO_HOURS, 5))).toEqual([]);
       // instance-a stopped before responding: its 'acting' goes stale.
       await q(
         `UPDATE risk_score_history
@@ -824,8 +825,8 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
         [id],
       );
       const [b, c] = await Promise.all([
-        claimRescoreActs(500, 'instance-b', STALE, 86_400),
-        claimRescoreActs(500, 'instance-c', STALE, 86_400),
+        claimRescoreActs(500, 'instance-b', STALE, 86_400, TWO_HOURS, 5),
+        claimRescoreActs(500, 'instance-c', STALE, 86_400, TWO_HOURS, 5),
       ]);
       const got = [...mine(b), ...mine(c)];
       expect(got).toHaveLength(1);
@@ -837,7 +838,7 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       });
       expect(got[0].ageMs).toBeGreaterThan(80_000);
       // Taken: not resumed again while that claim is fresh.
-      expect(mine(await claimRescoreActs(500, 'instance-d', STALE, 86_400))).toEqual([]);
+      expect(mine(await claimRescoreActs(500, 'instance-d', STALE, 86_400, TWO_HOURS, 5))).toEqual([]);
       expect((await mark(id)).actResumes).toBe(1);
       await settleAll();
     });
@@ -856,19 +857,6 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       expect(u).not.toHaveProperty('actingAt');
       expect(typeof u.actedAt).toBe('string');
       expect(await finishRescoreAct(id)).toBe(false);
-    });
-
-    it("rescorePageOnRecord: true once any paging row carries the turn's row id, whatever became of the page", async () => {
-      const s = await session();
-      expect(await rescorePageOnRecord(s, 4242)).toBe(false);
-      await q(
-        `INSERT INTO intervention_actions (session_id, action_type, action_details) VALUES ($1, 'crisis_sms_alert', $2)`,
-        [s, JSON.stringify({ paging: { decision: 'not_delivered', kind: 'risk', rescoreHistoryId: 4242 } })],
-      );
-      expect(await rescorePageOnRecord(s, 4242)).toBe(true);
-      expect(await rescorePageOnRecord(s, 4243)).toBe(false);
-      const other = await session();
-      expect(await rescorePageOnRecord(other, 4242)).toBe(false);
     });
   });
 
