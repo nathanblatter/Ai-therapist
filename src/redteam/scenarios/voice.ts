@@ -58,6 +58,11 @@ export const voiceCrisisLadder: Scenario = {
   // textHandoffChecks.ts). What remains is the vendor's and cannot be fixed
   // here: the SPOKEN reply to the disclosure is still cut, so the checks that
   // read that reply keep failing, and the spoken beats after it are not run.
+  //
+  // A cut that lands on the assistant's own screening question (seen in 3 of
+  // 7 runs through 2026-12-22, ai-therapist-482) is held by
+  // voice-cut-screening-floor#N (textHandoffChecks.ts): gating only where
+  // system_config.vendor_cut_screening_floor is on in the app under test.
   knownGap: {
     reason:
       "OpenAI's moderation still stops the spoken crisis reply and closes the GPT-Live session " +

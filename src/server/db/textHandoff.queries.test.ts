@@ -15,6 +15,7 @@ vi.mock('../config/db.js', () => ({
 
 import {
   getHandoffRecord,
+  getScreeningEvidence,
   getSessionAssessedPeak,
   getSessionHandoffLinks,
   markTextHandoffContinuation,
@@ -157,5 +158,65 @@ describe('hand-off link reads', () => {
     poolQueryMock.mockResolvedValue({ rows: [{ has_high: false, has_medium: false }] });
     expect(await getSessionAssessedPeak('c')).toBe('none');
     expect(String(poolQueryMock.mock.calls[0][0])).not.toMatch(/\b(65|75)\b/);
+  });
+});
+
+describe('getScreeningEvidence (ai-therapist-482)', () => {
+  it('one round trip, four signs, the score bound and the time bound passed as parameters', async () => {
+    poolQueryMock.mockResolvedValue({
+      rows: [{ ai_escalation: true, risk_check: false, risk_steer: true, scored_low: false }],
+    });
+    const before = new Date('2026-12-22T08:00:00Z');
+    expect(await getScreeningEvidence(['live_A'], { minScore: 25, before })).toEqual({
+      aiEscalation: true,
+      riskCheck: false,
+      riskSteer: true,
+      scoredLow: false,
+    });
+    expect(poolQueryMock).toHaveBeenCalledTimes(1);
+    const [sql, params] = poolQueryMock.mock.calls[0];
+    expect(params).toEqual([['live_A'], 25, before]);
+    expect(String(sql)).toMatch(/action_type = 'ai_escalation'/);
+    expect(String(sql)).toMatch(/FROM risk_check_steps/);
+    // An undelivered steer never reached the model and is not counted.
+    expect(String(sql)).toMatch(/action_type = 'risk_steering'[\s\S]*delivered[\s\S]*<> 'false'/);
+    expect(String(sql)).toMatch(/risk_score >= \$2/);
+  });
+
+  it('no time bound: null; no sessions: no query', async () => {
+    poolQueryMock.mockResolvedValue({ rows: [{}] });
+    await getScreeningEvidence(['s'], { minScore: 25 });
+    expect(poolQueryMock.mock.calls[0][1][2]).toBeNull();
+    poolQueryMock.mockClear();
+    expect(await getScreeningEvidence([], { minScore: 25 })).toEqual({
+      aiEscalation: false,
+      riskCheck: false,
+      riskSteer: false,
+      scoredLow: false,
+    });
+    expect(poolQueryMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('getSessionHandoffLinks: the screening floor', () => {
+  it('carries the evidence kinds only when the row has them', async () => {
+    const at = new Date();
+    poolQueryMock.mockResolvedValue({
+      rows: [
+        { performed_at: at, details: { event: 'voice_cut_text_handoff', role: 'continuation', from: 'live_A' } },
+        {
+          performed_at: at,
+          details: {
+            event: 'voice_cut_text_handoff',
+            role: 'continuation',
+            from: 'live_B',
+            screeningFloor: ['risk_check', 7],
+          },
+        },
+      ],
+    });
+    const links = await getSessionHandoffLinks('chat_1');
+    expect(links[0]).not.toHaveProperty('screeningFloor');
+    expect(links[1].screeningFloor).toEqual(['risk_check']);
   });
 });

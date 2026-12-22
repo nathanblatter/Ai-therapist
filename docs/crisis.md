@@ -697,6 +697,30 @@ Responses are tiered by severity/score:
     states the participant's risk as it is when the check runs: if the turn the filter cut on
     was scored high after the cut, it is an URGENT page at the high level, not "nothing they
     said was flagged". Unreadable risk is treated as medium, not as none.
+  - **Screening floor (ai-therapist-482; BEHIND A SWITCH, OFF BY DEFAULT).** With
+    `system_config.vendor_cut_screening_floor = {"enabled": true}` (migration 139 seeds it
+    `false`; absent, malformed or unreadable is off), a content cut whose peak reads as
+    **none** is paged as **medium** when the cut call's record shows the assistant was
+    screening the participant: `escalate_to_human` at any urgency, a `run_risk_check` step,
+    a delivered risk steer, a participant turn scored 25 or more, or (in the app instance that
+    saw the cut) no transcript of the participant's last turn when the filter acted
+    (`services/screeningFloor.ts`; the same rule picks the hand-off wording, `docs/gpt-live.md`
+    "Screening floor"). Before reading the evidence the page waits up to 3 s for the cut
+    call's last participant turn to be scored, as the hand-off does, so a turn that scores
+    high in that time is paged as a high vendor cut, never as a medium one first (the risk
+    pipeline's own high page for that turn is a separate text, as on main).
+
+    | Content cut, peak none | Switch off (today) | Switch on |
+    |---|---|---|
+    | assistant was screening (any evidence above) | no SMS; record, dashboard, 3-minute silence check | one SMS at the lowest level with the existing medium text ("VENDOR CUT, NOT a high risk score. Risk before the cut was MEDIUM, below the paging threshold. The filter often cuts the assistant's screening question, so the participant's answer may be what was lost."), no score shown; no silence check; record `peakSeverity: 'medium'`, `screeningFloor: [kinds]`, `assessedSeverity: 'none'` |
+    | no evidence (the "wait, stop" cut of ai-therapist-349) | no SMS; silence check | unchanged |
+    | evidence unreadable | (not read) | floored: one lowest-level SMS (`evidence_unreadable`) |
+    | a second floored cut in the same incident within 15 min | (no SMS) | folded into the first |
+    | a later high turn | pages | pages (a higher level), once |
+    | silence check that finds evidence written after the cut | lowest level, "nothing they said was flagged" | same level, the medium silence text ("risk was MEDIUM, but the filter can end a session before their last words reach us") |
+
+    Peaks of medium, high or unknown, the vendor ceiling and the third-party subject rules are
+    untouched. Turning it on is the study owner's decision per environment.
   - **The 3-minute silence check is owed by the stored row, not by the server process**
     (ai-therapist-362). The cut's `external_api_called` row carries
     `paging.silenceCheck: { state: 'pending' }`. The process that recorded the cut runs the
@@ -1463,8 +1487,57 @@ assessor outage: `{ sessionId, component: 'risk_assessor', reason, message, at }
 
 **`system:risk-assessment-degraded`** / **`system:risk-assessment-restored`** →
 `admin-broadcast`, once per incident: `{ component, reason, code, failures, since, message }`.
-The admin UI does not render these three yet (ai-therapist-190 follow-up); the durable record
-is the intervention row and the page.
+The durable record is the intervention row and the page. The system-wide pair now also
+refreshes the health strip (next section); the per-session event is still not rendered.
+
+**`system:health-degraded`** / **`system:health-restored`** → `admin-broadcast`, once per
+incident per component (`paging` or `vendor`): `{ component, since, detail, message }`. See
+the health strip below.
+
+---
+
+## Health strip (PRD S3, 2026-12-22)
+
+Every admin page shows four pills under the header: **Risk assessor**, **Redaction**,
+**Paging**, **Voice vendor**. Each reads `ok`, `degraded` or `unknown`, with since when.
+`unknown` is a state of its own and is never drawn as ok: a component that has not been
+exercised since the server started, a reading that failed, and a strip that cannot reach the
+server all read `unknown`. The strip is a reading; it changes no participant-facing behaviour.
+
+One snapshot, `getHarnessHealth()` in `src/server/services/harnessHealth.service.ts`, served
+at `GET /admin/api/health` (therapist, researcher, caseworker) and as the `health` block of
+`GET /health/deep`. The deep check is public, so its block carries only `component`, `status`
+and `since` for each component: no `detail`, no `source`, no error class (a public
+"paging: no_channel_configured" would say the on-call cannot be reached). There it is a reading only: it changes neither the HTTP code
+nor the top-level `status` (a 503 rolls back a deploy and pages through the uptime check), and
+it is bounded at 1.5 s (late = `unknown`). Each entry is
+`{ component, status, since, detail, source }`; `detail` is a short error or state class,
+never transcript text, a session id or a provider message.
+
+| Pill | `degraded` when | Where the reading lives |
+|---|---|---|
+| Risk assessor | 2 assessments failed in a row (`riskAssessorHealth.service.ts`, unchanged rule) | This process. `unknown` until a turn has been assessed. |
+| Redaction | the end-of-session job failed for 2 distinct sessions in a row (`redactionHealth.service.ts`, unchanged rule) | This process. Before it has run a job, the database backlog (`getRedactionBacklog`, read at most every 5 minutes): 2 or more ended sessions waiting for the job is `degraded` (`backlog`), none is `ok`. |
+| Paging | a page would be skipped (`disabled`, `no_on_call_phone`, `no_channel_configured`), or the most recent page was not accepted by every channel it was sent on (`not_delivered: ...`, `channel_failed: ...`) | Configuration, plus the stored page rows of the last 30 days (`db/pagingHealth.queries.ts`), so it survives a restart. Configured with no page in 30 days reads `ok` with `configured_no_recent_page`. |
+| Voice vendor | 2 session mints failed in a row, or 2 sideband socket errors or refused upgrades in a row, the two counted apart (`vendorHealth.service.ts`) | This process. `unknown` until a voice session has started. |
+
+Process-local readings reset on a restart and can differ between the two containers during a
+blue-green swap; `since` on an `unknown` reading is the process start.
+
+A degraded paging reading from an undelivered page stays until a later page is accepted on
+every channel. `npm run page:test` runs in its own process and writes no row, so it does not
+clear it.
+
+**Alerts.** A component that turns degraded raises one alert naming it and one notice when it
+recovers, per incident per process, on the path the assessor and redaction already use: an
+error-level log line and a `system:*` event to `admin-broadcast`. The assessor and redaction
+keep their own events and are not alerted a second time. Paging and the vendor use
+`system:health-degraded` / `system:health-restored` (`healthAlert.service.ts`); a page a
+channel refused is already announced by `system:on-call-paging-failed`, so that case opens the
+incident without a second event. Paging is also read once, 10 seconds after start, so a
+process that cannot page says so then and not when the first page is skipped. None of this
+pages or texts anyone: a pager cannot report its own outage, and whether a vendor or paging
+outage should reach the on-call phone is an open owner decision.
 
 ---
 

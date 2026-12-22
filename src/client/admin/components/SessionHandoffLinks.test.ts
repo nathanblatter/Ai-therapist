@@ -25,6 +25,21 @@ describe('describeHandoffLink', () => {
     });
   });
 
+  it('a call the screening floor raised (ai-therapist-482) says so, and why', () => {
+    const { text } = describeHandoffLink({
+      ...base,
+      role: 'continuation',
+      from: 'live_1',
+      kind: 'neutral',
+      severity: 'medium',
+      participantSeverity: 'medium',
+      screeningFloor: ['risk_check', 'scored_low'],
+    });
+    expect(text).toMatch(
+      /risk in that call: medium \(raised from none by the screening floor: risk check, scored low\)/,
+    );
+  });
+
   it('on the chat: names the voice call, the first message and both risk readings', () => {
     const { text, other } = describeHandoffLink({
       ...base,

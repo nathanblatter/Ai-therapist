@@ -2,6 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const { getSystemConfigMock } = vi.hoisted(() => ({ getSystemConfigMock: vi.fn() }));
 vi.mock('../utils/sessionHelpers.js', () => ({ getSystemConfig: getSystemConfigMock }));
+// The health strip's reading of each page has its own tests (crisisAlert.pagingHealth.test.ts);
+// here it must not reach for a database.
+vi.mock('./pagingHealth.service.js', () => ({ notePageDelivery: vi.fn(async () => undefined) }));
 
 const fetchMock = vi.fn();
 

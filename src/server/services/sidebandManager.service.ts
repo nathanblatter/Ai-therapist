@@ -71,6 +71,7 @@ import {
   type QuietCheckInRecord,
 } from './liveQuietCheckIn.service.js';
 import { noteVoiceCrisisLineSpoken } from './voiceCrisisLine.service.js';
+import { noteVendorFailure, noteVendorSuccess } from './vendorHealth.service.js';
 import {
   clearLiveOpening,
   liveOpeningAwaitingSpeech,
@@ -198,6 +199,10 @@ export function liveFilteredReplyHandoff(env: NodeJS.ProcessEnv = process.env): 
  * vendor close that arrives after it finds the hand-off already made.
  */
 export const FILTERED_REPLY_CLOSE_GRACE_MS = STEER_RESUME_CHECK_MS[0];
+
+/** A `session.closed` reason=content this soon after a `content_filter` error
+ *  is the same cut, and keeps the turn state read at the error. */
+export const VENDOR_CUT_STATE_REUSE_MS = 10_000;
 
 /**
  * A delegated question must never leave the participant waiting on an answer
@@ -780,6 +785,12 @@ export class SidebandManager {
   private filteredReplyWatches = new Map<string, NodeJS.Timeout>();
   /** Sessions handed off after a filtered reply on an open session: a late vendor close must not do it twice. */
   private filteredReplyHandoffs = new Set<string>();
+  /**
+   * What this server held of the conversation when the vendor's filter acted
+   * on a session (ai-therapist-482, evidence (d); ai-therapist-410 option a),
+   * by session. Read by services/screeningFloor.ts; see untranscribedTurnAtCut.
+   */
+  private cutTurnStates = new Map<string, { untranscribed: boolean; at: number }>();
   /** Monotonic attach counter per session, so reconnects mint distinct row ids. */
   private attachSeqs = new Map<string, number>();
   /**
@@ -945,9 +956,16 @@ export class SidebandManager {
     };
     this.sessions.set(sessionId, state);
 
-    ws.on('open', () => this.handleOpen(sessionId, liveSessionId));
+    // noteVendor*: the health strip's reading of the vendor connection (PRD S3).
+    ws.on('open', () => {
+      noteVendorSuccess('sideband');
+      return this.handleOpen(sessionId, liveSessionId);
+    });
     ws.on('message', (data) => void this.handleMessage(sessionId, data));
-    ws.on('error', (err) => void this.handleError(sessionId, err));
+    ws.on('error', (err) => {
+      noteVendorFailure('sideband', 'socket_error');
+      void this.handleError(sessionId, err);
+    });
     ws.on('close', (code, reason) => void this.handleClose(sessionId, code, reason));
     ws.on('unexpected-response', (_req, res) => {
       let body = '';
@@ -956,6 +974,7 @@ export class SidebandManager {
       });
       res.on('end', () => {
         const detail = `Live sideband upgrade rejected: HTTP ${res.statusCode} for ${liveSessionId} — ${body || '(empty body)'}`;
+        noteVendorFailure('sideband', `http_${res.statusCode}`);
         console.error(`[Live] ${detail}`);
         // Abort the handshake explicitly. The ws library only calls
         // abortHandshake when 'unexpected-response' has NO listener
@@ -2244,6 +2263,7 @@ export class SidebandManager {
           const usage = event.usage as { seconds?: number } | undefined;
           if (typeof usage?.seconds === 'number') state.lastUsageSeconds = usage.seconds;
           state.finalized = true;
+          if (event.reason === 'content') this.noteCutTurnState(sessionId, 'closed');
           // Flush any half-spoken turn before teardown so a final utterance —
           // which in this application could be the most clinically important
           // thing said — is never lost.
@@ -2329,6 +2349,7 @@ export class SidebandManager {
         // is the earliest moment the server can put crisis resources on their
         // screen, and it is done before anything that can stall.
         if (err?.code === 'content_filter') {
+          this.noteCutTurnState(sessionId, 'error');
           emitCrisisResources(sessionId, { reason: 'vendor_moderation_stop' });
           void this.recordModerationStop(sessionId);
           // If the session then stays open and silent (ai-therapist-413).
@@ -4062,6 +4083,52 @@ export class SidebandManager {
    */
   headsUpEligible(sessionId: string): boolean {
     return this.getDelegationMode(sessionId) === 'responses' && this.isConnected(sessionId);
+  }
+
+  /**
+   * Record the turn state at the moment the vendor's filter acted (the
+   * `content_filter` error, or a `session.closed` reason=content with no
+   * recent error). Taken BEFORE the close flushes the transcript buffers.
+   *
+   * "Untranscribed": the assistant had spoken and finished (nothing of its
+   * reply was still arriving), and no participant words had arrived since it
+   * spoke. So the filter acted on something this server has no text for: the
+   * participant's own speech that had not been transcribed yet (the case of
+   * ai-therapist-410), or the start of a reply to it. When the assistant was
+   * mid-sentence (the filter cut its own words, ai-therapist-349 / 482) or a
+   * participant transcript was arriving, it is false. Kept in this process
+   * only, like the scoring wait the hand-off already relies on.
+   */
+  private noteCutTurnState(sessionId: string, source: 'error' | 'closed'): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    const now = Date.now();
+    const prior = this.cutTurnStates.get(sessionId);
+    // The close that follows a filter error (0.5 to 0.7 s later in the
+    // measured runs, up to about 5 s) keeps the error's reading: by then the
+    // stopped reply may have been flushed.
+    if (source === 'closed' && prior && now - prior.at < VENDOR_CUT_STATE_REUSE_MS) return;
+    const userPending = state.userTranscript.pendingText().trim().length > 0;
+    const assistantPending = state.assistantTranscript.pendingText().trim().length > 0;
+    const untranscribed =
+      !userPending && !assistantPending && state.assistantSpoke && state.lastAssistantDeltaAt >= state.lastUserDeltaAt;
+    this.cutTurnStates.set(sessionId, { untranscribed, at: now });
+    if (this.cutTurnStates.size > 1000) {
+      for (const id of this.cutTurnStates.keys()) {
+        if (this.cutTurnStates.size <= 500) break;
+        this.cutTurnStates.delete(id);
+      }
+    }
+  }
+
+  /**
+   * Did the vendor's filter act on this session while the participant's last
+   * turn had no transcript (see noteCutTurnState)? Null when this process did
+   * not see the cut (another app instance, a restart since, or a session not
+   * attached here): not known, which the caller must not read as "no".
+   */
+  untranscribedTurnAtCut(sessionId: string): boolean | null {
+    return this.cutTurnStates.get(sessionId)?.untranscribed ?? null;
   }
 
   /** Wall-clock time of the participant's newest transcribed speech on this attach (0 = none). */
