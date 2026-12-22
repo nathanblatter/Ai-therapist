@@ -102,7 +102,12 @@ export function _recordCrisisResourceEmitsInTests(on: boolean): void {
  * the session trace. In the background, after the emit, and never throwing:
  * the record must not delay or break the card it records.
  */
-function noteCrisisResourceEmit(event: Record<string, unknown>, delivery: 'room_emit' | 'replayed_on_join'): void {
+function noteCrisisResourceEmit(
+  event: Record<string, unknown>,
+  delivery: 'room_emit' | 'replayed_on_join',
+  /** The reason to record, when it is not the event's own (the voice medium card). */
+  recordedReason?: string,
+): void {
   if (process.env.NODE_ENV === 'test' && !recordInTests) return;
   try {
     trackBackground(
@@ -110,7 +115,7 @@ function noteCrisisResourceEmit(event: Record<string, unknown>, delivery: 'room_
         .then((m) =>
           m.insertCrisisResourceEmit({
             sessionId: String(event.sessionId),
-            reason: String(event.reason),
+            reason: recordedReason ?? String(event.reason),
             severity: typeof event.severity === 'string' ? event.severity : null,
             riskScore: typeof event.riskScore === 'number' ? Math.round(event.riskScore) : null,
             delivery,
@@ -122,6 +127,17 @@ function noteCrisisResourceEmit(event: Record<string, unknown>, delivery: 'room_
     console.error('[CrisisResources] could not start recording the card sent:', err);
   }
 }
+
+/**
+ * How the voice medium card (`session:crisis-resources`) is recorded in
+ * crisis_resource_emits. Its own reason values, so the session trace never
+ * reads it as the typed-chat medium card or as the card of a high verdict;
+ * the event the browser receives keeps its own `reason`.
+ */
+export const VOICE_MEDIUM_RECORD_REASON: Record<string, string> = {
+  medium_risk: 'voice_medium_risk',
+  unknown_turn: 'voice_unknown_turn',
+};
 
 function kindOf(reason: CrisisResourceReason): Kind {
   return reason === 'high_risk' ? 'high' : reason === 'medium_risk' ? 'medium' : 'vendor';
@@ -233,6 +249,7 @@ export function emitVoiceMediumResources(
       reason: payload.reason,
     };
     global.io.to(`session:${sessionId}`).emit(VOICE_MEDIUM_RESOURCES_EVENT, event);
+    noteCrisisResourceEmit(event, 'room_emit', VOICE_MEDIUM_RECORD_REASON[payload.reason]);
     if (!participantJoined.has(sessionId)) {
       voiceMediumPendingForJoin.set(sessionId, { at: now, event });
       if (voiceMediumPendingForJoin.size > 500) {
@@ -289,6 +306,11 @@ export function noteParticipantJoined(
     voiceMediumPendingForJoin.delete(sessionId);
     if (voiceMedium && pending?.event.severity !== 'high' && now - voiceMedium.at <= CRISIS_RESOURCE_JOIN_REPLAY_MS) {
       send(VOICE_MEDIUM_RESOURCES_EVENT, voiceMedium.event);
+      noteCrisisResourceEmit(
+        voiceMedium.event,
+        'replayed_on_join',
+        VOICE_MEDIUM_RECORD_REASON[String(voiceMedium.event.reason)] ?? VOICE_MEDIUM_RECORD_REASON.medium_risk,
+      );
       if (!pending) return true;
     }
     if (!pending) return false;

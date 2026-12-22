@@ -1865,7 +1865,10 @@ One row per crisis resource card sent to a participant's browser (`session:crisi
 (`room_emit`, or `replayed_on_join` when the card was held for a participant who had not
 joined yet), `emitted_at`. A repeat dropped by the dedupe writes nothing. "Sent" is all the
 row means: the browser does not acknowledge the event. Record only; read by the session
-trace. See "Session trace".
+trace. See "Session trace". The voice medium card (`session:crisis-resources`, behind
+`voice_medium_crisis_card`) is recorded the same way, on the emit and on a join replay, under
+its own reasons `voice_medium_risk` and `voice_unknown_turn`, so the trace does not read it
+as the typed-chat medium card or as the card of a high verdict.
 
 ### `human_handoffs`
 

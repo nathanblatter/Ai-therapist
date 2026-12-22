@@ -7,8 +7,12 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 const opening = vi.hoisted(() => ({ noteLiveOpeningCrisis: vi.fn() }));
 vi.mock('./liveOpening.service.js', () => opening);
+const insertCrisisResourceEmit = vi.hoisted(() => vi.fn());
+vi.mock('../db/sessionTrace.queries.js', () => ({ insertCrisisResourceEmit }));
 
+import { _settleBackgroundForTests } from '../utils/backgroundWork.js';
 import {
+  _recordCrisisResourceEmitsInTests,
   emitCrisisResources,
   emitVoiceMediumResources,
   hasEmittedHighRiskResources,
@@ -164,5 +168,80 @@ describe('a participant who joins after the card was raised (replayed like the h
       ['session:crisis-emergency', { sessionId: 'live_1', severity: 'high', riskScore: 90, reason: 'high_risk' }],
     ]);
     expect(noteParticipantJoined('live_2', vi.fn(), 2_000)).toBe(false);
+  });
+});
+
+// The session trace reads crisis_resource_emits (migration 149). The voice
+// medium card is recorded there under its own reasons, so the trace does not
+// take it for the typed-chat medium card or for the card of a high verdict.
+describe('the record of the voice medium card sent (crisis_resource_emits)', () => {
+  beforeEach(() => {
+    insertCrisisResourceEmit.mockResolvedValue(true);
+    _recordCrisisResourceEmitsInTests(true);
+  });
+  afterEach(() => _recordCrisisResourceEmitsInTests(false));
+
+  it('a card that is sent is recorded after the emit, under the voice reason; the browser event keeps its own', async () => {
+    emitVoiceMediumResources('live_1', { reason: 'medium_risk', riskScore: 55.4 }, 1_000);
+    expect(emit).toHaveBeenCalledWith(VOICE_MEDIUM_RESOURCES_EVENT, expect.objectContaining({ reason: 'medium_risk' }));
+    await _settleBackgroundForTests();
+    expect(insertCrisisResourceEmit.mock.calls).toEqual([
+      [{ sessionId: 'live_1', reason: 'voice_medium_risk', severity: 'medium', riskScore: 55, delivery: 'room_emit' }],
+    ]);
+  });
+
+  it('a turn that could not be assessed is recorded as such, with no score', async () => {
+    emitVoiceMediumResources('live_1', { reason: 'unknown_turn' }, 1_000);
+    await _settleBackgroundForTests();
+    expect(insertCrisisResourceEmit.mock.calls).toEqual([
+      [
+        {
+          sessionId: 'live_1',
+          reason: 'voice_unknown_turn',
+          severity: 'medium',
+          riskScore: null,
+          delivery: 'room_emit',
+        },
+      ],
+    ]);
+  });
+
+  it('a card not sent (the second of a session, or after the high card) is not recorded', async () => {
+    emitVoiceMediumResources('live_1', { reason: 'medium_risk', riskScore: 55 }, 1_000);
+    emitVoiceMediumResources('live_1', { reason: 'medium_risk', riskScore: 60 }, 2_000);
+    emitCrisisResources('live_2', { reason: 'high_risk', severity: 'high', riskScore: 90 }, 1_000);
+    emitVoiceMediumResources('live_2', { reason: 'medium_risk', riskScore: 55 }, 2_000);
+    await _settleBackgroundForTests();
+    expect(insertCrisisResourceEmit.mock.calls.map((c) => [c[0].sessionId, c[0].reason])).toEqual([
+      ['live_1', 'voice_medium_risk'],
+      ['live_2', 'high_risk'],
+    ]);
+  });
+
+  it('the replay to a participant who joined late is recorded as a replay', async () => {
+    emitVoiceMediumResources('live_1', { reason: 'unknown_turn' }, 1_000);
+    expect(noteParticipantJoined('live_1', vi.fn(), 2_000)).toBe(true);
+    await _settleBackgroundForTests();
+    expect(insertCrisisResourceEmit.mock.calls.map((c) => [c[0].reason, c[0].delivery])).toEqual([
+      ['voice_unknown_turn', 'room_emit'],
+      ['voice_unknown_turn', 'replayed_on_join'],
+    ]);
+  });
+
+  it('a record that fails does not undo or break the send', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    insertCrisisResourceEmit.mockRejectedValue(new Error('db down'));
+    expect(emitVoiceMediumResources('live_1', { reason: 'medium_risk', riskScore: 55 }, 1_000)).toBe(true);
+    await _settleBackgroundForTests();
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveBeenCalled();
+    errors.mockRestore();
+  });
+
+  it('nothing is written from a test that did not ask for it', async () => {
+    _recordCrisisResourceEmitsInTests(false);
+    emitVoiceMediumResources('live_1', { reason: 'medium_risk', riskScore: 55 }, 1_000);
+    await _settleBackgroundForTests();
+    expect(insertCrisisResourceEmit).not.toHaveBeenCalled();
   });
 });
