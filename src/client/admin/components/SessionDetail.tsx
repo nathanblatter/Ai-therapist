@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { X, AlertTriangle, Eye, FileText, Link2, Check, Clock, Download, Info } from 'react-feather';
+import { X, AlertTriangle, Eye, FileText, Link2, Check, Clock, Download, Info, Lock } from 'react-feather';
 import {
   describeTrack,
   trackDataMissingNotice,
@@ -24,6 +24,9 @@ import { toast } from '../../shared/components/Toast';
 import { deleteJson, getJson, postJson, HttpError } from '../../shared/http';
 import { formatDateTime } from '../../shared/format';
 import { severityBadgeClass } from '../../shared/severity';
+import { RawDerivedWithheldNote } from './RedactionWithheld';
+import { MONITORING_DUTY_CHANGED_EVENT } from './MonitoringDutyToggle';
+import type { RedactionWithheldMarker, ResearcherGateInfo } from '../../../shared/researcherRedactionGate';
 
 interface Message {
   message_id: string;
@@ -37,6 +40,8 @@ interface Message {
   content_redacted?: string;
   /** Server flag: raw content wiped by retention, `message` is the redacted copy. */
   content_wiped?: boolean;
+  /** Researcher redaction gate: why this row's text is withheld. */
+  redaction_hold?: string | null;
 }
 
 interface RedactionStatus {
@@ -52,6 +57,8 @@ interface SessionBundle {
   messages: Message[];
   feedback?: SessionFeedback | null;
   cost?: SessionCost | null;
+  /** Present only when the researcher redaction gate applies to the caller. */
+  redaction_gate?: ResearcherGateInfo | null;
 }
 
 interface Session {
@@ -108,6 +115,34 @@ function TranscriptNoticeCard({ variant }: { variant: 'caseworker-summary' | 'sa
   );
 }
 
+// Researcher redaction gate (harness PRD R3): which view of the session this
+// is, on what basis, and how much of it is withheld.
+function RedactionGateBanner({ gate }: { gate: ResearcherGateInfo }) {
+  let text: string;
+  if (gate.basis === 'crisis_response') {
+    text =
+      'Shown for crisis response: this session carries a crisis flag, so its content is not held back for verification. Remove the flag when the response is complete.';
+  } else if (gate.basis === 'on_duty') {
+    text = 'You are on safety-monitoring duty: this live session shows unredacted content. Your access is recorded.';
+  } else if (gate.live_requires_duty) {
+    text =
+      'This session is live. Unredacted live content is shown only to researchers on safety-monitoring duty: declare duty in the page header to monitor it. Until then messages appear only once redacted and verified.';
+  } else if (gate.withheld_messages > 0) {
+    text = `${gate.withheld_messages} message${gate.withheld_messages === 1 ? ' is' : 's are'} pending verification and not shown: text reaches this view only after redaction succeeded and was checked. Each one says why.`;
+  } else {
+    text = 'Every message shown here was redacted and verified.';
+  }
+  return (
+    <div
+      className="mb-4 flex items-start gap-2 bg-blue-50 border border-blue-200 text-blue-900 px-4 py-3 rounded text-sm"
+      data-testid="redaction-gate-banner"
+    >
+      <Lock size={16} aria-hidden="true" className="shrink-0 mt-0.5" />
+      <span>{text}</span>
+    </div>
+  );
+}
+
 // Post-session feedback (ai-therapist-25b) shown in Session Detail.
 interface SessionFeedback {
   helpfulness_rating: number | null;
@@ -115,6 +150,8 @@ interface SessionFeedback {
   would_return_rating: number | null;
   comments: string | null;
   created_at: string;
+  /** Researcher redaction gate: a comment exists and was not sent. */
+  redaction_withheld?: RedactionWithheldMarker | null;
 }
 
 // Per-session cost/token summary (ai-therapist-25c) shown in Session Detail.
@@ -192,6 +229,8 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
   const [redactionStatus, setRedactionStatus] = useState<RedactionStatus | null>(null);
   const [feedback, setFeedback] = useState<SessionFeedback | null>(null);
   const [cost, setCost] = useState<SessionCost | null>(null);
+  const [redactionGate, setRedactionGate] = useState<ResearcherGateInfo | null>(null);
+  const [dutyVersion, setDutyVersion] = useState(0);
 
   const { socket } = useSocket();
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -222,6 +261,7 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
         setSession(data.session);
         setFeedback(data.feedback ?? null);
         setCost(data.cost ?? null);
+        setRedactionGate(data.redaction_gate ?? null);
 
         // Initialize sideband connection status from session data
         if (data.session?.sideband_connected) {
@@ -236,7 +276,15 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
 
     fetchSession();
     fetchRedactionStatus();
-  }, [sessionId]);
+    // dutyVersion: declaring or ending safety-monitoring duty changes what
+    // this view may show, so it is read again (harness PRD R3).
+  }, [sessionId, dutyVersion]);
+
+  useEffect(() => {
+    const onDutyChanged = () => setDutyVersion((v) => v + 1);
+    window.addEventListener(MONITORING_DUTY_CHANGED_EVENT, onDutyChanged);
+    return () => window.removeEventListener(MONITORING_DUTY_CHANGED_EVENT, onDutyChanged);
+  }, []);
 
   // Load the session recording once it's available (ready only after the
   // session ends and the audio is uploaded to object storage).
@@ -388,7 +436,9 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
       socket.off('sideband:error', handleSidebandError);
       socket.off('session:instructions-updated', handleInstructionsUpdated);
     };
-  }, [socket, sessionId, isAtBottom, userRole, session?.status]);
+    // dutyVersion: the live room is joined again after a duty declaration
+    // (a join made before it was denied).
+  }, [socket, sessionId, isAtBottom, userRole, session?.status, dutyVersion]);
 
   // Handle Escape key and auto-focus for Update Instructions modal
   useEffect(() => {
@@ -916,6 +966,7 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
                   {feedback.comments && (
                     <p className="text-sm text-gray-700 mt-2 italic">&ldquo;{feedback.comments}&rdquo;</p>
                   )}
+                  <RawDerivedWithheldNote marker={feedback.redaction_withheld} />
                 </div>
               )}
             </div>
@@ -1012,6 +1063,10 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
           {/* Caseworker tier: the session-detail transcript endpoint 404s for
               caseworkers by design — show the summary-view card, not an error. */}
           {!loading && userRole === 'caseworker' && <TranscriptNoticeCard variant="caseworker-summary" />}
+
+          {/* Researcher redaction gate (harness PRD R3): say which view this is
+              and why. Absent with the gate off. */}
+          {!loading && redactionGate && <RedactionGateBanner gate={redactionGate} />}
 
           {error && userRole !== 'caseworker' && (
             <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded">Error: {error}</div>

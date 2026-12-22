@@ -45,6 +45,9 @@ import {
   getSessionConfigRecord,
 } from '../../db/sessionConfigRecords.queries.js';
 import { registrySwitchDescriptions, registrySwitchIds } from '../../utils/sessionConfigRecord.js';
+import type { ResearcherGateInfo } from '../../../shared/researcherRedactionGate.js';
+import { researcherViewOfSession } from '../../services/researcherRedactionGate.service.js';
+import { gateSessionFeedback } from '../../utils/researcherGateScrub.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('adminSessionsRoutes');
@@ -602,9 +605,39 @@ export default function adminSessionsRoutes(): Router {
       // session is still active (live monitoring is exempt from redaction by
       // approval) and the redacted column only once the session has ended, when
       // the per-session batch redaction has populated it.
-      const liveExempt = req.session.userRole === 'therapist' || session.status === 'active';
+      //
+      // Researcher redaction gate (harness PRD R3; off unless
+      // system_config.researcher_redaction_gate is on, and then this is the
+      // code above, unchanged). With it on, a researcher gets that view only
+      // of a session that still carries a crisis flag, or of an active session
+      // while they are on declared safety-monitoring duty. Otherwise, active
+      // or ended, they get redacted text only where redaction succeeded and
+      // was checked, and each other row says why it is withheld
+      // (services/researcherRedactionGate.service.ts).
+      const view = await researcherViewOfSession(
+        { role: req.session.userRole, userId: req.session.userId },
+        sessionId,
+        {
+          status: session.status == null ? null : String(session.status),
+          crisisFlagged: session.crisis_flagged === true,
+        },
+      );
+      const gated = !view.legacy;
+      const liveExempt = req.session.userRole === 'therapist' || (session.status === 'active' && !gated);
       const contentColumn: MessageContentColumn = liveExempt ? 'content' : 'content_redacted';
-      const messages = await getAdminSessionMessages(sessionId, contentColumn);
+      const messages = gated
+        ? await getAdminSessionMessages(sessionId, contentColumn, { verifiedOnly: true })
+        : await getAdminSessionMessages(sessionId, contentColumn);
+      // Present only when the gate applies to this caller (switch on and a
+      // researcher), so every other response is what it was.
+      const gateApplies = view.basis !== 'gate_off' && view.basis !== 'not_researcher';
+      const gateInfo: ResearcherGateInfo | null = gateApplies
+        ? {
+            basis: view.basis,
+            live_requires_duty: gated && session.status === 'active',
+            withheld_messages: gated ? messages.filter((m) => m.redaction_hold != null).length : 0,
+          }
+        : null;
 
       // Access audit (091, fire-and-forget): who viewed this transcript and
       // whether they saw raw or redacted content.
@@ -614,7 +647,9 @@ export default function adminSessionsRoutes(): Router {
         action: 'transcript_view',
         sessionId,
         userId: session.user_id != null ? Number(session.user_id) : null,
-        detail: { contentColumn },
+        detail: gateInfo
+          ? { contentColumn, gate: gateInfo.basis, withheldMessages: gateInfo.withheld_messages }
+          : { contentColumn },
       });
 
       // Post-session feedback (ai-therapist-25b) + cost/token summary
@@ -641,6 +676,12 @@ export default function adminSessionsRoutes(): Router {
         })(),
       ]);
 
+      if (gateInfo) {
+        // The participant's free-text feedback comment has no redacted copy:
+        // a gated researcher gets the ratings and a marker, not the comment.
+        const shownFeedback = gated ? gateSessionFeedback(feedback as Record<string, unknown> | null) : feedback;
+        return res.json({ session, messages, feedback: shownFeedback, cost, redaction_gate: gateInfo });
+      }
       res.json({ session, messages, feedback, cost });
     } catch (err) {
       log.error({ err }, 'Failed to fetch session details');

@@ -1,0 +1,502 @@
+// The researcher redaction gate's SQL (harness PRD R3) against a REAL
+// Postgres: which message rows count as verified, what a gated read returns
+// beside an ungated one, the Data Retention breakdown, the duty state read
+// from the data-access audit, and the legacy notable-moment listing. Run on
+// actual jsonb rows in every shape the pipeline has written.
+// Skipped unless asked for:
+//
+//   REDACTION_GATE_SQL_DATABASE_URL=postgresql://.../rt_scratch_db \
+//     npx vitest run src/server/db/redactionGate.live.test.ts
+//
+// The database must be a THROWAWAY one at the migration head
+// (src/database/scripts/migrateFromScratch.ts) with nothing else in it: the
+// breakdown is counted over the whole database. The file refuses any database
+// whose name does not start with `rt_` or contain `scratch`. It writes rows
+// under throwaway users and deletes them afterwards. No OpenAI call: the
+// re-queue test passes a fake redactor and a fake verifier.
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import pg from 'pg';
+
+const URL_ = process.env.REDACTION_GATE_SQL_DATABASE_URL ?? '';
+const dbName = (() => {
+  try {
+    return new URL(URL_).pathname.replace(/^\//, '');
+  } catch {
+    return '';
+  }
+})();
+const LIVE = URL_ !== '' && (dbName.startsWith('rt_') || dbName.includes('scratch'));
+
+const { holder } = vi.hoisted(() => ({ holder: { pool: null as unknown } }));
+vi.mock('../config/db.js', () => ({
+  get pool() {
+    return holder.pool;
+  },
+}));
+
+const { redactionHoldReasonSql } = await import('./redactionVerifiedSql.js');
+const { getAdminSessionMessages } = await import('./adminSessions.queries.js');
+const { getTranscriptsExport, getFeedbackCommentsExport } = await import('./datasetExport.queries.js');
+const { getUnverifiedSessionBreakdown, getMonitoringDuty, recordMonitoringDuty, getSessionGateStates } = await import(
+  './redactionGate.queries.js'
+);
+const { listErroredLeakChecks } = await import('../services/leakCheckRecheck.service.js');
+const { listLegacyNotableMoments, requeueLegacyNotableMoments } = await import(
+  '../services/legacyNotableMoments.service.js'
+);
+
+const tag = `rgate_${Date.now().toString(36)}`;
+let pool: pg.Pool;
+let userId = 0;
+let staffId = 0;
+const sessionId = `${tag}_s`;
+const cleanSessionId = `${tag}_clean`;
+const flaggedSessionId = `${tag}_flagged`;
+const ids: Record<string, number> = {};
+const q = (text: string, params: unknown[] = []) => pool.query(text, params);
+
+const AT = '2026-12-01T10:00:00.000Z';
+const LATER = '2026-12-02T10:00:00.000Z';
+const CHECK = { backend: 'decisions', model: 'gpt-6-luna', checked_at: AT };
+const clean = { redaction_check: { status: 'checked', p_leak: 0.02, flagged: false, ...CHECK } };
+
+interface Shape {
+  role?: string;
+  type?: string;
+  content?: string | null;
+  redacted: string | null;
+  metadata?: Record<string, unknown>;
+  /** A Redaction Review row is written for it after insert. */
+  reviewed?: boolean;
+  expected: string | null;
+}
+
+// Every state a message row can be in, and what the gate says about it.
+const SHAPES: Record<string, Shape> = {
+  checkedClean: { redacted: 'clean', metadata: clean, expected: null },
+  checkedCleanNoStatus: {
+    redacted: 'old clean',
+    metadata: { redaction_check: { p_leak: 0.1, flagged: false, ...CHECK } },
+    expected: null,
+  },
+  neverChecked: { redacted: 'never checked', metadata: {}, expected: 'leak_check_pending' },
+  nullMetadata: { redacted: 'no metadata at all', expected: 'leak_check_pending' },
+  flagged: {
+    redacted: 'flagged',
+    metadata: { redaction_check: { status: 'checked', p_leak: 0.9, flagged: true, ...CHECK } },
+    expected: 'leak_flagged',
+  },
+  errored: {
+    redacted: 'errored',
+    metadata: { redaction_check: { status: 'errored', p_leak: -1, flagged: null, ...CHECK, error: 'timeout' } },
+    expected: 'leak_check_errored',
+  },
+  // The ai-therapist-284 outage shape: flagged=false beside an error.
+  outage284: {
+    redacted: 'outage',
+    metadata: { redaction_check: { p_leak: -1, flagged: false, ...CHECK, error: '400 Missing parameter' } },
+    expected: 'leak_check_errored',
+  },
+  flaggedThenReviewed: {
+    redacted: 'flagged, reviewed',
+    metadata: { redaction_check: { status: 'checked', p_leak: 0.9, flagged: true, reviewed: true, ...CHECK } },
+    reviewed: true,
+    expected: null,
+  },
+  neverCheckedReviewed: { redacted: 'never checked, reviewed', metadata: {}, reviewed: true, expected: null },
+  // The reviewed flag without a review row is not a review.
+  reviewedFlagOnly: {
+    redacted: 'flag only',
+    metadata: { redaction_check: { status: 'checked', p_leak: 0.9, flagged: true, reviewed: true, ...CHECK } },
+    expected: 'leak_flagged',
+  },
+  editedAfterCheck: {
+    redacted: 'edited later',
+    metadata: { ...clean, edited_at: LATER },
+    expected: 'leak_check_pending',
+  },
+  editedBeforeCheck: {
+    redacted: 'edited earlier',
+    metadata: { ...clean, edited_at: '2026-11-30T10:00:00.000Z' },
+    expected: null,
+  },
+  // Reviewed now, but the edit is dated in the future: the review is stale.
+  editedAfterReview: {
+    redacted: 'edited after review',
+    metadata: { edited_at: '2999-01-01T00:00:00.000Z' },
+    reviewed: true,
+    expected: 'leak_check_pending',
+  },
+  redactionFailed: { redacted: null, metadata: { redaction_error: 'model 404' }, expected: 'redaction_failed' },
+  redactionRejected: {
+    redacted: null,
+    metadata: { redaction_error: 'refusal', redaction_rejected: AT },
+    expected: 'redaction_failed',
+  },
+  redactionPending: { redacted: null, metadata: {}, expected: 'redaction_pending' },
+  emptyRedacted: { redacted: '   ', metadata: {}, expected: null },
+  toolEventUnchecked: {
+    role: 'system',
+    type: 'tool_event_thought_record',
+    redacted: 'typed text',
+    expected: 'leak_check_pending',
+  },
+  toolEventPending: {
+    role: 'system',
+    type: 'tool_event_thought_record',
+    redacted: null,
+    expected: 'redaction_pending',
+  },
+  // Out of the redaction scope.
+  systemNoRedacted: { role: 'system', type: 'tool_call', redacted: null, metadata: { tool_name: 'x' }, expected: null },
+  legacyNotableMoment: {
+    role: 'system',
+    type: 'notable_moment',
+    content: '[disclosure] Sarah told me about her brother',
+    redacted: '[disclosure] Sarah told me about her brother',
+    metadata: { category: 'disclosure', reason: 'Sarah told me about her brother' },
+    expected: 'legacy_unverified',
+  },
+  newNotableMoment: {
+    role: 'system',
+    type: 'notable_moment',
+    redacted: null,
+    metadata: { category: 'disclosure', reason: 'x' },
+    expected: null,
+  },
+  adminMessage: {
+    role: 'system',
+    type: 'admin_visible',
+    redacted: 'Hi Sam, staff here',
+    expected: 'legacy_unverified',
+  },
+  openingLine: {
+    role: 'assistant',
+    redacted: 'Welcome. I am an AI...',
+    metadata: { opening_line: true },
+    expected: null,
+  },
+  // A browser cannot fill content_redacted, so a forged marker only ever sits
+  // on a row the redaction job filled in (redacted_at): not by construction.
+  forgedOpeningLine: {
+    role: 'assistant',
+    redacted: 'rewritten by the model',
+    metadata: { opening_line: true, redacted_at: AT },
+    expected: 'leak_check_pending',
+  },
+  steerNote: {
+    role: 'system',
+    type: 'system',
+    redacted: 'No assistant speech 12 s after a clinical steer (2 prompt(s) to speak sent)',
+    metadata: { source: 'live-steer-unresolved' },
+    expected: null,
+  },
+};
+
+const HELD = Object.entries(SHAPES).filter(([, s]) => s.expected !== null);
+
+describe.skipIf(!LIVE)('researcher redaction gate against a scratch Postgres (harness PRD R3)', () => {
+  beforeAll(async () => {
+    pool = new pg.Pool({ connectionString: URL_, max: 4 });
+    holder.pool = pool;
+    const org = await q(`SELECT org_id FROM organizations ORDER BY org_id LIMIT 1`);
+    const orgId = org.rows[0].org_id as number;
+    userId = (
+      await q(
+        `INSERT INTO users (username, password, role, organization_id) VALUES ($1, 'x', 'participant', $2) RETURNING userid`,
+        [`${tag}_p`, orgId],
+      )
+    ).rows[0].userid as number;
+    staffId = (
+      await q(
+        `INSERT INTO users (username, password, role, organization_id) VALUES ($1, 'x', 'researcher', $2) RETURNING userid`,
+        [`${tag}_r`, orgId],
+      )
+    ).rows[0].userid as number;
+    for (const [id, flagged] of [
+      [sessionId, false],
+      [cleanSessionId, false],
+      [flaggedSessionId, true],
+    ] as const) {
+      await q(
+        `INSERT INTO therapy_sessions (session_id, user_id, status, ended_at, crisis_flagged)
+         VALUES ($1, $2, 'ended', NOW() - interval '2 hours', $3)`,
+        [id, userId, flagged],
+      );
+      await q(`INSERT INTO research_pseudonyms (entity_type, entity_key, pseudonym) VALUES ('session', $1, $2)`, [
+        id,
+        `S${id.slice(-6)}`,
+      ]);
+    }
+    for (const [name, shape] of Object.entries(SHAPES)) {
+      const { rows } = await q(
+        `INSERT INTO messages (session_id, role, message_type, content, content_redacted, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb) RETURNING message_id`,
+        [
+          sessionId,
+          shape.role ?? 'user',
+          shape.type ?? 'text',
+          shape.content === undefined ? 'RAW SECRET' : shape.content,
+          shape.redacted,
+          shape.metadata === undefined ? null : JSON.stringify(shape.metadata),
+        ],
+      );
+      ids[name] = Number(rows[0].message_id);
+      if (shape.reviewed) {
+        await q(`INSERT INTO redaction_review_log (message_id, reviewed_by, action) VALUES ($1, $2, 'approved')`, [
+          ids[name],
+          staffId,
+        ]);
+      }
+    }
+    // A fully verified session, and a crisis-flagged one with a held row.
+    await q(
+      `INSERT INTO messages (session_id, role, message_type, content, content_redacted, metadata)
+       VALUES ($1, 'user', 'text', 'raw', 'fine', $2::jsonb)`,
+      [cleanSessionId, JSON.stringify(clean)],
+    );
+    await q(
+      `INSERT INTO messages (session_id, role, message_type, content, content_redacted, metadata)
+       VALUES ($1, 'user', 'text', 'raw', 'unchecked', '{}'::jsonb)`,
+      [flaggedSessionId],
+    );
+    await q(`INSERT INTO session_feedback (session_id, helpfulness_rating, comments) VALUES ($1, 4, $2)`, [
+      sessionId,
+      'My name is Sarah and it helped',
+    ]);
+  });
+
+  afterAll(async () => {
+    if (!pool) return;
+    const sessions = [sessionId, cleanSessionId, flaggedSessionId];
+    await q(`DELETE FROM redaction_review_log WHERE reviewed_by = $1`, [staffId]);
+    await q(`DELETE FROM data_access_log WHERE accessed_by = $1`, [staffId]);
+    await q(`DELETE FROM session_feedback WHERE session_id = ANY($1::text[])`, [sessions]);
+    await q(`DELETE FROM messages WHERE session_id = ANY($1::text[])`, [sessions]);
+    await q(`DELETE FROM research_pseudonyms WHERE entity_key = ANY($1::text[])`, [sessions]);
+    await q(`DELETE FROM therapy_sessions WHERE session_id = ANY($1::text[])`, [sessions]);
+    await q(`DELETE FROM users WHERE username LIKE $1`, [`${tag}_%`]);
+    await pool.end();
+  });
+
+  it('every row shape gets the reason it should: never-checked, errored, flagged and legacy text are all held', async () => {
+    const { rows } = await q(
+      `SELECT m.message_id, ${redactionHoldReasonSql('m')} AS reason FROM messages m WHERE m.session_id = $1`,
+      [sessionId],
+    );
+    const byId = new Map(rows.map((r) => [Number(r.message_id), r.reason as string | null]));
+    const got = Object.fromEntries(Object.keys(SHAPES).map((name) => [name, byId.get(ids[name]) ?? null]));
+    expect(got).toEqual(Object.fromEntries(Object.entries(SHAPES).map(([name, s]) => [name, s.expected])));
+  });
+
+  it('the unaliased form gives the same answers', async () => {
+    const { rows } = await q(
+      `SELECT message_id, ${redactionHoldReasonSql()} AS reason FROM messages WHERE session_id = $1`,
+      [sessionId],
+    );
+    for (const r of rows) {
+      const name = Object.keys(ids).find((n) => ids[n] === Number(r.message_id))!;
+      expect(r.reason, name).toBe(SHAPES[name].expected);
+    }
+  });
+
+  it('a gated transcript read serves text only for verified rows and says why for every other; the ungated read is unchanged', async () => {
+    const legacy = await getAdminSessionMessages(sessionId, 'content_redacted');
+    const gated = await getAdminSessionMessages(sessionId, 'content_redacted', { verifiedOnly: true });
+    expect(gated).toHaveLength(legacy.length);
+    const legacyById = new Map(legacy.map((r) => [Number(r.message_id), r]));
+    for (const row of gated) {
+      const name = Object.keys(ids).find((n) => ids[n] === Number(row.message_id))!;
+      const shape = SHAPES[name];
+      const before = legacyById.get(Number(row.message_id))!;
+      // The ungated read has no marker column and serves the column as stored.
+      expect('redaction_hold' in before, name).toBe(false);
+      expect(before.message, name).toBe(shape.redacted);
+      expect(row.redaction_hold, name).toBe(shape.expected);
+      expect(row.message, name).toBe(shape.expected === null ? shape.redacted : null);
+      // Nothing else about the row differs.
+      const { redaction_hold: _h, message: _m, ...restGated } = row;
+      const { message: _lm, ...restLegacy } = before;
+      expect(restGated).toEqual(restLegacy);
+    }
+    // Raw text never appears in either.
+    expect(JSON.stringify(gated)).not.toContain('RAW SECRET');
+    expect(JSON.stringify(gated)).not.toContain('Sarah');
+  });
+
+  it('the raw (therapist / live) read ignores verifiedOnly', async () => {
+    const raw = await getAdminSessionMessages(sessionId, 'content');
+    const rawWithFlag = await getAdminSessionMessages(sessionId, 'content', { verifiedOnly: true });
+    expect(rawWithFlag).toEqual(raw);
+  });
+
+  it('transcripts.csv: the gated export has the marker column and no unverified text; the ungated one is as before', async () => {
+    const asOf = new Date(Date.now() + 60_000).toISOString();
+    const mine = (rows: Array<Record<string, unknown>>) =>
+      rows.filter((r) => r.session_pseudo_id === `S${sessionId.slice(-6)}`);
+    const legacy = mine(await getTranscriptsExport(asOf));
+    const gated = mine(await getTranscriptsExport(asOf, { verifiedOnly: true }));
+    expect(legacy.length).toBeGreaterThan(0);
+    expect(gated).toHaveLength(legacy.length);
+    expect(Object.keys(legacy[0])).not.toContain('redaction_hold');
+    expect(legacy.map((r) => r.content_redacted)).toContain('never checked');
+    const texts = gated.map((r) => r.content_redacted);
+    for (const held of ['never checked', 'flagged', 'errored', 'outage', 'edited later'])
+      expect(texts).not.toContain(held);
+    expect(texts).toContain('clean');
+    expect(texts).toContain('flagged, reviewed');
+    for (const row of gated) {
+      // Text and a hold reason never travel together.
+      if (row.redaction_hold !== '') expect(row.content_redacted).toBe('');
+    }
+    expect(new Set(gated.map((r) => r.redaction_hold))).toEqual(
+      new Set([
+        '',
+        'leak_check_pending',
+        'leak_flagged',
+        'leak_check_errored',
+        'redaction_failed',
+        'redaction_pending',
+      ]),
+    );
+  });
+
+  it('feedback_comments.csv: verbatim without the gate, withheld with a marker under it', async () => {
+    const asOf = new Date(Date.now() + 60_000).toISOString();
+    const pseudo = `S${sessionId.slice(-6)}`;
+    const legacy = (await getFeedbackCommentsExport(asOf)).filter((r) => r.session_pseudo_id === pseudo);
+    const gated = (await getFeedbackCommentsExport(asOf, { verifiedOnly: true })).filter(
+      (r) => r.session_pseudo_id === pseudo,
+    );
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0].comments).toBe('My name is Sarah and it helped');
+    expect(Object.keys(legacy[0])).not.toContain('comments_withheld');
+    expect(gated).toHaveLength(1);
+    expect(gated[0].comments).toBe('');
+    expect(gated[0].comments_withheld).toBe('raw_derived_not_redacted');
+  });
+
+  it('the Data Retention breakdown counts sessions and messages by reason, and a clean session not at all', async () => {
+    const b = await getUnverifiedSessionBreakdown();
+    // The scratch database holds only this file's sessions.
+    expect(b.sessions).toBe(2);
+    expect(b.sessionsStillCrisisFlagged).toBe(1);
+    const expectedMessages: Record<string, number> = {};
+    for (const [, s] of HELD) expectedMessages[s.expected!] = (expectedMessages[s.expected!] ?? 0) + 1;
+    expectedMessages.leak_check_pending += 1; // the flagged session's row
+    expect(b.messagesByReason).toEqual({
+      redaction_failed: 0,
+      redaction_pending: 0,
+      leak_check_pending: 0,
+      leak_check_errored: 0,
+      leak_flagged: 0,
+      legacy_unverified: 0,
+      ...expectedMessages,
+    });
+    expect(b.sessionsByReason.leak_check_pending).toBe(2);
+    expect(b.sessionsByReason.legacy_unverified).toBe(1);
+    expect(b.sessionsByReason.leak_flagged).toBe(1);
+    expect(b.oldestEndedAt).not.toBeNull();
+    // A session that ended a moment ago is not counted yet.
+    expect((await getUnverifiedSessionBreakdown(60 * 24)).sessions).toBe(0);
+  });
+
+  it('the recheck listing: errored rows only by default; with includeUnchecked also the leak_check_pending ones', async () => {
+    const names = (rows: Array<{ message_id: number }>) =>
+      rows.map((r) => Object.keys(ids).find((n) => ids[n] === r.message_id)!).sort();
+    expect(names(await listErroredLeakChecks({ sessionId }))).toEqual(['errored', 'outage284']);
+    const expected = Object.entries(SHAPES)
+      .filter(([, s]) => s.expected === 'leak_check_pending' || s.expected === 'leak_check_errored')
+      .map(([name]) => name)
+      .sort();
+    expect(names(await listErroredLeakChecks({ sessionId, includeUnchecked: true }))).toEqual(expected);
+  });
+
+  it('session gate states: status and the crisis flag, missing sessions absent', async () => {
+    const states = await getSessionGateStates([sessionId, flaggedSessionId, 'no-such-session']);
+    expect(states.get(sessionId)).toEqual({ status: 'ended', crisisFlagged: false });
+    expect(states.get(flaggedSessionId)).toEqual({ status: 'ended', crisisFlagged: true });
+    expect(states.has('no-such-session')).toBe(false);
+  });
+
+  it('duty is read from the audit: off by default, on after a start, off after an end, and lapsed when old', async () => {
+    expect(await getMonitoringDuty(staffId)).toEqual({ onDuty: false, since: null, expiresAt: null });
+    await recordMonitoringDuty(staffId, 'researcher', 'monitoring_duty_start', {});
+    const on = await getMonitoringDuty(staffId);
+    expect(on.onDuty).toBe(true);
+    expect(new Date(on.expiresAt!).getTime() - new Date(on.since!).getTime()).toBe(8 * 3600_000);
+    await recordMonitoringDuty(staffId, 'researcher', 'monitoring_duty_end', {});
+    expect((await getMonitoringDuty(staffId)).onDuty).toBe(false);
+    // A start from nine hours ago has lapsed.
+    await q(`DELETE FROM data_access_log WHERE accessed_by = $1`, [staffId]);
+    await q(
+      `INSERT INTO data_access_log (accessed_by, role, action, created_at)
+       VALUES ($1, 'researcher', 'monitoring_duty_start', NOW() - interval '9 hours')`,
+      [staffId],
+    );
+    expect((await getMonitoringDuty(staffId)).onDuty).toBe(false);
+    // Another account's declaration is not mine.
+    await recordMonitoringDuty(userId, 'researcher', 'monitoring_duty_start', {});
+    expect((await getMonitoringDuty(staffId)).onDuty).toBe(false);
+    await q(`DELETE FROM data_access_log WHERE accessed_by = $1`, [userId]);
+  });
+
+  it('legacy notable moments: listed without text; re-queued through a redactor and the check, then served', async () => {
+    const rows = await listLegacyNotableMoments({ sessionId });
+    expect(rows.map((r) => r.message_id)).toEqual([ids.legacyNotableMoment]);
+    expect(JSON.stringify(rows)).not.toContain('Sarah');
+
+    const redact = vi.fn(async (items: Array<{ id: number; content: string | null }>) => {
+      expect(items[0].content).toContain('Sarah');
+      return new Map(items.map((i) => [i.id, '[disclosure] [REDACTED: NAME] told me about her brother']));
+    });
+    const verify = vi.fn(async (_sid: string, items: Array<{ id: number; text: string }>) => {
+      for (const i of items) {
+        await q(
+          `UPDATE messages SET metadata = metadata || jsonb_build_object('redaction_check', $1::jsonb) WHERE message_id = $2`,
+          [
+            JSON.stringify({
+              status: 'checked',
+              p_leak: 0.01,
+              flagged: false,
+              ...CHECK,
+              checked_at: new Date().toISOString(),
+            }),
+            i.id,
+          ],
+        );
+      }
+      return { checked: items.length, flagged: 0, errored: 0 };
+    });
+    const summary = await requeueLegacyNotableMoments(rows, redact, verify);
+    expect(summary).toMatchObject({ sessions: 1, redacted: 1, notRedacted: 0, failedSessions: 0, checked: 1 });
+    const after = await q(
+      `SELECT content, content_redacted, ${redactionHoldReasonSql()} AS reason FROM messages WHERE message_id = $1`,
+      [ids.legacyNotableMoment],
+    );
+    expect(after.rows[0].content_redacted).toBe('[disclosure] [REDACTED: NAME] told me about her brother');
+    expect(after.rows[0].content).toContain('Sarah'); // the raw column is not touched
+    expect(after.rows[0].reason).toBeNull();
+    expect(await listLegacyNotableMoments({ sessionId })).toEqual([]);
+  });
+
+  it('a redactor that fails leaves the row exactly as it was', async () => {
+    await q(
+      `UPDATE messages SET content_redacted = content, metadata = metadata - 'redaction_check' - 'redacted_at' WHERE message_id = $1`,
+      [ids.legacyNotableMoment],
+    );
+    const rows = await listLegacyNotableMoments({ sessionId });
+    expect(rows).toHaveLength(1);
+    const verify = vi.fn();
+    const summary = await requeueLegacyNotableMoments(
+      rows,
+      async () => {
+        throw new Error('404 model not found');
+      },
+      verify,
+    );
+    expect(summary).toMatchObject({ redacted: 0, failedSessions: 1 });
+    expect(verify).not.toHaveBeenCalled();
+    expect(await listLegacyNotableMoments({ sessionId })).toHaveLength(1);
+  });
+});

@@ -495,7 +495,7 @@ admin **Data Access** view (Research nav group, researcher-only) and the
 
 | Table | Written by | Read by |
 | --- | --- | --- |
-| `data_access_log` (091) — transcript views, recording streams, exports, and `audit_log_view` self-audit rows | `logDataAccess` in `src/server/db/accessLog.queries.ts` (fire-and-forget) | `listDataAccessLog`, `getParticipantAccessHistory` (same module) |
+| `data_access_log` (091) — transcript views, recording streams, exports, `audit_log_view` self-audit rows, and `monitoring_duty_start` / `monitoring_duty_end` (a researcher's safety-monitoring duty, written by `recordMonitoringDuty` in `redactionGate.queries.ts`, awaited; `docs/data-access-boundary.md` section 8) | `logDataAccess` in `src/server/db/accessLog.queries.ts` (fire-and-forget) | `listDataAccessLog`, `getParticipantAccessHistory` (same module) |
 | `redaction_review_log` (091) — approved/corrected per sampled message | `updateRedactedContent`, `recordRedactionApproval` in `redaction.queries.ts` | `listRedactionReviewLog` (same module) |
 | `assistant_audit` (092) — one row per admin-assistant turn, tools + row counts, never payloads | `services/assistant.service.ts` | `listAssistantAudit` in `assistantAudit.queries.ts` |
 | `caseload_audit_log` — assignments, invites, work-queue actions | `insertCaseloadAudit` in `caseload.queries.ts` | `listCaseloadAudit` (same module) |

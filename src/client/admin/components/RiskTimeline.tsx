@@ -20,6 +20,8 @@ import {
   type AssessmentStatus,
 } from '../../../shared/sessionIntegrity';
 import { UNKNOWN_BADGE_CLASS } from './IntegrityBadges';
+import { RawDerivedWithheldNote } from './RedactionWithheld';
+import type { RedactionWithheldMarker } from '../../../shared/researcherRedactionGate';
 import type { IntegrityEvent, SessionIntegrity } from './SessionIntegrityPanel';
 
 export interface RiskEntry {
@@ -38,6 +40,9 @@ export interface RiskEntry {
     llm_error?: string;
   } | null;
   calculated_at: string;
+  /** Researcher redaction gate: the assessor's reasoning and matched phrases
+   *  exist and were not sent. */
+  redaction_withheld?: RedactionWithheldMarker | null;
 }
 
 /** One point of the timeline: a scored turn, or an unknown one. */
@@ -371,6 +376,7 @@ export default function RiskTimeline({ sessionId }: RiskTimelineProps) {
                     {f.keywords && f.keywords.length > 0 && (
                       <p className="text-xs text-gray-400 mt-0.5">keywords: {f.keywords.join(', ')}</p>
                     )}
+                    <RawDerivedWithheldNote marker={e.redaction_withheld} />
                   </div>
                 );
               })}

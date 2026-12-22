@@ -28,6 +28,7 @@ export * from './crisis.queries.js';
 export * from './redaction.queries.js';
 // Ended sessions still without a redacted transcript (ai-therapist-485).
 export * from './redactionBacklog.queries.js';
+export * from './redactionGate.queries.js';
 export * from './accessLog.queries.js';
 // Clinician chart bundle reads (ai-therapist-199 item 3).
 export * from './clientChart.queries.js';

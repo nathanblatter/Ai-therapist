@@ -38,6 +38,8 @@ const ACTIONS = [
   'worksheet_review',
   'semantic_search',
   'config_flag_change',
+  'monitoring_duty_start',
+  'monitoring_duty_end',
 ];
 
 interface Column<Row> {

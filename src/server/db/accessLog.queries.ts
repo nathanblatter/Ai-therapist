@@ -28,7 +28,12 @@ export type DataAccessAction =
    *  where staff questions and study data are sent, kept in the same log so
    *  one screen and the IRB packet show it. Written inside the transaction
    *  that changes the flag, not through logDataAccess. */
-  | 'config_flag_change';
+  | 'config_flag_change'
+  /** A researcher declared, or ended, safety-monitoring duty (harness PRD R3,
+   *  db/redactionGate.queries.ts). The rows are also the duty state, so they
+   *  are written awaited by recordMonitoringDuty, not through logDataAccess. */
+  | 'monitoring_duty_start'
+  | 'monitoring_duty_end';
 
 export interface DataAccessLogInput {
   /** userid of the account performing the access (null if unknown). */
@@ -88,6 +93,8 @@ export const DATA_ACCESS_ACTIONS: readonly DataAccessAction[] = [
   'worksheet_review',
   'semantic_search',
   'config_flag_change',
+  'monitoring_duty_start',
+  'monitoring_duty_end',
 ] as const;
 
 export function isDataAccessAction(value: unknown): value is DataAccessAction {

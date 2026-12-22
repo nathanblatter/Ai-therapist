@@ -14,6 +14,10 @@ const m = vi.hoisted(() => ({
   getSidebandConnectionsByIds: vi.fn(),
   insertMessagesBatch: vi.fn(),
   getCaseloadClientIds: vi.fn(),
+  // The researcher redaction gate's reads (harness PRD R3).
+  getSystemConfigByKey: vi.fn(),
+  getMonitoringDuty: vi.fn(),
+  getSessionGateStates: vi.fn(),
   canAdminAccessSessionLive: vi.fn(),
   orgIdFor: vi.fn(),
   joinStaffRooms: vi.fn(),
@@ -33,6 +37,12 @@ vi.mock('../db/index.js', () => ({
   getSidebandConnectionsByIds: m.getSidebandConnectionsByIds,
   insertMessagesBatch: m.insertMessagesBatch,
   getCaseloadClientIds: m.getCaseloadClientIds,
+  getSystemConfigByKey: m.getSystemConfigByKey,
+  getMonitoringDuty: m.getMonitoringDuty,
+  getSessionGateStates: m.getSessionGateStates,
+  recordMonitoringDuty: vi.fn(),
+  MONITORING_DUTY_START: 'monitoring_duty_start',
+  MONITORING_DUTY_END: 'monitoring_duty_end',
 }));
 vi.mock('../middleware/caseload.js', () => ({ canAdminAccessSessionLive: m.canAdminAccessSessionLive }));
 vi.mock('../middleware/org.js', () => ({ orgIdFor: m.orgIdFor }));
@@ -255,6 +265,105 @@ describe('session:join', () => {
     anon.emit('session:leave', { sessionId: 'sess-own' });
     await flush(anon);
     expect(roomsOf(anon)).toEqual([]);
+  });
+});
+
+// Researcher redaction gate (harness PRD R3): the session room carries live
+// unredacted transcripts. Switch off (every test above): a researcher joins
+// as before. Switch on: only for a crisis-flagged session, or an active one
+// while on declared safety-monitoring duty.
+describe('session:join under the researcher redaction gate', () => {
+  const GATE_ON = { config_value: { enabled: true } };
+  const state = (status: string, crisisFlagged: boolean) => new Map([['sess-a', { status, crisisFlagged }]]);
+  const OFF_DUTY = { onDuty: false, since: null, expiresAt: null };
+  const ON_DUTY = { onDuty: true, since: 'a', expiresAt: 'b' };
+
+  async function join(account: string) {
+    const c = await client(account);
+    const denied = collect(c, 'session:join-denied');
+    c.emit('session:join', { sessionId: 'sess-a' });
+    await flush(c);
+    return { joined: roomsOf(c).includes('session:sess-a'), denied };
+  }
+
+  it('switch off: a researcher joins an active session with no duty, and nothing about duty is read', async () => {
+    m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: false } });
+    const { joined, denied } = await join('researcher');
+    expect(joined).toBe(true);
+    expect(denied).toEqual([]);
+    expect(m.getMonitoringDuty).not.toHaveBeenCalled();
+    expect(m.getSessionGateStates).not.toHaveBeenCalled();
+  });
+
+  it('a switch that cannot be read is off', async () => {
+    m.getSystemConfigByKey.mockRejectedValue(new Error('db down'));
+    expect((await join('researcher')).joined).toBe(true);
+  });
+
+  it('switch on, active session, not on duty: refused, and told why', async () => {
+    m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    m.getMonitoringDuty.mockResolvedValue(OFF_DUTY);
+    m.getSessionGateStates.mockResolvedValue(state('active', false));
+    const { joined, denied } = await join('researcher');
+    expect(joined).toBe(false);
+    expect(denied).toEqual([{ sessionId: 'sess-a', reason: 'monitoring_duty_required' }]);
+    expect(m.getMonitoringDuty).toHaveBeenCalledWith(3);
+  });
+
+  it('switch on, active session, on declared duty: joins', async () => {
+    m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    m.getMonitoringDuty.mockResolvedValue(ON_DUTY);
+    m.getSessionGateStates.mockResolvedValue(state('active', false));
+    expect((await join('researcher')).joined).toBe(true);
+  });
+
+  it('responder exception: a crisis-flagged session is joined without duty', async () => {
+    m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    m.getMonitoringDuty.mockResolvedValue(OFF_DUTY);
+    m.getSessionGateStates.mockResolvedValue(state('active', true));
+    expect((await join('researcher')).joined).toBe(true);
+  });
+
+  it('a failed duty read refuses an unflagged session and still admits a flagged one', async () => {
+    m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    m.getMonitoringDuty.mockRejectedValue(new Error('db down'));
+    m.getSessionGateStates.mockResolvedValue(state('active', false));
+    expect((await join('researcher')).joined).toBe(false);
+    m.getSessionGateStates.mockResolvedValue(state('active', true));
+    expect((await join('researcher')).joined).toBe(true);
+  });
+
+  it('a session state that cannot be read is a refusal', async () => {
+    m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    m.getMonitoringDuty.mockResolvedValue(ON_DUTY);
+    m.getSessionGateStates.mockRejectedValue(new Error('db down'));
+    expect((await join('researcher')).joined).toBe(false);
+  });
+
+  it('a therapist is never subject to it', async () => {
+    m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    const { joined, denied } = await join('therapist');
+    expect(joined).toBe(true);
+    expect(denied).toEqual([]);
+    expect(m.getMonitoringDuty).not.toHaveBeenCalled();
+  });
+
+  it('the caseload and organization rule still comes first', async () => {
+    m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    m.getMonitoringDuty.mockResolvedValue(ON_DUTY);
+    m.getSessionGateStates.mockResolvedValue(state('active', true));
+    m.canAdminAccessSessionLive.mockResolvedValue(false);
+    const { joined, denied } = await join('researcher');
+    expect(joined).toBe(false);
+    expect(denied).toEqual([]); // silent, as before: existence is not confirmed
+  });
+
+  it('a participant joining their own session is untouched', async () => {
+    m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    const anon = await client('anon');
+    anon.emit('session:join', { sessionId: 'sess-own' });
+    await flush(anon);
+    expect(roomsOf(anon)).toEqual(['session:sess-own']);
   });
 });
 

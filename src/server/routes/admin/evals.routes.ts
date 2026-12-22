@@ -34,6 +34,8 @@ import {
 } from '../../db/index.js';
 
 import { summariseSessionFeatures } from '../../services/sessionFeatures.js';
+import { researcherViewOfSession } from '../../services/researcherRedactionGate.service.js';
+import { gateSessionEval } from '../../utils/researcherGateScrub.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('evalsRoutes');
@@ -67,6 +69,10 @@ async function mayAccessQueueRow(req: Request, row: RatingQueueRow): Promise<boo
     caseworkerPolicy: 'deny',
     callerOrgId: await orgIdFor(req),
   });
+}
+
+function gateCaller(req: Request): { role: string | undefined; userId: number | undefined } {
+  return { role: req.session.userRole, userId: req.session.userId };
 }
 
 const QUEUE_STATUSES: ReadonlySet<string> = new Set(['queued', 'in_progress', 'rated', 'skipped', 'open']);
@@ -164,6 +170,17 @@ export default function evalsRoutes(): Router {
             queue,
           });
         }
+        // Researcher redaction gate (harness PRD R3; a no-op unless the
+        // switch is on and the caller is a researcher): the judge read the
+        // raw transcript, so its rationales and comments are withheld and the
+        // scores kept, unless the session is open for response.
+        if (!(await researcherViewOfSession(gateCaller(req), req.params.sessionId)).legacy) {
+          return res.json({
+            eval: gateSessionEval(evalRow as unknown as Record<string, unknown>),
+            blind: false,
+            queue,
+          });
+        }
         res.json({ eval: evalRow, blind: false, queue });
       } catch (err) {
         log.error({ err }, 'Failed to fetch session eval');
@@ -189,6 +206,9 @@ export default function evalsRoutes(): Router {
           return res.status(400).json({
             error: 'Session could not be evaluated (not found, not ended, or empty transcript)',
           });
+        }
+        if (!(await researcherViewOfSession(gateCaller(req), sessionId)).legacy) {
+          return res.json({ eval: gateSessionEval(row as unknown as Record<string, unknown>) });
         }
         res.json({ eval: row });
       } catch (err) {

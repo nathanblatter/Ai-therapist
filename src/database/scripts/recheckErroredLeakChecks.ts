@@ -2,8 +2,14 @@
 // and optionally run the leak check over them again.
 //
 // Usage:
-//   npx tsx src/database/scripts/recheckErroredLeakChecks.ts [--session <id>] [--limit <n>] [--include-reviewed]
-//   npx tsx src/database/scripts/recheckErroredLeakChecks.ts --requeue [--session <id>] [--limit <n>]
+//   npx tsx src/database/scripts/recheckErroredLeakChecks.ts [--session <id>] [--limit <n>] [--include-reviewed] [--include-unchecked]
+//   npx tsx src/database/scripts/recheckErroredLeakChecks.ts --requeue [--session <id>] [--limit <n>] [--include-unchecked]
+//
+// --include-unchecked (harness PRD R3) adds the rows no leak check has run on
+// at all, or not since their last edit. The researcher redaction gate
+// withholds those as `leak_check_pending` and nothing else ever checks them
+// (the check runs once, when a session's redaction completes), so this is how
+// a backlog of never-checked rows is cleared before the gate is turned on.
 //
 // Default is LIST ONLY: no OpenAI call and no write. It prints how many
 // errored rows there are (the ai-therapist-284 outage rows included: they
@@ -37,6 +43,9 @@ const usd = (n: number) => `$${n.toFixed(n < 0.01 ? 6 : n < 1 ? 4 : 2)}`;
 async function main() {
   const requeue = process.argv.includes('--requeue');
   const includeReviewed = process.argv.includes('--include-reviewed');
+  // Harness PRD R3: also the rows no leak check has run on (or not since an
+  // edit), which the researcher redaction gate withholds as pending.
+  const includeUnchecked = process.argv.includes('--include-unchecked');
   const sessionId = getArg('--session') ?? null;
   const limitArg = getArg('--limit');
   const limit = limitArg === undefined ? null : Number(limitArg);
@@ -46,10 +55,10 @@ async function main() {
     return;
   }
 
-  const rows = await listErroredLeakChecks({ includeReviewed, sessionId, limit });
+  const rows = await listErroredLeakChecks({ includeReviewed, includeUnchecked, sessionId, limit });
   const s = summarizeErrored(rows);
   console.log(
-    `[LeakRecheck] ${s.total} redacted message(s) with an errored leak check` +
+    `[LeakRecheck] ${s.total} redacted message(s) with an errored leak check${includeUnchecked ? ' or none at all' : ''}` +
       (includeReviewed ? ` (${s.reviewed} already reviewed)` : ' (unreviewed)') +
       ` across ${s.sessions} session(s)` +
       (s.total ? `; messages from ${s.firstMessageAt} to ${s.lastMessageAt}` : ''),

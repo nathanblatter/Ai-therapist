@@ -14,6 +14,8 @@
 import { useState, useEffect, useCallback } from 'react';
 import { getJson } from '../../shared/http';
 import { ChevronDown, ChevronRight, CheckSquare } from 'react-feather';
+import { RawDerivedWithheldNote } from './RedactionWithheld';
+import type { RedactionWithheldMarker } from '../../../shared/researcherRedactionGate';
 
 export type RiskBand = 'none' | 'low' | 'moderate' | 'high' | 'imminent';
 
@@ -23,6 +25,8 @@ interface LadderStep {
   step: string;
   /** Absent for summary-tier viewers. */
   answer?: string;
+  /** Researcher redaction gate: the answer exists and was not sent. */
+  redaction_withheld?: RedactionWithheldMarker | null;
   risk_band: RiskBand;
   sequence: number;
   created_at: string;
@@ -140,6 +144,8 @@ function LadderBody({ ladder, onViewSession }: { ladder: Ladder; onViewSession?:
             </div>
             {step.answer ? (
               <p className="text-xs text-gray-600 mt-0.5">&ldquo;{step.answer}&rdquo;</p>
+            ) : step.redaction_withheld ? (
+              <RawDerivedWithheldNote marker={step.redaction_withheld} />
             ) : (
               <p className="text-xs text-gray-400 mt-0.5 italic">Answer text is restricted at your access level.</p>
             )}
