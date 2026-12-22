@@ -90,6 +90,13 @@ import OpeningContractScreen, { HowThisWorksLink } from './OpeningContractScreen
 import SessionEndingHeader, { StartFailedNotice } from './SessionEndingScreen';
 import { createParticipantSocket } from '../lib/participantSocket';
 import {
+  mayReturnToVoice,
+  recordHandoffFallback,
+  requestChatSession,
+  requestHandoffChat,
+  sendChatMessage,
+} from '../lib/chatSession';
+import {
   createCaptionRows,
   createGrokCall,
   detectVoiceBackend,
@@ -136,11 +143,9 @@ import {
   closeDisposition,
   crisisEmergencyMarksCrisis,
   eligibilityGoodbyeFinished,
-  HANDOFF_START_TIMEOUT_MS,
   handoffReasonFromClose,
   isModerationStop,
   nextRecoveryStep,
-  readHandoffStart,
   recoveryScreenMayClose,
   runVoiceReturn,
   startInterimSpeech,
@@ -1141,68 +1146,29 @@ export default function App() {
     try {
       // Send the current language picker value (request body wins server-side)
       // so it also applies for anonymous participants without saved prefs.
-      const response = await fetch('/api/chat/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language: sessionSettings.language, checkin }),
-      });
-
-      // Check for rate limiting errors
-      if (response.status === 429) {
-        const errorData = await response.json().catch(() => null);
-        console.warn('Rate limit exceeded:', errorData);
-        showSessionLimit(errorData);
-        setIsConnecting(false);
-        return;
+      const answer = await requestChatSession({ language: sessionSettings.language, checkin });
+      if (answer.kind !== 'created') {
+        switch (answer.kind) {
+          case 'session_limit':
+            showSessionLimit(answer.body);
+            break;
+          case 'quiet_hours':
+            setQuietHours({ blocksYou: true, ...answer.quietHours });
+            break;
+          case 'study_status':
+            setStudyStatusBlock(answer.status);
+            break;
+          case 'unavailable':
+            toast.error(answer.message);
+            break;
+          case 'already_active':
+            toast.warning('You already have an active session. Please end it before starting a new one.');
+            break;
+        }
+        return; // startSession clears isConnecting
       }
 
-      // Quiet hours (server-enforced): swap to the overnight screen. This
-      // branch is terminal for ANY 403 — the body is consumed here, so
-      // falling through to the response.json() below would double-read it.
-      if (response.status === 403) {
-        const errorData = await response.json().catch(() => null);
-        if (errorData?.error === 'quiet_hours') {
-          setQuietHours({ blocksYou: true, ...errorData.quietHours });
-          setIsConnecting(false);
-          return;
-        }
-        if (errorData?.error === 'study_status') {
-          setStudyStatusBlock(errorData.studyStatus === 'paused' ? 'paused' : 'withdrawn');
-          setIsConnecting(false);
-          return;
-        }
-        if (errorData?.error === 'identifier_blocked') {
-          setStudyStatusBlock('access_blocked');
-          setIsConnecting(false);
-          return;
-        }
-        throw new Error(errorData?.message || 'Chat session start was forbidden (403)');
-      }
-
-      // Any other failure (a 500, or a 503 when the database did not answer
-      // in time) is a failed start with a retry message, never a "session"
-      // with no id (ai-therapist-366).
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => null);
-        if (response.status === 503 && typeof errorData?.message === 'string') {
-          toast.error(errorData.message);
-          setIsConnecting(false);
-          return;
-        }
-        throw new Error(`Chat session start failed (${response.status})`);
-      }
-
-      const data = await response.json();
-      console.log('Chat session started:', data);
-
-      // Check if session already exists (idempotency check)
-      if (data.alreadyActive) {
-        toast.warning('You already have an active session. Please end it before starting a new one.');
-        console.warn('Active session already exists:', data.sessionId);
-        return;
-      }
-
-      const newSessionId = data.sessionId;
+      const newSessionId = answer.sessionId;
       setSessionId(newSessionId);
       setSessionType('chat');
       setIsSessionActive(true);
@@ -1219,10 +1185,7 @@ export default function App() {
         {
           id: crypto.randomUUID(),
           role: 'assistant',
-          text:
-            typeof data.opening === 'string' && data.opening
-              ? data.opening
-              : getPreambleForLanguage(sessionSettings.language, false),
+          text: answer.opening ?? getPreambleForLanguage(sessionSettings.language, false),
         },
       ]);
 
@@ -1392,28 +1355,7 @@ export default function App() {
   ) {
     setModerationRecovery('text');
     const requestedAt = performance.now();
-    const cut = { voiceSessionId, reason };
-    const request = (async () => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), HANDOFF_START_TIMEOUT_MS);
-      try {
-        const response = await fetch('/api/chat/start', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            language: sessionSettings.language,
-            continued_from: voiceSessionId,
-            handoff_reason: reason,
-          }),
-          signal: controller.signal,
-        });
-        return readHandoffStart(response.status, await response.json().catch(() => null), undefined, cut);
-      } catch (error) {
-        return readHandoffStart(0, null, error instanceof Error ? error.message : String(error), cut);
-      } finally {
-        clearTimeout(timer);
-      }
-    })();
+    const request = requestHandoffChat(sessionSettings.language, { voiceSessionId, reason });
     if (localTeardown) await localTeardown;
     const outcome = await request;
 
@@ -1459,16 +1401,9 @@ export default function App() {
         { where: 'handoff_without_details', message: 'chat start returned no hand-off; crisis wording used' },
         voiceSessionId,
       );
-      void fetch('/api/chat/handoff-fallback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: outcome.sessionId, ...fallback }),
-      })
-        .then(async (res) => {
-          const body = (await res.json().catch(() => null)) as { recorded?: unknown } | null;
-          if (res.ok && body?.recorded === true && handoffFallbackRef.current === fallback) {
-            handoffFallbackRef.current = null;
-          }
+      void recordHandoffFallback(outcome.sessionId, fallback)
+        .then((recorded) => {
+          if (recorded && handoffFallbackRef.current === fallback) handoffFallbackRef.current = null;
         })
         .catch((err: unknown) =>
           console.error('[Live] Hand-off fallback not recorded yet; retrying with the next message:', err),
@@ -1520,14 +1455,7 @@ export default function App() {
     setReturningToVoice(true);
     try {
       const outcome = await runVoiceReturn({
-        checkAllowed: async () => {
-          const res = await fetch('/api/chat/voice-return', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId: chatSessionId }),
-          });
-          return res.ok && ((await res.json()) as { allowed?: boolean }).allowed === true;
-        },
+        checkAllowed: () => mayReturnToVoice(chatSessionId),
         startVoice: async () => {
           // The continuation exemption (`resume_from`) is a GPT-Live start.
           if ((await detectVoiceBackend()) === 'grok') return false;
@@ -3582,65 +3510,26 @@ export default function App() {
       // says it has recorded it (see continueInChat).
       const pendingFallback = handoffFallbackRef.current;
       try {
-        const response = await fetch('/api/chat/message', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId,
-            message,
-            ...(pendingFallback ? { handoff_fallback: pendingFallback } : {}),
-          }),
-        });
-
-        if (response.status === 403) {
-          const errorData = await response.json().catch(() => null);
-          if (errorData?.error === 'identifier_blocked') {
-            setStudyStatusBlock('access_blocked');
-            return;
-          }
+        const answer = await sendChatMessage(sessionId, message, pendingFallback);
+        if (answer.kind === 'access_blocked') {
+          setStudyStatusBlock('access_blocked');
+          return;
         }
-        // The session's context could not be rebuilt after a server restart
-        // (ai-therapist-222). Show the server's copy rather than the generic
-        // retry line — retrying will never work for this session.
-        if (response.status === 409) {
-          const errorData = await response.json().catch(() => null);
-          if (errorData?.error === 'session_unavailable') {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: crypto.randomUUID(),
-                role: 'system',
-                text: errorData.message || 'This conversation is no longer available. Please start a new session.',
-              },
-            ]);
-            return;
-          }
+        // The server's copy rather than the generic retry line below.
+        if (answer.kind === 'notice') {
+          setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: 'system', text: answer.text }]);
+          return;
         }
-        // The database did not answer in time (ai-therapist-366): the
-        // server's retry message, which also carries the crisis line.
-        if (response.status === 503) {
-          const errorData = await response.json().catch(() => null);
-          if (errorData?.error === 'database_unavailable' && typeof errorData.message === 'string') {
-            setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: 'system', text: errorData.message }]);
-            return;
-          }
-        }
-        if (!response.ok) {
-          throw new Error('Failed to send message');
-        }
-
-        const data = await response.json();
 
         // Add AI response to UI
-        setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: 'assistant', text: data.response }]);
+        setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: 'assistant', text: answer.text }]);
         // Whether a new voice call may be offered now: the server's answer,
         // recomputed on every turn of a hand-off chat.
-        const handoffReply = data.handoff as { voiceReturnAllowed?: unknown; recorded?: unknown } | undefined;
-        if (typeof handoffReply?.voiceReturnAllowed === 'boolean') {
-          const voiceReturn = handoffReply.voiceReturnAllowed;
+        const voiceReturn = answer.voiceReturnAllowed;
+        if (voiceReturn !== null) {
           setHandoff((prev) => (prev ? { ...prev, voiceReturnAllowed: voiceReturn } : prev));
         }
-        if (handoffReply?.recorded === true && handoffFallbackRef.current === pendingFallback) {
+        if (answer.fallbackRecorded && handoffFallbackRef.current === pendingFallback) {
           handoffFallbackRef.current = null;
         }
 
@@ -3651,15 +3540,13 @@ export default function App() {
         // or teardown-related names are skipped gracefully. The server sends
         // only the overlays the call's outcome allows (shared/toolOverlayPolicy.ts);
         // `unconfirmed` marks a safety plan whose save did not confirm.
-        const toolEvents = (data.toolEvents ?? []) as Array<{ name: string; args?: unknown; unconfirmed?: boolean }>;
-        for (const ev of toolEvents) {
-          if (ev.name === 'end_session' || ev.name === 'stopSession') continue;
+        for (const ev of answer.toolEvents) {
           const fn = (
             fns as Record<string, ((args: unknown, opts?: { unconfirmed?: boolean }) => Promise<unknown>) | undefined>
           )[ev.name];
           if (fn === undefined) continue;
           try {
-            await fn(ev.args ?? {}, { unconfirmed: ev.unconfirmed === true });
+            await fn(ev.args, { unconfirmed: ev.unconfirmed });
           } catch (err) {
             console.error(`[Chat] Failed to render tool overlay ${ev.name}:`, err);
           }
@@ -3668,7 +3555,7 @@ export default function App() {
         // Age-eligibility end (ai-therapist-106): the server ended the session
         // and authored the goodbye above. Run the normal teardown UI path
         // (stopSession re-POSTs /api/chat/end, which is idempotent).
-        if (data.sessionEnded) {
+        if (answer.sessionEnded) {
           endCauseRef.current.note('eligibility_end');
           await stopSession();
         }

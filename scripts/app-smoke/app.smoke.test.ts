@@ -18,7 +18,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CHAT_OPENING, HANDOFF_OPENING, StubServer, Vendor, type Scenario } from './harness';
+import { CHAT_OPENING, HANDOFF_OPENING, StubServer, Vendor, type Reply, type Scenario } from './harness';
+import { HANDOFF_CRISIS_FIRST_MESSAGE } from '../../src/shared/textHandoff';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-smoke-'));
@@ -202,6 +203,72 @@ describe('chat', () => {
     await until(() => expect(stub.socketEvents.some((e) => e.event === 'session:leave')).toBe(true));
     expectClean();
   });
+
+  it('says what went wrong with a message, shows tool cards, and closes when the server ends the session', async () => {
+    const answers: Reply[] = [
+      { status: 500, json: {} },
+      { status: 503, json: { error: 'database_unavailable', message: 'Smoke: try again shortly.' } },
+      { status: 409, json: { error: 'session_unavailable', message: 'Smoke: this conversation is gone.' } },
+      {
+        json: {
+          response: 'Here are some numbers.',
+          toolEvents: [{ name: 'end_session' }, { name: 'unknown_tool' }, { name: 'show_resource_card', args: {} }],
+        },
+      },
+      { json: { response: 'Goodbye for now.', sessionEnded: true } },
+    ];
+    await start({ features: { voice_enabled: false }, replies: { 'POST /api/chat/message': () => answers.shift()! } });
+    await text(CHAT_OPENING);
+    const id = await sessionStartId();
+
+    await sendTyped('one');
+    await text('Error: Failed to send message. Please try again.');
+    await until(() =>
+      expect(stub.to('POST', '/api/client-events').map((r) => r.body)).toContainEqual(
+        expect.objectContaining({
+          kind: 'chat_send_failed',
+          sessionId: id,
+          detail: { where: 'message', message: 'Failed to send message' },
+        }),
+      ),
+    );
+    await sendTyped('two');
+    await text('Smoke: try again shortly.');
+    await sendTyped('three');
+    await text('Smoke: this conversation is gone.');
+    expect(await page.getByText('Error: Failed to send message').count()).toBe(1);
+    await sendTyped('four');
+    await text('Here are some numbers.');
+    await closeCrisisCard();
+    expect(stub.to('POST', '/api/chat/end')).toEqual([]); // the end_session tool event is not the browser's to run
+    await sendTyped('five');
+    await text('Session complete');
+    expect(stub.to('POST', '/api/chat/end').map((r) => r.body)).toMatchObject([
+      { sessionId: id, cause: 'eligibility_end' },
+    ]);
+    expectClean();
+  });
+
+  it('shows why a start was refused, and starts on the next try', async () => {
+    const refusals: Reply[] = [
+      { status: 503, json: { message: 'Smoke: the server is busy.' } },
+      { json: { alreadyActive: true, sessionId: 'someone_elses' } },
+      { status: 403, json: { error: 'quiet_hours', quietHours: { startHour: 22, endHour: 6 } } },
+    ];
+    const tryAgain = async () => {
+      await page.getByRole('button', { name: 'Start new therapy session' }).click();
+      await page.getByRole('button', { name: 'Start session', exact: true }).click();
+    };
+    await start({ features: { voice_enabled: false }, replies: { 'POST /api/chat/start': () => refusals.shift()! } });
+    await text('Smoke: the server is busy.');
+    await tryAgain();
+    await text('You already have an active session.');
+    await tryAgain();
+    await dialog('The app is resting overnight').waitFor();
+    expect(stub.socketEvents.filter((e) => e.event === 'session:join')).toEqual([]);
+    expect(stub.to('POST', '/api/chat/end')).toEqual([]);
+    expectClean();
+  });
 });
 
 describe('GPT-Live', () => {
@@ -287,6 +354,45 @@ describe('GPT-Live', () => {
     await page.getByRole('button', { name: 'Yes', exact: true }).click();
     await text('Smoke reply to: Yes');
     expect(await page.evaluate('window.sawEndScreen')).toBe(false);
+    await expectReleased(1);
+    expectClean();
+  });
+
+  it('words the hand-off itself when the server says nothing about it, until the server has recorded that', async () => {
+    let recorded = false;
+    await start({
+      replies: {
+        'POST /api/chat/start': () => ({ json: { sessionId: 'smoke_chat_bare' } }),
+        'POST /api/chat/handoff-fallback': () => ({ status: 503, json: {} }),
+        'POST /api/chat/message': () => ({ json: { response: 'I am listening.', handoff: { recorded } } }),
+      },
+    });
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await vendor.send(id, { type: 'session.closed', reason: 'content' });
+    await text(HANDOFF_CRISIS_FIRST_MESSAGE);
+    await page.getByLabel('Crisis lines').waitFor();
+    await dialog("I'm still here").waitFor({ state: 'detached' });
+
+    const fallback = { continued_from: id, reason: 'content' };
+    await until(() =>
+      expect(stub.to('POST', '/api/chat/handoff-fallback').map((r) => r.body)).toEqual([
+        { sessionId: 'smoke_chat_bare', ...fallback },
+      ]),
+    );
+    const sent = async (message: string, count: number) => {
+      await sendTyped(message);
+      await until(async () => expect(await page.getByText('I am listening.').count()).toBe(count));
+    };
+    await sent('first', 1); // answered, but still not recorded: sent again with the next one
+    recorded = true;
+    await sent('second', 2);
+    await sent('third', 3);
+    expect(stub.to('POST', '/api/chat/message').map((r) => r.body)).toEqual([
+      { sessionId: 'smoke_chat_bare', message: 'first', handoff_fallback: fallback },
+      { sessionId: 'smoke_chat_bare', message: 'second', handoff_fallback: fallback },
+      { sessionId: 'smoke_chat_bare', message: 'third' },
+    ]);
     await expectReleased(1);
     expectClean();
   });
