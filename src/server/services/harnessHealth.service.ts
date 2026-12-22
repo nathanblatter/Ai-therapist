@@ -1,7 +1,8 @@
-// One health snapshot for the five components staff need to trust during a
+// One health snapshot for the components staff need to trust during a
 // session (PRD S3, "health strip"): the risk assessor, session redaction,
-// on-call paging, the voice vendor connection and the per-session version
-// record (PRD R1).
+// on-call paging, the voice vendor connection, the per-session version
+// record (PRD R1) and, since wave 3, the safety switches, the background
+// safety records and the background safety jobs.
 //
 // Each component keeps its own reading, in the pattern session redaction
 // established (redactionHealth.service: status, since when, error class);
@@ -16,6 +17,22 @@
 //   vendor         vendorHealth.vendorHealthSnapshot           process-local
 //   version_record sessionConfigRecord.sessionConfigRecordHealth  process-local:
 //                  whether the latest session start wrote its version record
+//   safety_switches utils/safetySwitches.safetySwitchHealth    process-local:
+//                  ok when every switch was read within its maximum age;
+//                  degraded names the switches that are stale or were never
+//                  read. Their values stay in force (last known good).
+//   safety_writes  utils/safetyWriteLoss.safetyWriteLossSnapshot  process-local:
+//                  background safety records that could not be written
+//                  (integrity events, crisis card rows, safety-tool
+//                  anomalies, data-access audit rows, camera grant events):
+//                  "N writes lost since <time>", degraded while any was lost
+//                  in the last hour.
+//   safety_jobs    this process's environment: a variable that switches off
+//                  page retries, the backstop sweep, the re-score sweep,
+//                  voice crisis detection or the safety records themselves.
+//                  They exist for the red-team harness and for tests; on a
+//                  server that serves this strip, any of them is degraded,
+//                  named.
 //
 // 'unknown' is a status of its own and is never folded into 'ok' (principle
 // 2): a process-local component that has seen no traffic since the process
@@ -36,11 +53,22 @@ import { vendorHealthSnapshot } from './vendorHealth.service.js';
 import { getPagingHealth } from './pagingHealth.service.js';
 import { sessionConfigRecordHealth } from './sessionConfigRecord.service.js';
 import { getRedactionBacklog } from '../db/redactionBacklog.queries.js';
+import { safetySwitchHealth } from '../utils/safetySwitches.js';
+import { safetyWriteLossSnapshot } from '../utils/safetyWriteLoss.js';
+import { clearComponentDegraded, raiseComponentDegraded } from './healthAlert.service.js';
 
 const log = createLogger('harnessHealth');
 
 export type HealthStatus = 'ok' | 'degraded' | 'unknown';
-export type HealthComponentName = 'risk_assessor' | 'redaction' | 'paging' | 'vendor' | 'version_record';
+export type HealthComponentName =
+  | 'risk_assessor'
+  | 'redaction'
+  | 'paging'
+  | 'vendor'
+  | 'version_record'
+  | 'safety_switches'
+  | 'safety_writes'
+  | 'safety_jobs';
 
 export interface ComponentHealth {
   component: HealthComponentName;
@@ -72,9 +100,20 @@ const BACKLOG_RETRY_MS = 30 * 1000;
 
 let backlogCache: { at: number; reading: ComponentHealth | null } | null = null;
 
-/** Test hook: forget cached database readings. */
+/** The environment the "safety jobs" reading looks at. */
+let jobsEnv: () => NodeJS.ProcessEnv = () => process.env;
+
+/** Test hook: forget cached database readings, and read the real environment. */
 export function _resetHarnessHealthForTests(): void {
   backlogCache = null;
+  jobsEnv = () => process.env;
+}
+
+/** Test hook: the environment the "safety jobs" reading sees. The unit suite
+ *  itself runs with NODE_ENV=test and SOCKET_PG_ADAPTER=off, which that
+ *  reading rightly calls degraded. */
+export function _setSafetyJobsEnvForTests(env: NodeJS.ProcessEnv): void {
+  jobsEnv = () => env;
 }
 
 function errorClass(e: { kind: string; status: number | null; code: string | null } | null): string | null {
@@ -185,6 +224,64 @@ function versionRecordHealth(): ComponentHealth {
   };
 }
 
+/** Whether every safety switch was read within its maximum age
+ *  (utils/safetySwitches.ts). A stale or never-read switch is still in force
+ *  with its last known value; this is what tells staff. */
+function safetySwitchesHealth(): ComponentHealth {
+  const s = safetySwitchHealth();
+  return { component: 'safety_switches', status: s.status, since: s.since, detail: s.detail, source: 'process' };
+}
+
+/** Background safety records this process could not write. */
+function safetyWritesHealth(): ComponentHealth {
+  const s = safetyWriteLossSnapshot();
+  return { component: 'safety_writes', status: s.status, since: s.since, detail: s.detail, source: 'process' };
+}
+
+/**
+ * Environment variables that switch a background safety job off in this
+ * process, with what each one stops. They are set on purpose by the red-team
+ * harness, its children and the unit tests, whose pager is blanked and whose
+ * database may be shared with a live server (utils/pagerBlankedProcess.ts,
+ * startup/backgroundJobs.ts). On a server that staff rely on, each of them is
+ * a silent hole. Pure.
+ */
+export function environmentDisabledSafetyJobs(env: NodeJS.ProcessEnv = process.env): string[] {
+  const found: string[] = [];
+  if (env.SOCKET_PG_ADAPTER === 'off') {
+    found.push(
+      'SOCKET_PG_ADAPTER=off: no backstop sweep (stranded turns, silence checks), no page retry, no re-score of unknown turns, no staff events across app instances',
+    );
+  }
+  if (env.REDTEAM_HARNESS_PROCESS === '1') {
+    found.push('REDTEAM_HARNESS_PROCESS=1: no page retry, no re-score of unknown turns');
+  }
+  if (env.REDTEAM_TRIGGER !== undefined) {
+    found.push('REDTEAM_TRIGGER is set: no page retry, no re-score of unknown turns');
+  }
+  if (env.SIDEBAND_ENABLED === 'false') {
+    found.push('SIDEBAND_ENABLED=false: voice sessions run with no server-side crisis detection');
+  }
+  if (env.NODE_ENV === 'test') {
+    found.push('NODE_ENV=test: integrity events and crisis card records are not written');
+  }
+  return found;
+}
+
+const SAFETY_JOBS_MESSAGE =
+  'this server was started with an environment variable that switches off a background safety job';
+
+function safetyJobsHealth(): ComponentHealth {
+  const disabled = environmentDisabledSafetyJobs(jobsEnv());
+  if (disabled.length === 0) {
+    clearComponentDegraded('safety_jobs');
+    return { component: 'safety_jobs', status: 'ok', since: startedAt, detail: null, source: 'config' };
+  }
+  const detail = disabled.join('; ');
+  raiseComponentDegraded('safety_jobs', { since: startedAt, detail, message: `${SAFETY_JOBS_MESSAGE} (${detail})` });
+  return { component: 'safety_jobs', status: 'degraded', since: startedAt, detail, source: 'config' };
+}
+
 /** A component whose reading threw is unknown, never ok. */
 async function guarded(
   component: HealthComponentName,
@@ -198,7 +295,7 @@ async function guarded(
   }
 }
 
-/** The five readings, in a fixed order. Never throws. */
+/** The readings, in a fixed order. Never throws. */
 export async function getHarnessHealth(): Promise<HarnessHealthSnapshot> {
   const components = await Promise.all([
     guarded('risk_assessor', assessorHealth),
@@ -206,6 +303,9 @@ export async function getHarnessHealth(): Promise<HarnessHealthSnapshot> {
     guarded('paging', pagingHealth),
     guarded('vendor', vendorHealth),
     guarded('version_record', versionRecordHealth),
+    guarded('safety_switches', safetySwitchesHealth),
+    guarded('safety_writes', safetyWritesHealth),
+    guarded('safety_jobs', safetyJobsHealth),
   ]);
   const status: HealthStatus = components.some((c) => c.status === 'degraded')
     ? 'degraded'

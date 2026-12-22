@@ -97,7 +97,7 @@ import publicMessagingRoutes from './routes/public/messaging.routes.js';
 import sandboxInvitesRoutes from './routes/admin/sandboxInvites.routes.js';
 import { restrictParticipantsToUs } from './middleware/ipFilter.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
-import { startSafetySwitchRefresh } from './services/unknownTurnFloor.js';
+import { bootSafetySwitches } from './utils/safetySwitches.js';
 import { registerSocketHandlers } from './sockets/socketHandlers.js';
 
 import { createLogger } from './utils/logger.js';
@@ -764,17 +764,22 @@ const isEntrypoint = isRunAsEntrypoint();
 
 if (isEntrypoint) {
   initializeServer();
-  // The two default-off safety switches are answered from memory on every
-  // turn (services/unknownTurnFloor.ts): their first read happens here, before
-  // the server takes a request, and a background refresh keeps them current.
-  startSafetySwitchRefresh();
+  // Every safety switch is answered from memory (utils/safetySwitches.ts).
+  // The memory is filled HERE, before the server accepts a connection: last
+  // known good is restored, then one bounded read of the database, then the
+  // background refresh. bootSafetySwitches never rejects; if the database
+  // does not answer in time the server still starts, on last known good, and
+  // the health strip says so.
+  void bootSafetySwitches()
+    .catch((err: unknown) => log.error({ err }, 'safety switch boot crashed'))
+    .then(() => {
+      httpServer.listen(port, async () => {
+        log.info(`Express server running on http://localhost:${port}`);
+        log.info(`Socket.io server ready for real-time connections`);
 
-  httpServer.listen(port, async () => {
-    log.info(`Express server running on http://localhost:${port}`);
-    log.info(`Socket.io server ready for real-time connections`);
-
-    await startBackgroundJobs();
-  });
+        await startBackgroundJobs();
+      });
+    });
 }
 
 export { app, httpServer, io };

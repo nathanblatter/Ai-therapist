@@ -20,6 +20,27 @@
 // 'absent' is a fact about the configuration and hashes like any value;
 // 'unknown' is the absence of a fact and is never turned into a default.
 //
+// VALUE IN FORCE, AND HOW FRESH IT WAS (harness PRD wave 3). The switches that
+// are answered from memory (utils/safetySwitches.ts: the registry there says
+// which) are recorded from that memory, not from a separately cached read of
+// system_config, so the record cannot disagree with the switch the session
+// actually ran under. For each of them the snapshot carries two things:
+//   switches[id]            what the last successful read of the database
+//                           said: set / absent, or unknown when it has never
+//                           been read. This is the part that is hashed.
+//   switches_in_force[id]   the value the code acted on, and whether that
+//                           value was 'read' (current), 'stale' (a refresh
+//                           was failing, or it was restored from last known
+//                           good after a restart) or 'never_read' (the
+//                           declared default was in force), with its age.
+// switches_in_force is NOT part of config_hash: two sessions that ran with
+// the same value are the same configuration whether or not the database could
+// be read at that moment. The value is hashed (through switches[id]); the
+// state is not. A never-read switch hashes as 'unknown', as before.
+// The field is additive and optional, so SESSION_CONFIG_RECORD_VERSION is not
+// bumped: bumping it would change every config_hash and split every group at
+// the deploy for a field the hash does not contain.
+//
 // Two identifiers come out of a record:
 //   config_hash   models + prompt versions + every switch, for THIS session's
 //                 channel. Deliberately excludes the app commit and anything
@@ -41,6 +62,17 @@ export const UNKNOWN = 'unknown';
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 export type SwitchReading = { state: 'set'; value: JsonValue } | { state: 'absent' } | { state: 'unknown' };
+
+/** What the safety switch substrate last read for a switch (utils/safetySwitches.ts safetySwitchLastRead). */
+export type MemorySwitchRead = { known: false } | { known: true; present: boolean; malformed: boolean; value: unknown };
+
+/** The value a memory-served switch had in force at session start, and its state. */
+export interface SwitchInForce {
+  value: JsonValue;
+  state: 'read' | 'stale' | 'never_read';
+  /** Seconds since the value was read from the database; null when never. */
+  age_s: number | null;
+}
 
 // ---- registry --------------------------------------------------------------
 
@@ -249,6 +281,20 @@ export interface SwitchSources {
   config: Record<string, unknown>;
   /** False when the database did not answer: every config switch is unknown. */
   configReadable: boolean;
+  /**
+   * Switches answered from memory, by switch id: what the substrate last read.
+   * A switch listed here is recorded from this and NOT from `config`, whether
+   * or not `config` was readable. Omitted (unit tests, a process that has not
+   * started the substrate): every switch is recorded from `config`, as before.
+   */
+  memory?: Record<string, MemorySwitchRead>;
+}
+
+function memoryReading(read: MemorySwitchRead): SwitchReading {
+  // Never read, or read and not the shape the switch needs: not a fact.
+  if (!read.known || read.malformed) return UNKNOWN_READING;
+  if (!read.present || read.value === undefined) return ABSENT_READING;
+  return setReading(read.value);
 }
 
 /** Read every switch. Never throws; a switch that cannot be read is 'unknown'. */
@@ -270,6 +316,11 @@ export function collectSwitches(sources: SwitchSources): Record<string, SwitchRe
   for (const s of CONFIG_SWITCHES) {
     const id = configSwitchId(s);
     try {
+      const fromMemory = sources.memory?.[id];
+      if (fromMemory) {
+        out[id] = memoryReading(fromMemory);
+        continue;
+      }
       if (!sources.configReadable) {
         out[id] = UNKNOWN_READING;
         continue;
@@ -300,6 +351,12 @@ export function collectSwitches(sources: SwitchSources): Record<string, SwitchRe
   // config_hash. Only the boolean is recorded, never the rest of the row.
   // (When the config is unreadable these cannot even be enumerated; every
   // registered switch above already says 'unknown' for that session.)
+  // One of these that is answered from memory (researcher_redaction_gate) is
+  // recorded from memory, under the same rule: only a boolean is a reading.
+  for (const [id, read] of Object.entries(sources.memory ?? {})) {
+    if (id in out || !id.endsWith('.enabled') || id.startsWith('features.')) continue;
+    if (read.known && read.present && typeof read.value === 'boolean') out[id] = { state: 'set', value: read.value };
+  }
   if (sources.configReadable) {
     for (const key of Object.keys(sources.config).sort()) {
       if (key === 'features') continue;
@@ -421,6 +478,13 @@ export interface SessionConfigSnapshot {
     safety: Record<string, string>;
   };
   switches: Record<string, SwitchReading>;
+  /**
+   * The value in force, and whether it was read, stale or never read, for
+   * each switch answered from memory (see the file header). NOT part of
+   * config_hash. Absent on records written before it existed and in a process
+   * that has not started the substrate.
+   */
+  switches_in_force?: Record<string, SwitchInForce>;
   /** The red-team gate's fingerprint of system_config (utils/evaluatedConfig.ts). NOT part of config_hash. */
   evaluated_config_fingerprint: string;
   /** The running build. NOT part of config_hash. */

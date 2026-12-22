@@ -4,6 +4,7 @@ import { fetchSystemConfigRows } from '../db/index.js';
 import { markSystemConfigUnavailable } from './systemConfigFallback.js';
 import { getStartOfTodaySLC } from './timezoneHelpers.js';
 import { createLogger } from './logger.js';
+import { refreshSafetySwitches } from './safetySwitches.js';
 import { crisisTextLinePhrase } from '../../shared/openingPrompt.js';
 import type {
   CrisisContact,
@@ -314,6 +315,11 @@ export function peekCachedSystemConfig(): SystemConfig | null {
 export function invalidateConfigCache(): void {
   systemConfigCache = null;
   configCacheTime = null;
+  // A row has just been changed (an admin save, a harness fixture): the
+  // safety switches, which are answered from their own memory
+  // (utils/safetySwitches.ts), are re-read now instead of at the next
+  // background refresh. Not awaited; never throws.
+  void refreshSafetySwitches({ afterChange: true });
 }
 
 interface SessionLimitAllowed {

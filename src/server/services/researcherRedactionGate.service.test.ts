@@ -27,6 +27,12 @@ import {
   researcherViewOfSession,
   startMonitoringDuty,
 } from './researcherRedactionGate.service.js';
+import { RESEARCHER_REDACTION_GATE_CONFIG_KEY } from '../../shared/researcherRedactionGate.js';
+import {
+  _configureSafetySwitchesForTests,
+  _resetSafetySwitchesForTests,
+  bootSafetySwitches,
+} from '../utils/safetySwitches.js';
 
 const ON = { config_value: { enabled: true } };
 const OFF_DUTY = { onDuty: false, since: null, expiresAt: null };
@@ -322,31 +328,35 @@ describe('the switch cache', () => {
     vi.useRealTimers();
   });
 
-  it('one read serves every caller for the TTL, then it is read again', async () => {
-    db.getSystemConfigByKey.mockResolvedValue(ON);
-    expect(await researcherRedactionGateEnabled()).toBe(true);
-    expect(await researcherRedactionGateEnabled()).toBe(true);
-    expect(db.getSystemConfigByKey).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(SWITCH_TTL_MS - 1);
-    await researcherRedactionGateEnabled();
-    expect(db.getSystemConfigByKey).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(2);
-    db.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: false } });
+  // The 5-second cache this module kept is now the safety switch substrate
+  // (utils/safetySwitches.ts): in the server the gate is answered from memory
+  // and re-read in the background, never by the request that asks.
+  it('in the server: answered from memory, never read by the caller; a change arrives with the background refresh', async () => {
+    let row: unknown = { enabled: true };
+    const loader = vi.fn(async () => new Map<string, unknown>([[RESEARCHER_REDACTION_GATE_CONFIG_KEY, row]]));
+    _configureSafetySwitchesForTests({ loader });
+    await bootSafetySwitches();
+    expect(loader).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 50; i++) expect(await researcherRedactionGateEnabled()).toBe(true);
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(db.getSystemConfigByKey).not.toHaveBeenCalled();
+    row = { enabled: false };
+    await vi.advanceTimersByTimeAsync(SWITCH_TTL_MS + 1);
+    expect(loader).toHaveBeenCalledTimes(2);
     expect(await researcherRedactionGateEnabled()).toBe(false);
-    expect(db.getSystemConfigByKey).toHaveBeenCalledTimes(2);
+    _resetSafetySwitchesForTests();
   });
 
-  it('single flight: callers that arrive during a read share it', async () => {
-    let release: (row: unknown) => void = () => undefined;
-    db.getSystemConfigByKey.mockReturnValue(new Promise((resolve) => (release = resolve)));
-    const all = Promise.all([
-      researcherRedactionGateEnabled(),
-      researcherRedactionGateEnabled(),
-      researcherRedactionGateEnabled(),
-    ]);
-    release(ON);
-    expect(await all).toEqual([true, true, true]);
-    expect(db.getSystemConfigByKey).toHaveBeenCalledTimes(1);
+  it('in the server: read as on, then the database stops answering: it stays on for as long as that lasts', async () => {
+    const loader = vi.fn(
+      async () => new Map<string, unknown>([[RESEARCHER_REDACTION_GATE_CONFIG_KEY, { enabled: true }]]),
+    );
+    _configureSafetySwitchesForTests({ loader });
+    await bootSafetySwitches();
+    loader.mockRejectedValue(new Error('db down'));
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(await researcherRedactionGateEnabled()).toBe(true);
+    _resetSafetySwitchesForTests();
   });
 
   it('never read, and the read fails: off', async () => {

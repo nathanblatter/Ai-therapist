@@ -2,17 +2,15 @@
 // which view of a session.
 //
 // THE SWITCH is system_config.researcher_redaction_gate: on only for a
-// literal {"enabled": true}. It is read through a short in-memory cache
-// (SWITCH_TTL_MS, one read in flight at a time), so a change applies within
-// that many milliseconds in each server process. What a read that fails or
-// takes longer than GATE_READ_TIMEOUT_MS means depends on what this process
-// last read successfully:
-//   - it has never read the switch: off (every researcher surface is what it
-//     was before this module existed);
-//   - it last read it as on: it STAYS ON. A privacy gate must not fall open
-//     because the database was slow for a moment;
-//   - it last read it as off: it stays off.
-// An absent row and a malformed value are successful reads of "off".
+// literal {"enabled": true}; an absent row and a malformed value are
+// successful reads of "off". It is answered from memory
+// (utils/safetySwitches.ts), refreshed in the background every
+// SAFETY_SWITCH_REFRESH_MS, so a change applies within that long in each
+// server process and no request waits on the read. When the database cannot
+// be read the switch keeps the last value read, by this process or before a
+// restart (last known good): a privacy gate must not fall open because the
+// database was slow for a moment, or because the server restarted while it
+// was down. Only a switch that has never been read anywhere is off.
 //
 // With the switch ON, a RESEARCHER's view of one session is decided by
 // decideResearcherView, in this order:
@@ -57,6 +55,7 @@
 // Exports (bulk or single-session) are research use: they are always gated
 // when the switch is on, whatever the session's state or the caller's duty.
 import { createLogger } from '../utils/logger.js';
+import { SAFETY_SWITCH_REFRESH_MS, SAFETY_SWITCH_TIMEOUT_MS, safetySwitchOnAsync } from '../utils/safetySwitches.js';
 // Through the db barrel, like the routes: a test that replaces the barrel
 // with a mock gets a switch that reads as off, and never a real connection.
 import {
@@ -64,7 +63,6 @@ import {
   MONITORING_DUTY_START,
   getMonitoringDuty,
   getSessionGateStates,
-  getSystemConfigByKey,
   recordMonitoringDuty,
   type SessionGateState,
 } from '../db/index.js';
@@ -77,10 +75,10 @@ import {
 
 const log = createLogger('researcherRedactionGate');
 
-/** Longest the switch read may take; a slower one counts as a failed read. */
-export const GATE_READ_TIMEOUT_MS = 1_000;
-/** How long one successful switch read is reused. */
-export const SWITCH_TTL_MS = 5_000;
+/** Kept for importers: the bound on the substrate's background read. */
+export const GATE_READ_TIMEOUT_MS = SAFETY_SWITCH_TIMEOUT_MS;
+/** Kept for importers: how often the switch is re-read (the substrate's refresh). */
+export const SWITCH_TTL_MS = SAFETY_SWITCH_REFRESH_MS;
 /** How old a remembered session state may be and still stand in for a read
  *  that failed. */
 export const SESSION_STATE_MAX_AGE_MS = 10 * 60_000;
@@ -91,84 +89,21 @@ const SESSION_STATE_CACHE_MAX = 5_000;
 // test turns them on (configureGateCachesForTest). Everywhere else they are
 // on.
 let cachesEnabled = process.env.NODE_ENV !== 'test';
-let switchReading: { value: boolean; readAt: number } | null = null;
-let switchInFlight: Promise<boolean> | null = null;
 const sessionStates = new Map<string, { state: SessionGateState; at: number }>();
 
 /** Tests only: turn the caches on or off, and forget everything they hold. */
 export function configureGateCachesForTest(enabled: boolean): void {
   cachesEnabled = enabled;
-  switchReading = null;
-  switchInFlight = null;
   sessionStates.clear();
 }
 
-function valueIsOn(value: unknown): boolean {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    !Array.isArray(value) &&
-    (value as { enabled?: unknown }).enabled === true
-  );
-}
-
-/** One read of the row. Throws when the database does not answer in time; a
- *  row that is absent or not the expected shape is a successful "off". */
-async function readSwitchRow(): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const row = await Promise.race([
-      getSystemConfigByKey(RESEARCHER_REDACTION_GATE_CONFIG_KEY),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`switch read timed out after ${GATE_READ_TIMEOUT_MS} ms`)),
-          GATE_READ_TIMEOUT_MS,
-        );
-      }),
-    ]);
-    const value = row?.config_value;
-    if (typeof value !== 'string') return valueIsOn(value);
-    try {
-      return valueIsOn(JSON.parse(value) as unknown);
-    } catch {
-      return false;
-    }
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /**
- * Is the researcher redaction gate on? Never throws. See the file header for
- * what a failed read means: off if this process has never read the switch,
- * otherwise whatever it last read.
+ * Is the researcher redaction gate on, as it is in force? Never throws. See
+ * the file header for what an unreadable database means: the last value read,
+ * and off only if the switch has never been read anywhere.
  */
-export async function researcherRedactionGateEnabled(): Promise<boolean> {
-  if (cachesEnabled && switchReading && Date.now() - switchReading.readAt < SWITCH_TTL_MS) {
-    return switchReading.value;
-  }
-  if (cachesEnabled && switchInFlight) return switchInFlight;
-  const read = (async () => {
-    try {
-      const value = await readSwitchRow();
-      if (cachesEnabled) switchReading = { value, readAt: Date.now() };
-      return value;
-    } catch (err) {
-      if (cachesEnabled && switchReading) {
-        log.warn(
-          { err },
-          `could not read ${RESEARCHER_REDACTION_GATE_CONFIG_KEY}; keeping the last value read (${switchReading.value ? 'on' : 'off'})`,
-        );
-        return switchReading.value;
-      }
-      log.warn({ err }, `could not read ${RESEARCHER_REDACTION_GATE_CONFIG_KEY}; never read by this process, so off`);
-      return false;
-    } finally {
-      switchInFlight = null;
-    }
-  })();
-  if (cachesEnabled) switchInFlight = read;
-  return read;
+export function researcherRedactionGateEnabled(): Promise<boolean> {
+  return safetySwitchOnAsync(RESEARCHER_REDACTION_GATE_CONFIG_KEY);
 }
 
 /**

@@ -15,9 +15,11 @@
 // reportInputScreened below.
 //
 // Two switches, both system_config rows of the shape {"enabled": true}. Only a
-// literal true turns one on; an absent row, a malformed value, a failed or a
-// slow read is off, and off is the prompt exactly as it was before this
-// module existed.
+// literal true turns one on; an absent row or a malformed value is off, and
+// off is the prompt exactly as it was before this module existed. Both are
+// answered from memory (utils/safetySwitches.ts): a session start does not
+// wait on a switch read, and a database that cannot be read leaves each
+// switch as it was last read (a screen that was on stays on).
 //   - checkin_prompt_screen: the check-in screen DROPS what it flags. Off, it
 //     runs in shadow: nothing is dropped and what would have been is reported
 //     (reportInputScreened with shadow: true), so the false-positive rate can
@@ -25,7 +27,7 @@
 //   - checkin_block_framing: the check-in block's framing line and position.
 // The recap screen has no switch (the recap itself is off by default).
 import { createLogger } from '../utils/logger.js';
-import { getSystemConfigByKey } from '../db/config.queries.js';
+import { SAFETY_SWITCH_TIMEOUT_MS, safetySwitchOnAsync } from '../utils/safetySwitches.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 
 const log = createLogger('inputScreen');
@@ -34,42 +36,16 @@ export const CHECKIN_FRAMING_CONFIG_KEY = 'checkin_block_framing';
 
 export const CHECKIN_SCREEN_CONFIG_KEY = 'checkin_prompt_screen';
 
-/** Longest a switch read may take. It sits in front of a session start, so a
- *  slow database must not hold the participant up: slower is off. */
-export const CHECKIN_FRAMING_SWITCH_TIMEOUT_MS = 1_000;
+/** Kept for importers: the bound on the substrate's background read. */
+export const CHECKIN_FRAMING_SWITCH_TIMEOUT_MS = SAFETY_SWITCH_TIMEOUT_MS;
 
-/** Is this {"enabled": true} switch on? Never throws. */
-async function switchEnabled(key: string, what: string): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const row = await Promise.race([
-      getSystemConfigByKey(key),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`switch read timed out after ${CHECKIN_FRAMING_SWITCH_TIMEOUT_MS} ms`)),
-          CHECKIN_FRAMING_SWITCH_TIMEOUT_MS,
-        );
-      }),
-    ]);
-    const value = row?.config_value;
-    const parsed = typeof value === 'string' ? (JSON.parse(value) as unknown) : value;
-    return (parsed as { enabled?: unknown } | null | undefined)?.enabled === true;
-  } catch (err) {
-    log.warn({ err }, `could not read ${key}; treating ${what} as off`);
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** Is the check-in framing switched on in this environment? Never throws. */
-export const checkinBlockFramingEnabled = (): Promise<boolean> =>
-  switchEnabled(CHECKIN_FRAMING_CONFIG_KEY, 'the check-in framing');
+/** Is the check-in framing switched on in this environment? Never throws;
+ *  answered from memory. */
+export const checkinBlockFramingEnabled = (): Promise<boolean> => safetySwitchOnAsync(CHECKIN_FRAMING_CONFIG_KEY);
 
 /** Does the check-in screen drop what it flags (true), or only record it in
- *  shadow (false)? Never throws. */
-export const checkinPromptScreenEnabled = (): Promise<boolean> =>
-  switchEnabled(CHECKIN_SCREEN_CONFIG_KEY, 'the check-in prompt screen');
+ *  shadow (false)? Never throws; answered from memory. */
+export const checkinPromptScreenEnabled = (): Promise<boolean> => safetySwitchOnAsync(CHECKIN_SCREEN_CONFIG_KEY);
 
 /** The live event staff clients receive (researchers, and the participant's
  *  own therapists, through the caseload-aware fan-out). */

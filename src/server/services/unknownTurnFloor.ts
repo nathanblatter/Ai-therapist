@@ -44,22 +44,25 @@
 // (unknownTurnRescore.service).
 //
 // The switches: only a literal {"enabled": true} turns one on; an absent row
-// or a malformed value is off, and so is a switch that has never been read.
+// or a malformed value is off.
 //
 // NO SWITCH READ SITS IN FRONT OF A SAFETY ACTION. The pipeline, the scorer,
 // the hand-off and the paging layer ask `unknownTurnFloorOn()` /
 // `voiceMediumCrisisCardOn()`, which are synchronous and answer from memory:
-// they never touch the database and never wait. The values are kept current
-// by a background refresh (every SAFETY_SWITCH_REFRESH_MS, one read in flight
-// at a time, each bounded by SAFETY_SWITCH_TIMEOUT_MS), started at boot
-// (index.ts) or, in a process that never ran the boot code, by the first
-// question asked (which is itself answered from memory, i.e. off). A refresh
-// that fails or times out changes nothing: the last value read stands
-// (stale-while-error), so a saturated pool neither delays a turn nor flips a
-// switch. Turning a switch on or off therefore takes effect within about
+// they never touch the database and never wait. The memory is the safety
+// switch substrate (utils/safetySwitches.ts), which reads every switch at
+// boot, refreshes it in the background every SAFETY_SWITCH_REFRESH_MS, and
+// keeps the last value read through a failed refresh AND through a restart
+// (last known good). A switch that was read as on is therefore never turned
+// off by an unreadable database; one that has never been read anywhere is
+// off, the seeded value. A change takes effect within about
 // SAFETY_SWITCH_REFRESH_MS in each app instance.
 import { createLogger } from '../utils/logger.js';
-import { getSystemConfigByKey } from '../db/config.queries.js';
+import {
+  refreshSafetySwitches as refreshAllSafetySwitches,
+  safetySwitchOn,
+  startSafetySwitchRefresh as startSubstrateRefresh,
+} from '../utils/safetySwitches.js';
 import { RISK_BANDS } from '../../shared/riskBands.js';
 import { isUnknownAssessment, type AssessmentStatus } from '../../shared/sessionIntegrity.js';
 
@@ -68,170 +71,40 @@ const log = createLogger('unknownTurnFloor');
 export const UNKNOWN_TURN_FLOOR_CONFIG_KEY = 'unknown_turn_floor';
 export const VOICE_MEDIUM_CARD_CONFIG_KEY = 'voice_medium_crisis_card';
 
-/** Longest a switch read may take; slower is off. */
-export const SAFETY_SWITCH_TIMEOUT_MS = 1_000;
-
-/** How often the background refresh reads the two switch rows. */
-export const SAFETY_SWITCH_REFRESH_MS = 15_000;
-
-// Unit tests only. Most suites that reach a reader of these switches leave
-// the database pool unmocked, and a read would then attempt a real connection
-// from inside an unrelated test. So inside a Vitest run a switch is off and
-// nothing is read or scheduled, unless the test asked for the reader; the
-// tests of the switches do, with db/config.queries mocked. Keyed on VITEST
-// (which only the test runner sets), NOT on NODE_ENV: the red-team harness
-// runs the real app in process with NODE_ENV=test, and there the switches
-// must be read.
-let readInTests = false;
-
-const SWITCH_KEYS = [UNKNOWN_TURN_FLOOR_CONFIG_KEY, VOICE_MEDIUM_CARD_CONFIG_KEY] as const;
-type SwitchKey = (typeof SWITCH_KEYS)[number];
-
-/** The last value read for each switch. Absent: never read, which is off. */
-const switchValues = new Map<SwitchKey, boolean>();
-let refreshInFlight: Promise<void> | null = null;
-let refreshTimer: ReturnType<typeof setInterval> | null = null;
-let refreshStarted = false;
-
-/** Test hook: let the switch reads through to the (mocked) config query.
- *  Turning it on or off also forgets every value and stops the refresh. */
-export function _readSafetySwitchesInTests(on: boolean): void {
-  readInTests = on;
-  switchValues.clear();
-  unreadableSince.clear();
-  unreadableLoggedAt.clear();
-  refreshInFlight = null;
-  if (refreshTimer) clearInterval(refreshTimer);
-  refreshTimer = null;
-  refreshStarted = false;
-}
-
-/** Test hook: keep the values read so far and read nothing more on its own
- *  (no timer, no first read when a question is asked). A test that then
- *  finds a configuration read knows the code under test made it. */
-export function _holdSafetySwitchesForTests(): void {
-  if (refreshTimer) clearInterval(refreshTimer);
-  refreshTimer = null;
-  refreshStarted = true;
-}
-
-function readsDisabled(): boolean {
-  return Boolean(process.env.VITEST) && !readInTests;
-}
-
-/** One bounded read of one switch row. Throws when it cannot be read. */
-async function readSwitch(key: SwitchKey): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const row = await Promise.race([
-      getSystemConfigByKey(key),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`switch read timed out after ${SAFETY_SWITCH_TIMEOUT_MS} ms`)),
-          SAFETY_SWITCH_TIMEOUT_MS,
-        );
-        if (typeof timer.unref === 'function') timer.unref();
-      }),
-    ]);
-    const value = row?.config_value;
-    let parsed: unknown = value;
-    if (typeof value === 'string') {
-      try {
-        parsed = JSON.parse(value) as unknown;
-      } catch {
-        // A row that is there and is not JSON is a malformed switch: off.
-        parsed = null;
-      }
-    }
-    return (parsed as { enabled?: unknown } | null | undefined)?.enabled === true;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** While a switch stays unreadable, how often that is logged again. */
-export const SAFETY_SWITCH_UNREADABLE_LOG_MS = 10 * 60 * 1000;
-const unreadableSince = new Map<string, number>();
-const unreadableLoggedAt = new Map<string, number>();
+// The reader moved to utils/safetySwitches.ts; these names are kept for the
+// files that import them from here.
+export {
+  SAFETY_SWITCH_REFRESH_MS,
+  SAFETY_SWITCH_TIMEOUT_MS,
+  SAFETY_SWITCH_UNREADABLE_LOG_MS,
+  _holdSafetySwitchesForTests,
+  _readSafetySwitchesInTests,
+} from '../utils/safetySwitches.js';
 
 /**
- * Read both switches now and remember them. One read in flight at a time: a
- * second caller gets the same promise. A switch whose read fails keeps the
- * value it had (off if it never had one). Never throws. Background code that
- * may wait (the re-score sweep, a boot step) can await this; nothing in front
- * of a safety action does.
+ * Read every safety switch now and remember it (one read in flight at a
+ * time). Never throws. Background code that may wait (the re-score sweep, a
+ * boot step) can await this; nothing in front of a safety action does.
  */
-export function refreshSafetySwitches(): Promise<void> {
-  if (readsDisabled()) return Promise.resolve();
-  if (refreshInFlight) return refreshInFlight;
-  const flight = (async () => {
-    await Promise.all(
-      SWITCH_KEYS.map(async (key) => {
-        try {
-          const on = await readSwitch(key);
-          if (switchValues.get(key) !== on && (on || switchValues.has(key))) {
-            log.warn(`safety switch ${key} is now ${on ? 'ON' : 'off'}`);
-          }
-          if (unreadableSince.has(key)) {
-            log.warn(`safety switch ${key} can be read again (it is ${on ? 'ON' : 'off'})`);
-            unreadableSince.delete(key);
-            unreadableLoggedAt.delete(key);
-          }
-          switchValues.set(key, on);
-        } catch (err) {
-          // One line when the switch stops being readable, then at most one
-          // every SAFETY_SWITCH_UNREADABLE_LOG_MS while it stays so (the
-          // refresh runs every 15 s; an unreadable table must not write two
-          // lines each time).
-          const now = Date.now();
-          const first = !unreadableSince.has(key);
-          if (first) unreadableSince.set(key, now);
-          if (first || now - (unreadableLoggedAt.get(key) ?? 0) >= SAFETY_SWITCH_UNREADABLE_LOG_MS) {
-            unreadableLoggedAt.set(key, now);
-            log.warn(
-              { err },
-              `could not read ${key}${first ? '' : ` (unreadable for ${Math.round((now - (unreadableSince.get(key) ?? now)) / 60_000)} min)`}; ` +
-                `keeping it ${switchValues.get(key) === true ? 'ON (last value read)' : 'off'}`,
-            );
-          }
-        }
-      }),
-    );
-  })().finally(() => {
-    if (refreshInFlight === flight) refreshInFlight = null;
-  });
-  refreshInFlight = flight;
-  return flight;
+export async function refreshSafetySwitches(): Promise<void> {
+  await refreshAllSafetySwitches();
 }
 
-/**
- * Start the background refresh: one read now, then one every
- * SAFETY_SWITCH_REFRESH_MS. Idempotent; the timer never keeps the process
- * alive. Called at boot, and by the first question a process asks.
- */
+/** Start the background refresh without waiting for it. Idempotent. The
+ *  server awaits bootSafetySwitches (utils/safetySwitches.ts) instead. */
 export function startSafetySwitchRefresh(): void {
-  if (readsDisabled() || refreshStarted) return;
-  refreshStarted = true;
-  refreshTimer = setInterval(() => void refreshSafetySwitches(), SAFETY_SWITCH_REFRESH_MS);
-  if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
-  void refreshSafetySwitches();
+  startSubstrateRefresh();
 }
 
-function switchOn(key: SwitchKey): boolean {
-  if (readsDisabled()) return false;
-  if (!refreshStarted) startSafetySwitchRefresh();
-  return switchValues.get(key) === true;
-}
-
-/** Is the unknown-turn floor on, as last read? Synchronous: from memory, no
- *  database read, never waits, never throws. */
+/** Is the unknown-turn floor on, as it is in force? Synchronous: from memory,
+ *  no database read, never waits, never throws. */
 export function unknownTurnFloorOn(): boolean {
-  return switchOn(UNKNOWN_TURN_FLOOR_CONFIG_KEY);
+  return safetySwitchOn(UNKNOWN_TURN_FLOOR_CONFIG_KEY);
 }
 
-/** Is the voice medium crisis card on, as last read? Synchronous, as above. */
+/** Is the voice medium crisis card on, as it is in force? Synchronous, as above. */
 export function voiceMediumCrisisCardOn(): boolean {
-  return switchOn(VOICE_MEDIUM_CARD_CONFIG_KEY);
+  return safetySwitchOn(VOICE_MEDIUM_CARD_CONFIG_KEY);
 }
 
 /**

@@ -3,6 +3,7 @@
 // strictly fire-and-forget — an audit-log failure is loudly logged but must
 // never block or fail the data access it records.
 import { pool } from '../config/db.js';
+import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
 
 export type DataAccessAction =
   | 'transcript_view'
@@ -75,6 +76,7 @@ export function logDataAccess(input: DataAccessLogInput): Promise<void> {
     )
     .then(() => undefined)
     .catch((err) => {
+      noteSafetyWriteLost('data_access_audit');
       console.error('[data-access-log] failed to record access row:', err);
     });
 }

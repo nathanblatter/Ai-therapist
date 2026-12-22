@@ -20,6 +20,13 @@
 // same cached system_config the session's own prompt and flags were just
 // resolved from (getSystemConfig, 10-minute cache, invalidated on an admin
 // save), the environment, and the prompt constants of the running code.
+//
+// The switches that are answered from memory (utils/safetySwitches.ts) are
+// NOT taken from that cache: they are recorded from the same memory their
+// readers ask, with the value in force and whether it was read, stale or
+// never read (snapshot.switches_in_force). The cache and the memory are
+// refreshed on different clocks, and a record built from the cache could say
+// "off" for a session that ran with the switch on.
 import { createLogger } from '../utils/logger.js';
 import { gitSha } from '../utils/gitSha.js';
 import { fingerprintConfigRows } from '../utils/evaluatedConfig.js';
@@ -35,8 +42,12 @@ import {
   type SafetyPromptId,
   type SessionChannel,
   type SessionConfigSnapshot,
+  type JsonValue,
+  type MemorySwitchRead,
   type SessionVariant,
+  type SwitchInForce,
 } from '../utils/sessionConfigRecord.js';
+import { SAFETY_SWITCHES, safetySwitchLastRead, safetySwitchesInForce } from '../utils/safetySwitches.js';
 import {
   insertFailedSessionConfigRecord,
   insertPromptVersions,
@@ -91,6 +102,13 @@ export interface ConfiguredPromptLike {
 
 export interface RecordDeps {
   getConfig: () => Promise<{ config: Record<string, unknown>; readable: boolean }>;
+  /**
+   * The switches answered from memory, as they are in force now, and what was
+   * last read for each. Null (or the dependency omitted) when the substrate is
+   * not running in this process: every switch is then recorded from
+   * getConfig, as before.
+   */
+  memorySwitches?: () => MemorySwitches | null;
   resolveConfiguredPrompt: (sessionType: 'chat' | 'realtime') => Promise<ConfiguredPromptLike>;
   loadCodeFacts: () => Promise<CodeFacts>;
   env: () => Record<string, string | undefined>;
@@ -99,6 +117,40 @@ export interface RecordDeps {
   insertSessionConfigRecord: typeof insertSessionConfigRecord;
   insertFailedSessionConfigRecord: typeof insertFailedSessionConfigRecord;
 }
+
+export interface MemorySwitches {
+  inForce: Record<string, SwitchInForce>;
+  lastRead: Record<string, MemorySwitchRead>;
+}
+
+/** A value as it can be stored in the snapshot (a switch is a flag or a short list). */
+function storable(value: unknown): JsonValue {
+  try {
+    const json = JSON.stringify(value);
+    return json === undefined ? null : (JSON.parse(json) as JsonValue);
+  } catch {
+    return null;
+  }
+}
+
+/** The substrate's view, at this instant. Null when it is not running here. */
+function memorySwitchesNow(): MemorySwitches | null {
+  const now = Date.now();
+  const inForceNow = safetySwitchesInForce(now);
+  if (!inForceNow) return null;
+  const inForce: Record<string, SwitchInForce> = {};
+  const lastRead: Record<string, MemorySwitchRead> = {};
+  for (const spec of SAFETY_SWITCHES) {
+    const f = inForceNow[spec.id];
+    if (!f) continue;
+    inForce[spec.id] = { value: storable(f.value), state: f.state, age_s: f.age_s };
+    lastRead[spec.id] = safetySwitchLastRead(spec.id);
+  }
+  return { inForce, lastRead };
+}
+
+/** Test hook: the real reading of the substrate (what realDeps uses). */
+export const _memorySwitchesForTests = (): MemorySwitches | null => memorySwitchesNow();
 
 // ---- the running code's prompts --------------------------------------------
 
@@ -194,6 +246,7 @@ function appCommitOnce(): string {
 
 const realDeps: RecordDeps = {
   getConfig: async () => (await import('../utils/sessionHelpers.js')).getSystemConfigChecked(),
+  memorySwitches: memorySwitchesNow,
   resolveConfiguredPrompt: async (sessionType) =>
     (await import('../utils/sessionHelpers.js')).resolveConfiguredPrompt(sessionType),
   loadCodeFacts: loadCodeFactsOnce,
@@ -226,6 +279,14 @@ export async function buildSessionConfigRecord(
   input: SessionConfigRecordInput,
   deps: RecordDeps = realDeps,
 ): Promise<BuiltSessionConfigRecord> {
+  // Taken first, and synchronously: the switches as they are in force at the
+  // moment the session starts, before anything here waits on the database.
+  let memory: MemorySwitches | null = null;
+  try {
+    memory = deps.memorySwitches?.() ?? null;
+  } catch (err) {
+    log.error({ err }, 'session config record: could not read the switches in force; recording them from the config');
+  }
   const { config, readable } = await deps.getConfig();
   const facts = await deps.loadCodeFacts();
   const sessionType = input.channel === 'chat' ? 'chat' : 'realtime';
@@ -281,7 +342,13 @@ export async function buildSessionConfigRecord(
       redaction: facts.redactionModel ?? UNKNOWN,
     },
     prompts: { base, session: { hash: sessionPromptHash }, safety },
-    switches: collectSwitches({ env: deps.env(), config, configReadable: readable }),
+    switches: collectSwitches({
+      env: deps.env(),
+      config,
+      configReadable: readable,
+      ...(memory ? { memory: memory.lastRead } : {}),
+    }),
+    ...(memory ? { switches_in_force: memory.inForce } : {}),
     evaluated_config_fingerprint: readable
       ? fingerprintConfigRows(
           Object.entries(config).map(([config_key, config_value]) => ({ config_key, config_value })),
