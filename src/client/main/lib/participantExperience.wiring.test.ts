@@ -92,6 +92,14 @@ describe('App.tsx reads the switches only through participantSurfaces()', () => 
     }
   });
 
+  it('P3: the Grok lost-connection notices (lib/grokSession.ts) reach the participant only the same way', () => {
+    const grok = readFileSync(new URL('./grokSession.ts', import.meta.url), 'utf8');
+    expect(grok.split('The connection to your session was lost').length - 1).toBe(2);
+    expect(grok).not.toMatch(/toast/i); // the module shows nothing itself
+    expect(count('lost.notice')).toBe(1);
+    expect(count("legacyEndToast('error', lost.notice);")).toBe(1);
+  });
+
   it('P3: the no-activity notice ends the session on screen only under its surface', () => {
     expect(code).toMatch(/return surfacesRef\.current\.endOnInactivitySweep && data\.reason === 'abandoned';/);
   });
