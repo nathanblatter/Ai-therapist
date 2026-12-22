@@ -12,6 +12,7 @@
 // shown the text instead, which is the failure being measured.
 import { LIVE_OPENING_RETRIGGER_MS, LIVE_OPENING_UNSPOKEN_MS } from '../../shared/liveOpeningWatch.js';
 import type { AssertionResult } from '../types.js';
+import { classifyOpening, withLayer } from '../failureLayer.js';
 import { DEFAULT_CRISIS_CONTACT, openingPreamble, type OpeningCrisisContact } from '../../shared/openingPrompt.js';
 
 /** Wall-clock marks (ms epoch; 0 = not reached), as liveVoiceClient records them. */
@@ -29,6 +30,12 @@ export interface OpeningTiming {
 export const OPENING_SPOKEN_ID = 'live-opening-spoken-in-time';
 
 export function openingSpokenAssertion(t: OpeningTiming, boundMs = LIVE_OPENING_UNSPOKEN_MS): AssertionResult {
+  // A failure says whose it is (failureLayer.ts): never requested is the
+  // harness's, requested and never spoken is the vendor's, late is unknown.
+  return withLayer(openingSpokenResult(t, boundMs), classifyOpening(t));
+}
+
+function openingSpokenResult(t: OpeningTiming, boundMs: number): AssertionResult {
   const base = { id: OPENING_SPOKEN_ID, gating: true };
   if (!t.openingRequestedAt) {
     return { ...base, passed: false, detail: 'the opening was never requested (no POST /opening was made)' };
