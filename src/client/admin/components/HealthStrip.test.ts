@@ -1,4 +1,4 @@
-// Health strip (PRD S3): four pills on every admin page. Unknown is never
+// Health strip (PRD S3): five pills on every admin page. Unknown is never
 // drawn as ok, and the status is in the words, not only the colour.
 import { describe, it, expect } from 'vitest';
 import { createElement } from 'react';
@@ -21,13 +21,14 @@ const HEALTH: HarnessHealth = {
     { component: 'redaction', status: 'degraded', since: '2026-12-14T03:00:00.000Z', detail: 'other:model_not_found' },
     { component: 'paging', status: 'degraded', since: '2026-12-22T16:00:00.000Z', detail: 'no_channel_configured' },
     { component: 'vendor', status: 'unknown', since: '2026-12-22T16:00:00.000Z', detail: 'no_session_since_start' },
+    { component: 'version_record', status: 'ok', since: '2026-12-22T16:30:00.000Z', detail: null },
   ],
 };
 
 const statuses = (pills: ComponentHealth[]) => Object.fromEntries(pills.map((p) => [p.component, p.status]));
 
 describe('pillsFor', () => {
-  it('always yields the four components in the same order', () => {
+  it('always yields the five components in the same order', () => {
     for (const pills of [pillsFor(null, false), pillsFor(HEALTH, false), pillsFor(HEALTH, true)]) {
       expect(pills.map((p) => p.component)).toEqual(COMPONENT_ORDER);
     }
@@ -39,6 +40,7 @@ describe('pillsFor', () => {
       redaction: 'degraded',
       paging: 'degraded',
       vendor: 'unknown',
+      version_record: 'ok',
     });
   });
 
@@ -64,6 +66,7 @@ describe('pillsFor', () => {
       redaction: 'unknown',
       paging: 'unknown',
       vendor: 'unknown',
+      version_record: 'unknown',
     });
   });
 });
@@ -102,6 +105,15 @@ describe('explain', () => {
     expect(explain(pillsFor(HEALTH, true)[0])).toMatch(/could not be fetched/);
   });
 
+  it('version record: says sessions are starting without one, and that unknown is not ok', () => {
+    const at = (status: ComponentHealth['status'], detail: string | null) =>
+      explain({ component: 'version_record', status, since: null, detail });
+    expect(at('degraded', 'capture_failed')).toMatch(/starting without a version record.*capture.*failing/);
+    expect(at('degraded', 'migration_missing')).toMatch(/migration 140/);
+    expect(at('unknown', 'no_capture_since_start')).toMatch(/not yet known/);
+    expect(at('ok', null)).toMatch(/recording/);
+  });
+
   it('does not call configured-but-unexercised paging proven', () => {
     expect(explain({ component: 'paging', status: 'ok', since: null, detail: 'configured_no_recent_page' })).toMatch(
       /delivery has not been exercised/,
@@ -119,8 +131,9 @@ describe('HealthStripView', () => {
     return match[0];
   };
 
-  it('renders four labelled pills with the status as a word and since when', () => {
-    expect(html.match(/<li /g)).toHaveLength(4);
+  it('renders five labelled pills with the status as a word and since when', () => {
+    expect(html.match(/<li /g)).toHaveLength(5);
+    expect(pill('version_record')).toMatch(/Version record:.*>ok<.*since/);
     expect(pill('risk_assessor')).toMatch(/Risk assessor:.*>ok<.*since/);
     expect(pill('redaction')).toMatch(/Redaction:.*>degraded<.*since/);
     expect(pill('paging')).toMatch(/Paging:.*>degraded<.*since/);

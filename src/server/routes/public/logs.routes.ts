@@ -19,6 +19,7 @@ import { rememberSessionAccount } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart, rememberTurn } from '../../utils/recentTurns.js';
 import { stripServerOnlySpeechKeys } from '../../db/unverifiedSpeech.js';
 import { broadcastAdminEventForSession } from '../../utils/adminBroadcast.js';
+import { recordSessionConfigInBackground } from '../../services/sessionConfigRecord.service.js';
 
 import { createLogger } from '../../utils/logger.js';
 
@@ -134,6 +135,11 @@ export default function logsRoutes(): Router {
             log.error({ err: configError }, `Failed to create session configuration for ${sessionId}`);
             // Configuration is not critical for message logging — continue.
           }
+          // Version record (PRD R1). A lazily created session went through no
+          // start route, so which model served it is not known here: the
+          // switches and prompt versions are recorded, the voice model as
+          // 'unknown'. Not awaited; never fails the batch.
+          recordSessionConfigInBackground({ sessionId, channel: 'voice', variant: 'lazy', voiceModel: null });
         }
       }
 

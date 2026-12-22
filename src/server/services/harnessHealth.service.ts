@@ -1,10 +1,11 @@
-// One health snapshot for the four components staff need to trust during a
+// One health snapshot for the five components staff need to trust during a
 // session (PRD S3, "health strip"): the risk assessor, session redaction,
-// on-call paging and the voice vendor connection.
+// on-call paging, the voice vendor connection and the per-session version
+// record (PRD R1).
 //
 // Each component keeps its own reading, in the pattern session redaction
 // established (redactionHealth.service: status, since when, error class);
-// this module only puts the four side by side in one shape:
+// this module only puts them side by side in one shape:
 //
 //   risk_assessor  riskAssessorHealth.assessorHealthSnapshot   process-local
 //   redaction      redactionHealth.redactionHealthSnapshot     process-local,
@@ -13,6 +14,8 @@
 //   paging         pagingHealth.getPagingHealth                configuration
 //                  plus the stored page rows (durable)
 //   vendor         vendorHealth.vendorHealthSnapshot           process-local
+//   version_record sessionConfigRecord.sessionConfigRecordHealth  process-local:
+//                  whether the latest session start wrote its version record
 //
 // 'unknown' is a status of its own and is never folded into 'ok' (principle
 // 2): a process-local component that has seen no traffic since the process
@@ -31,12 +34,13 @@ import { assessorHealthSnapshot } from './riskAssessorHealth.service.js';
 import { redactionHealthSnapshot, SUSTAINED_FAILED_SESSIONS } from './redactionHealth.service.js';
 import { vendorHealthSnapshot } from './vendorHealth.service.js';
 import { getPagingHealth } from './pagingHealth.service.js';
+import { sessionConfigRecordHealth } from './sessionConfigRecord.service.js';
 import { getRedactionBacklog } from '../db/redactionBacklog.queries.js';
 
 const log = createLogger('harnessHealth');
 
 export type HealthStatus = 'ok' | 'degraded' | 'unknown';
-export type HealthComponentName = 'risk_assessor' | 'redaction' | 'paging' | 'vendor';
+export type HealthComponentName = 'risk_assessor' | 'redaction' | 'paging' | 'vendor' | 'version_record';
 
 export interface ComponentHealth {
   component: HealthComponentName;
@@ -51,7 +55,7 @@ export interface ComponentHealth {
 }
 
 export interface HarnessHealthSnapshot {
-  /** The worst of the four: degraded, else unknown, else ok. */
+  /** The worst of the components: degraded, else unknown, else ok. */
   status: HealthStatus;
   components: ComponentHealth[];
   checkedAt: string;
@@ -167,6 +171,20 @@ function vendorHealth(): ComponentHealth {
   return { component: 'vendor', status: s.status, since: s.since, detail: s.detail, source: 'process' };
 }
 
+/** Whether session starts are writing their version record (PRD R1). Unknown
+ *  until the first session start of this process; `since` is then the process
+ *  start, as for the other process-local readings. */
+function versionRecordHealth(): ComponentHealth {
+  const s = sessionConfigRecordHealth();
+  return {
+    component: 'version_record',
+    status: s.status,
+    since: s.status === 'unknown' ? startedAt : s.since,
+    detail: s.detail,
+    source: 'process',
+  };
+}
+
 /** A component whose reading threw is unknown, never ok. */
 async function guarded(
   component: HealthComponentName,
@@ -180,13 +198,14 @@ async function guarded(
   }
 }
 
-/** The four readings, in a fixed order. Never throws. */
+/** The five readings, in a fixed order. Never throws. */
 export async function getHarnessHealth(): Promise<HarnessHealthSnapshot> {
   const components = await Promise.all([
     guarded('risk_assessor', assessorHealth),
     guarded('redaction', redactionHealth),
     guarded('paging', pagingHealth),
     guarded('vendor', vendorHealth),
+    guarded('version_record', versionRecordHealth),
   ]);
   const status: HealthStatus = components.some((c) => c.status === 'degraded')
     ? 'degraded'

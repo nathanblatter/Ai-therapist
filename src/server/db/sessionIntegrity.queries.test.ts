@@ -31,6 +31,7 @@ import {
   INTEGRITY_EVENT_KINDS,
   INTEGRITY_FILTERS,
   INTEGRITY_FLAGS,
+  isOptionalIntegrityFlag,
 } from '../../shared/sessionIntegrity.js';
 import { INTEGRITY_EXPORT_COLUMNS } from './datasetExport.queries.js';
 
@@ -146,6 +147,30 @@ describe('getSessionIntegrityFlags', () => {
     });
     expect(flags!.has('s2')).toBe(false);
     expect(queryMock.mock.calls[0][1]).toEqual([['s1', 's2']]);
+  });
+
+  it('version_record_missing (column appended by migration 147): read when it is there', async () => {
+    queryMock.mockResolvedValue({
+      rows: [
+        { session_id: 's1', version_record_missing: true, any_flag: true },
+        { session_id: 's2', version_record_missing: false, any_flag: false },
+      ],
+    });
+    const flags = await getSessionIntegrityFlags(['s1', 's2']);
+    expect(flags!.get('s1')!.version_record_missing).toBe(true);
+    expect(flags!.get('s2')!.version_record_missing).toBe(false);
+  });
+
+  it('a view without that column: the flag is null (not recorded), never false, and the others still read', async () => {
+    // What to_jsonb(sif)->>'version_record_missing' gives on such a view.
+    queryMock.mockResolvedValue({ rows: [{ session_id: 's1', vendor_cut: true, version_record_missing: null }] });
+    const flags = await getSessionIntegrityFlags(['s1']);
+    expect(flags!.get('s1')).toMatchObject({ version_record_missing: null, vendor_cut: true, sideband_gap: false });
+    // The read never names the column directly, so its absence cannot fail the query.
+    const sql = String(queryMock.mock.calls[0][0]);
+    expect(sql).toContain("(to_jsonb(sif)->>'version_record_missing')::boolean AS version_record_missing");
+    expect(sql).not.toMatch(/sif\.version_record_missing/);
+    expect(sql).toContain('sif.vendor_cut AS vendor_cut');
   });
 
   it('no sessions: no query', async () => {
@@ -298,8 +323,10 @@ describe('migration 141 agrees with the code', () => {
       sql.indexOf('FROM therapy_sessions s'),
     );
     const columns = [...view.matchAll(/\bAS (\w+),?\s*$/gm)].map((m) => m[1]);
+    // An optional flag's column is appended by its own migration (147:
+    // version_record_missing; db/sessionConfigRecords.view.test.ts).
     expect(columns).toEqual([
-      ...INTEGRITY_FLAGS,
+      ...INTEGRITY_FLAGS.filter((flag) => !isOptionalIntegrityFlag(flag)),
       'any_flag',
       'n_unscored_turns',
       'n_degraded_turns',

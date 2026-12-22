@@ -16,6 +16,7 @@ import {
   HelpCircle,
   MinusCircle,
   Scissors,
+  Sliders,
   WifiOff,
   XCircle,
   type Icon,
@@ -23,6 +24,7 @@ import {
 import {
   INTEGRITY_FLAG_DESCRIPTION,
   INTEGRITY_FLAG_LABEL,
+  OPTIONAL_INTEGRITY_FLAGS,
   raisedIntegrityFlags,
   type IntegrityFlag,
   type SessionIntegrityFlags,
@@ -37,6 +39,7 @@ const FLAG_ICON: Record<IntegrityFlag, Icon> = {
   risk_check_undelivered: XCircle,
   sideband_gap: WifiOff,
   pipeline_error: AlertTriangle,
+  version_record_missing: Sliders,
 };
 
 /** The colour of everything "unknown" in the admin UI: not the none/low green
@@ -57,20 +60,31 @@ export interface IntegrityBadge {
 }
 
 export type IntegritySummary =
-  | { state: 'not_recorded'; badges: [] }
-  | { state: 'clean'; badges: [] }
-  | { state: 'flagged'; badges: IntegrityBadge[] };
+  | { state: 'not_recorded'; badges: []; notRecorded: [] }
+  | { state: 'clean'; badges: []; notRecorded: [] }
+  // Nothing is raised among the flags that are recorded, and at least one flag
+  // is not recorded on this database: not clean, and not flagged either.
+  | { state: 'partly_recorded'; badges: []; notRecorded: IntegrityFlag[] }
+  | { state: 'flagged'; badges: IntegrityBadge[]; notRecorded: IntegrityFlag[] };
 
 /**
  * What to show for a session's flags. `flags` null or undefined = not
- * recorded (never clean). Exported for tests.
+ * recorded (never clean). A single flag that is null (its view column is not
+ * on this database, OPTIONAL_INTEGRITY_FLAGS) is listed in `notRecorded` and
+ * keeps the session from reading clean. Exported for tests.
  */
 export function integritySummary(flags: Partial<SessionIntegrityFlags> | null | undefined): IntegritySummary {
-  if (!flags) return { state: 'not_recorded', badges: [] };
+  if (!flags) return { state: 'not_recorded', badges: [], notRecorded: [] };
   const raised = raisedIntegrityFlags(flags);
-  if (raised.length === 0) return { state: 'clean', badges: [] };
+  const notRecorded = OPTIONAL_INTEGRITY_FLAGS.filter((flag) => flags[flag] === null);
+  if (raised.length === 0) {
+    return notRecorded.length === 0
+      ? { state: 'clean', badges: [], notRecorded: [] }
+      : { state: 'partly_recorded', badges: [], notRecorded };
+  }
   return {
     state: 'flagged',
+    notRecorded,
     badges: raised.map((flag) => {
       const countKey = COUNT_OF[flag];
       const count = countKey ? Number(flags[countKey] ?? 0) : 0;
@@ -118,6 +132,17 @@ export default function IntegrityBadges({ flags, showClean = false }: IntegrityB
   }
   return (
     <span className="inline-flex flex-wrap gap-1" data-testid="integrity-badges">
+      {summary.notRecorded.map((flag) => (
+        <span
+          key={`nr-${flag}`}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-gray-100 text-gray-600 border border-gray-300"
+          title="This flag is not recorded on this database (its migration is not applied). This is not the same as clean."
+          data-testid="integrity-flag-not-recorded"
+        >
+          <MinusCircle size={12} aria-hidden />
+          {INTEGRITY_FLAG_LABEL[flag]}: not recorded
+        </span>
+      ))}
       {summary.badges.map((badge) => {
         const FlagIcon = FLAG_ICON[badge.flag];
         return (
