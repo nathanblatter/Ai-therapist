@@ -489,6 +489,82 @@ A failed assessment has already used its retry budget, so:
   recovery. A spend-cap rejection is paged by its own alert (from the first rejection,
   repeating hourly) and is not paged a second time here.
 
+**Unknown is marked, and sessions carry integrity flags** (2026-12-22, harness PRD S2 and R2,
+migration 141, from the ai-therapist-484 enforcement audit). **Record and show only:** nothing
+below is read by the pipeline, the hand-off, the flagging or the paging, and no score, severity,
+steer, page or wording differs because of it. Acting on an unknown is a later, switch-gated
+change.
+
+Until this, a turn the assessor could not score was stored as `0` / no severity, a turn whose
+pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
+
+- **Each risk row says how its score was produced**: `risk_score_history.assessment_status`
+  (vocabulary in `src/shared/sessionIntegrity.ts`).
+
+  | `assessment_status` | Meaning | Shown as |
+  | --- | --- | --- |
+  | `scored` | The assessor answered, or the turn did not need it (`keyword_only`) | The score |
+  | `degraded_fallback` | The assessor failed; a screen-only floor (keyword or context) stands as the score | Unknown, with the floor |
+  | `unscored_error` | The assessor failed (outage, 429, quota, bad answer) and nothing stood in; the stored 0 is not a score | Unknown |
+  | `unscored_timeout` | The same, and the failure was a timeout | Unknown |
+  | NULL | A row from before migration 141 | Read from `score_factors.assessment_degraded` if present, otherwise "not recorded" |
+
+  The stored `risk_score` and `severity` are exactly what they were before; the status sits
+  beside them.
+- **What has no risk row is recorded in `session_integrity_events`** (append-only; `kind`, a
+  `reason` from a fixed vocabulary, a small `detail` object that never holds message text). No
+  extra `risk_score_history` row is written for these, on purpose: that table is read back by
+  the trajectory bonus and the session risk context, so a new row there would change scoring.
+
+  | `kind` | Recorded when | `reason` |
+  | --- | --- | --- |
+  | `turn_unscored` | `analyzeMessageRisk` threw (`scorer_exception`), or `runCrisisPipeline` threw before the turn was scored (`pipeline_exception`), on chat or realtime | as named |
+  | `score_not_recorded` | The turn was scored and acted on, but its `risk_score_history` insert failed | `insert_failed` |
+  | `pipeline_error_after_scoring` | The pipeline threw after scoring (flagging, steering, paging or the risk ladder may not have run) | none |
+  | `handoff_incomplete_read` | A voice-cut text hand-off chose its message while the cut call's risk read was incomplete: the wait for in-flight scoring timed out (`wait_timed_out`) or threw (`wait_failed`), the chain risk read failed (`risk_read_failed`), or this server process never held the call, so "nothing pending" was not knowledge (`not_this_process`). Written on both the cut call and the chat | as named |
+  | `risk_check_undelivered` | The risk-check requirement could not be injected into the live model (`injection_failed`), or deciding it threw (`requirement_error`) | as named |
+  | `vendor_cut_assistant_turn` | The vendor's content filter stopped the assistant (`content_filter_error`) or closed the call (`content_close`); one per cut | as named |
+  | `vendor_cut_participant_turn` | At that cut, participant words were still arriving (`in_flight`: scored as far as heard), or the assistant had finished and nothing of the participant was transcribed (`untranscribed`: the filter acted on speech the server never saw) | as named |
+  | `sideband_gap` | The sideband rejoined a call after longer than the vendor replays (`reconnect`, with `away_ms`), or after a server restart or on another container, so the gap length is unknown (`reattach`) | as named |
+
+  Recording is fire-and-forget and never throws into the pipeline. It is off under
+  `NODE_ENV=test` unless a test opts in (`_recordIntegrityEventsInTests`).
+- **Each session carries derived flags**: the view `session_integrity_flags`, one row per
+  session, computed from the two records above plus what already existed
+  (`intervention_actions` vendor-stop and hand-off rows, `live_usage.close_reason`, the
+  redaction state of `messages`). Never hand-maintained.
+
+  | Flag | True when |
+  | --- | --- |
+  | `vendor_cut` | A content cut by the voice vendor: `live_usage.close_reason = 'content'`, a `moderation_*` / `session_expired_in_crisis` record, the `cut_session` side of a hand-off link, or a `vendor_cut_*` event |
+  | `unscored_turn` | A risk row that is `unscored_*` (or pre-141: degraded with score 0), or a `turn_unscored` / `score_not_recorded` / untranscribed-cut event. `n_unscored_turns` counts them |
+  | `assessor_degraded` | Any risk row not `scored` (or pre-141: `assessment_degraded`). `n_degraded_turns` counts them |
+  | `redaction_failed` | A message in the redaction scope with a `redaction_error`, or still unredacted 30 minutes after the session ended, or a leak check flagged or errored and not yet reviewed. `n_redaction_failed_messages` counts them |
+  | `handoff_incomplete` | A hand-off link stored with `scoringSettled = false` or severity `unknown`, or a `handoff_incomplete_read` event |
+  | `risk_check_undelivered` | A `risk_check_required` steer stored with `delivered = false`, or the event |
+  | `sideband_gap` | A `sideband_gap` event |
+  | `pipeline_error` | A `pipeline_error_after_scoring` event |
+  | `any_flag` | Any of the above |
+
+  A session from before these records existed reads clean: absence of a record, not proof.
+- **Where staff see it.** The session list has an Integrity column and one filter (clean, any
+  flag, or one flag; `GET /admin/api/sessions?integrity=...`). The session view has an
+  integrity panel (`GET /admin/api/sessions/:id/integrity`). The risk timeline shows an unknown
+  turn as "Unknown" with its reason, a help-circle icon and a violet colour that is none of the
+  risk bands, in its own lane under the chart and never plotted at 0; the line breaks there
+  instead of running through a made-up value. `sessions.csv` in the dataset export has
+  `integrity_*` columns (codebook included), so `integrity_any_flag = false` excludes every
+  affected session.
+- **Before migration 141 is applied** the code runs as it did: the risk row is written
+  without the status, events are dropped, and each miss logs `NOT RECORDED: migration 141`
+  (throttled). The admin UI says "not recorded" (never "clean"), the list filter answers 409
+  rather than an unfiltered list, and the export cells are empty rather than `false`.
+- **Not covered yet** (listed so nobody reads their absence as clean): the Grok voice path
+  (no vendor-cut or gap hooks there), steers held in memory and lost on a restart, the
+  crisis-card replay on join, and what was said during a sideband gap (the gap is flagged;
+  the unheard turns themselves cannot be counted). A participant turn the microphone-mute
+  rule deliberately does not score is not an unknown.
+
 ### Passive logging
 
 `risk_score_history` rows are inserted for every analyzed message (including score 0), giving
@@ -1383,6 +1459,15 @@ Time-series passive log. Columns: `history_id`, `session_id`, `message_id`, `ris
 `context_wake` / `context_signals` / `session_context` / `context_fallback` /
 `context_signal_floor` / `means_inquiry_floor` for a context wake, and `assessment_degraded` / `llm_error` / `moderation_unavailable` when a screen was
 down), `calculated_at`.
+
+`assessment_status` (migration 141): how the score was produced, `scored` /
+`degraded_fallback` / `unscored_error` / `unscored_timeout`; NULL on rows from before the
+migration. A 0 with an `unscored_*` status is not a score. See "Fallback behavior".
+
+### `session_integrity_events` and `session_integrity_flags` (migration 141)
+
+The append-only record of turns and reads that have no risk row, and the per-session flags
+view derived from it. See "Fallback behavior" for the kinds and the flags.
 
 `method` values: `keyword_only` (no assessment was called for), `llm_assessed` (keyword hit),
 `llm_context` (context wake), `llm_sweep`, `llm_moderation_wake`, `keyword_fallback` (the

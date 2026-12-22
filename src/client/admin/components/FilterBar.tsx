@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { ENDED_BY_OPTIONS } from '../utils/endedBy';
+import { INTEGRITY_FLAGS, INTEGRITY_FLAG_LABEL } from '../../../shared/sessionIntegrity';
 
 // Filter option constants
 const VOICE_OPTIONS = [
@@ -55,6 +56,14 @@ const CRISIS_SEVERITY_OPTIONS = [
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Medium' },
   { value: 'high', label: 'High' },
+];
+
+// Integrity filter: every session, the clean ones, any flag, or one flag.
+const INTEGRITY_OPTIONS = [
+  { value: '', label: 'All sessions' },
+  { value: 'clean', label: 'Clean (no integrity flag)' },
+  { value: 'any', label: 'Any integrity flag' },
+  ...INTEGRITY_FLAGS.map((flag) => ({ value: flag as string, label: INTEGRITY_FLAG_LABEL[flag] })),
 ];
 
 interface SelectOption {
@@ -131,6 +140,7 @@ interface Filters {
   endedBy: string[];
   crisisFlagged: string;
   crisisSeverity: string;
+  integrity: string;
 }
 
 interface SerializedFilters {
@@ -147,6 +157,7 @@ interface SerializedFilters {
   endedBy: string;
   crisisFlagged: string;
   crisisSeverity: string;
+  integrity: string;
 }
 
 interface FilterBarProps {
@@ -170,6 +181,7 @@ export default function FilterBar({ onFilterChange }: FilterBarProps) {
     endedBy: [],
     crisisFlagged: '',
     crisisSeverity: '',
+    integrity: '',
   });
 
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -212,6 +224,7 @@ export default function FilterBar({ onFilterChange }: FilterBarProps) {
       endedBy: [],
       crisisFlagged: '',
       crisisSeverity: '',
+      integrity: '',
     };
     setFilters(clearedFilters);
   };
@@ -227,6 +240,7 @@ export default function FilterBar({ onFilterChange }: FilterBarProps) {
       endedBy: [],
       crisisFlagged: '',
       crisisSeverity: '',
+      integrity: '',
     }));
   };
 
@@ -240,6 +254,7 @@ export default function FilterBar({ onFilterChange }: FilterBarProps) {
     filters.endedBy.length > 0,
     filters.crisisFlagged !== '',
     filters.crisisSeverity !== '',
+    filters.integrity !== '',
   ].filter(Boolean).length;
 
   return (
@@ -406,6 +421,25 @@ export default function FilterBar({ onFilterChange }: FilterBarProps) {
                 className="border rounded px-3 py-2 bg-white"
               >
                 {CRISIS_SEVERITY_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Integrity flags (harness PRD R2): one filter for clean or affected sessions */}
+            <div className="flex flex-col gap-2">
+              <label htmlFor="filter-integrity" className="text-sm font-semibold text-gray-700">
+                Integrity
+              </label>
+              <select
+                id="filter-integrity"
+                value={filters.integrity}
+                onChange={(e) => handleChange('integrity', e.target.value)}
+                className="border rounded px-3 py-2 bg-white"
+              >
+                {INTEGRITY_OPTIONS.map((option) => (
                   <option key={option.value} value={option.value}>
                     {option.label}
                   </option>
