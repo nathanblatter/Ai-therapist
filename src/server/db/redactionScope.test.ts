@@ -22,10 +22,6 @@ describe('redactableRowsSql', () => {
     expect(REDACTABLE_ROWS_SQL).toContain("role IN ('user', 'assistant')");
   });
 
-  it('covers notable_moment rows, whose body is model-written text about the participant (ai-therapist-497)', () => {
-    expect(REDACTABLE_ROWS_SQL).toContain("message_type = 'notable_moment'");
-  });
-
   it('covers tool_event_% rows, which are role=system but hold participant free text', () => {
     expect(REDACTABLE_ROWS_SQL).toContain("message_type LIKE 'tool_event_%'");
   });
@@ -38,9 +34,7 @@ describe('redactableRowsSql', () => {
 
   it('qualifies every column with the given table alias', () => {
     const aliased = redactableRowsSql('m');
-    expect(aliased).toBe(
-      "(m.role IN ('user', 'assistant') OR m.message_type LIKE 'tool_event_%' OR m.message_type = 'notable_moment')",
-    );
+    expect(aliased).toBe("(m.role IN ('user', 'assistant') OR m.message_type LIKE 'tool_event_%')");
   });
 });
 
@@ -86,8 +80,7 @@ describe('redaction-scope agreement across call sites', () => {
     queryMock.mockReset();
     const redactSql = await sqlOf(() => redactSession('s1'), []);
 
-    const scopeOf = (sql: string) =>
-      sql.match(/\(role IN \([^)]*\) OR message_type LIKE '[^']*' OR message_type = '[^']*'\)/g) ?? [];
+    const scopeOf = (sql: string) => sql.match(/\(role IN \([^)]*\) OR message_type LIKE '[^']*'\)/g) ?? [];
     expect(scopeOf(statusSql).length).toBeGreaterThan(0);
     expect(scopeOf(redactSql).length).toBeGreaterThan(0);
     expect(new Set(scopeOf(statusSql))).toEqual(new Set(scopeOf(redactSql)));

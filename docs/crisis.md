@@ -1301,12 +1301,14 @@ Every other tool, including `end_session`, `create_safety_plan` and
 enum, reason text capped at 500 characters). Its row used to be written with
 the model's sentence copied into `content_redacted`, which put unredacted,
 model-written text about the participant in front of the redacted research
-views. The sentence now goes to `content` only, `content_redacted` starts
-NULL, and `notable_moment` rows are in the redaction scope
-(`db/redactionScope.ts`), so the redaction job produces the redacted text like
-it does for a turn. Until it has run, the redacted views show the row's
-category (metadata allowlist) and no text. Rows written before this change
-keep what they had.
+views. The sentence now goes to `content` only and `content_redacted` stays
+NULL: the redacted views show the row's category (metadata allowlist) and no
+text. `notable_moment` rows are not in the redaction scope
+(`db/redactionScope.ts`), so no redacted version of the sentence is produced;
+putting them in scope would also change the content wipe, the leak check, the
+judge's counts and the `session_integrity_flags` view (migration 141), which
+all share that predicate, and is left as a separate decision. Rows written
+before this change keep what they had.
 
 **Left as they were:** a `disabled_tools` value that was read but is not a
 list still disables nothing; handlers keep their own stricter checks (mood

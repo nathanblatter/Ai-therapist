@@ -1812,11 +1812,12 @@ export class ToolRegistry {
             message_type: 'notable_moment',
             // The reason is the model's own words about what the participant
             // said: raw-derived text. It goes in `content` like any other, and
-            // `content_redacted` stays NULL until the redaction job has
-            // produced it (db/redactionScope.ts covers this row type). It used
-            // to be copied into content_redacted as written, which served
-            // unredacted model text to the redacted research views
-            // (ai-therapist-497).
+            // `content_redacted` stays NULL. It used to be a copy of the
+            // sentence as written, which served unredacted model text to the
+            // redacted research views (ai-therapist-497). This row type is not
+            // in the redaction scope (db/redactionScope.ts), so nothing fills
+            // it in later: the redacted views show the category (metadata
+            // allowlist) and no text.
             content: `[${category}] ${reason}`,
             content_redacted: null,
             metadata: { category, reason },
