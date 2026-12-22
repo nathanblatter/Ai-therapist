@@ -1,4 +1,11 @@
-# GPT-Live voice backend (`gpt-live-1`)
+# GPT-Live voice backend (`gpt-live-1.2`)
+
+> **Model id.** This document was written against `gpt-live-1`, and every
+> measurement below names the model and date it was taken on. The configured
+> voice model moved to `gpt-live-1.1` on 2026-12-01 (migration 136) and the
+> code default moved to `gpt-live-1.2` on 2026-12-21 (migration 138). See
+> "gpt-live-1.2 (2026-12-21)" under section 10 for what changed and what was
+> checked.
 
 The voice side of the study runs on OpenAI's GPT-Live model. It replaced the
 Realtime API outright — there is no dual-path fallback in the code, only a
@@ -887,7 +894,7 @@ rest of the session.
 
 Two separate meters.
 
-**Voice layer.** `$0.05 per minute`, billed **per second** and **not** rounded up
+**Voice layer.** `$0.05 per minute` of active audio (the same for `gpt-live-1`, `gpt-live-1.1` and `gpt-live-1.2`), billed **per second** and **not** rounded up
 to the minute. `session.usage.updated` reports `usage.seconds` as a **cumulative
 snapshot, never an increment** — summing snapshots would massively overcount a
 long session. `live_usage` therefore holds exactly one row per session, and each
@@ -1947,7 +1954,7 @@ rollback has something to restore. They are inert.
 
 | Key | Type | Meaning |
 |---|---|---|
-| `system_config.ai_model` | `{ "model": "gpt-live-1" }` | The **voice** model. `isLiveModel()` is the only switch between the Live and Realtime paths: a `gpt-live-*` id routes to Live. Anything else is rejected by `POST /api/live/session` with a loud server-side error and a `409 live_not_active` to the client, rather than being forwarded to OpenAI as an opaque 400 mid-handshake. `gpt-live-transcribe` is deliberately excluded — it is a transcription model, not a full-duplex voice model. |
+| `system_config.ai_model` | `{ "model": "gpt-live-1.2" }` | The **voice** model. `isLiveModel()` is the only switch between the Live and Realtime paths: a `gpt-live-*` id routes to Live. Anything else is rejected by `POST /api/live/session` with a loud server-side error and a `409 live_not_active` to the client, rather than being forwarded to OpenAI as an opaque 400 mid-handshake. `gpt-live-transcribe` is deliberately excluded — it is a transcription model, not a full-duplex voice model. |
 | `system_config.live_backend_model` | `"gpt-5.6-terra"` | The delegated reasoning backend. This — not `ai_model` — determines clinical response quality. Admin-editable so the study team can pin it without a redeploy. Falls back to `LIVE_DEFAULT_BACKEND_MODEL`. |
 | `system_config.voices` | `{ voices: [...], default_voice }` | What the participant picker shows. Validated against the TypeScript registry server-side. |
 | `system_config.features.phase_guidance_enabled` | boolean | Wall-clock consolidation / wind-down nudges. Default on. |
@@ -1962,6 +1969,66 @@ rollback has something to restore. They are inert.
 `store: false` is hard-coded in the session config. Storage is what enables
 forking and recording download, neither of which we use, and the Phase 1 consent
 does not cover OpenAI-side retention of session audio.
+
+### gpt-live-1.2 (2026-12-21)
+
+The code default and migration 138 move the voice model from `gpt-live-1.1` to
+`gpt-live-1.2`, which OpenAI released on 2026-12-18. Migration 138 only moves
+a `system_config.ai_model` row that still names `gpt-live-1.1`; rollback is
+`138_gpt_live_1_2_rollback.sql` or Admin > System Config (the two earlier ids
+stay in the model list). The delegated backend (`live_backend_model`) is not
+touched.
+
+**What OpenAI's documentation says, read 2026-12-21:**
+
+| Topic | gpt-live-1.2 | Source |
+|---|---|---|
+| Model id | `gpt-live-1.2`, no dated snapshot or alias listed. Also returned by `GET /v1/models` for the study's key, next to `gpt-live-1` and `gpt-live-1.1`. | developers.openai.com/api/docs/models/gpt-live-1.2 |
+| Price | Active audio $0.05 / minute, standby $0.02 / minute: identical to 1.1 and 1. New third rate, "active audio and video", $0.07 / minute, charged only while the caller shares video. Billed per second. | developers.openai.com/api/docs/pricing |
+| Endpoint | `v1/live/sessions`, unchanged. | model page |
+| Migration from 1.1 | "Set `session.model` to `gpt-live-1.2` when you start a new session." An audio-only app "can keep its existing media setup"; keep the backend model and tools. No renamed or removed session fields or events are listed. | developers.openai.com/api/docs/guides/live-migration |
+| Video input (new) | Optional. Needs a send-only video transceiver in the WebRTC offer; a session whose offer had only audio and data cannot add video later. | developers.openai.com/api/docs/guides/voice-webrtc |
+| `session.speech_eagerness` (new) | `low`, `medium` or `high`, set at startup only; `medium` when omitted. The active value is echoed on `session.started`. | developers.openai.com/api/docs/guides/live-conversations, changelog 2026-12-18 |
+| `session.delegation.responses.include_input_audio` (new) | Optional; when `true` the latest caller turn's audio goes to the backend with the transcript. | changelog 2026-12-18 |
+| Voices | Ten new built-in voices (Mandarin, Spanish, Turkish, Korean, Indian English, Egyptian Arabic). No existing voice is listed as removed. | changelog 2026-12-18 |
+| Deprecations | None for `gpt-live-1.1`. `gpt-live-1` is deprecated (notice 2026-12-01) and shuts down on 2027-06-01. No Live field or event is deprecated. | developers.openai.com/api/docs/deprecations |
+| Moderation | Nothing API-specific. The launch post says the model "builds on the safety training and safeguards of our previous voice models". | openai.com/index/introducing-gpt-live-1-2 |
+
+**What this app does with the new features: nothing.** Each is opt-in and the
+session this app creates is byte for byte the same apart from `session.model`:
+
+- **No video.** The browser offers one audio track and the `oai-events` data
+  channel, so a session cannot carry video and the $0.07 rate cannot apply.
+  Camera input from a participant would be a protocol and consent change, not
+  a model bump.
+- **`speech_eagerness` is not sent**, so the documented default `medium`
+  applies. The docs do not say whether `medium` reproduces how 1.1 timed its
+  replies. For participants who pause while talking about something hard,
+  `low` may be worth measuring later; that is a deliberate, dated change of
+  its own (docs/model-pinning.md), not part of this bump.
+- **`include_input_audio` is not sent.** It would send participant audio to
+  the backend model, which changes what the backend receives and what it
+  costs; out of scope here.
+- **The ten new voices are not added** to the voice registry (section 8).
+- **Cost tracking:** `LIVE_RATES_PER_MINUTE` gains `gpt-live-1.2` at 0.05;
+  `gpt-live-1.1` and `gpt-live-1` stay so older sessions still price.
+
+**Checked for this change:** the id against the model page and the models
+list; the published rates; the migration guide; migration 138 and its
+rollback on a scratch database (moves 1.1, leaves `gpt-live-1` and a Grok id
+alone, second run changes nothing); the repo gates.
+
+**Not checked, and not known until a real session runs on 1.2:** every
+measured behaviour in this document was taken on `gpt-live-1` (dates are next
+to each figure) and this document records no repeat on 1.1 or 1.2. In particular:
+whether the vendor's moderation still cuts a spoken suicide disclosure and how
+quickly (section 7, ai-therapist-293); the silent-start rate and time to first
+word (ai-therapist-315); invented participant speech from a silent microphone
+(ai-therapist-412); the 900 ms turn gap (section 4); reply timing under the
+`medium` eagerness default; and that the locked data channel still rejects
+everything but `session.close` (section 2). The weekly `redteam-voice.yml`
+run (voice-safety and crawl) is the first measurement on the new model; run it
+by hand against the branch or `main` before prod is moved.
 
 ---
 

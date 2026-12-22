@@ -22,6 +22,16 @@ any study analysis.
 > `gpt-transcribe` migration note below applies only to sessions recorded
 > **before** the GPT-Live cutover.
 
+> **Voice model ids and their boundaries.** `gpt-live-1` from the 2026-09
+> cutover; `gpt-live-1.1` from 2026-12-01 (migration 136; prod
+> `system_config.ai_model` changed at 2026-12-02 01:50:54 UTC, stage at
+> 01:43:09 UTC); `gpt-live-1.2` from migration 138 (written 2026-12-21; the
+> change time in each environment is `system_config.updated_at` on the
+> `ai_model` row at the moment the migration is applied there, and should be
+> logged when it is). OpenAI lists no dated snapshot for any of the three, so
+> the id is the finest pin available. Per session,
+> `session_configurations.ai_model` is the ground truth.
+
 > **Historical — transcription migration (2026-09-09, ai-therapist-166):**
 > OpenAI shuts down `whisper-1` and the whole
 > `gpt-4o(-mini)-transcribe(-diarize)` family on **2027-02-26**. Migration 097

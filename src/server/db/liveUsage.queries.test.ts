@@ -16,6 +16,16 @@ beforeEach(() => {
 });
 
 describe('estimateLiveCostUsd', () => {
+  it('prices gpt-live-1.2 at the published audio rate and keeps the earlier ids priced', () => {
+    // developers.openai.com/api/docs/pricing, read 2026-12-21: active audio is
+    // $0.05 / minute for all three. Sessions recorded on an earlier id must
+    // still price from their own row, not from the unknown-model fallback.
+    for (const model of ['gpt-live-1.2', 'gpt-live-1.1', 'gpt-live-1']) {
+      expect(LIVE_RATES_PER_MINUTE[model]).toBe(0.05);
+      expect(estimateLiveCostUsd(model, 600)).toBe(0.5);
+    }
+  });
+
   it('bills 0.05 per minute for gpt-live-1', () => {
     expect(LIVE_RATES_PER_MINUTE['gpt-live-1']).toBe(0.05);
     expect(estimateLiveCostUsd('gpt-live-1', 60)).toBe(0.05);

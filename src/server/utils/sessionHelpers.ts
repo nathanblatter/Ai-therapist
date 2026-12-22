@@ -796,7 +796,7 @@ export async function getLanguageName(language: string): Promise<string | null> 
  */
 export const sessionConfigDefault = {
   session: {
-    model: 'gpt-live-1.1',
+    model: 'gpt-live-1.2',
     audio: {
       output: {
         voice: 'marin',
