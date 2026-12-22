@@ -94,6 +94,11 @@ describe('shadow risk scorer isolation', () => {
       .filter((f) => /shadowRiskScorer\.service\.js/.test(fs.readFileSync(f, 'utf8')))
       .map((f) => path.relative(serverRoot, f))
       .sort();
-    expect(importers).toEqual(['index.ts', 'routes/admin/shadowRisk.routes.ts', 'services/crisisPipeline.service.ts']);
+    // startup/backgroundJobs.ts starts it on a booted server (it was in index.ts).
+    expect(importers).toEqual([
+      'routes/admin/shadowRisk.routes.ts',
+      'services/crisisPipeline.service.ts',
+      'startup/backgroundJobs.ts',
+    ]);
   });
 });
