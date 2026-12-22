@@ -76,6 +76,7 @@ import {
 import { resolveGrokRefusalGuard, buildGrokRefusalRecoveryLine } from '../../utils/grokRefusalGuard.js';
 import { pool } from '../../config/db.js';
 import { grokVoiceManager } from '../../services/grokVoiceManager.service.js';
+import { recordSessionConfigInBackground } from '../../services/sessionConfigRecord.service.js';
 import { GROK_SAMPLE_RATE, GROK_VOICE_WS_PATH } from '../../../shared/grokVoiceProtocol.js';
 
 import { createLogger } from '../../utils/logger.js';
@@ -188,11 +189,14 @@ export default function grokSessionRoutes(): Router {
         const proactiveOffering = await resolveProactiveOffering();
         // Lead-conversation steering (features.lead_conversation_enabled, default off).
         const leadConversation = await resolveLeadConversation();
-        const systemPrompt =
+        // Everything before the participant's own context, kept apart so the
+        // version record can store its wording (PRD R1): no memory, no check-in.
+        const configuredPrompt =
           (await getSystemPrompt(userLanguage, 'realtime', proactiveOffering)) +
           toolGuidance +
-          buildLeadConversationBlock(leadConversation) +
-          assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
+          buildLeadConversationBlock(leadConversation);
+        const systemPrompt =
+          configuredPrompt + assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
         const activeModality = await getActiveModality();
         const systemConfig = await getSystemConfig();
 
@@ -295,6 +299,18 @@ export default function grokSessionRoutes(): Router {
           log.error({ err: dbError }, 'Failed to create session in database');
           return res.status(500).json({ error: 'Failed to create session' });
         }
+
+        // Version record (PRD R1): models, prompt versions, app commit and
+        // every safety switch this session starts under. Not awaited and
+        // never fails the start; a failure is recorded as "not recorded". The
+        // model id is the configured alias; the id xAI resolves it to is added
+        // when session.created reports it (grokVoiceManager).
+        recordSessionConfigInBackground({
+          sessionId,
+          channel: 'voice',
+          voiceModel: aiModel,
+          sessionPrompt: configuredPrompt,
+        });
 
         grokVoiceManager.registerPending(sessionId, {
           model: aiModel,

@@ -544,6 +544,7 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   | `risk_check_undelivered` | A `risk_check_required` steer stored with `delivered = false`, or the event |
   | `sideband_gap` | A `sideband_gap` event |
   | `pipeline_error` | A `pipeline_error_after_scoring` event |
+  | `version_record_missing` | The session's version record (PRD R1, `session_config_records`) is `failed`, or it has none and started at or after the first record ever written. Column added by migration 147 (needs 140 and 141); on a database without it the flag reads "not recorded" (null: the session shows "No version record: not recorded" and is not counted clean) and the filter on it answers 409 |
   | `any_flag` | Any of the above |
 
   A session from before these records existed reads clean: absence of a record, not proof.
@@ -1650,8 +1651,8 @@ the health strip below.
 
 ## Health strip (PRD S3, 2026-12-22)
 
-Every admin page shows four pills under the header: **Risk assessor**, **Redaction**,
-**Paging**, **Voice vendor**. Each reads `ok`, `degraded` or `unknown`, with since when.
+Every admin page shows five pills under the header: **Risk assessor**, **Redaction**,
+**Paging**, **Voice vendor**, **Version record**. Each reads `ok`, `degraded` or `unknown`, with since when.
 `unknown` is a state of its own and is never drawn as ok: a component that has not been
 exercised since the server started, a reading that failed, and a strip that cannot reach the
 server all read `unknown`. The strip is a reading; it changes no participant-facing behaviour.
@@ -1671,6 +1672,7 @@ never transcript text, a session id or a provider message.
 | Risk assessor | 2 assessments failed in a row (`riskAssessorHealth.service.ts`, unchanged rule) | This process. `unknown` until a turn has been assessed. |
 | Redaction | the end-of-session job failed for 2 distinct sessions in a row (`redactionHealth.service.ts`, unchanged rule) | This process. Before it has run a job, the database backlog (`getRedactionBacklog`, read at most every 5 minutes): 2 or more ended sessions waiting for the job is `degraded` (`backlog`), none is `ok`. |
 | Paging | a page would be skipped (`disabled`, `no_on_call_phone`, `no_channel_configured`), or the most recent page was not accepted by every channel it was sent on (`not_delivered: ...`, `channel_failed: ...`) | Configuration, plus the stored page rows of the last 30 days (`db/pagingHealth.queries.ts`), so it survives a restart. Configured with no page in 30 days reads `ok` with `configured_no_recent_page`. |
+| Version record | the most recent capture of a session's version record at session start failed (`capture_failed`), or the record table is missing (`migration_missing`); `ok` again on the next capture that is written (`sessionConfigRecordHealth` in `sessionConfigRecord.service.ts`, PRD R1) | This process. `unknown` until a session has started. Sends no alert of its own: the strip shows it on its next poll. |
 | Voice vendor | 2 session mints failed in a row, or 2 sideband socket errors or refused upgrades in a row, the two counted apart (`vendorHealth.service.ts`) | This process. `unknown` until a voice session has started. |
 
 Process-local readings reset on a restart and can differ between the two containers during a

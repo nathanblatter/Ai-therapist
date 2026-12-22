@@ -6,6 +6,12 @@ services:
     image: ghcr.io/nathanblatter/ai-therapist:${IMAGE_TAG:-prod}
     restart: unless-stopped
     env_file: .env
+    environment:
+      # The deploy workflow tags the image with the commit and exports
+      # IMAGE_TAG, so the running app knows its commit (utils/gitSha.ts, the
+      # per-session version record). Empty when IMAGE_TAG is unset: the app
+      # then reports 'unknown' rather than guessing.
+      GIT_SHA: ${IMAGE_TAG:-}
     networks:
       - web
     healthcheck:

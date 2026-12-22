@@ -85,6 +85,7 @@ import {
   type OpeningCrisisContact,
 } from '../../../shared/openingPrompt.js';
 import { sidebandManager } from '../../services/sidebandManager.service.js';
+import { recordSessionConfigInBackground } from '../../services/sessionConfigRecord.service.js';
 import { buildRecoverySpeakFirstNudge, type RecoveryCrisisContact } from '../../../shared/recoveryPrompt.js';
 import {
   liveOpeningDelivery,
@@ -296,11 +297,14 @@ export default function liveSessionRoutes(): Router {
         // Lead-conversation steering (features.lead_conversation_enabled,
         // default off). A recovery start keeps its own narrow crisis prompt.
         const leadConversation = isRecovery ? false : await resolveLeadConversation();
-        const systemPrompt =
+        // Everything before the participant's own context, kept apart so the
+        // version record can store its wording (PRD R1): no memory, no check-in.
+        const configuredPrompt =
           (await getSystemPrompt(userLanguage, 'realtime', proactiveOffering)) +
           toolGuidance +
-          buildLeadConversationBlock(leadConversation) +
-          assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
+          buildLeadConversationBlock(leadConversation);
+        const systemPrompt =
+          configuredPrompt + assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
         const activeModality = await getActiveModality();
 
         const systemConfig = await getSystemConfig();
@@ -549,6 +553,21 @@ export default function liveSessionRoutes(): Router {
           // Continue: the voice session is already live and billing. Losing it
           // over a DB hiccup would be worse than running with a lazily-created row.
         }
+
+        // Version record (PRD R1): models, prompt versions, app commit and
+        // every safety switch this session starts under. Not awaited and
+        // never fails the start; a failure is recorded as "not recorded". A
+        // recovery start runs the voice model alone on the recovery prompt
+        // (no delegated backend, no clinical prompt), so it records neither.
+        recordSessionConfigInBackground({
+          sessionId,
+          channel: 'voice',
+          variant: isRecovery ? 'recovery' : resumedFromChat !== null ? 'voice_resumed' : 'standard',
+          voiceModel: aiModel,
+          voiceBackendModel: isRecovery ? null : backendModel,
+          voiceModelReported: typeof data?.session?.model === 'string' ? data.session.model : null,
+          sessionPrompt: isRecovery ? null : configuredPrompt,
+        });
 
         // The sideband must be OPEN before this route returns, and a failure to
         // attach must fail the session start.

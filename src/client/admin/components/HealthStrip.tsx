@@ -1,6 +1,6 @@
-// Health strip (PRD S3): shown under the header on every admin page. Four
+// Health strip (PRD S3): shown under the header on every admin page. Five
 // pills, one per harness component staff rely on during a session (risk
-// assessor, redaction, on-call paging, voice vendor), each reading ok,
+// assessor, redaction, on-call paging, voice vendor, version record), each reading ok,
 // degraded or unknown, with since when.
 //
 // Unknown is its own state and never drawn as ok: a component that has not
@@ -18,7 +18,7 @@ import { getJson } from '../../shared/http';
 import { useSocket } from '../hooks/useSocket';
 
 export type HealthStatus = 'ok' | 'degraded' | 'unknown';
-export type HealthComponentName = 'risk_assessor' | 'redaction' | 'paging' | 'vendor';
+export type HealthComponentName = 'risk_assessor' | 'redaction' | 'paging' | 'vendor' | 'version_record';
 
 export interface ComponentHealth {
   component: HealthComponentName;
@@ -48,17 +48,24 @@ export const HEALTH_EVENTS = [
   'system:on-call-paging-failed',
 ] as const;
 
-export const COMPONENT_ORDER: HealthComponentName[] = ['risk_assessor', 'redaction', 'paging', 'vendor'];
+export const COMPONENT_ORDER: HealthComponentName[] = [
+  'risk_assessor',
+  'redaction',
+  'paging',
+  'vendor',
+  'version_record',
+];
 
 export const COMPONENT_LABEL: Record<HealthComponentName, string> = {
   risk_assessor: 'Risk assessor',
   redaction: 'Redaction',
   paging: 'Paging',
   vendor: 'Voice vendor',
+  version_record: 'Version record',
 };
 
 /**
- * The four pills to draw, always all four and always in the same order. A
+ * The pills to draw, always all five and always in the same order. A
  * component the server did not report, or any component when the reading
  * could not be fetched, is unknown: a missing reading is never ok.
  */
@@ -138,6 +145,16 @@ export function explain(pill: ComponentHealth): string {
         return 'No voice session has started since the server started, so this is not yet known.';
       }
       return 'Voice sessions are starting and being monitored.';
+    case 'version_record':
+      if (status === 'degraded') {
+        return detail === 'migration_missing'
+          ? 'Sessions are starting without a version record: the record table is not on this database (migration 140).'
+          : `Sessions are starting without a version record: the capture at session start is failing${cls}.`;
+      }
+      if (status === 'unknown') {
+        return 'No session has started since the server started, so whether its configuration is recorded is not yet known.';
+      }
+      return 'Each session start is recording the models, prompts and switches it ran under.';
   }
 }
 
