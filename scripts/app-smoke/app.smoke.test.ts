@@ -432,6 +432,36 @@ describe('GPT-Live', () => {
     expectClean();
   });
 
+  it('keeps the crisis screen up, with no error over it, when the recovery call is refused', async () => {
+    let first = true;
+    await start({
+      features: { chat_enabled: false },
+      replies: {
+        'POST /api/live/session': () => {
+          if (!first) return { status: 503, json: { error: 'provider_unavailable', message: 'Smoke: voice is down.' } };
+          first = false;
+          return undefined; // the ordinary answer
+        },
+      },
+    });
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await page.evaluate(`
+      window.sawError = false;
+      new MutationObserver(() => {
+        if (/voice is down|Could not start your session/.test(document.body.innerText)) window.sawError = true;
+      }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    `);
+    await vendor.send(id, { type: 'session.closed', reason: 'content' });
+    await until(() => expect(stub.to('POST', '/api/live/session').length).toBeGreaterThan(1));
+    expect(stub.to('POST', '/api/live/session')[1].body).toMatchObject({ recovery: true });
+    await until(async () => expect(await page.evaluate('window.opened.calls.length')).toBeGreaterThan(1));
+    await expectReleased(stub.to('POST', '/api/live/session').length);
+    expect(await page.getByRole('dialog').getByText(/988/).first().isVisible()).toBe(true);
+    expect(await page.evaluate('window.sawError')).toBe(false);
+    expectClean();
+  });
+
   it('creates no session when the microphone is refused, and can start again', async () => {
     await page.addInitScript(`
       const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -482,6 +512,68 @@ describe('GPT-Live', () => {
     const sent = stub.requests.slice(leftAt).map((r) => r.path);
     expect(sent.filter((p) => p === `/api/sessions/${id}/audio`).length).toBeGreaterThan(0);
     expect(sent).toContain('/logs/batch');
+    expectClean();
+  });
+
+  it('shows why a start was refused, hands the microphone back each time, and starts on the next try', async () => {
+    const refusals: Reply[] = [
+      { status: 503, json: { error: 'provider_unavailable', message: 'Smoke: voice is down on our side.' } },
+      { json: { session: { exists: true, id: 'someone_elses' }, message: 'Smoke: one is already open.' } },
+      { status: 500, json: {} },
+      { status: 403, json: { error: 'quiet_hours', quietHours: { startHour: 22, endHour: 6 } } },
+    ];
+    const tryAgain = async () => {
+      await page.getByRole('button', { name: 'Start new therapy session' }).click();
+      await page.getByRole('button', { name: 'Start session', exact: true }).click();
+    };
+    await start({ replies: { 'POST /api/live/session': () => refusals.shift()! } });
+    await text('Smoke: voice is down on our side.');
+    await expectReleased(1);
+    await tryAgain();
+    await text('Smoke: one is already open.');
+    await expectReleased(2);
+    await tryAgain();
+    await text('Could not start your session');
+    await expectReleased(3);
+    await until(() =>
+      expect(stub.to('POST', '/api/client-events').map((r) => r.body)).toContainEqual(
+        expect.objectContaining({
+          kind: 'sdp_fetch_failed',
+          detail: { stage: 'start', name: 'SdpFetchError', message: 'Live session request failed with status 500' },
+        }),
+      ),
+    );
+    await tryAgain();
+    await dialog('The app is resting overnight').waitFor();
+    await expectReleased(4);
+    expect(stub.requests.filter((r) => r.path.endsWith('/end'))).toEqual([]); // no session ever existed
+    expect(stub.socketEvents.filter((e) => e.event === 'session:join')).toEqual([]);
+    expectClean();
+  });
+
+  it('starts once more without video when the server refuses the video line, and only then', async () => {
+    let first = true;
+    const offers: string[] = [];
+    await start({
+      replies: {
+        'GET /api/config/participant-experience': () => ({
+          json: { openingContract: false, perceptionIndicator: true, honestEndings: false, videoInputPrototype: true },
+        }),
+        'POST /api/live/session': (req) => {
+          offers.push(String(req.body.sdp));
+          if (!first) return undefined; // the ordinary answer
+          first = false;
+          return { status: 409, json: { error: 'video_input_not_permitted' } };
+        },
+      },
+    });
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    expect(offers.map((sdp) => sdp.includes('m=video'))).toEqual([true, false]);
+    await disconnectButton().click();
+    await text('Session complete');
+    expect(stub.to('POST', `/api/sessions/${id}/end`)).toHaveLength(1);
+    await expectReleased(2);
     expectClean();
   });
 
