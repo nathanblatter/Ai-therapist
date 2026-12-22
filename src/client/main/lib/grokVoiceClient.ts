@@ -416,6 +416,18 @@ export class GrokVoiceClient {
     this.nextPlayAt = 0;
   }
 
+  /**
+   * The link as it is right now, read from the socket itself (not from what
+   * the UI was last told): for the perception indicator, which must not say
+   * the assistant can hear the participant while audio has nowhere to go.
+   */
+  get linkState(): 'connected' | 'connecting' | 'reconnecting' | 'closed' {
+    if (this.stopped || this.closedByServer) return 'closed';
+    if (this.reconnecting) return 'reconnecting';
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) return 'connected';
+    return 'connecting';
+  }
+
   /** Force the microphone off (time-limit wrap-up). */
   muteMic(): void {
     for (const t of this.mic.getAudioTracks()) t.enabled = false;

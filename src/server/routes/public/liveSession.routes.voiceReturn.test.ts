@@ -42,7 +42,7 @@ vi.mock('../../utils/sessionHelpers.js', () => ({
 }));
 vi.mock('../../utils/sessionOwnership.js', () => ({
   recordSessionOwnership: vi.fn(),
-  canAccessSession: (_req: unknown, row: { user_id: number | null }) => row.user_id === 7,
+  mayAccessSession: async (_req: unknown, row: { user_id: number | null }) => row.user_id === 7,
 }));
 vi.mock('../../services/textHandoff.service.js', () => ({
   verifyVoiceReturn: mocks.verifyVoiceReturn,
@@ -55,9 +55,18 @@ vi.mock('../../utils/sessionLimitRefusal.js', () => ({
 vi.mock('../../utils/promptContext.js', () => ({
   sanitizeCheckin: () => null,
   buildCheckinBlock: () => '',
+  applyCheckinScreen: (checkin: unknown) => ({ forPrompt: checkin, dropped: [], shadow: true }),
+  withPromptScreenRecord: (checkin: unknown) => checkin,
+  assembleContextAndCheckin: (context: string) => context,
   buildParticipantContextBlock: async () => '',
   buildToolGuidanceBlock: () => '',
   buildLeadConversationBlock: () => '',
+}));
+// The check-in framing switch (a system_config read) and the staff event.
+vi.mock('../../services/inputScreen.service.js', () => ({
+  checkinBlockFramingEnabled: async () => false,
+  checkinPromptScreenEnabled: async () => false,
+  reportInputScreened: vi.fn(),
 }));
 const pass = (_req: unknown, _res: unknown, next: () => void) => next();
 vi.mock('../../middleware/consent.js', () => ({ requireConsent: pass }));
@@ -151,8 +160,8 @@ describe('POST /api/live/session with resume_from (return to voice)', () => {
       row: { user_id: number | null },
       id: string,
     ) => boolean;
-    expect(canAccess({ user_id: 7 }, 'chat_handoff_1')).toBe(true);
-    expect(canAccess({ user_id: 8 }, 'chat_handoff_1')).toBe(false);
+    await expect(Promise.resolve(canAccess({ user_id: 7 }, 'chat_handoff_1'))).resolves.toBe(true);
+    await expect(Promise.resolve(canAccess({ user_id: 8 }, 'chat_handoff_1'))).resolves.toBe(false);
   });
 
   it('risk check not cleared: no exemption, so the ordinary limit applies and nothing is minted', async () => {

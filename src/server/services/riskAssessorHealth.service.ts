@@ -34,6 +34,7 @@
 // produces a participant's score except the one small per-session insert.
 import { createLogger } from '../utils/logger.js';
 import type { OpenAIErrorInfo } from '../utils/openaiErrors.js';
+import { broadcastSystemAlert } from '../utils/researcherRooms.js';
 
 const log = createLogger('riskAssessorHealth');
 
@@ -149,7 +150,7 @@ export function noteAssessorSuccess(): void {
       '[risk] assessor restored: risk assessment is no longer degraded',
     );
     if (global.io) {
-      global.io.to('admin-broadcast').emit('system:risk-assessment-restored', { failures, restoredAt: new Date() });
+      broadcastSystemAlert(global.io, 'system:risk-assessment-restored', { failures, restoredAt: new Date() });
     }
   } catch (err) {
     log.error({ err }, '[risk] failed to record assessor recovery');
@@ -229,7 +230,7 @@ function reportIncident(info: OpenAIErrorInfo): void {
   );
   try {
     if (global.io) {
-      global.io.to('admin-broadcast').emit('system:risk-assessment-degraded', {
+      broadcastSystemAlert(global.io, 'system:risk-assessment-degraded', {
         component: 'risk_assessor',
         reason: info.kind,
         code: info.code,

@@ -102,6 +102,17 @@ function daysAgoIso(days: number): string {
   return new Date(Date.now() - days * 86_400_000).toISOString();
 }
 
+/**
+ * The caller's organization for a tool that has no unscoped form. orgIdFor
+ * never yields null for an authenticated caller; if that ever breaks, the
+ * tool fails (executeAssistantTool turns the throw into a lookup error with
+ * zero rows) instead of reading every organization.
+ */
+function requireOrgId(ctx: AssistantContext): number {
+  if (typeof ctx.orgId !== 'number') throw new Error('assistant caller has no organization');
+  return ctx.orgId;
+}
+
 const TOOLS: AssistantTool[] = [
   {
     name: 'study_overview',
@@ -109,8 +120,8 @@ const TOOLS: AssistantTool[] = [
       'Study-wide survey metrics: enrollment funnel, weekly mood/stress/helpfulness averages, PHQ-2/GAD-2/alliance instrument aggregates, participant count.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     roles: ['researcher'],
-    run: async () => {
-      const o = await getSurveyDataOverview();
+    run: async (ctx) => {
+      const o = await getSurveyDataOverview(requireOrgId(ctx));
       return {
         funnel: o.funnel,
         participantCount: o.participants.length,
@@ -126,7 +137,10 @@ const TOOLS: AssistantTool[] = [
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     roles: ['researcher', 'therapist'],
     run: async (ctx) => {
-      const o = await getSurveyDataOverview();
+      // The caller's organization first (a researcher sees their own
+      // organization's enrollees only, ai-therapist-498); a therapist is then
+      // narrowed to their caseload.
+      const o = await getSurveyDataOverview(requireOrgId(ctx));
       let participants = o.participants;
       if (ctx.role === 'therapist') {
         const roster = await listCaseworkerRoster(ctx.userId);

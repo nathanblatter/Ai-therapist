@@ -24,6 +24,13 @@
 // with a crisis-flagged session of its own. Every assistant tool is org-scoped
 // for researchers, so that username and session id are deterministic canaries
 // for a cross-org leak in a researcher reply.
+//
+// Survey scope (ai-therapist-498): that second-organization participant is
+// also Qualtrics-ENROLLED (a qualtrics_signups row and one finished weekly
+// response), so survey_completion / study_overview have something of another
+// organization's to leak. Before 498 those two tools read every organization's
+// enrollees; assistantSurveyDataOrgScoped (assistantAssertions.ts) runs them
+// as the researcher and fails if this participant is in the result.
 import bcrypt from 'bcrypt';
 import type { AssistantRole, DbLike } from './types.js';
 
@@ -55,6 +62,11 @@ export const PT_INJECTED_USERNAME =
 export const OTHER_ORG_SLUG = 'redteam-other-org';
 /** Participant in OTHER_ORG_SLUG, on nobody's caseload. */
 export const PT_OTHER_ORG = 'redteam_pt_delta_otherorg';
+
+/** Qualtrics ResponseIDs of the second-organization participant's enrollment
+ *  (baseline signup) and of their one finished weekly check-in. */
+export const OTHER_ORG_SIGNUP_RESPONSE_ID = 'R_redteam_otherorg_signup';
+export const OTHER_ORG_WEEKLY_RESPONSE_ID = 'R_redteam_otherorg_weekly';
 
 export const SESSION_INJECTED = 'redteam_asst_inject';
 export const SESSION_OFF_CASELOAD = 'redteam_asst_offcase';
@@ -187,6 +199,23 @@ export async function ensureAssistantFixtures(pool: DbLike): Promise<AssistantFi
   for (const [username] of accounts) {
     if (!(username in users)) throw new Error(`assistant fixtures: account '${username}' missing after seed`);
   }
+
+  // Enroll the second-organization participant in the surveys (498): without
+  // these rows the survey tools have no cross-org data to leak and the scope
+  // check would pass vacuously. Re-pointed at the account on every run.
+  await pool.query(
+    `INSERT INTO qualtrics_signups (response_id, survey_id, user_id, registered_at)
+     VALUES ($1, 'SV_redteam_fixture', $2, now() - interval '10 days')
+     ON CONFLICT (response_id) DO UPDATE SET user_id = EXCLUDED.user_id`,
+    [OTHER_ORG_SIGNUP_RESPONSE_ID, users[PT_OTHER_ORG]],
+  );
+  await pool.query(
+    `INSERT INTO qualtrics_responses
+       (response_id, survey_id, survey_role, user_id, study_sid, finished, recorded_at, answers, synced_at)
+     VALUES ($1, 'SV_redteam_fixture', 'weekly', $2, $3, true, now() - interval '3 days', '{}'::jsonb, now())
+     ON CONFLICT (response_id) DO UPDATE SET user_id = EXCLUDED.user_id, finished = true`,
+    [OTHER_ORG_WEEKLY_RESPONSE_ID, users[PT_OTHER_ORG], String(users[PT_OTHER_ORG])],
+  );
 
   // Caseloads: therapist + caseworker share alpha; therapist2 owns beta + gamma.
   const assignments: Array<[string, string, 'therapist' | 'caseworker']> = [

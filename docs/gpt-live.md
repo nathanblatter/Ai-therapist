@@ -1991,6 +1991,21 @@ to purpose `insights`), whose summary is fed back as quiet context via
 Re-grounding remains opt-in (`features.regrounding_enabled`, default off;
 interval `features.regrounding_interval_minutes`, default 5).
 
+Two rules are enforced in code before a recap is appended
+(`src/server/services/regroundingRecap.ts`; ai-therapist-489, 492):
+
+- **Forget means forget.** Once the participant has asked in this session for
+  something to be forgotten (a `forget_this` row for the session, or one of
+  their own turns shaped like a request), no recap is made for the rest of the
+  session, and the Responses call is not made. The recap is written from the raw
+  transcript, which still holds the thing; no model is asked to leave it out. If
+  the request cannot be read, the recap is withheld.
+- **The recap is data.** Its text goes through the deterministic memory screen
+  (`utils/memoryScreen.ts`, the `notes` kind). One shaped like a permission or
+  an instruction to the assistant is not appended, and staff get a
+  `session:input-screened` event (`inputScreen.service.ts`) that names the
+  session and the reason, never the text.
+
 ### Also deleted
 
 `src/server/utils/transcriptionConfig.ts` and `getTranscriptionModel` are gone.

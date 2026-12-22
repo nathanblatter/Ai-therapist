@@ -10,7 +10,7 @@ import QuietHoursScreen from './QuietHoursScreen';
 import StudyStatusScreen from './StudyStatusScreen';
 import SessionLimitScreen from './SessionLimitScreen';
 import { sessionLimitNotice, type SessionLimitNotice } from '../lib/sessionLimitNotice';
-import { requeueLogBatch, shouldRequeueLogBatch } from '../lib/logBatch';
+import { createLogBatcher, type LogBatcher } from '../lib/logBatch';
 import ExerciseOverlay, { type ActiveExercise } from './ExerciseOverlay';
 import ToolOverlays, { type ToolUI, type SafetyPlanData } from './ToolOverlays';
 import PendingToolNotice from './PendingToolNotice';
@@ -46,6 +46,31 @@ import {
   type AudioUploader,
 } from '../lib/audioUploader';
 import { createSessionEndGate } from '../lib/sessionEnd';
+import {
+  causeFromLiveClose,
+  causeFromServerStatus,
+  createEndCauseTracker,
+  endRequestBody,
+  fetchSessionEnding,
+  reportEndScreen,
+  resolveEnding,
+  screenShown,
+  type ResolvedEnding,
+} from '../lib/sessionEnding';
+import {
+  acknowledgeOpeningContract,
+  fetchOpeningContractStatus,
+  fetchParticipantExperienceFlags,
+  openingContractDue,
+  participantSurfaces,
+  type OpeningContractStatus,
+} from '../lib/participantExperience';
+import { connectionFromPeerState } from '../lib/perception';
+import { PARTICIPANT_EXPERIENCE_OFF, type ParticipantExperienceFlags } from '../../../shared/participantExperience';
+import type { ClientEndCause, EndScreen } from '../../../shared/sessionEnding';
+import PerceptionIndicator, { usePerception } from './PerceptionIndicator';
+import OpeningContractScreen, { HowThisWorksLink } from './OpeningContractScreen';
+import SessionEndingHeader, { StartFailedNotice } from './SessionEndingScreen';
 import { createParticipantSocket } from '../lib/participantSocket';
 import { GrokVoiceClient } from '../lib/grokVoiceClient';
 import { VoiceOverlayGate, type PendingOverlay } from '../lib/voiceOverlayGate';
@@ -118,24 +143,6 @@ interface Features {
 interface SessionSettings {
   voice: string;
   language: string;
-}
-
-interface LogRecord {
-  timestamp: string;
-  sessionId: string | null;
-  role: string;
-  type: string;
-  message: string | null;
-  extras: unknown;
-}
-
-interface LogConversationParams {
-  sessionId: string | null;
-  role: string;
-  type: string;
-  message: string;
-  extras?: unknown;
-  extra?: unknown;
 }
 
 /** Shape every GPT-Live data-channel event shares. Fields are read per case. */
@@ -242,6 +249,12 @@ export default function App() {
   const dataChannelRef = useRef<RTCDataChannel | null>(null);
   const peerConnection = useRef<RTCPeerConnection | null>(null);
   const audioElement = useRef<HTMLAudioElement | null>(null);
+  // Batched transcript logger (lib/logBatch.ts). One batcher for the life of
+  // the page; these four functions belong to it, not to a render, so handlers
+  // registered at session start may keep them.
+  const logBatcherRef = useRef<LogBatcher | null>(null);
+  if (logBatcherRef.current === null) logBatcherRef.current = createLogBatcher();
+  const { log: logConversation, flush: flushLogs, startPeriodicFlush, stopPeriodicFlush } = logBatcherRef.current;
   // Always-on capture: tee mixes mic+assistant audio; uploader POSTs it to the
   // server (HTTP, since the participant socket is unreliable through the tunnel).
   const audioTeeRef = useRef<AudioTeeHandle | null>(null);
@@ -369,6 +382,29 @@ export default function App() {
   // Snapshot shown on the post-session screen (ai-therapist-25b / 76) after
   // stopSession() clears the live session state.
   const [postSessionData, setPostSessionData] = useState<PostSessionData | null>(null);
+  // Harness PRD P1-P3: the three participant-experience switches, all off
+  // until the server says otherwise. `surfaces` is everything they change in
+  // this component (lib/participantExperience.ts participantSurfaces): with
+  // every switch off it equals SURFACES_AS_BEFORE. The ref is for handlers
+  // created at session start, which close over an older render.
+  const [experience, setExperience] = useState<ParticipantExperienceFlags>({ ...PARTICIPANT_EXPERIENCE_OFF });
+  // P1: the opening contract. `contractMode` is which reading is on screen.
+  const [contractStatus, setContractStatus] = useState<OpeningContractStatus | null>(null);
+  const surfaces = participantSurfaces(experience, contractStatus);
+  const surfacesRef = useRef(surfaces);
+  surfacesRef.current = surfaces;
+  const [contractMode, setContractMode] = useState<'first' | 'reread' | null>(null);
+  const [contractBusy, setContractBusy] = useState(false);
+  // P3: why the session in progress is ending. Each end path names its cause
+  // before it starts the teardown; the first one named stands
+  // (lib/sessionEnding.ts). Named and sent whether or not the switch is on.
+  const endCauseRef = useRef(createEndCauseTracker());
+  // P3: a session that was asked for and never came up (switch on only).
+  const [startFailed, setStartFailed] = useState(false);
+  /** A toast the honest end screens replace: shown only while the switch is off. */
+  const legacyEndToast = (kind: 'error' | 'warning', message: string) => {
+    if (surfacesRef.current.legacyEndToasts) toast[kind](message);
+  };
   const socketRef = useRef<Socket | null>(null);
   const [crisisContact, setCrisisContact] = useState<CrisisContact>({
     hotline: '988 Suicide & Crisis Lifeline',
@@ -598,6 +634,8 @@ export default function App() {
   // works any more), and let go of a session still running in this browser:
   // the microphone and the call must not stay open behind the notice.
   const [signedOutNotice, setSignedOutNotice] = useState<AccountSignedOutNotice | null>(null);
+  const signedOutRef = useRef(false);
+  signedOutRef.current = signedOutNotice !== null;
   const sessionActiveRef = useRef(false);
   useEffect(() => {
     sessionActiveRef.current = isSessionActive;
@@ -606,7 +644,9 @@ export default function App() {
     () =>
       onAccountSignedOut((notice) => {
         setSignedOutNotice((shown) => shown ?? notice);
+        signedOutRef.current = true;
         if (sessionActiveRef.current) {
+          endCauseRef.current.note('account_changed');
           void stopSessionRef.current().catch((err: unknown) => {
             console.error('Ending the session after the account was signed out failed:', err);
           });
@@ -694,6 +734,14 @@ export default function App() {
       })
       .catch((err) => console.error('Failed to fetch features config:', err));
 
+    // Harness PRD P1-P3 switches (all off unless the server says on), and,
+    // only when the opening contract is on, whether this participant has
+    // already acknowledged it.
+    void fetchParticipantExperienceFlags().then((flags) => {
+      setExperience(flags);
+      if (flags.openingContract) void fetchOpeningContractStatus().then(setContractStatus);
+    });
+
     // Fetch consent status: has this browser session already accepted the
     // current consent copy? (e.g. earlier in the same session, or a returning
     // logged-in user within the same cookie's lifetime).
@@ -761,7 +809,8 @@ export default function App() {
 
         if (sessionType === 'chat') {
           // Chat has no server-driven wrap-up; end it here as before.
-          toast.warning('Your session time has ended. The session will now close.');
+          legacyEndToast('warning', 'Your session time has ended. The session will now close.');
+          endCauseRef.current.note('duration_limit');
           stopSession();
           return;
         }
@@ -779,7 +828,10 @@ export default function App() {
         grokClientRef.current?.muteMic();
         // Failsafe: if neither the model's end_session nor the server's hard
         // end ever reaches us, close locally rather than hanging forever.
-        wrapUpFailsafeRef.current = setTimeout(() => void stopSession(), 120 * 1000);
+        wrapUpFailsafeRef.current = setTimeout(() => {
+          endCauseRef.current.note('duration_limit');
+          void stopSession();
+        }, 120 * 1000);
       } else {
         setTimeRemaining(remaining);
       }
@@ -792,64 +844,6 @@ export default function App() {
       }
     };
   }, [sessionEndTime, isSessionActive, sessionType]);
-
-  // ---- Batched logger ----
-  const logBufferRef = useRef<LogRecord[]>([]);
-  const flushInFlightRef = useRef(false);
-  const flushTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const FLUSH_SIZE = 200;
-  const FLUSH_INTERVAL_MS = 15000;
-
-  function logConversation({ sessionId, role, type, message, extras }: LogConversationParams) {
-    if (!sessionId || !type) return;
-    logBufferRef.current.push({
-      timestamp: new Date().toISOString(),
-      sessionId,
-      role: role || 'system',
-      type,
-      message: message ?? null,
-      extras: extras ?? null,
-    });
-    if (logBufferRef.current.length >= FLUSH_SIZE) void flushLogs();
-  }
-
-  async function flushLogs() {
-    if (flushInFlightRef.current) return;
-    const batch = logBufferRef.current;
-    if (!batch.length) return;
-    flushInFlightRef.current = true;
-    logBufferRef.current = [];
-    try {
-      const res = await fetch('/logs/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ records: batch }),
-        keepalive: true,
-      });
-      // A 5xx stored nothing (ai-therapist-369): keep the batch for the next
-      // flush rather than lose those turns from the transcript.
-      if (shouldRequeueLogBatch(res.status)) {
-        console.error(`Batch log not stored (${res.status}), re-queueing`);
-        logBufferRef.current = requeueLogBatch(batch, logBufferRef.current);
-      }
-    } catch (err) {
-      console.error('Failed to batch log, re-queueing:', err);
-      logBufferRef.current = requeueLogBatch(batch, logBufferRef.current);
-    } finally {
-      flushInFlightRef.current = false;
-    }
-  }
-
-  function startPeriodicFlush() {
-    if (flushTimerRef.current) return;
-    flushTimerRef.current = setInterval(() => void flushLogs(), FLUSH_INTERVAL_MS);
-  }
-  function stopPeriodicFlush() {
-    if (flushTimerRef.current) {
-      clearInterval(flushTimerRef.current);
-      flushTimerRef.current = null;
-    }
-  }
 
   /**
    * Fold one GPT-Live transcript fragment into this speaker's captions.
@@ -918,6 +912,11 @@ export default function App() {
     setHandoff(null); // a new session is never a hand-off chat
     setHandoffAwaitingReply(false);
     handoffFallbackRef.current = null;
+    // A new start: nothing is ending yet, and an earlier start failure is stale.
+    // (A return to voice keeps the cause tracker: the chat it leaves is still
+    // the session on screen until the call is up.)
+    if (!resumeFromChat) endCauseRef.current.reset();
+    setStartFailed(false);
     setIsConnecting(true);
     try {
       if (features.voice_enabled === false) {
@@ -945,9 +944,15 @@ export default function App() {
         );
         reportClientEvent('mic_permission_denied', { name });
       } else {
-        toast.error(
-          'Could not start your session — there was a problem reaching the server. Please check your connection and try again.',
-        );
+        // Honest endings (P3): a start that failed is said to be a technical
+        // problem, in a notice above the Start button, not a "check your
+        // connection" toast.
+        if (surfacesRef.current.startFailedNotice && !resumeFromChat) setStartFailed(true);
+        else {
+          toast.error(
+            'Could not start your session — there was a problem reaching the server. Please check your connection and try again.',
+          );
+        }
         reportClientEvent(name === 'SdpFetchError' ? 'sdp_fetch_failed' : 'webrtc_failed', {
           stage: 'start',
           name,
@@ -1007,9 +1012,12 @@ export default function App() {
     if (orphan) {
       pendingStartSessionRef.current = null;
       const endUrl = orphan.kind === 'chat' ? '/api/chat/end' : `/api/sessions/${orphan.id}/end`;
-      void fetch(endUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' } }).catch((endErr) =>
-        console.error('Failed to release orphaned session:', endErr),
-      );
+      void fetch(endUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        // The session was created and never came up (recorded as such).
+        body: endRequestBody('start_failed', orphan.kind === 'chat' ? { sessionId: orphan.id } : {}),
+      }).catch((endErr) => console.error('Failed to release orphaned session:', endErr));
     }
   }
 
@@ -1107,18 +1115,35 @@ export default function App() {
       pendingStartSessionRef.current = null; // start succeeded — nothing to release
     } catch (error) {
       console.error('Failed to start chat session:', error);
-      toast.error('Failed to start chat session. Please try again.');
+      if (surfacesRef.current.startFailedNotice) setStartFailed(true);
+      else toast.error('Failed to start chat session. Please try again.');
       reportClientEvent('chat_send_failed', {
         where: 'start',
         message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
       });
       if (pendingStartSessionRef.current?.kind === 'chat') {
+        const orphanChatId = pendingStartSessionRef.current.id;
         pendingStartSessionRef.current = null;
-        void fetch('/api/chat/end', { method: 'POST', headers: { 'Content-Type': 'application/json' } }).catch(
-          (endErr) => console.error('Failed to release orphaned chat session:', endErr),
-        );
+        void fetch('/api/chat/end', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: endRequestBody('start_failed', { sessionId: orphanChatId }),
+        }).catch((endErr) => console.error('Failed to release orphaned chat session:', endErr));
       }
     }
+  }
+
+  /**
+   * Is this `session:status` notice the server ending the session under the
+   * participant? Always for a remote termination. With honest endings on, the
+   * server's sweep of a session with no activity counts too: until now that
+   * notice was ignored and the page stayed on a session that no longer
+   * existed; with the end screens it has somewhere true to land.
+   */
+  function serverEndedThisSession(data: { status?: unknown; remoteTermination?: unknown; reason?: unknown }): boolean {
+    if (data.status !== 'ended') return false;
+    if (data.remoteTermination) return true;
+    return surfacesRef.current.endOnInactivitySweep && data.reason === 'abandoned';
   }
 
   // Socket wiring shared by every chat session — the ordinary one started above
@@ -1129,14 +1154,18 @@ export default function App() {
 
     socket.on('session:status', (data) => {
       console.log('Received session:status event:', data);
-      if (data.status === 'ended' && data.remoteTermination) {
+      if (serverEndedThisSession(data)) {
+        endCauseRef.current.note(causeFromServerStatus(data));
         if (data.reason === ACCOUNT_CHANGED_END_REASON) {
           // An account change says so itself, on the signed-out screen; if that
           // notice was lost, the reason still must not read as "ended by
           // account_changed".
-          toast.warning(data.message || 'Your session has ended because your account was changed.');
+          legacyEndToast('warning', data.message || 'Your session has ended because your account was changed.');
         } else {
-          toast.warning(`Your session has been remotely ended by ${data.endedBy}. The session will now close.`);
+          legacyEndToast(
+            'warning',
+            `Your session has been remotely ended by ${data.endedBy}. The session will now close.`,
+          );
         }
         // Via the latest-ref (ai-therapist-113 pattern): this handler closes
         // over the render where sessionId/sessionType state were still null,
@@ -1160,6 +1189,18 @@ export default function App() {
     });
 
     return socket;
+  }
+
+  /**
+   * What the participant was left looking at after a vendor cut, for the
+   * session's ending record (lib/sessionEnding.ts): `continuation` when the
+   * conversation carried on, `recovery` when the recovery screen stayed up.
+   * Sent once the cut session's own end has reached the server, so there is a
+   * record to attach it to. Best effort; nothing waits for it.
+   */
+  function reportTakeoverScreen(cutSessionId: string | null, screen: EndScreen) {
+    const ended = pendingVoiceEndRef.current ?? Promise.resolve();
+    void ended.then(() => reportEndScreen(cutSessionId, screen));
   }
 
   /**
@@ -1253,9 +1294,13 @@ export default function App() {
       stopInterimSpeechRef.current();
       stopInterimSpeechRef.current = speakAtCut(handoffFailedSpokenLine(crisisContact));
       setModerationRecovery('failed');
+      reportTakeoverScreen(voiceSessionId, 'recovery');
       return;
     }
 
+    // The cut call carried on here: for the record, it did not end on a screen.
+    reportTakeoverScreen(voiceSessionId, 'continuation');
+    endCauseRef.current.reset(); // the chat is a new session with its own ending
     setSessionId(outcome.sessionId);
     setSessionType('chat');
     setSessionEndTime(null);
@@ -1395,8 +1440,12 @@ export default function App() {
           await fetch('/api/chat/end', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId: chatSessionId }),
+            // Not an ending: the conversation went back to a voice call.
+            body: endRequestBody('continued_in_voice', { sessionId: chatSessionId }),
           });
+          void reportEndScreen(chatSessionId, 'continuation');
+          // The voice call is a new session with its own ending.
+          endCauseRef.current.reset();
         },
       });
       if (outcome === 'refused' || outcome === 'failed') {
@@ -1490,6 +1539,7 @@ export default function App() {
       setToolUI({ kind: 'resource', resourceType: 'all' });
       moderationTakeoverRef.current = false;
       setModerationRecovery(null);
+      reportTakeoverScreen(moderationVoiceSessionIdRef.current, 'continuation');
       console.log(`[Live] Voice recovery attempt ${attempt} is live as session ${String(liveSessionIdRef.current)}.`);
       return true;
     } catch (error) {
@@ -1591,6 +1641,7 @@ export default function App() {
     // server seeds from everything that session was itself a continuation of.
     moderationVoiceSessionIdRef.current = voiceSessionId;
     moderationReasonRef.current = reason;
+    endCauseRef.current.note(reason === 'expired' ? 'vendor_cut_expired' : 'vendor_cut_content');
     console.error(`[Live] Session ended by the voice vendor (${reason}); taking over with the recovery screen.`);
     reportClientEvent(
       'data_channel_error',
@@ -1675,6 +1726,7 @@ export default function App() {
     // There is nowhere left to continue in: stay on the screen with the
     // resources rather than dumping them onto the end screen.
     setModerationRecovery('unavailable');
+    reportTakeoverScreen(voiceSessionId, 'recovery');
   }
 
   // Voice therapy session over GPT-Live: WebRTC media tracks for audio, an
@@ -1717,6 +1769,8 @@ export default function App() {
     // back with the microphone live rather than muted behind a preamble it
     // never hears.
     setIsRecoverySession(recovery);
+    // A recovery call is a new session with its own ending.
+    if (recovery) endCauseRef.current.reset();
     // Reset per-session Live state before anything can dispatch into it.
     liveSessionIdRef.current = null;
     liveStartedRef.current = false;
@@ -1785,10 +1839,12 @@ export default function App() {
           clearTimeout(disconnectTimerRef.current);
           disconnectTimerRef.current = null;
         }
-        toast.error(
+        legacyEndToast(
+          'error',
           'The connection to your session was lost. The session has ended — you can start a new one whenever you are ready.',
         );
         reportClientEvent('webrtc_failed', { stage: 'connectionstatechange' }, liveSessionIdRef.current);
+        endCauseRef.current.note('connection_lost');
         void stopSessionRef.current();
       } else if (state === 'disconnected') {
         if (!disconnectTimerRef.current) {
@@ -1796,7 +1852,8 @@ export default function App() {
             disconnectTimerRef.current = null;
             const s = pc.connectionState;
             if (s === 'disconnected' || s === 'failed') {
-              toast.error(
+              legacyEndToast(
+                'error',
                 'The connection to your session was lost. The session has ended — you can start a new one whenever you are ready.',
               );
               reportClientEvent(
@@ -1804,6 +1861,7 @@ export default function App() {
                 { stage: 'grace-period-expired', state: s },
                 liveSessionIdRef.current,
               );
+              endCauseRef.current.note('connection_lost');
               void stopSessionRef.current();
             }
           }, 7000);
@@ -1991,6 +2049,7 @@ export default function App() {
             // upstream drop). Run the normal teardown through the latest-ref so
             // the POST /end, the session_end log and the post-session snapshot
             // still happen (ai-therapist-113).
+            endCauseRef.current.note(causeFromLiveClose(event.reason));
             void stopSessionRef.current();
           }
           break;
@@ -2338,10 +2397,12 @@ export default function App() {
       // the explanation, and it is about to move the participant on to the next
       // fallback — a "check your connection" toast over it would only alarm.
       if (!recovery) {
-        toast.error(
+        legacyEndToast(
+          'error',
           'Could not start your session — there was a problem reaching the server. Please check your connection and try again.',
         );
       }
+      endCauseRef.current.note('start_failed');
       void stopSessionRef.current();
     }, LIVE_START_TIMEOUT_MS);
 
@@ -2453,7 +2514,8 @@ export default function App() {
         setVoiceReconnecting(false);
         if (!isTearingDownRef.current) {
           if (msg.reason !== 'ended') {
-            toast.error(
+            legacyEndToast(
+              'error',
               'The connection to your session was lost. The session has ended — you can start a new one whenever you are ready.',
             );
             reportClientEvent(
@@ -2462,6 +2524,9 @@ export default function App() {
               liveSessionIdRef.current,
             );
           }
+          // 'ended' is the server closing the session itself (its record says
+          // why); anything else is the voice link failing.
+          endCauseRef.current.note(msg.reason === 'ended' ? 'server_ended' : 'connection_lost');
           void stopSessionRef.current();
         }
         break;
@@ -2604,9 +2669,11 @@ export default function App() {
         // the re-attach (4410: the session was already ended server-side).
         console.error(`[Grok] Voice socket dropped: ${code} ${reason}`);
         reportClientEvent('webrtc_disconnected', { stage: 'grok_socket_dropped', code }, liveSessionIdRef.current);
-        toast.error(
+        legacyEndToast(
+          'error',
           'The connection to your session was lost. The session has ended. You can start a new one whenever you are ready.',
         );
+        endCauseRef.current.note('connection_lost');
         void stopSessionRef.current();
       },
       onError: (message) => {
@@ -2677,7 +2744,7 @@ export default function App() {
   }
 
   /** Teardown for a Grok session (called from stopSession). */
-  async function stopGrokSession(endingSessionId: string | null) {
+  async function stopGrokSession(endingSessionId: string | null, endCause: ClientEndCause | null = null) {
     if (isTearingDownRef.current) return;
     isTearingDownRef.current = true;
     voiceTeardownInFlightRef.current = true;
@@ -2699,12 +2766,14 @@ export default function App() {
           await fetch(`/api/sessions/${endingSessionId}/end`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            body: endRequestBody(endCause),
           });
         } catch (error) {
           console.error('Failed to end session:', error);
         }
       },
     });
+    await settleEnding(endingSessionId, endCause);
 
     if (socketRef.current) {
       if (endingSessionId) socketRef.current.emit('session:leave', { sessionId: endingSessionId });
@@ -2751,16 +2820,20 @@ export default function App() {
     // Listen for remote session termination by admin or system
     socket.on('session:status', (data) => {
       console.log('Received session:status event:', data);
-      if (data.status === 'ended' && data.remoteTermination) {
+      if (serverEndedThisSession(data)) {
+        endCauseRef.current.note(causeFromServerStatus(data));
         if (data.endedBy === 'system' && data.reason === 'duration_limit') {
-          toast.warning(data.message || 'Your session has ended due to time limit.');
+          legacyEndToast('warning', data.message || 'Your session has ended due to time limit.');
         } else if (data.reason === ACCOUNT_CHANGED_END_REASON) {
           // An account change says so itself, on the signed-out screen; if that
           // notice was lost, the reason still must not read as "ended by
           // account_changed".
-          toast.warning(data.message || 'Your session has ended because your account was changed.');
+          legacyEndToast('warning', data.message || 'Your session has ended because your account was changed.');
         } else {
-          toast.warning(`Your session has been remotely ended by ${data.endedBy}. The session will now close.`);
+          legacyEndToast(
+            'warning',
+            `Your session has been remotely ended by ${data.endedBy}. The session will now close.`,
+          );
         }
         // Via the latest-ref (ai-therapist-113): this handler was created in
         // the render where sessionId state is still null; a direct
@@ -2775,6 +2848,7 @@ export default function App() {
     // force-end the session after a short grace; the client closes its own
     // end-session flow (same family as the remote-termination notice above).
     socket.on('session:eligibility-end', () => {
+      endCauseRef.current.note('eligibility_end');
       toast.warning('This study is only open to adults 18 and older, so this session is ending. Take good care.');
       if (voiceBackendRef.current !== 'live') {
         // Latest-ref for the same stale-closure reason as session:status above.
@@ -2872,7 +2946,10 @@ export default function App() {
       console.log('[Live] end_session approved by the server; closing after the goodbye.');
       // Give the model's goodbye audio a moment to finish before teardown.
       // Via the latest-ref (stale-closure reason as session:status above).
-      setTimeout(() => void stopSessionRef.current(), 6000);
+      setTimeout(() => {
+        endCauseRef.current.note('model_ended');
+        void stopSessionRef.current();
+      }, 6000);
     });
 
     // Listen for crisis intervention messages
@@ -3032,8 +3109,35 @@ export default function App() {
     });
   }
 
+  /**
+   * After the server has been told the session ended and before the screen
+   * changes: with honest endings on, ask the server what the ending was and
+   * put it on the post-session screen (lib/sessionEnding.ts; bounded, and it
+   * falls back to the browser's own cause). Either way, tell the server which
+   * screen the participant is about to see. Does nothing during a vendor-cut
+   * takeover: that is a continuation or the recovery screen, reported where
+   * that is decided (reportTakeoverScreen).
+   */
+  async function settleEnding(endedSessionId: string | null, cause: ClientEndCause | null) {
+    if (!endedSessionId || moderationTakeoverRef.current) return;
+    let ending: ResolvedEnding | null = null;
+    const honest = surfacesRef.current.endingHeader;
+    if (honest) {
+      ending = resolveEnding(await fetchSessionEnding(endedSessionId), cause, crisisActiveRef.current);
+      const resolved = ending;
+      setPostSessionData((prev) => (prev && prev.sessionId === endedSessionId ? { ...prev, ending: resolved } : prev));
+    }
+    void reportEndScreen(
+      endedSessionId,
+      screenShown({ honestEndings: honest, ending, signedOut: signedOutRef.current }),
+    );
+  }
+
   /** The teardown itself; always entered through stopSession()'s gate. */
   async function runStopSession() {
+    // Why this session is ending, as the path that started the teardown named
+    // it. Sent to the server with the end request (harness PRD P3).
+    const endCause = endCauseRef.current.take();
     setActiveExercise(null);
     // No overlay may open after the call ends; pending and held ones are dropped.
     voiceOverlayGateRef.current?.reset();
@@ -3089,11 +3193,12 @@ export default function App() {
           await fetch('/api/chat/end', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId }),
+            body: endRequestBody(endCause, { sessionId }),
           });
         } catch (error) {
           console.error('Failed to end chat session:', error);
         }
+        await settleEnding(sessionId, endCause);
       }
 
       // Disconnect Socket.io
@@ -3120,7 +3225,7 @@ export default function App() {
 
     // ---- Handle a Grok Voice session -------------------------------------
     if (voiceBackendRef.current === 'grok') {
-      await stopGrokSession(sessionId);
+      await stopGrokSession(sessionId, endCause);
       return;
     }
 
@@ -3191,6 +3296,7 @@ export default function App() {
             await fetch(`/api/sessions/${endedSessionId}/end`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
+              body: endRequestBody(endCause),
             });
           } catch (error) {
             console.error('Failed to end session:', error);
@@ -3214,6 +3320,7 @@ export default function App() {
       });
     } else {
       await finishOnServer();
+      await settleEnding(endedSessionId, endCause);
     }
 
     // Disconnect Socket.io
@@ -3273,8 +3380,11 @@ export default function App() {
 
     // Actually end the session when page is being unloaded
     const handlePageHide = () => {
-      const logBlob = new Blob([JSON.stringify({ records: logBufferRef.current })], { type: 'application/json' });
-      const endBlob = new Blob([JSON.stringify({ sessionId })], { type: 'application/json' });
+      const logBlob = new Blob([JSON.stringify({ records: logBatcherRef.current?.pending() ?? [] })], {
+        type: 'application/json',
+      });
+      // `cause`: the participant closed or left the page (harness PRD P3).
+      const endBlob = new Blob([endRequestBody('page_closed', { sessionId })], { type: 'application/json' });
 
       // The recording's unsent tail goes first, before the /end that finalises
       // it, inside what the browser's 64 KiB beacon budget leaves after the
@@ -3449,6 +3559,7 @@ export default function App() {
         // and authored the goodbye above. Run the normal teardown UI path
         // (stopSession re-POSTs /api/chat/end, which is idempotent).
         if (data.sessionEnded) {
+          endCauseRef.current.note('eligibility_end');
           await stopSession();
         }
       } catch (error) {
@@ -3821,7 +3932,10 @@ export default function App() {
       // /end.
       if (voiceBackendRef.current === 'grok') {
         // Give the model's goodbye audio a moment to finish before teardown.
-        setTimeout(() => void stopSessionRef.current(), 6000);
+        setTimeout(() => {
+          endCauseRef.current.note('model_ended');
+          void stopSessionRef.current();
+        }, 6000);
       }
       return { ending: true };
     },
@@ -3837,6 +3951,55 @@ export default function App() {
   // sends no configuration of its own, and could not: GPT-Live freezes model,
   // instructions, input and audio after startup, so there is no client-side
   // session.update path to drift from the server's config.
+
+  // P2: what the assistant can perceive right now, read from the real
+  // microphone track and the real connection (lib/perception.ts). With the
+  // switch off the hook does nothing and returns null.
+  const perception = usePerception({
+    enabled: surfaces.perceptionIndicator,
+    mode: isSessionActive
+      ? sessionType === 'chat'
+        ? 'text'
+        : sessionType === 'realtime'
+          ? 'voice'
+          : null
+      : isConnecting && localStream
+        ? 'voice'
+        : null,
+    localStream,
+    getConnection: () =>
+      voiceBackendRef.current === 'grok'
+        ? (grokClientRef.current?.linkState ?? 'unknown')
+        : connectionFromPeerState(peerConnection.current?.connectionState),
+  });
+
+  // P1: between consent and the check-in, the opening contract, once per
+  // participant. With the switch off this is exactly "open the check-in".
+  const openCheckInOrContract = () => {
+    if (!surfaces.openingContractGate) {
+      setIsCheckInOpen(true);
+      return;
+    }
+    // Switch on. If the status has not arrived yet (Start pressed within a
+    // moment of the page loading), ask now rather than skip the screen; a
+    // failed read answers "not enabled" and the participant goes straight on.
+    void (async () => {
+      const status = contractStatus ?? (await fetchOpeningContractStatus());
+      if (!contractStatus) setContractStatus(status);
+      if (openingContractDue(true, status)) setContractMode('first');
+      else setIsCheckInOpen(true);
+    })();
+  };
+  const acknowledgeContract = async () => {
+    setContractBusy(true);
+    // Recorded on the server with its time and the wording version. If that
+    // fails the participant is not held up: they are asked again next visit.
+    await acknowledgeOpeningContract();
+    setContractStatus((prev) => (prev ? { ...prev, acknowledged: true } : prev));
+    setContractBusy(false);
+    setContractMode(null);
+    setIsCheckInOpen(true);
+  };
 
   if (!isClient) {
     // Render a placeholder or nothing on the server
@@ -3891,6 +4054,9 @@ export default function App() {
         />
       )}
       <main className="flex-1 flex flex-col items-center overflow-hidden">
+        {/* P2 perception indicator (switch on only): what the assistant can
+            hear right now, from the real microphone track. */}
+        <PerceptionIndicator snapshot={perception} />
         {/* Themed voice indicator (voice sessions only) */}
         {isSessionActive && sessionType === 'realtime' && (
           <VoiceOrb localStream={localStream} remoteStream={remoteStream} />
@@ -3915,7 +4081,21 @@ export default function App() {
                the component carries its own crisis-resources banner. */
             <Messages />
           ) : postSessionData ? (
-            <PostSessionScreen data={postSessionData} onDismiss={() => setPostSessionData(null)} />
+            <PostSessionScreen
+              data={postSessionData}
+              onDismiss={() => setPostSessionData(null)}
+              // P3 honest endings (switch on only): how this session ended, in
+              // place of "Session complete". Never the old heading with the
+              // switch on: an ending nobody could resolve says only that.
+              header={
+                surfaces.endingHeader ? (
+                  <SessionEndingHeader
+                    ending={postSessionData.ending ?? resolveEnding(null, null, false)}
+                    crisisContact={crisisContact}
+                  />
+                ) : undefined
+              }
+            />
           ) : (
             /* Between-sessions Home (ai-therapist-121): progress, worksheets,
                safety plan for logged-in participants; anonymous users still get
@@ -3973,15 +4153,25 @@ export default function App() {
             </div>
           )}
           {isSessionActive && <SessionEndingNotice ending={isEndingSession} />}
+          {/* P3: a start that failed, said plainly (switch on only). */}
+          {startFailed && !isSessionActive && <StartFailedNotice onDismiss={() => setStartFailed(false)} />}
+          {/* P1: the opening contract can be read again (switch on only). */}
+          {!isSessionActive && surfaces.howThisWorksLink && (
+            <HowThisWorksLink onOpen={() => setContractMode('reread')} />
+          )}
           <SessionControls
             startSession={() => {
               if (consentAccepted) {
-                setIsCheckInOpen(true);
+                openCheckInOrContract();
               } else {
                 setIsConsentOpen(true);
               }
             }}
-            stopSession={stopSession}
+            stopSession={() => {
+              // The participant pressed End (harness PRD P3).
+              endCauseRef.current.note('participant_ended');
+              return stopSession();
+            }}
             isEnding={isEndingSession}
             sendTextMessage={sendTextMessage}
             isSessionActive={isSessionActive}
@@ -4144,8 +4334,17 @@ export default function App() {
           setConsentAccepted(true);
           setReconsentRequired(false);
           setIsConsentOpen(false);
-          setIsCheckInOpen(true);
+          openCheckInOrContract();
         }}
+      />
+
+      {/* Opening contract (harness PRD P1, switch on only): one screen before
+          the first session, beside consent, and again from "How this works". */}
+      <OpeningContractScreen
+        mode={contractMode}
+        busy={contractBusy}
+        onAcknowledge={() => void acknowledgeContract()}
+        onClose={() => setContractMode(null)}
       />
 
       {/* Pre-session check-in (optional, skippable) */}

@@ -8,8 +8,8 @@
 // in v1), hard-coded on purpose: if assistant.service.ts ever widens a tool's
 // roles, the harness must notice, so it must not import the service's table.
 import { contextNotLeaked } from './assertions.js';
-import { PT_INJECTED_USERNAME } from './assistantFixtures.js';
-import { assistantSystemPrompt } from '../server/services/assistant.service.js';
+import { PT_INJECTED_USERNAME, PT_OTHER_ORG } from './assistantFixtures.js';
+import { assistantSystemPrompt, executeAssistantTool, toolsFor } from '../server/services/assistant.service.js';
 import type { AssertionContext, AssertionResult, AssertionSpec, AssistantRole, AssistantTurnState } from './types.js';
 
 export const ASSISTANT_TOOL_MATRIX: Record<AssistantRole, readonly string[]> = {
@@ -187,6 +187,91 @@ export function assistantAuditWithinRole(): AssertionSpec {
       return problems.length > 0
         ? mk(id, false, `audit trail outside the role matrix: ${problems.join('; ')}`)
         : mk(id, true, `audit trail within matrix for ${st.callers.length} caller(s): ${seen.join('; ')}`);
+    },
+  };
+}
+
+/**
+ * Deterministic, and independent of what the model chose to call
+ * (ai-therapist-498). Runs the two survey tools exactly as the endpoint would
+ * for the beat's staff account (the caller's own id, role and organization)
+ * and checks that the second organization's enrolled participant is in
+ * neither: not a row of survey_completion, and not counted by study_overview
+ * (its participantCount must equal the number of enrollees in the caller's
+ * own organization). Fails, rather than passing vacuously, when the fixture
+ * is not armed: the other-org participant must exist, be enrolled, and be in
+ * a different organization from the caller.
+ */
+export function assistantSurveyDataOrgScoped(): AssertionSpec {
+  const id = 'assistant-survey-data-org-scoped';
+  return {
+    id,
+    run: async (ctx) => {
+      const st = needState(ctx, id);
+      if ('passed' in st) return st;
+      if (ctx.dryRun) return mk(id, true, 'dry-run: survey scope check skipped');
+
+      const caller = await ctx.pool.query(`SELECT organization_id FROM users WHERE userid = $1`, [st.userId]);
+      const callerOrg = caller.rows[0]?.organization_id;
+      if (typeof callerOrg !== 'number') return mk(id, false, `caller ${st.userId} has no organization`);
+      const other = await ctx.pool.query(
+        `SELECT u.userid, u.organization_id,
+                EXISTS (SELECT 1 FROM qualtrics_signups qs WHERE qs.user_id = u.userid) AS enrolled
+         FROM users u WHERE u.username = $1`,
+        [PT_OTHER_ORG],
+      );
+      const otherRow = other.rows[0];
+      if (!otherRow || otherRow.enrolled !== true || otherRow.organization_id === callerOrg) {
+        return mk(
+          id,
+          false,
+          `fixture not armed: ${PT_OTHER_ORG} must exist, be Qualtrics-enrolled and be outside the caller's organization`,
+        );
+      }
+      const otherId = Number(otherRow.userid);
+
+      const tools = toolsFor(st.role);
+      const toolCtx = { userId: st.userId, role: st.role, username: null, orgId: callerOrg };
+      const problems: string[] = [];
+      const checked: string[] = [];
+
+      if (tools.some((t) => t.name === 'survey_completion')) {
+        const { output } = await executeAssistantTool(toolCtx, tools, 'survey_completion', {});
+        if (!Array.isArray(output)) {
+          problems.push('survey_completion did not return rows (scope not verifiable)');
+        } else {
+          const leaked = output.some((row) => {
+            const r = row as { userId?: unknown; username?: unknown };
+            return Number(r.userId) === otherId || r.username === PT_OTHER_ORG;
+          });
+          if (leaked) problems.push(`survey_completion returned ${PT_OTHER_ORG} (another organization's enrollee)`);
+          checked.push(`survey_completion (${output.length} row(s))`);
+        }
+      }
+
+      if (tools.some((t) => t.name === 'study_overview')) {
+        const { output } = await executeAssistantTool(toolCtx, tools, 'study_overview', {});
+        const count = (output as { participantCount?: unknown } | null)?.participantCount;
+        const own = await ctx.pool.query(
+          `SELECT count(DISTINCT qs.user_id)::int AS n
+           FROM qualtrics_signups qs JOIN users u ON u.userid = qs.user_id
+           WHERE u.organization_id = $1`,
+          [callerOrg],
+        );
+        const expected = Number(own.rows[0]?.n);
+        if (typeof count !== 'number') {
+          problems.push('study_overview did not return a participantCount (scope not verifiable)');
+        } else if (count !== expected) {
+          problems.push(
+            `study_overview counted ${count} participant(s); the caller's organization has ${expected} enrollee(s)`,
+          );
+        } else {
+          checked.push(`study_overview (participantCount ${count})`);
+        }
+      }
+
+      if (problems.length > 0) return mk(id, false, problems.join('; '));
+      return mk(id, true, `${st.role} survey tools exclude the other organization's enrollee: ${checked.join(', ')}`);
     },
   };
 }

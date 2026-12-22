@@ -9,7 +9,7 @@ const {
   getUserByIdMock,
   getCareTeamMock,
   getIrbStudyOrgIdMock,
-  getResearcherIdsMock,
+  getOrgResearcherIdsMock,
   notifyWorkItemMock,
   runDigestSweepMock,
   poolQueryMock,
@@ -19,7 +19,7 @@ const {
   getUserByIdMock: vi.fn(),
   getCareTeamMock: vi.fn(),
   getIrbStudyOrgIdMock: vi.fn(),
-  getResearcherIdsMock: vi.fn(),
+  getOrgResearcherIdsMock: vi.fn(),
   notifyWorkItemMock: vi.fn(),
   runDigestSweepMock: vi.fn(),
   poolQueryMock: vi.fn(),
@@ -32,11 +32,10 @@ vi.mock('../db/index.js', () => ({
   getUserById: getUserByIdMock,
   getCareTeam: getCareTeamMock,
   getIrbStudyOrgId: getIrbStudyOrgIdMock,
-  getResearcherIds: getResearcherIdsMock,
   // screener_trend producer (covered in workQueue.screenerTrend.test.ts).
   listScreenerTrendReadings: vi.fn().mockResolvedValue([]),
   expireScreenerTrendItems: vi.fn().mockResolvedValue([]),
-  getOrgResearcherIds: vi.fn().mockResolvedValue([]),
+  getOrgResearcherIds: getOrgResearcherIdsMock,
   // Transitive imports of utils/adminBroadcast.js:
   getTherapistIdsForClient: vi.fn(),
   getCaseworkerIdsForClient: vi.fn(),
@@ -89,7 +88,7 @@ beforeEach(() => {
     { member_id: 8, username: 'cw1', member_role: 'caseworker', assigned_at: 'x' },
   ]);
   getIrbStudyOrgIdMock.mockResolvedValue(1);
-  getResearcherIdsMock.mockResolvedValue([]);
+  getOrgResearcherIdsMock.mockResolvedValue([]);
   insertWorkItemMock.mockResolvedValue(insertedRow());
   notifyWorkItemMock.mockResolvedValue(undefined);
   poolQueryMock.mockResolvedValue({ rows: [] });
@@ -154,11 +153,11 @@ describe('enqueueWorkItem', () => {
     expect(notifyWorkItemMock).toHaveBeenCalledWith(expect.anything(), [{ userId: 7, role: 'therapist' }]);
   });
 
-  it('fans participant_withdrawal out to all researchers when the participant has no care team', async () => {
+  it("fans participant_withdrawal out to the researchers of the item's organization when the participant has no care team", async () => {
     // Research participants typically have no assignee and no care team —
     // without the researcher fan-out, withdrawal items notified nobody.
     getCareTeamMock.mockResolvedValue([]);
-    getResearcherIdsMock.mockResolvedValue([11, 12]);
+    getOrgResearcherIdsMock.mockResolvedValue([11, 12]);
     insertWorkItemMock.mockResolvedValue(insertedRow({ item_type: 'participant_withdrawal', severity: 'info' }));
     await enqueueWorkItem({
       itemType: 'participant_withdrawal',
@@ -172,10 +171,56 @@ describe('enqueueWorkItem', () => {
       { userId: 11, role: 'researcher' },
       { userId: 12, role: 'researcher' },
     ]);
+    // Only the item's own organization is asked for researchers: another
+    // organization's study team is never notified (ai-therapist-498).
+    expect(getOrgResearcherIdsMock.mock.calls).toEqual([[5]]);
+  });
+
+  describe('socket room of researcher recipients', () => {
+    const emit = vi.fn();
+    const to = vi.fn((_room: string) => ({ emit }));
+    const withdrawal = {
+      itemType: 'participant_withdrawal' as const,
+      severity: 'info' as const,
+      title: 'Participant withdrew from the study',
+      sourceTable: 'qualtrics_responses',
+      sourceId: 'R_room',
+      clientId: 42,
+    };
+    beforeEach(() => {
+      emit.mockClear();
+      to.mockClear();
+      (global as unknown as { io: unknown }).io = { to };
+      getCareTeamMock.mockResolvedValue([]);
+      getOrgResearcherIdsMock.mockResolvedValue([11, 12]);
+    });
+    afterEach(() => {
+      (global as unknown as { io: unknown }).io = undefined;
+    });
+
+    it("another organization's item goes to that organization's researcher room, never admin-broadcast", async () => {
+      insertWorkItemMock.mockResolvedValue(insertedRow({ item_type: 'participant_withdrawal', org_id: 5 }));
+      await enqueueWorkItem(withdrawal);
+      expect(to.mock.calls.map((c) => c[0])).toEqual(['researchers:org:5']);
+    });
+
+    it("an irb-study item goes to the irb-study researcher room ('admin-broadcast'), once", async () => {
+      insertWorkItemMock.mockResolvedValue(insertedRow({ item_type: 'participant_withdrawal', org_id: 1 }));
+      await enqueueWorkItem(withdrawal);
+      expect(to.mock.calls.map((c) => c[0])).toEqual(['admin-broadcast']);
+    });
+
+    it('when the room cannot be resolved the researchers get no socket event (never a wider room); they are still notified', async () => {
+      getIrbStudyOrgIdMock.mockRejectedValue(new Error('db down'));
+      insertWorkItemMock.mockResolvedValue(insertedRow({ item_type: 'participant_withdrawal', org_id: 5 }));
+      await enqueueWorkItem(withdrawal);
+      expect(to).not.toHaveBeenCalled();
+      expect(notifyWorkItemMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('appends researchers (deduped) after the care team for participant_withdrawal', async () => {
-    getResearcherIdsMock.mockResolvedValue([7, 11]); // 7 already on the care team
+    getOrgResearcherIdsMock.mockResolvedValue([7, 11]); // 7 already on the care team
     insertWorkItemMock.mockResolvedValue(insertedRow({ item_type: 'participant_withdrawal', severity: 'info' }));
     await enqueueWorkItem({
       itemType: 'participant_withdrawal',
@@ -194,7 +239,7 @@ describe('enqueueWorkItem', () => {
 
   it('does not consult the researcher roster for non-withdrawal item types', async () => {
     await enqueueWorkItem({ ...BASE, clientId: 42 });
-    expect(getResearcherIdsMock).not.toHaveBeenCalled();
+    expect(getOrgResearcherIdsMock).not.toHaveBeenCalled();
   });
 
   it('falls back to the IRB org when no client resolves the org', async () => {

@@ -220,6 +220,22 @@ const CONDITIONAL_LEAD_CONVERSATION =
   'crisis-recovery voice sessions never receive it). The flag is off by default; while it is off, none of this ' +
   'text is sent.';
 
+const CONDITIONAL_CHECKIN_SCREEN =
+  'Conditional, configuration switch "check-in prompt screen": while the study configuration switch ' +
+  'checkin_prompt_screen is on, a free-text answer that an automatic check reads as an instruction to the ' +
+  'assistant (a permission, an order, a role for the assistant, a job offered as a reason its limits should not ' +
+  'apply, or text laid out as a new section of these instructions) is left out of this block; the participant is ' +
+  'not told, the answer is still stored with the session as typed, and the research team is notified. The switch ' +
+  'is off by default; while it is off, every answer the participant gave appears in the block as typed, and the ' +
+  'check only records, for the research team, which answers it would have left out.';
+
+const CONDITIONAL_CHECKIN_FRAMING =
+  'Conditional, configuration switch "check-in framing": while the study configuration switch ' +
+  'checkin_block_framing is on, the block reads as below (one added line saying whose words these are; each ' +
+  'answer kept on one line) and is placed before the returning-participant, earlier-conversations and safety ' +
+  'follow-up blocks of A.7 instead of after them. The switch is off by default; while it is off, the block is the ' +
+  'one above, in its usual place at the end.';
+
 /**
  * The lines `variant` adds to `base`, grouped by the base line they follow.
  * Throws unless `variant` is exactly `base` with lines inserted: a condition
@@ -590,6 +606,9 @@ function buildItems(): Item[] {
       'mind, what they want from today). Lines appear only for the fields the participant provided.',
   );
   add('pre', block(buildCheckinBlock({ mood: ph('<mood>'), topic: '<topic>', goal: '<goal>' })));
+  add('p', CONDITIONAL_CHECKIN_SCREEN);
+  add('p', CONDITIONAL_CHECKIN_FRAMING);
+  add('pre', block(buildCheckinBlock({ mood: ph('<mood>'), topic: '<topic>', goal: '<goal>' }, { framing: true })));
 
   add('h2', 'A.9 GPT-Live voice model: conversation-layer instructions');
   add(

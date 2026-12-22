@@ -18,7 +18,7 @@
 
 import { Router } from 'express';
 import { getSessionAccessInfo } from '../../db/index.js';
-import { canAccessSession } from '../../utils/sessionOwnership.js';
+import { mayAccessSession } from '../../utils/sessionOwnership.js';
 import { randomUUID } from 'node:crypto';
 import { getXaiKey, hasXaiKey } from '../../config/secrets.js';
 import {
@@ -46,11 +46,18 @@ import { rememberSessionAccount } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart } from '../../utils/recentTurns.js';
 import {
   sanitizeCheckin,
-  buildCheckinBlock,
+  applyCheckinScreen,
+  withPromptScreenRecord,
+  assembleContextAndCheckin,
   buildParticipantContextBlock,
   buildToolGuidanceBlock,
   buildLeadConversationBlock,
 } from '../../utils/promptContext.js';
+import {
+  checkinBlockFramingEnabled,
+  checkinPromptScreenEnabled,
+  reportInputScreened,
+} from '../../services/inputScreen.service.js';
 import { requireConsent } from '../../middleware/consent.js';
 import { requireOutsideQuietHours } from '../../middleware/quietHours.js';
 import { requireActiveStudyStatus } from '../../middleware/studyStatus.js';
@@ -160,6 +167,15 @@ export default function grokSessionRoutes(): Router {
         const { toolRegistry } = await import('../../services/toolRegistry.service.js');
         const toolDefs = await toolRegistry.getEnabledToolDefinitions();
         const checkin = sanitizeCheckin(req.body?.checkin);
+        // The check-in is the participant's free text and it goes into the
+        // system prompt (ai-therapist-489). With checkin_prompt_screen on, a
+        // field shaped like an instruction to the assistant is left out of the
+        // prompt; off (the default) the prompt is untouched and the screen
+        // only records what it would have dropped. Either way the stored
+        // check-in and what the crisis pipeline scores stay as typed. Both
+        // switches are read only when there is a check-in.
+        const checkinScreen = applyCheckinScreen(checkin, checkin ? await checkinPromptScreenEnabled() : false);
+        const checkinFraming = checkinScreen.forPrompt ? await checkinBlockFramingEnabled() : false;
         // Memory block when opted in, else the screener cue alone (ai-therapist-345).
         const memoryBlock = await buildParticipantContextBlock(userId);
         // Psychoeducation retrieval cue (ai-therapist-202): resolved once per
@@ -176,8 +192,7 @@ export default function grokSessionRoutes(): Router {
           (await getSystemPrompt(userLanguage, 'realtime', proactiveOffering)) +
           toolGuidance +
           buildLeadConversationBlock(leadConversation) +
-          memoryBlock +
-          buildCheckinBlock(checkin);
+          assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
         const activeModality = await getActiveModality();
         const systemConfig = await getSystemConfig();
 
@@ -229,7 +244,12 @@ export default function grokSessionRoutes(): Router {
           await createActiveRealtimeSession(sessionId, userId, isDemoSession);
 
           if (checkin) {
-            setSessionCheckin(sessionId, checkin).catch((err) => log.error({ err }, 'Failed to store check-in'));
+            setSessionCheckin(sessionId, withPromptScreenRecord(checkin, checkinScreen)).catch((err) =>
+              log.error({ err }, 'Failed to store check-in'),
+            );
+            // Staff are told what the screen flagged (in shadow: what it would
+            // have dropped); the participant is not, and nothing they see changes.
+            reportInputScreened(sessionId, 'checkin', checkinScreen.dropped, { shadow: checkinScreen.shadow });
           }
 
           recordConsent({
@@ -351,7 +371,7 @@ export default function grokSessionRoutes(): Router {
       if (!text) return res.status(400).json({ error: 'text is required' });
 
       const access = await getSessionAccessInfo(sessionId);
-      if (!access || !canAccessSession(req, access, sessionId)) {
+      if (!access || !(await mayAccessSession(req, access, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
       if (access.status !== 'active') return res.status(409).json({ error: 'session_not_active' });

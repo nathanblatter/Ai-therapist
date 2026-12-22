@@ -89,6 +89,14 @@ export default function adminSessionsRoutes(): Router {
 
         const updatedSession = await updateSessionStatus(sessionId, 'ended', req.session.username);
 
+        // Why it ended, for the participant's end screen and for staff
+        // (harness PRD P3). Bounded and never throws. Started now and not
+        // waited for here, so the teardown below is not held up by a record;
+        // awaited before the participant's browser is told.
+        const endingRecorded = import('../../services/sessionEnding.service.js')
+          .then((m) => m.recordServerEnding(sessionId, 'admin_ended', { endedBy: req.session.username }))
+          .catch((e) => log.error({ err: e }, 'could not record how the session ended'));
+
         // Tear down the sideband observer cleanly on remote end.
         try {
           const { sidebandManager } = await import('../../services/sidebandManager.service.js');
@@ -133,6 +141,7 @@ export default function adminSessionsRoutes(): Router {
           .catch((e) => log.error({ err: e }, '[Evals] auto-eval failed'));
 
         // Notify admin dashboards and the participant's own session room.
+        await endingRecorded;
         void broadcastAdminEventForSession(
           global.io,
           'session:ended',

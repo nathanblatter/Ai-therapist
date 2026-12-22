@@ -2,6 +2,7 @@
 // Rows are written exclusively by qualtricsSync.service.ts; the dataset export
 // reads them joined through research_pseudonyms like every other artifact.
 import { pool } from '../config/db.js';
+import { IRB_STUDY_ORG_ID_SQL, ownerOrgScopeSql } from './organizations.queries.js';
 
 export type QualtricsSurveyRole = 'baseline' | 'weekly' | 'exit' | 'week12' | 'withdrawal';
 
@@ -78,16 +79,18 @@ export interface LinkedSurveyRow {
 }
 
 /** Every finished, participant-linked response with its payload — the input
- *  to the admin aggregation view. Participant set stays small (target ~40),
- *  so shipping answers jsonb for all rows is fine. */
-export async function getLinkedSurveyRows(): Promise<LinkedSurveyRow[]> {
+ *  to the admin aggregation view, for the participants of ONE organization
+ *  (`orgId`, the caller's: ai-therapist-498). Participant set stays small
+ *  (target ~40), so shipping answers jsonb for all rows is fine. */
+export async function getLinkedSurveyRows(orgId: number): Promise<LinkedSurveyRow[]> {
   const { rows } = await pool.query(
     `SELECT qr.user_id AS "userId", u.username, qr.survey_role AS "surveyRole",
             qr.response_id AS "responseId", qr.recorded_at AS "recordedAt", qr.answers
      FROM qualtrics_responses qr
      JOIN users u ON u.userid = qr.user_id
-     WHERE qr.finished AND qr.user_id IS NOT NULL
+     WHERE qr.finished AND qr.user_id IS NOT NULL AND u.organization_id = $1
      ORDER BY qr.recorded_at ASC`,
+    [orgId],
   );
   return rows;
 }
@@ -98,15 +101,24 @@ export interface EnrollmentRow {
   enrolledAt: Date;
 }
 
-/** All survey-enrolled participants (account minted via /join-study). */
-export async function getEnrolledParticipants(): Promise<EnrollmentRow[]> {
+/**
+ * Survey-enrolled participants (account minted via /join-study).
+ *
+ * `orgId` scopes the list to one organization's participants: every read made
+ * for a member of staff passes the caller's organization (ai-therapist-498).
+ * Only a system job that acts for the study itself, not for a caller (the
+ * reminder sweep), passes 'all-organizations'.
+ */
+export async function getEnrolledParticipants(orgId: number | 'all-organizations'): Promise<EnrollmentRow[]> {
+  const scoped = orgId !== 'all-organizations';
   const { rows } = await pool.query(
     `SELECT qs.user_id AS "userId", u.username, min(qs.registered_at) AS "enrolledAt"
      FROM qualtrics_signups qs
      JOIN users u ON u.userid = qs.user_id
-     WHERE qs.user_id IS NOT NULL
+     WHERE qs.user_id IS NOT NULL${scoped ? ' AND u.organization_id = $1' : ''}
      GROUP BY qs.user_id, u.username
      ORDER BY min(qs.registered_at) ASC`,
+    scoped ? [orgId] : [],
   );
   return rows;
 }
@@ -120,14 +132,28 @@ export interface EnrollmentFunnel {
   unlinkedFinished: number;
 }
 
-/** Recruitment drop-off between finishing the baseline and creating an account. */
-export async function getEnrollmentFunnel(): Promise<EnrollmentFunnel> {
+/**
+ * Recruitment drop-off between finishing the baseline and creating an
+ * account, for ONE organization (`orgId`, the caller's: ai-therapist-498).
+ * A row linked to a participant counts for that participant's organization.
+ * A row linked to nobody (a baseline that never became an account, an
+ * unlinked response, a signup whose account was deleted) is IRB-study
+ * custody, the same rule as an anonymous session (ownerOrgScopeSql): it
+ * counts only when `orgId` is the irb-study organization.
+ */
+export async function getEnrollmentFunnel(orgId: number): Promise<EnrollmentFunnel> {
   const { rows } = await pool.query(
     `SELECT
-       (SELECT count(*) FROM qualtrics_responses WHERE survey_role = 'baseline' AND finished) AS baseline,
-       (SELECT count(*) FROM qualtrics_signups WHERE registered_at IS NOT NULL) AS accounts,
-       (SELECT count(*) FROM qualtrics_responses
-        WHERE finished AND user_id IS NULL AND survey_role <> 'baseline') AS unlinked`,
+       (SELECT count(*) FROM qualtrics_responses qr
+        WHERE qr.survey_role = 'baseline' AND qr.finished
+          AND ${ownerOrgScopeSql('$1', 'qr.user_id')}) AS baseline,
+       (SELECT count(*) FROM qualtrics_signups qs
+        WHERE qs.registered_at IS NOT NULL
+          AND ${ownerOrgScopeSql('$1', 'qs.user_id')}) AS accounts,
+       (SELECT count(*) FROM qualtrics_responses qr
+        WHERE qr.finished AND qr.user_id IS NULL AND qr.survey_role <> 'baseline'
+          AND $1 = ${IRB_STUDY_ORG_ID_SQL}) AS unlinked`,
+    [orgId],
   );
   return {
     baselineFinished: Number(rows[0].baseline),

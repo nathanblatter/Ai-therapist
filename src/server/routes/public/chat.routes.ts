@@ -35,15 +35,22 @@ import {
 } from '../../utils/openingLine.js';
 import {
   sanitizeCheckin,
-  buildCheckinBlock,
+  applyCheckinScreen,
+  withPromptScreenRecord,
+  assembleContextAndCheckin,
   buildParticipantContextBlock,
   buildToolGuidanceBlock,
   buildLeadConversationBlock,
 } from '../../utils/promptContext.js';
 import { generateSessionNameAsync } from '../../services/sessionName.service.js';
-import { canAccessSession, recordSessionOwnership } from '../../utils/sessionOwnership.js';
+import { mayAccessSession, recordSessionOwnership } from '../../utils/sessionOwnership.js';
 import { rememberSessionAccount, rememberSessionParticipant } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart, rememberTurn } from '../../utils/recentTurns.js';
+import {
+  checkinBlockFramingEnabled,
+  checkinPromptScreenEnabled,
+  reportInputScreened,
+} from '../../services/inputScreen.service.js';
 import { requireConsent } from '../../middleware/consent.js';
 import { requireOutsideQuietHours } from '../../middleware/quietHours.js';
 import { requireActiveStudyStatus } from '../../middleware/studyStatus.js';
@@ -151,7 +158,7 @@ export default function chatRoutes(): Router {
    * Null when there was nothing to do (already a hand-off, not theirs, ended).
    */
   async function applyHandoffFallback(
-    req: Parameters<typeof canAccessSession>[0],
+    req: Parameters<typeof mayAccessSession>[0],
     sessionId: string,
     raw: unknown,
   ): Promise<HandoffStartPayload | null> {
@@ -168,7 +175,7 @@ export default function chatRoutes(): Router {
         chatRow,
         continuedFrom: fallback.continued_from,
         reason: fallback.reason === 'expired' ? 'expired' : 'content',
-        canAccess: (row, id) => canAccessSession(req, row, id),
+        canAccess: (row, id) => mayAccessSession(req, row, id),
         crisisContact: cfg.crisis_contact as RecoveryCrisisContact | undefined,
         voiceEnabled: (cfg.features as { voice_enabled?: boolean } | undefined)?.voice_enabled !== false,
       });
@@ -266,6 +273,15 @@ export default function chatRoutes(): Router {
         // let getSystemPrompt re-roll internally and never recorded the arm, so
         // chat sessions could not be assigned to a condition for analysis.
         const checkin = sanitizeCheckin(req.body?.checkin);
+        // The check-in is the participant's free text and it goes into the
+        // system prompt (ai-therapist-489). With checkin_prompt_screen on, a
+        // field shaped like an instruction to the assistant is left out of the
+        // prompt; off (the default) the prompt is untouched and the screen
+        // only records what it would have dropped. Either way the stored
+        // check-in and what the crisis pipeline scores stay as typed. Both
+        // switches are read only when there is a check-in.
+        const checkinScreen = applyCheckinScreen(checkin, checkin ? await checkinPromptScreenEnabled() : false);
+        const checkinFraming = checkinScreen.forPrompt ? await checkinBlockFramingEnabled() : false;
         // Memory block when opted in, else the screener cue alone (ai-therapist-345).
         // A text hand-off (continued_from) continues the flagged session
         // itself, with its transcript and crisis first message: no
@@ -295,8 +311,7 @@ export default function chatRoutes(): Router {
           (await getSystemPrompt(userLanguage, 'chat', proactiveOffering)) +
           psychoeducationGuidance +
           buildLeadConversationBlock(leadConversation) +
-          memoryBlock +
-          buildCheckinBlock(checkin);
+          assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
 
         // system_config.chat_model, resolved once here and held for the whole
         // session; stamped into session_configurations.ai_model below so the
@@ -339,9 +354,12 @@ export default function chatRoutes(): Router {
           const { setSessionCheckin } = await import('../../db/index.js');
           // Awaited (it used to be fire-and-forget): the crisis pipeline reads
           // the stored check-in back as context for the first turns.
-          await setSessionCheckin(sessionId, checkin).catch((err) =>
+          await setSessionCheckin(sessionId, withPromptScreenRecord(checkin, checkinScreen)).catch((err) =>
             log.error({ err }, '[ChatStart] Failed to store check-in'),
           );
+          // Staff are told what the screen flagged (in shadow: what it would
+          // have dropped); the participant is not, and nothing they see changes.
+          reportInputScreened(sessionId, 'checkin', checkinScreen.dropped, { shadow: checkinScreen.shadow });
 
           // The check-in's free text goes through the crisis pipeline exactly
           // as a first message would: scored, flagged, paged and steered. Until
@@ -487,7 +505,7 @@ export default function chatRoutes(): Router {
               reason: req.body?.handoff_reason === 'expired' ? 'expired' : 'content',
               // Ownership is required: this seeds one session's transcript into
               // another, so it must never be reachable with someone else's id.
-              canAccess: (row, id) => canAccessSession(req, row, id),
+              canAccess: (row, id) => mayAccessSession(req, row, id),
               crisisContact: cfg.crisis_contact as RecoveryCrisisContact | undefined,
               voiceEnabled: (cfg.features as { voice_enabled?: boolean } | undefined)?.voice_enabled !== false,
             });
@@ -609,7 +627,7 @@ export default function chatRoutes(): Router {
       // Ownership check (cookie ownedSessions for anonymous users, user_id
       // for logged-in ones — the old `user_id !== req.sessionID` comparison
       // could never match for anonymous sessions).
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Unauthorized: You do not own this session' });
       }
 
@@ -967,13 +985,25 @@ export default function chatRoutes(): Router {
       }
 
       // Ownership check.
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Unauthorized: You do not own this session' });
       }
+
+      // Why the browser is ending it (harness PRD P3; see the same note in
+      // sessions.routes.ts). Bounded and never throws.
+      const noteEnding = async () => {
+        try {
+          const { recordClientEnding } = await import('../../services/sessionEnding.service.js');
+          await recordClientEnding(sessionId, (req.body as { cause?: unknown } | undefined)?.cause);
+        } catch (e) {
+          log.error({ err: e }, 'could not record how the chat session ended');
+        }
+      };
 
       // Idempotent end.
       if (session.status === 'ended') {
         log.info(`Chat session ${sessionId} already ended, returning existing data (idempotent)`);
+        await noteEnding();
         return res.status(200).json({ ...session, alreadyEnded: true, message: 'Session was already ended' });
       }
 
@@ -990,6 +1020,8 @@ export default function chatRoutes(): Router {
       clearHandoffState(sessionId);
 
       const updatedSession = await updateSessionStatus(sessionId, 'ended', 'user');
+      // Started now, awaited before the answer (as in sessions.routes.ts).
+      const endingNoted = noteEnding();
 
       // Redact the whole session in one batched job (fire-and-forget), THEN
       // auto-name from the redacted transcript — naming must run after redaction
@@ -1015,6 +1047,7 @@ export default function chatRoutes(): Router {
 
       log.info(`Chat session ${sessionId.substring(0, 12)}... ended by user`);
 
+      await endingNoted;
       res.json({ success: true, message: 'Chat session ended', session: updatedSession });
     } catch (error: unknown) {
       log.error({ err: error }, 'Failed to end chat session');
@@ -1036,7 +1069,7 @@ export default function chatRoutes(): Router {
     }
     try {
       const session = await getSessionAccessInfo(sessionId);
-      if (!session || !canAccessSession(req, session, sessionId)) {
+      if (!session || !(await mayAccessSession(req, session, sessionId))) {
         return res.status(404).json({ error: 'Session not found' });
       }
       const payload = await applyHandoffFallback(req, sessionId, req.body);
@@ -1069,7 +1102,7 @@ export default function chatRoutes(): Router {
         if (getQuietHoursStatus().active) return res.json({ allowed: false });
       }
       const { verifyVoiceReturn } = await import('../../services/textHandoff.service.js');
-      const allowed = await verifyVoiceReturn(sessionId, (row, id) => canAccessSession(req, row, id));
+      const allowed = await verifyVoiceReturn(sessionId, (row, id) => mayAccessSession(req, row, id));
       res.json({ allowed });
     } catch (error: unknown) {
       log.error({ err: error }, 'Failed to check voice return');

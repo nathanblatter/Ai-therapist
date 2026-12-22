@@ -60,9 +60,18 @@ vi.mock('../../utils/promptContext.js', () => ({
     return Object.keys(out).length > 0 ? out : null;
   },
   buildCheckinBlock: () => '',
+  applyCheckinScreen: (checkin: unknown) => ({ forPrompt: checkin, dropped: [], shadow: true }),
+  withPromptScreenRecord: (checkin: unknown) => checkin,
+  assembleContextAndCheckin: (context: string) => context,
   buildParticipantContextBlock: async () => '',
   buildToolGuidanceBlock: () => '',
   buildLeadConversationBlock: () => '',
+}));
+// The check-in framing switch (a system_config read) and the staff event.
+vi.mock('../../services/inputScreen.service.js', () => ({
+  checkinBlockFramingEnabled: async () => false,
+  checkinPromptScreenEnabled: async () => false,
+  reportInputScreened: vi.fn(),
 }));
 vi.mock('../../services/toolRegistry.service.js', () => ({ toolRegistry: {} }));
 vi.mock('../../middleware/consent.js', () => ({

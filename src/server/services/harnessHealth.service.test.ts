@@ -61,7 +61,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   pagingMock.mockResolvedValue({ status: 'ok', since: '2026-12-21T09:00:00.000Z', detail: null, source: 'database' });
   backlogMock.mockResolvedValue(NO_BACKLOG);
-  (global as unknown as { io: unknown }).io = { to: vi.fn(() => ({ emit: emitMock })) };
+  // A system alert goes to each researcher room in turn; count one room's.
+  (global as unknown as { io: unknown }).io = {
+    to: vi.fn((room: string) => ({ emit: room === 'admin-broadcast' ? emitMock : vi.fn() })),
+  };
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);

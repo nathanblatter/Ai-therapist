@@ -194,7 +194,9 @@ export async function sweepSurveyReminders(now: Date = new Date()): Promise<Remi
   const result: ReminderSweepResult = { participants: 0, sent: 0, skippedNoEmail: 0, failures: 0 };
   if (!config) return result;
 
-  const enrolled = await getEnrolledParticipants();
+  // A system job for the study itself, not a read for a caller: every
+  // enrolled participant, whatever their organization.
+  const enrolled = await getEnrolledParticipants('all-organizations');
   for (const participant of enrolled) {
     const status = await pool.query<{ study_status: string; is_sandbox: boolean | null }>(
       `SELECT study_status, is_sandbox FROM users WHERE userid = $1`,

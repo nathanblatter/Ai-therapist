@@ -55,9 +55,18 @@ vi.mock('../../utils/sessionHelpers.js', () => helperMocks);
 vi.mock('../../utils/promptContext.js', () => ({
   sanitizeCheckin: () => null,
   buildCheckinBlock: () => '',
+  applyCheckinScreen: (checkin: unknown) => ({ forPrompt: checkin, dropped: [], shadow: true }),
+  withPromptScreenRecord: (checkin: unknown) => checkin,
+  assembleContextAndCheckin: (context: string) => context,
   buildParticipantContextBlock: contextMocks.buildParticipantContextBlock,
   buildToolGuidanceBlock: () => '',
   buildLeadConversationBlock: () => '',
+}));
+// The check-in framing switch (a system_config read) and the staff event.
+vi.mock('../../services/inputScreen.service.js', () => ({
+  checkinBlockFramingEnabled: async () => false,
+  checkinPromptScreenEnabled: async () => false,
+  reportInputScreened: vi.fn(),
 }));
 vi.mock('../../services/toolRegistry.service.js', () => ({
   toolRegistry: { getEnabledToolDefinitions: vi.fn().mockResolvedValue([]) },
@@ -202,8 +211,8 @@ describe('POST /api/chat/start with continued_from (text hand-off)', () => {
     expect(input.continuedFrom).toBe('live_A');
     expect(input.reason).toBe('expired');
     expect(input.voiceEnabled).toBe(true);
-    expect(input.canAccess({ user_id: 7 }, 'live_A')).toBe(true);
-    expect(input.canAccess({ user_id: 8 }, 'live_A')).toBe(false);
+    await expect(Promise.resolve(input.canAccess({ user_id: 7 }, 'live_A'))).resolves.toBe(true);
+    await expect(Promise.resolve(input.canAccess({ user_id: 8 }, 'live_A'))).resolves.toBe(false);
   });
 
   it('anything but "expired" is a content cut', async () => {
@@ -376,7 +385,7 @@ describe('the browser hand-off fallback', () => {
       canAccess: (row: { user_id: number | null }, id: string) => boolean;
     };
     expect(input).toMatchObject({ chatSessionId: 'chat_1', continuedFrom: 'live_A', reason: 'content' });
-    expect(input.canAccess({ user_id: 8 }, 'live_A')).toBe(false);
+    await expect(Promise.resolve(input.canAccess({ user_id: 8 }, 'live_A'))).resolves.toBe(false);
     // Stored like the chat start's first message, and seeded after the transcript.
     expect(dbMocks.insertMessagesBatch).toHaveBeenCalledWith([
       expect.objectContaining({
@@ -441,8 +450,8 @@ describe('POST /api/chat/voice-return', () => {
       row: { user_id: number | null },
       id: string,
     ) => boolean;
-    expect(canAccess({ user_id: 7 }, 'chat_1')).toBe(true);
-    expect(canAccess({ user_id: 9 }, 'chat_1')).toBe(false);
+    await expect(Promise.resolve(canAccess({ user_id: 7 }, 'chat_1'))).resolves.toBe(true);
+    await expect(Promise.resolve(canAccess({ user_id: 9 }, 'chat_1'))).resolves.toBe(false);
   });
 
   it('is "no" when the check fails or the id is missing', async () => {

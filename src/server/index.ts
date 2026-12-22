@@ -1,13 +1,12 @@
-import express, { type Request, type Response } from 'express';
+import express from 'express';
 import { createServer } from 'http';
-import { Server, type Socket } from 'socket.io';
+import { Server } from 'socket.io';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
 import 'dotenv/config';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import session, { type Session, type SessionData } from 'express-session';
-import type { IncomingMessage } from 'http';
+import session from 'express-session';
 import connectPgSimple from 'connect-pg-simple';
 import helmet from 'helmet';
 import { pinoHttp } from 'pino-http';
@@ -19,7 +18,7 @@ import { releaseOnEnd } from './config/dbHeldClient.js';
 import { adminPageGuard } from './middleware/auth.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { loggableUrl } from './utils/logUrl.js';
-import { insertMessagesBatch, getSidebandConnectionsByIds, getSessionAccessInfo } from './db/index.js';
+import { getSessionAccessInfo } from './db/index.js';
 import configRoutes from './routes/public/config.routes.js';
 import voicesRoutes from './routes/public/voices.routes.js';
 import authRoutes from './routes/public/auth.routes.js';
@@ -27,9 +26,6 @@ import squawkAuthRoutes from './routes/public/squawkAuth.routes.js';
 import cognitoAuthRoutes from './routes/public/cognitoAuth.routes.js';
 import magicLinkRoutes from './routes/public/magicLink.routes.js';
 import demoRoutes from './routes/demo.routes.js';
-import { canAdminAccessSessionLive } from './middleware/caseload.js';
-import { orgIdFor } from './middleware/org.js';
-import { getCaseloadClientIds } from './db/index.js';
 import mfaRoutes from './routes/public/mfa.routes.js';
 import usersRoutes from './routes/public/users.routes.js';
 import healthRoutes from './routes/public/health.routes.js';
@@ -74,6 +70,7 @@ import telemetryRoutes from './routes/admin/telemetry.routes.js';
 import opsRoutes from './routes/admin/ops.routes.js';
 import adminHealthRoutes from './routes/admin/health.routes.js';
 import consentRoutes from './routes/public/consent.routes.js';
+import participantExperienceRoutes from './routes/public/participantExperience.routes.js';
 import progressRoutes from './routes/public/progress.routes.js';
 import adminConsentRoutes from './routes/admin/consent.routes.js';
 import caseloadRoutes from './routes/admin/caseload.routes.js';
@@ -96,9 +93,8 @@ import adminMessagingRoutes from './routes/admin/messaging.routes.js';
 import publicMessagingRoutes from './routes/public/messaging.routes.js';
 import sandboxInvitesRoutes from './routes/admin/sandboxInvites.routes.js';
 import { restrictParticipantsToUs } from './middleware/ipFilter.js';
-import { noteParticipantJoined } from './services/crisisResources.js';
-import { noteSessionActivity, scheduleAbandonCheck } from './services/sessionLifecycle.service.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
+import { registerSocketHandlers } from './sockets/socketHandlers.js';
 
 import { createLogger } from './utils/logger.js';
 import { installProcessPolicy } from './utils/processPolicy.js';
@@ -107,44 +103,7 @@ import { warnIfSafetyIdentifierUnsalted } from './utils/safetyIdentifier.js';
 const log = createLogger('server');
 // Unhandled rejections are logged, not fatal; see utils/processPolicy.ts.
 installProcessPolicy(log);
-const socketLog = createLogger('socketio');
 const cspLog = createLogger('csp');
-
-// ---------- local type helpers ----------
-
-/** Minimal typed request used inside socket.io session middleware */
-type SessionRequest = IncomingMessage & {
-  session: Session & Partial<SessionData>;
-};
-
-/** Socket with extra per-connection fields we attach after auth */
-interface AuthSocket extends Socket {
-  userId?: number;
-  username?: string;
-  userRole?: string;
-}
-
-/**
- * Live-monitoring gate for an admin socket (session:join, admin:sendMessage).
- * One getSessionAccessInfo lookup gives the owner and the owner's org; the
- * caller's org comes from the socket's express session via orgIdFor (stamped
- * at login, lazily backfilled, cached on the session object). A missing
- * session is a deny for every role. Throws propagate to the caller's catch
- * (deny) — a failed org lookup must never widen to an all-orgs pass.
- */
-async function adminMayAccessSessionLive(socket: AuthSocket, sessionId: string): Promise<boolean> {
-  const info = await getSessionAccessInfo(sessionId);
-  if (!info) return false;
-  const ownerId = info.user_id != null ? Number(info.user_id) : null;
-  const callerOrgId = await orgIdFor(socket.request as unknown as Request);
-  return canAdminAccessSessionLive(
-    socket.userRole,
-    socket.userId,
-    Number.isInteger(ownerId) ? ownerId : null,
-    callerOrgId,
-    info.owner_organization_id ?? null,
-  );
-}
 
 // ES module-compatible __dirname replacement
 const __filename = fileURLToPath(import.meta.url);
@@ -378,32 +337,7 @@ app.use(sessionMiddleware);
 app.use(restrictParticipantsToUs);
 
 // ==================== SOCKET.IO SETUP ====================
-// Socket.io authentication middleware
-io.use((socket: AuthSocket, next) => {
-  const req = socket.request as SessionRequest;
-
-  // Reuse the same session middleware as HTTP to load the handshake session.
-  sessionMiddleware(req as unknown as Request, {} as Response, (err) => {
-    if (err) {
-      socketLog.error({ err }, 'Session middleware error');
-      return next(new Error('Session error'));
-    }
-
-    // Allow both admin users and participants
-    if (req.session?.userId) {
-      socket.userId = req.session.userId;
-      socket.username = req.session.username;
-      socket.userRole = req.session.userRole;
-      socketLog.info(`Authenticated: ${socket.username} (${socket.userRole || 'participant'})`);
-      next();
-    } else {
-      // Allow anonymous connections for participants (they can still join session rooms)
-      socketLog.info('Anonymous participant connected');
-      socket.userRole = 'anonymous';
-      next();
-    }
-  });
-});
+registerSocketHandlers(io, sessionMiddleware);
 
 // ==================== GROK VOICE PROXY ====================
 // Browser <-WS-> this server <-WS-> api.x.ai. The manager registers itself as
@@ -413,7 +347,7 @@ import('./services/sidebandManager.service.js')
   .then(async ({ sidebandManager }) => {
     const { grokVoiceManager } = await import('./services/grokVoiceManager.service.js');
     const { attachGrokVoiceUpgrade } = await import('./utils/grokVoiceUpgrade.js');
-    const { canAccessSession } = await import('./utils/sessionOwnership.js');
+    const { mayAccessSession } = await import('./utils/sessionOwnership.js');
     sidebandManager.registerDelegate(grokVoiceManager);
     attachGrokVoiceUpgrade(httpServer, {
       sessionMiddleware,
@@ -422,287 +356,13 @@ import('./services/sidebandManager.service.js')
         // was lost fall back to the user_id check — same rule as the routes.
         if ((req.session?.ownedSessions ?? []).includes(sessionId)) return true;
         const info = await getSessionAccessInfo(sessionId);
-        return !!info && info.status === 'active' && canAccessSession(req, info, sessionId);
+        return !!info && info.status === 'active' && (await mayAccessSession(req, info, sessionId));
       },
       onClient: (sessionId, ws) => grokVoiceManager.attachClient(sessionId, ws),
     });
   })
   .catch((err) => log.error({ err }, '[Grok] Failed to wire the voice proxy'));
 
-// Connection handler
-io.on('connection', (socket: AuthSocket) => {
-  const isAdmin =
-    socket.userRole === 'therapist' || socket.userRole === 'researcher' || socket.userRole === 'caseworker';
-
-  // Every authenticated socket (any role, incl. participants) joins its
-  // user:<id> room. The room carries ONLY messaging:* events (spec C7) —
-  // correspondence channel, separate from admin monitoring fan-out — and the
-  // one account:signed-out notice sent just before the account's sockets are
-  // closed (accounts.service endSessions).
-  if (typeof socket.userId === 'number') {
-    socket.join(`user:${socket.userId}`);
-  }
-
-  if (isAdmin) {
-    socketLog.info(`Admin connected: ${socket.username} (${socket.id})`);
-
-    // Caseload RBAC (docs/caseload-rbac.md): 'admin-broadcast' is
-    // researchers-only. Therapists join their own therapist:<id> room and
-    // caseworkers their caseworker:<id> room (summary-tier events only);
-    // both receive participant-linked events only via broadcastAdminEvent,
-    // which fans out per-caseload.
-    if (socket.userRole === 'therapist') {
-      // Fail closed: a therapist socket never joins admin-broadcast.
-      if (typeof socket.userId === 'number') {
-        socket.join(`therapist:${socket.userId}`);
-      }
-    } else if (socket.userRole === 'caseworker') {
-      // Fail closed: a caseworker socket never joins admin-broadcast and
-      // never joins full-tier therapist rooms.
-      if (typeof socket.userId === 'number') {
-        socket.join(`caseworker:${socket.userId}`);
-      }
-    } else {
-      socket.join('admin-broadcast');
-    }
-
-    // Notify other admins. Carries no participant data; researchers-only is
-    // acceptable (therapists don't need presence pings).
-    socket.to('admin-broadcast').emit('admin:joined', {
-      username: socket.username,
-      role: socket.userRole,
-    });
-  } else {
-    socketLog.info(`Participant connected (${socket.id})`);
-  }
-
-  // Handle session room subscriptions. Session rooms receive live unredacted
-  // transcripts (`messages:new`), so joins must be authorized: admins may join
-  // anything; participants only sessions they own — via the ownedSessions list
-  // in their handshake cookie (set by /api/chat/start, /api/live/session
-  // or /api/grok/session before the socket connects) or, for logged-in users,
-  // the session row's user_id.
-  socket.on('session:join', async ({ sessionId }: { sessionId?: string }) => {
-    if (typeof sessionId !== 'string' || !sessionId) return;
-
-    if (isAdmin) {
-      // Caseload RBAC (docs/caseload-rbac.md): researchers join sessions
-      // owned by participants in their organization (anonymous sessions:
-      // irb-study org only — ai-therapist-272); therapists only assigned
-      // clients' sessions; caseworkers never (summaries tier —
-      // canAdminAccessSessionLive returns false). Same 404-style silence as
-      // the HTTP layer — deny without confirming existence.
-      try {
-        if (!(await adminMayAccessSessionLive(socket, sessionId))) {
-          socketLog.warn(
-            `Denied ${socket.userRole} session:join for ${sessionId.substring(0, 12)}... (${socket.username}: not permitted)`,
-          );
-          return;
-        }
-      } catch (err) {
-        socketLog.error({ err }, 'caseload session:join check failed');
-        return;
-      }
-      socket.join(`session:${sessionId}`);
-      return;
-    }
-
-    const req = socket.request as SessionRequest;
-    let allowed = (req.session?.ownedSessions ?? []).includes(sessionId);
-    if (!allowed && socket.userId) {
-      try {
-        const info = await getSessionAccessInfo(sessionId);
-        allowed = !!info && info.user_id === socket.userId;
-      } catch (err) {
-        socketLog.error({ err }, 'session:join ownership lookup failed');
-      }
-    }
-
-    if (!allowed) {
-      socketLog.warn(`Denied session:join for ${sessionId.substring(0, 12)}... from ${socket.id} (not owner)`);
-      return;
-    }
-
-    socketLog.info(`User joining session ${sessionId}`);
-    socket.join(`session:${sessionId}`);
-    if (!isAdmin) {
-      // A live participant socket in the room is a sign of life: cancel any
-      // pending abandon-check from an earlier disconnect/reconnect blip.
-      noteSessionActivity(sessionId);
-      // A pre-session check-in can be flagged high before this socket is in
-      // the room; the crisis resource card emitted then reached nobody.
-      noteParticipantJoined(sessionId, (event, data) => socket.emit(event, data));
-    }
-  });
-
-  socket.on('session:leave', ({ sessionId }) => {
-    socketLog.info(`User leaving session ${sessionId}`);
-    socket.leave(`session:${sessionId}`);
-  });
-
-  // Handle admin request for sideband connections (admin only)
-  socket.on('admin:get-sideband-connections', async () => {
-    if (!isAdmin) {
-      socketLog.warn(`Unauthorized admin:get-sideband-connections attempt from ${socket.id}`);
-      return;
-    }
-
-    // Caseworkers never reach live-monitoring surfaces (docs/caseworker-portal.md
-    // section 2: sideband routes + live session streams are Blocked for the
-    // summaries tier). Mirrors canAdminAccessSessionLive's caseworker deny.
-    if (socket.userRole === 'caseworker') {
-      socketLog.warn(`Caseworker denied admin:get-sideband-connections (${socket.id})`);
-      return;
-    }
-
-    try {
-      const { sidebandManager } = await import('./services/sidebandManager.service.js');
-      const activeSessions = sidebandManager.getActiveConnections();
-
-      // Org-bound researchers see only their organization's sessions (owner
-      // in their org, or anonymous and they are the irb-study org), the same
-      // resolution adminMayAccessSessionLive and GET /admin/api/sideband/status
-      // use: orgIdFor on the socket's express session, throwing (-> catch,
-      // empty list) rather than widening to an all-orgs read (ai-therapist-278).
-      const orgId = socket.userRole === 'researcher' ? await orgIdFor(socket.request as unknown as Request) : null;
-      let rows = await getSidebandConnectionsByIds(activeSessions, orgId);
-
-      // Caseload RBAC: therapists only see their assigned clients' live
-      // connections (mirrors the HTTP /admin/api/sideband/status filter).
-      if (socket.userRole === 'therapist' && socket.userId != null) {
-        const caseload = new Set(await getCaseloadClientIds(socket.userId));
-        // user_id rides along on the sideband row itself — no per-row lookups.
-        rows = rows.filter(
-          (row) => row.user_id !== null && row.user_id !== undefined && caseload.has(Number(row.user_id)),
-        );
-      }
-
-      const connections = rows.map((session) => ({
-        sessionId: session.session_id,
-        callId: session.openai_call_id,
-        connectedAt: session.sideband_connected_at,
-        status: session.sideband_connected ? 'connected' : 'disconnected',
-        // 'client' marks a crisis recovery session (no backend, no tools), so
-        // the monitor can disable its trigger-tool control (ai-therapist-282).
-        delegationMode: sidebandManager.getDelegationMode(String(session.session_id)),
-      }));
-
-      socket.emit('admin:sideband-connections', connections);
-    } catch (error) {
-      socketLog.error({ err: error }, 'Error fetching sideband connections');
-      socket.emit('admin:sideband-connections', []);
-    }
-  });
-
-  // Handle admin messages to participants (admin only)
-  socket.on('admin:sendMessage', async ({ sessionId, message, messageType }) => {
-    if (!isAdmin) {
-      socketLog.warn(`Unauthorized admin:sendMessage attempt from ${socket.id}`);
-      return;
-    }
-
-    // Caseload RBAC (docs/caseload-rbac.md): researchers may only steer/message
-    // sessions owned by their organization's participants (anonymous:
-    // irb-study org only); therapists only assigned clients' sessions;
-    // caseworkers never (summaries tier). Same silent-deny semantics as
-    // session:join.
-    try {
-      if (!(await adminMayAccessSessionLive(socket, String(sessionId)))) {
-        socketLog.warn(
-          `Denied ${socket.userRole} admin:sendMessage for ${String(sessionId).substring(0, 12)}... (${socket.username}: not permitted)`,
-        );
-        return;
-      }
-    } catch (err) {
-      socketLog.error({ err }, 'caseload admin:sendMessage check failed');
-      return;
-    }
-
-    socketLog.info(`Admin ${socket.username} sending ${messageType} message to session ${sessionId}`);
-
-    // Invisible steers go over the server-side sideband when one is live —
-    // the old path (relay to the participant's browser, which re-injects over
-    // its WebRTC data channel) silently drops the steer whenever the
-    // participant socket is flaky (ai-therapist-18/112). The client relay
-    // remains only as the fallback (chat sessions, no sideband).
-    let deliveredVia = 'client-relay';
-    if (messageType === 'invisible') {
-      try {
-        const { sidebandManager } = await import('./services/sidebandManager.service.js');
-        if (await sidebandManager.tryInject(sessionId, 'system', message, true)) {
-          deliveredVia = 'sideband';
-        }
-      } catch (err) {
-        socketLog.error({ err }, 'Sideband inject for admin message failed, falling back to relay');
-      }
-    }
-
-    // Visible messages are display-only and always go to the participant's
-    // screen; invisible ones are relayed only when the sideband couldn't
-    // deliver them (otherwise the model would receive the steer twice).
-    if (messageType === 'visible' || deliveredVia === 'client-relay') {
-      socket.to(`session:${sessionId}`).emit('admin:message', {
-        sessionId,
-        message,
-        messageType, // 'visible' or 'invisible'
-        senderName: socket.username,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    // Log the admin intervention
-    const logData = {
-      session_id: sessionId,
-      role: 'system',
-      message_type: `admin_${messageType}`,
-      content: message,
-      content_redacted: message,
-      metadata: {
-        admin_username: socket.username,
-        message_type: messageType,
-        delivered_via: deliveredVia,
-        sent_at: new Date().toISOString(),
-      },
-      created_at: new Date(),
-    };
-
-    // Insert admin message into database
-    try {
-      await insertMessagesBatch([logData]);
-      log.info(`Admin message logged to database`);
-    } catch (err) {
-      log.error({ err }, 'Failed to log admin message');
-    }
-  });
-
-  // Abandon detection runs on 'disconnecting', not 'disconnect': Socket.io
-  // empties socket.rooms BEFORE 'disconnect' fires, so a room scan there never
-  // finds the session room and the fast path silently never ran
-  // (ai-therapist-219) — abandoned sessions were only caught by the periodic
-  // sweeper. During 'disconnecting' the room set is still intact.
-  socket.on('disconnecting', () => {
-    if (isAdmin) return;
-    // Participant sockets over the tunnel are known to be flaky (reconnect
-    // storms, brief drops) — don't end the session on disconnect alone.
-    // Instead schedule a grace-window check: if there's no new activity
-    // (rejoin, audio chunk) for the session within the window, treat it as
-    // abandoned and finalize it. See sessionLifecycle.service.ts.
-    for (const room of socket.rooms) {
-      if (room.startsWith('session:')) {
-        const sessionId = room.slice('session:'.length);
-        scheduleAbandonCheck(sessionId);
-      }
-    }
-  });
-
-  // Disconnect handler
-  socket.on('disconnect', (reason) => {
-    socketLog.info(`User disconnected: ${reason}`);
-    if (isAdmin) {
-      socket.to('admin-broadcast').emit('admin:left', { username: socket.username });
-    }
-  });
-});
 // ==================== END SOCKET.IO SETUP ====================
 
 // ===================== Authentication Routes =====================
@@ -741,6 +401,9 @@ app.use(usersRoutes());
 
 // Participant consent screen (accept/status) -> routes/public/consent.routes.ts.
 app.use(consentRoutes());
+// Participant-experience switches, the opening contract and how a session
+// ended (harness PRD P1-P3) -> routes/public/participantExperience.routes.ts.
+app.use(participantExperienceRoutes());
 
 // Participant progress home (/api/me/*) -> routes/public/progress.routes.ts.
 app.use(progressRoutes());

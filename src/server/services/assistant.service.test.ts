@@ -254,6 +254,65 @@ describe('runAssistantTurn', () => {
     expect(result.toolCalls).toEqual([{ name: 'study_overview', rowCount: 0 }]);
   });
 
+  describe('survey tools are scoped to the caller organization (ai-therapist-498)', () => {
+    const overview = {
+      funnel: { baselineFinished: 3, accountsCreated: 2, unlinkedFinished: 0 },
+      participants: [
+        { userId: 42, username: 'p42', studyWeek: 2, weekly: { 1: {} }, baseline: {}, exit: null, week12: null },
+        { userId: 43, username: 'p43', studyWeek: 1, weekly: {}, baseline: null, exit: null, week12: null },
+      ],
+      weeklyAggregates: [],
+      instrumentAggregates: [],
+    };
+    const call = (name: string) =>
+      fakeClient([
+        { output: [{ type: 'function_call', name, call_id: 'c1', arguments: '{}' }] },
+        { output_text: 'Done.' },
+      ]);
+
+    it.each([
+      ['study_overview', 5],
+      ['study_overview', 9],
+      ['survey_completion', 5],
+      ['survey_completion', 9],
+    ])("%s reads the overview of organization %i, the caller's own", async (tool, orgId) => {
+      surveyMocks.getSurveyDataOverview.mockResolvedValue(overview);
+      const { client } = call(tool);
+      setAssistantClientForTest(client as never);
+      await runAssistantTurn({ ...CTX_RESEARCHER, orgId }, [{ role: 'user', content: 'surveys?' }]);
+      expect(surveyMocks.getSurveyDataOverview.mock.calls).toEqual([[orgId]]);
+    });
+
+    it.each(['study_overview', 'survey_completion'])(
+      '%s fails closed for a caller with no organization: nothing is read, zero rows',
+      async (tool) => {
+        const { client, create } = call(tool);
+        setAssistantClientForTest(client as never);
+        const result = await runAssistantTurn({ ...CTX_RESEARCHER, orgId: null }, [{ role: 'user', content: 'x' }]);
+        expect(surveyMocks.getSurveyDataOverview).not.toHaveBeenCalled();
+        expect(result.toolCalls).toEqual([{ name: tool, rowCount: 0 }]);
+        const second = create.mock.calls[1][0] as { input: Array<Record<string, unknown>> };
+        const output = second.input.find((i) => i.type === 'function_call_output') as { output: string };
+        expect(output.output).toContain('This lookup failed');
+      },
+    );
+
+    it('a therapist gets their organization first, then only their caseload', async () => {
+      surveyMocks.getSurveyDataOverview.mockResolvedValue(overview);
+      dbMocks.listCaseworkerRoster.mockResolvedValue([{ client_id: 42 }]);
+      const { client, create } = call('survey_completion');
+      setAssistantClientForTest(client as never);
+      await runAssistantTurn({ userId: 7, role: 'therapist', username: 't', orgId: 5 }, [
+        { role: 'user', content: 'surveys?' },
+      ]);
+      expect(surveyMocks.getSurveyDataOverview.mock.calls).toEqual([[5]]);
+      const second = create.mock.calls[1][0] as { input: Array<Record<string, unknown>> };
+      const output = second.input.find((i) => i.type === 'function_call_output') as { output: string };
+      expect(output.output).toContain('p42');
+      expect(output.output).not.toContain('p43');
+    });
+  });
+
   it('scopes user_lookup to the caseload for care-team callers', async () => {
     dbMocks.getAllUsers.mockResolvedValue([
       { userid: 42, username: 'p42', role: 'participant', study_status: 'active', created_at: 't' },

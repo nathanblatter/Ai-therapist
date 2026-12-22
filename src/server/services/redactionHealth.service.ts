@@ -38,6 +38,7 @@
 // input), never a session id in the system-wide event.
 import { createLogger } from '../utils/logger.js';
 import type { OpenAIErrorInfo } from '../utils/openaiErrors.js';
+import { broadcastSystemAlert } from '../utils/researcherRooms.js';
 
 const log = createLogger('redactionHealth');
 
@@ -129,7 +130,7 @@ export function noteRedactionSuccess(): void {
       '[redaction] session redaction restored: jobs are succeeding again',
     );
     if (global.io) {
-      global.io.to('admin-broadcast').emit('system:redaction-restored', {
+      broadcastSystemAlert(global.io, 'system:redaction-restored', {
         component: 'session_redaction',
         failures,
         failedSessions: sessions,
@@ -173,7 +174,7 @@ function reportIncident(): void {
   );
   try {
     if (global.io) {
-      global.io.to('admin-broadcast').emit('system:redaction-degraded', {
+      broadcastSystemAlert(global.io, 'system:redaction-degraded', {
         component: 'session_redaction',
         reason: lastError?.kind,
         status: lastError?.status,

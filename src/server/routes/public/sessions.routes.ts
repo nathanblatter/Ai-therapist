@@ -19,7 +19,7 @@ import {
   getSessionAccessInfo,
 } from '../../db/index.js';
 import { generateSessionNameAsync } from '../../services/sessionName.service.js';
-import { canAccessSession } from '../../utils/sessionOwnership.js';
+import { mayAccessSession } from '../../utils/sessionOwnership.js';
 import { getSystemConfig } from '../../utils/sessionHelpers.js';
 import { dropIfWithdrawn, refuseIfWithdrawn } from '../../middleware/studyStatus.js';
 import { broadcastAdminEventForSession } from '../../utils/adminBroadcast.js';
@@ -107,7 +107,7 @@ export default function sessionsRoutes(): Router {
     // cookie was lost fall back to the user_id check.
     if (!(req.session?.ownedSessions ?? []).includes(sessionId)) {
       const access = await getSessionAccessInfo(sessionId);
-      if (!access || !canAccessSession(req, access, sessionId)) {
+      if (!access || !(await mayAccessSession(req, access, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
     }
@@ -174,7 +174,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
       const { getVoiceToolOutcome } = await import('../../services/toolOverlays.js');
@@ -207,7 +207,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -296,7 +296,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -362,7 +362,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -429,7 +429,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -463,7 +463,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
       const { sidebandManager } = await import('../../services/sidebandManager.service.js');
@@ -492,7 +492,7 @@ export default function sessionsRoutes(): Router {
     try {
       const session = await getSessionAccessInfo(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -562,7 +562,7 @@ export default function sessionsRoutes(): Router {
       if (!session) {
         return res.status(404).json({ error: 'Session not found' });
       }
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -585,17 +585,36 @@ export default function sessionsRoutes(): Router {
       if (!session) {
         return res.status(404).json({ error: 'Session not found' });
       }
-      if (!canAccessSession(req, session, sessionId)) {
+      if (!(await mayAccessSession(req, session, sessionId))) {
         return res.status(403).json({ error: 'Access denied' });
       }
+
+      // Why the browser is ending it (harness PRD P3): the cause only it can
+      // see (the participant pressed End, its connection died, the vendor
+      // closed the call). Stored with the session, also when the server had
+      // already ended it (the server's own reason then stands and this is
+      // kept beside it). Bounded and never throws.
+      const noteEnding = async () => {
+        try {
+          const { recordClientEnding } = await import('../../services/sessionEnding.service.js');
+          await recordClientEnding(sessionId, (req.body as { cause?: unknown } | undefined)?.cause);
+        } catch (e) {
+          log.error({ err: e }, 'could not record how the session ended');
+        }
+      };
 
       // Idempotent end.
       if (session.status === 'ended') {
         log.info(`Session ${sessionId} already ended, returning existing data (idempotent)`);
+        await noteEnding();
         return res.status(200).json({ ...session, alreadyEnded: true, message: 'Session was already ended' });
       }
 
       const updatedSession = await updateSessionStatus(sessionId, 'ended', 'user');
+      // Started now and not waited for here: the teardown below must not be
+      // held up by a record. Awaited before the answer, so a browser that then
+      // asks how the session ended is answered from the record.
+      const endingNoted = noteEnding();
 
       // The session's duration timers (and any crisis lift) die with it.
       import('../../utils/sessionAutoTerminate.js')
@@ -657,6 +676,7 @@ export default function sessionsRoutes(): Router {
       );
       global.io.to(`session:${sessionId}`).emit('session:status', { status: 'ended', endedBy: 'user' });
 
+      await endingNoted;
       res.json({ ...updatedSession, message: 'Session ended successfully' });
     } catch (err) {
       log.error({ err }, 'Failed to end session');

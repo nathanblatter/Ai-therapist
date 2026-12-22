@@ -260,24 +260,11 @@ export async function getOrgTherapistIds(orgId: number): Promise<number[]> {
   return result.rows.map((row) => row.userid);
 }
 
-/** All researcher account ids (org-unscoped, like the researcher
- *  'admin-broadcast' socket room). Backs the participant_withdrawal
- *  work-item fan-out: research participants typically have no assignee and
- *  no care team, so without a study-team recipient set nobody is told a
- *  participant withdrew. */
-export async function getResearcherIds(): Promise<number[]> {
-  const result = await pool.query<{ userid: number }>(
-    `SELECT userid FROM users
-     WHERE role = 'researcher'
-     ORDER BY userid`,
-  );
-  return result.rows.map((row) => row.userid);
-}
-
 /** Researcher account ids in ONE organization, sandbox accounts excluded.
- *  Backs the screener_trend fan-out for a participant with no care team:
- *  unlike getResearcherIds this is org-scoped, because the item describes a
- *  client's screener answers and must not notify another org's study team. */
+ *  Backs the participant_withdrawal fan-out and the screener_trend fan-out
+ *  for a participant with no care team: org-scoped, because a work item
+ *  describes one organization's participant and must not notify another
+ *  organization's study team. */
 export async function getOrgResearcherIds(orgId: number): Promise<number[]> {
   const result = await pool.query<{ userid: number }>(
     `SELECT userid FROM users
