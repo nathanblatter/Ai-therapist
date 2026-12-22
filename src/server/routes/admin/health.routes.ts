@@ -1,4 +1,4 @@
-// Admin health strip API (PRD S3): the four harness components staff need to
+// Admin health strip API (PRD S3): the five harness components staff need to
 // trust during a session (risk assessor, redaction, on-call paging, voice
 // vendor), each ok / degraded / unknown with since when.
 //

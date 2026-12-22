@@ -174,8 +174,23 @@ export const INTEGRITY_FLAGS = [
   'risk_check_undelivered',
   'sideband_gap',
   'pipeline_error',
+  'version_record_missing',
 ] as const;
 export type IntegrityFlag = (typeof INTEGRITY_FLAGS)[number];
+
+/**
+ * Flags whose view column was added by a migration other than 141, so the
+ * column can be absent from a database that has the view. Such a flag is read
+ * as null there: not recorded, never false.
+ *   version_record_missing   appended by migration 147 (harness PRD R1),
+ *                            which needs both 140 and 141
+ */
+export const OPTIONAL_INTEGRITY_FLAGS = ['version_record_missing'] as const satisfies readonly IntegrityFlag[];
+export type OptionalIntegrityFlag = (typeof OPTIONAL_INTEGRITY_FLAGS)[number];
+
+export function isOptionalIntegrityFlag(flag: string): flag is OptionalIntegrityFlag {
+  return (OPTIONAL_INTEGRITY_FLAGS as readonly string[]).includes(flag);
+}
 
 export const INTEGRITY_FLAG_LABEL: Record<IntegrityFlag, string> = {
   vendor_cut: 'Vendor cut',
@@ -186,6 +201,7 @@ export const INTEGRITY_FLAG_LABEL: Record<IntegrityFlag, string> = {
   risk_check_undelivered: 'Risk check undelivered',
   sideband_gap: 'Sideband gap',
   pipeline_error: 'Pipeline error',
+  version_record_missing: 'No version record',
 };
 
 export const INTEGRITY_FLAG_DESCRIPTION: Record<IntegrityFlag, string> = {
@@ -200,19 +216,23 @@ export const INTEGRITY_FLAG_DESCRIPTION: Record<IntegrityFlag, string> = {
   sideband_gap:
     'The server was detached from the call for longer than the vendor replays; speech in the gap is missing.',
   pipeline_error: 'The crisis pipeline failed after scoring a turn; its response may be incomplete.',
+  version_record_missing:
+    'The models, prompts and safety switches this session started under were not recorded (the capture failed, or wrote nothing), although records were being kept by then. Its configuration is not known.',
 };
 
-/** One row of the view. Counts are 0 when the flag is false. */
-export type SessionIntegrityFlags = Record<IntegrityFlag, boolean> & {
-  any_flag: boolean;
-  n_unscored_turns: number;
-  n_degraded_turns: number;
-  n_redaction_failed_messages: number;
-};
+/** One row of the view. Counts are 0 when the flag is false. An optional flag
+ *  is null when its column is not on this database (not recorded). */
+export type SessionIntegrityFlags = Record<Exclude<IntegrityFlag, OptionalIntegrityFlag>, boolean> &
+  Record<OptionalIntegrityFlag, boolean | null> & {
+    any_flag: boolean;
+    n_unscored_turns: number;
+    n_degraded_turns: number;
+    n_redaction_failed_messages: number;
+  };
 
 /** The flags that are set, in display order. */
 export function raisedIntegrityFlags(
-  flags: Partial<Record<IntegrityFlag, boolean>> | null | undefined,
+  flags: Partial<Record<IntegrityFlag, boolean | null>> | null | undefined,
 ): IntegrityFlag[] {
   if (!flags) return [];
   return INTEGRITY_FLAGS.filter((flag) => flags[flag] === true);

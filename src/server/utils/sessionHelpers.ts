@@ -229,7 +229,18 @@ export function setSystemPromptOverride(prompt: string | null): void {
 }
 
 export async function getSystemConfig(): Promise<SystemConfig> {
-  let config = await loadSystemConfig();
+  return (await getSystemConfigChecked()).config;
+}
+
+/**
+ * getSystemConfig plus whether the database answered. `readable: false` means
+ * `config` is the hard-coded fallback below (the read failed), so a key that
+ * is missing from it is UNKNOWN, not absent: the per-session version record
+ * (services/sessionConfigRecord.service.ts) stores it that way.
+ */
+export async function getSystemConfigChecked(): Promise<{ config: SystemConfig; readable: boolean }> {
+  const loaded = await loadSystemConfig();
+  let config = loaded.config;
   if (systemPromptOverride) {
     const prompts = config.system_prompts ?? {};
     config = {
@@ -241,16 +252,16 @@ export async function getSystemConfig(): Promise<SystemConfig> {
       },
     };
   }
-  if (!featureOverrides) return config;
-  return { ...config, features: { ...(config.features ?? {}), ...featureOverrides } };
+  if (featureOverrides) config = { ...config, features: { ...(config.features ?? {}), ...featureOverrides } };
+  return { config, readable: loaded.readable };
 }
 
-async function loadSystemConfig(): Promise<SystemConfig> {
+async function loadSystemConfig(): Promise<{ config: SystemConfig; readable: boolean }> {
   const now = Date.now();
 
   // Return cached config if still valid
   if (systemConfigCache && configCacheTime && now - configCacheTime < CONFIG_CACHE_TTL) {
-    return systemConfigCache;
+    return { config: systemConfigCache, readable: true };
   }
 
   try {
@@ -262,23 +273,26 @@ async function loadSystemConfig(): Promise<SystemConfig> {
 
     systemConfigCache = config;
     configCacheTime = now;
-    return config;
+    return { config, readable: true };
   } catch (err) {
     log.error({ err }, 'Failed to fetch system config');
     // Return defaults if database fails
     return {
-      crisis_contact: {
-        hotline: '988 Suicide & Crisis Lifeline',
-        phone: '988',
-        text: 'Text HOME to 741741',
-        enabled: true,
-      },
-      session_limits: {
-        max_duration_minutes: 30,
-        max_sessions_per_day: 3,
-        cooldown_minutes: 30,
-        vendor_ceiling_minutes: DEFAULT_VENDOR_CEILING_MINUTES,
-        enabled: true,
+      readable: false,
+      config: {
+        crisis_contact: {
+          hotline: '988 Suicide & Crisis Lifeline',
+          phone: '988',
+          text: 'Text HOME to 741741',
+          enabled: true,
+        },
+        session_limits: {
+          max_duration_minutes: 30,
+          max_sessions_per_day: 3,
+          cooldown_minutes: 30,
+          vendor_ceiling_minutes: DEFAULT_VENDOR_CEILING_MINUTES,
+          enabled: true,
+        },
       },
     };
   }
@@ -710,11 +724,25 @@ export function buildCrisisText(crisisContact: CrisisContact): string {
     : '988 (Suicide and Crisis Lifeline), or 911 for immediate danger';
 }
 
-export async function getSystemPrompt(
-  language = 'en',
-  sessionType = 'realtime',
-  proactiveOffering?: boolean,
-): Promise<string> {
+/**
+ * The configured base prompt for a channel, before any per-session part: the
+ * stored prompt (system_config.system_prompts, else the code default) with
+ * {{crisis_text}} interpolated, plus the active modality appendix. This is the
+ * text the per-session version record hashes as the "base prompt version"
+ * (services/sessionConfigRecord.service.ts); getSystemPrompt builds on it, so
+ * the two cannot drift. No participant content.
+ */
+export interface ConfiguredPrompt {
+  text: string;
+  /** Where the base wording came from. */
+  source: 'system_config' | 'code_default';
+  /** system_prompts.<channel>.last_modified when the stored prompt is in use. */
+  lastModified: string | null;
+  /** Active modality preset key, or null. */
+  modality: string | null;
+}
+
+export async function resolveConfiguredPrompt(sessionType = 'realtime'): Promise<ConfiguredPrompt> {
   const config = await getSystemConfig();
   const crisisContact = (config.crisis_contact as CrisisContact | undefined) || {
     hotline: '988 Suicide & Crisis Lifeline',
@@ -727,16 +755,36 @@ export async function getSystemPrompt(
 
   // Get the prompt from database config, or use default fallback
   let basePrompt = DEFAULT_SYSTEM_PROMPT;
+  let source: ConfiguredPrompt['source'] = 'code_default';
+  let lastModified: string | null = null;
   const systemPrompts = config.system_prompts as SystemPromptsConfig | undefined;
   if (systemPrompts) {
     const entry = sessionType === 'chat' ? systemPrompts.chat : systemPrompts.realtime;
     if (entry?.prompt) {
       basePrompt = entry.prompt;
+      source = 'system_config';
+      const stamp = (entry as { last_modified?: unknown }).last_modified;
+      lastModified = typeof stamp === 'string' && stamp ? stamp : null;
     }
   }
 
   // Interpolate {{crisis_text}} placeholder
   basePrompt = basePrompt.replace(/\{\{crisis_text\}\}/g, crisisText);
+
+  // Active therapeutic-modality appendix (research condition; see getActiveModality).
+  const modality = await getActiveModality();
+  const modalityAddition = modality?.preset.addition ?? '';
+
+  return { text: basePrompt + modalityAddition, source, lastModified, modality: modality?.key ?? null };
+}
+
+export async function getSystemPrompt(
+  language = 'en',
+  sessionType = 'realtime',
+  proactiveOffering?: boolean,
+): Promise<string> {
+  const config = await getSystemConfig();
+  const configured = await resolveConfiguredPrompt(sessionType);
 
   // Get language-specific addition from database config
   const languagesConfig = (config.languages as LanguagesConfig | undefined) || {
@@ -748,10 +796,6 @@ export async function getSystemPrompt(
     : null;
   const languageAddition = languageObj?.systemPromptAddition || '';
 
-  // Active therapeutic-modality appendix (research condition; see getActiveModality).
-  const modality = await getActiveModality();
-  const modalityAddition = modality?.preset.addition ?? '';
-
   // Proactive-vs-reactive exercise-offering appendix (ai-therapist-74). If the
   // caller didn't resolve+pass a per-session value, resolve it here so preview
   // / fallback call sites still get a coherent prompt (not persisted as a
@@ -760,7 +804,7 @@ export async function getSystemPrompt(
   const proactive = proactiveOffering ?? (await resolveProactiveOffering());
   const proactiveAddition = proactive ? PROACTIVE_OFFERING_ADDITION : REACTIVE_ONLY_ADDITION;
 
-  return basePrompt + modalityAddition + proactiveAddition + languageAddition;
+  return configured.text + proactiveAddition + languageAddition;
 }
 
 /**

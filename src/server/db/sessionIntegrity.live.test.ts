@@ -12,7 +12,12 @@
 // per-run tag), so other rows in the database do not matter.
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import pg from 'pg';
-import { INTEGRITY_FLAGS, type IntegrityFlag, type SessionIntegrityFlags } from '../../shared/sessionIntegrity.js';
+import {
+  INTEGRITY_FLAGS,
+  isOptionalIntegrityFlag,
+  type IntegrityFlag,
+  type SessionIntegrityFlags,
+} from '../../shared/sessionIntegrity.js';
 
 const URL_ = process.env.INTEGRITY_SQL_DATABASE_URL ?? '';
 const dbName = (() => {
@@ -347,7 +352,12 @@ describe.skipIf(!LIVE)('session_integrity_flags in Postgres (harness PRD R2)', (
       expect(rows.length + 4).toBe(Object.keys(ids).length);
     });
 
-    it.each(INTEGRITY_FLAGS)('"%s" lists exactly the sessions with that flag', async (flag) => {
+    // A flag whose column another migration appends (version_record_missing,
+    // migration 147) may not be on this database, and none of these sessions
+    // raises it: db/sessionConfigRecords.queries.live.test.ts covers it.
+    const flagsOfThisMigration = INTEGRITY_FLAGS.filter((flag) => !isOptionalIntegrityFlag(flag));
+
+    it.each(flagsOfThisMigration)('"%s" lists exactly the sessions with that flag', async (flag) => {
       const filters = { ...base, integrity: flag };
       const rows = names(await listSessions(filters));
       expect(rows).toEqual(expected((name) => raised(name).includes(flag)));
@@ -396,7 +406,11 @@ describe.skipIf(!LIVE)('session_integrity_flags in Postgres (harness PRD R2)', (
       expect(row.integrity_any_flag, name).toBe(of(name).any_flag);
       for (const flag of INTEGRITY_FLAGS) expect(row[`integrity_${flag}`], `${name}.${flag}`).toBe(of(name)[flag]);
       expect(row.integrity_n_unscored_turns, name).toBe(of(name).n_unscored_turns);
-      for (const column of INTEGRITY_EXPORT_COLUMNS) expect(row[column], `${name}.${column}`).not.toBeNull();
+      // An optional flag's cell is empty while its column is not on this database.
+      for (const column of INTEGRITY_EXPORT_COLUMNS) {
+        if (isOptionalIntegrityFlag(column.replace(/^integrity_/, ''))) continue;
+        expect(row[column], `${name}.${column}`).not.toBeNull();
+      }
     }
   });
 });

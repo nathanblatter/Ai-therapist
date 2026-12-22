@@ -43,6 +43,7 @@ import {
 import { getSurveyResponsesExport, getSurveyAnswersForExport } from '../db/qualtricsResponses.queries.js';
 import { scoreInstruments, weeklyMetrics, surveyParadata } from './qualtricsScoring.service.js';
 import { withLongQueries } from '../config/dbLongQueries.js';
+import { SESSION_CONFIG_FILES } from './sessionConfigExport.js';
 
 export interface DatasetColumn {
   name: string;
@@ -182,6 +183,12 @@ const INTEGRITY_COLUMNS: DatasetColumn[] = [
     type: 'bool',
     source: `${INTEGRITY_SOURCE}: session_integrity_events pipeline_error_after_scoring`,
     notes: `The crisis pipeline failed after scoring a turn: the score is stored, the response to it (flag, steer, page) may be incomplete. Recorded from migration 141 on only. ${INTEGRITY_EMPTY}`,
+  },
+  {
+    name: 'integrity_version_record_missing',
+    type: 'bool',
+    source: `${INTEGRITY_SOURCE}, column added by migration 147: session_config_records (migration 140)`,
+    notes: `The session has no usable version record (PRD R1: the models, prompts and safety switches it started under) although records were being kept when it started: the capture failed, or wrote nothing. Its configuration is not known; session_config.csv has the detail. false for a session from before the first record was ever written. Also EMPTY when the view does not have this column yet (migration 147 not applied). ${INTEGRITY_EMPTY}`,
   },
 ];
 
@@ -1110,6 +1117,9 @@ export const DATASET_FILES: DatasetFileSpec[] = [
       },
     ],
   },
+  // Per-session version record + the prompt wording it names (PRD R1,
+  // migration 140): services/sessionConfigExport.ts.
+  ...SESSION_CONFIG_FILES,
 ];
 
 /** The two export columns of one codebook variable, documented from the

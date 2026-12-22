@@ -367,8 +367,8 @@ settings with defaults (`.env.example`, "Pool bounds"); 0 disables a timeout.
   minutes, whose messages still lack redacted text, and since when
   (`src/server/db/redactionBacklog.queries.ts`). Live check of that count:
   `REDACTION_SQL_DATABASE_URL=... npx vitest run src/server/db/redactionBacklog.live.test.ts`.
-- It also carries `health` (PRD S3): the admin health strip's four readings (risk assessor,
-  redaction, paging, voice vendor), each `ok`, `degraded` or `unknown` with since when, and nothing else (no detail or error
+- It also carries `health` (PRD S3): the admin health strip's five readings (risk assessor,
+  redaction, paging, voice vendor, version record), each `ok`, `degraded` or `unknown` with since when, and nothing else (no detail or error
   class: the route is public; the full reading is `GET /admin/api/health`). A
   reading only: it changes neither the HTTP code nor the top-level `status`. See "Health
   strip" in `docs/crisis.md`.
@@ -463,7 +463,8 @@ apart.
   `message_id` where present. Written only by `insertIntegrityEvent`, which never throws.
 - **`session_integrity_flags`** (view): one row per `therapy_sessions` row; booleans
   `vendor_cut`, `unscored_turn`, `assessor_degraded`, `redaction_failed`,
-  `handoff_incomplete`, `risk_check_undelivered`, `sideband_gap`, `pipeline_error`, `any_flag`
+  `handoff_incomplete`, `risk_check_undelivered`, `sideband_gap`, `pipeline_error`, `any_flag`,
+  `version_record_missing` (appended by migration 147, see "Per-session version record"; optional: null until 147 is applied)
   and counts `n_unscored_turns`, `n_degraded_turns`, `n_redaction_failed_messages`. Read by
   `getSessionIntegrityFlags`, by the session-list filter (`integrityFilterSql`) and by the
   dataset export. It repeats two SQL predicates from the code (`redactableRowsSql`,
@@ -507,3 +508,125 @@ tables for its data-access section and writes one `data_access_log` row
 UUID; the readers join on `ts.session_id::text` and resolve the participant as
 `COALESCE(dal.user_id, ts.user_id)` because recording-stream rows carry only
 the session id. No migration was needed for the read side.
+
+## Per-session version record (`session_config_records`, migration 140)
+
+What a session ran under, captured once when it starts (PRD "the delightful
+harness", R1): the model ids, the prompt versions, the app commit and the value
+of every safety switch. It exists so sessions can be grouped by configuration
+in analysis and a model change is a clean boundary in the data.
+
+| Table | Holds |
+| --- | --- |
+| `session_config_records` | One row per session, keyed by `session_id` (FK, `ON DELETE CASCADE`). `status = 'recorded'` rows carry `config_hash`, scalar columns for filtering (`channel`, `variant`, `voice_vendor`, `chat_model`, `voice_model`, `voice_model_reported`, `voice_backend_model`, `assessor_model`, `redaction_model`, `base_prompt_hash`, `base_prompt_label`, `session_prompt_hash`, `evaluated_config_fingerprint`, `app_commit`) and the whole capture in `snapshot` (JSONB). `status = 'failed'` rows carry only `error`. |
+| `prompt_versions` | Content-addressed prompt wording: `prompt_hash` is the sha256 of `content`. Inserted the first time a session runs under a text, never again. Configuration only: the per-session prompt is stored here WITHOUT the participant's memory block or check-in (`session_configurations.instructions` keeps the full prompt). |
+
+Reading it:
+
+- **`config_hash` is the group key.** sha256 over the canonical JSON of the
+  record version, the channel and voice vendor, the model ids, the base and
+  safety prompt hashes and every switch reading except the rows listed as
+  not affecting a session (`NOT_SAFETY_SWITCHES`: recorded, not hashed)
+  (`computeConfigHash` in `src/server/utils/sessionConfigRecord.ts`). Same hash
+  means same configuration. It deliberately leaves out `app_commit` and
+  everything assigned per session (experiment arm, language, voice, a recovery
+  start): group by `(config_hash, app_commit)` for strict identity, and by
+  `session_prompt_hash` to split arms.
+- **Not recorded is never a value.** A session has a usable record only when
+  its row has `status = 'recorded'`. `status = 'failed'` (the capture failed at
+  session start) and no row at all (the session predates migration 140, or
+  nothing could be written) both mean the configuration is not known. Every
+  read surface says "not recorded" and shows nothing in its place.
+- **In the scalar columns `NULL` means "does not apply"** (a typed chat has no
+  voice model) and the text `'unknown'` means "applies, could not be
+  determined". In `snapshot.switches` each switch is
+  `{"state":"set","value":...}`, `{"state":"absent"}` (not set anywhere, the
+  code default applied) or `{"state":"unknown"}` (it could not be read: the
+  database did not answer, or the row is not the shape the reader expects).
+  `unknown` is never stored as off.
+- **Models are the ids requested.** `voice_model_reported` is the id the
+  vendor named for the session, when it names one (xAI reports what an alias
+  resolved to on `session.created`); it is filled once, after the row, and is
+  the only column ever written after the insert. `session_llm_usage.model`
+  remains the per-response record of what the vendor says ran.
+- **Write-once by policy.** `src/server/db/sessionConfigRecords.queries.ts` is
+  the only writer: `INSERT ... ON CONFLICT DO NOTHING`, plus the fill of
+  `voice_model_reported`. There is no trigger; nothing else in the app
+  updates these tables.
+
+```sql
+-- Sessions per configuration, oldest first: a model change shows as a new row.
+SELECT config_hash, voice_model, voice_backend_model, chat_model,
+       MIN(ts.created_at) AS first_session, MAX(ts.created_at) AS last_session, COUNT(*) AS sessions
+  FROM session_config_records r JOIN therapy_sessions ts USING (session_id)
+ WHERE r.status = 'recorded'
+ GROUP BY 1, 2, 3, 4 ORDER BY first_session;
+
+-- Sessions with no usable record (never assume a configuration for these).
+SELECT ts.session_id, ts.created_at, COALESCE(r.status, 'not_recorded') AS record
+  FROM therapy_sessions ts LEFT JOIN session_config_records r USING (session_id)
+ WHERE r.status IS DISTINCT FROM 'recorded';
+
+-- What exactly did the assessor rubric say for this session?
+SELECT pv.content FROM session_config_records r
+  JOIN prompt_versions pv ON pv.prompt_hash = r.snapshot->'prompts'->'safety'->>'risk_assessor'
+ WHERE r.session_id = '...';
+```
+
+Written by `recordSessionConfigInBackground`
+(`src/server/services/sessionConfigRecord.service.ts`) from every place a
+session row is created: `/api/chat/start` (text hand-off continuations
+included), `/api/live/session`, `/api/grok/session`, and the lazy
+`/api/logs/batch` creation (recorded with the voice model `'unknown'`, since
+that path knows no model). It is not awaited and cannot fail a session start.
+A failure is logged as an error with `component: 'session_config_record'` and
+the session id, and a `failed` row is written; a missing migration is logged
+once per process and counted (`sessionConfigRecordStats()`). The admin health
+strip's "Version record" pill reads the same counters
+(`sessionConfigRecordHealth()`): unknown before the first session start of the
+process, degraded while the most recent capture failed, ok when it was written.
+
+**Integrity flag (migration 147).** `147_version_record_missing_flag.sql`
+appends `version_record_missing` to the `session_integrity_flags` view
+(migration 141) and counts it in `any_flag`: true for a session whose record
+is `failed`, and for a session with no record that started at or after the
+first record ever written (sessions from before records were kept are not
+flagged for lacking one). It shows as the "No version record" badge, in the
+session-list integrity filter and as `integrity_version_record_missing` in
+`sessions.csv`.
+
+- 147 needs the objects of both 140 and 141 and refuses to run without them.
+  It is idempotent. Its rollback puts 141's view back and leaves the version
+  records alone; 140's rollback needs 147 rolled back first.
+- Until 147 is applied the flag reads null: the session shows "No version
+  record: not recorded" (never clean on that account), the other flags are
+  unaffected, and the list filter on it answers 409.
+- After 147, `141_session_integrity.sql` cannot be re-run as it stands
+  (`CREATE OR REPLACE VIEW` cannot drop a column): re-run 147 after it, or
+  roll 147 back first. A later migration that redefines the view must keep
+  the column; `src/server/db/sessionConfigRecords.view.test.ts` fails if
+  147's copy of the view drifts from 141's.
+
+Read surfaces: the "Configuration at session start" panel on the admin session
+view (`GET /admin/api/sessions/:sessionId/config-record`, wording through
+`GET /admin/api/prompt-versions/:hash`); `config_hash` and
+`config_record_status` on every row of `GET /admin/api/sessions`, which also
+takes `?configHash=`; `session_config.csv` and `prompt_versions.csv` in the
+dataset export. All of them work, reporting "not recorded", on a database
+without migration 140.
+
+What the record does not show: a switch changed WHILE a session was running.
+The record is the state at the start. To find such sessions, compare
+`system_config.updated_at` (and deploy times, for env switches) with each
+session's `created_at` .. `ended_at` window, or compare the session's
+`config_hash` with that of the next session started on the same channel:
+a differing hash whose first session began before this one ended means the
+configuration moved under it. The Study Ops protocol-deviation list already
+flags `system_config` rows changed inside the study window.
+
+The rollback drops both tables and cannot be undone by re-running the
+migration: a record is a capture of a moment that has passed. Take the backup
+first and prefer rolling forward. Verified on a scratch database built by the
+bootstrap: rollback applied, reads and writes degrade to "not recorded",
+forward re-applied twice, writes resume; SQL exercised by
+`SESSION_CONFIG_SQL_DATABASE_URL=... npx vitest run src/server/db/sessionConfigRecords.queries.live.test.ts`.
