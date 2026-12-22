@@ -43,6 +43,7 @@ import {
   setAdminUsageView,
 } from '../utils/adminUsageTelemetry';
 import { openParticipantDeepLink, participantProfileSummary } from '../utils/deepLink';
+import { traceEventFromHash } from '../utils/sessionTrace';
 import ToastContainer from '../../shared/components/Toast';
 import { getJson } from '../../shared/http';
 import DemoSwitcher from '../../shared/components/DemoSwitcher';
@@ -120,6 +121,7 @@ export default function AdminApp() {
   // so the landing view can depend on the role without a sessions flash.
   const [currentView, setCurrentViewState] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [selectedTraceEventId, setSelectedTraceEventId] = useState<string | null>(null);
   // Participant profile drill-down from the Users table (ai-therapist-110);
   // mirrors the selectedSessionId/SessionDetail pattern.
   const [selectedUser, setSelectedUser] = useState<ProfileUserSummary | null>(null);
@@ -206,6 +208,8 @@ export default function AdminApp() {
   useEffect(() => {
     const match = /[#&]session=([^&]+)/.exec(window.location.hash);
     if (match) {
+      // #session=<id>&event=<event id> opens the session's trace on one line (harness S1).
+      setSelectedTraceEventId(traceEventFromHash(window.location.hash));
       setSelectedSessionId(decodeURIComponent(match[1]));
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     }
@@ -277,12 +281,14 @@ export default function AdminApp() {
   }, [openParticipantProfile]);
 
   const handleViewSession = (sessionId: string, editMode = false) => {
+    setSelectedTraceEventId(null);
     setSelectedSessionId(sessionId);
     setIsEditMode(editMode);
   };
 
   const handleCloseSession = () => {
     setSelectedSessionId(null);
+    setSelectedTraceEventId(null);
     setIsEditMode(false);
   };
 
@@ -617,7 +623,12 @@ export default function AdminApp() {
 
       {selectedSessionId && (
         <Suspense fallback={null}>
-          <SessionDetail sessionId={selectedSessionId} onClose={handleCloseSession} isEditMode={isEditMode} />
+          <SessionDetail
+            sessionId={selectedSessionId}
+            onClose={handleCloseSession}
+            isEditMode={isEditMode}
+            initialTraceEventId={selectedTraceEventId}
+          />
         </Suspense>
       )}
 

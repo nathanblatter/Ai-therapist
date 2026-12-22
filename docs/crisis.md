@@ -1858,6 +1858,15 @@ view derived from it. See "Fallback behavior" for the kinds and the flags.
 `llm_context` (context wake), `llm_sweep`, `llm_moderation_wake`, `keyword_fallback` (the
 assessor was called and failed).
 
+### `crisis_resource_emits` (migration 149)
+
+One row per crisis resource card sent to a participant's browser (`session:crisis-emergency`,
+`services/crisisResources.ts`): `session_id`, `reason`, `severity`, `risk_score`, `delivery`
+(`room_emit`, or `replayed_on_join` when the card was held for a participant who had not
+joined yet), `emitted_at`. A repeat dropped by the dedupe writes nothing. "Sent" is all the
+row means: the browser does not acknowledge the event. Record only; read by the session
+trace. See "Session trace".
+
 ### `human_handoffs`
 
 Tracks handoffs initiated by researchers (manual process). Columns: `handoff_id`, `session_id`,
@@ -1981,6 +1990,100 @@ pages or texts anyone: a pager cannot report its own outage, and whether a vendo
 outage should reach the on-call phone is an open owner decision.
 
 ---
+
+## Session trace (PRD S1, 2026-12-22)
+
+The **Trace** tab of Session Detail is one timeline for a session and for the sessions that
+are the same story: a voice call, the typed chat it was handed to, a recovery call. It is
+built for the reviewer after the fact, and for one question: why did this session end this
+way? It is a reading of records that already exist. It changes nothing a participant sees.
+
+Server: `GET /admin/api/sessions/:sessionId/trace` (`routes/admin/sessionTrace.routes.ts`),
+loaded by `services/sessionTrace.service.ts` (one query per table for the whole story) and
+assembled by the pure `utils/sessionTraceAssemble.ts`. Types and words:
+`src/shared/sessionTrace.ts`. Client: `src/client/admin/components/SessionTrace.tsx`.
+
+**Who can read it.** The roles that can read the transcript (therapist, researcher), within
+the same caseload or organisation rule (`requireSessionClientAccess`; out of scope is a 404).
+Content is served by `services/sessionTraceServing.ts`, which makes the same decisions as the
+transcript and crisis routes: a researcher reads an ended session from the redacted column
+and a live one raw; a therapist reads raw. The decision is made per session of the story.
+Every read is logged as a `transcript_view` of each session, with `via: session_trace`.
+
+### Reading a session trace
+
+Start at the top and stop as soon as the question is answered.
+
+1. **How it ended**: the category and the specific reason (from `session_endings`), and what
+   the participant was shown. "Reason not recorded" and "not reported" mean exactly that.
+2. **Peak risk** and the turn it came from, **Paging** (was anyone paged, was it delivered,
+   how late), **Integrity** flags, and **Configuration** (models, prompt label and hash,
+   commit, the switches that were on; a switch that could not be read is listed as unknown,
+   never as off).
+3. **Why it ended this way**: the causal chain, computed from the events. Each link is a
+   button that jumps to the line it rests on. A step the record cannot show is a violet
+   "not recorded" link, and the chain says "Not fully established" and lists what is missing.
+   Nothing in the chain is guessed.
+4. **The timeline**. Filter by lane (turns, scores, flags, steers, tools, pages, hand-offs
+   and cuts, session, config, integrity), "Key events only" (the short view) or "Unknown
+   only". Open a line for its record, its source row and a link to that line
+   (`/admin#session=<id>&event=<event id>`).
+
+What each line carries:
+
+- **Source**: the table and row id the line was read from. Every line has one. A line for
+  something that was looked for and not found says what was looked for.
+- **Certainty**: `recorded` (a row says so), `derived` (worked out from other rows, and the
+  line says from what), `not_recorded` (looked for and not found, or the table could not be
+  read). Unknown and not-recorded lines are violet with an icon and words, the same
+  treatment as the integrity flags. A turn with no usable score is never drawn as low risk.
+- **Actor**: participant, model, code, vendor or staff.
+- **Clock**: times are the server's. A voice transcript row logged by the participant's
+  browser carries the browser's time and is marked `*`; this is read off the row's shape
+  (no server channel mark), so it is a derivation, not a recorded fact.
+
+Gaps that are always written out as their own lines: a participant turn with no risk row
+and no integrity event explaining it; an unscored or degraded score (the stored 0 is not
+shown as a score); a sideband gap with its length; a missing version record; an ending with
+no stored reason; an end screen the browser never reported; a table that is not on this
+database or could not be read.
+
+**Tool calls.** Each call has a `decision`: `allowed`, `refused` (with the reason),
+`anomaly`, or `not_recorded`. Today the registry does not record that it let a call through,
+so an ordinary call reads "decision not recorded". That is not "allowed". A refusal is
+`recorded` when a row states it (`model_end_refused`, `safety_tool_call_anomaly`) and
+`derived` when it is read off the fixed wording of the answer code gave the model (a
+kill-switched tool, invalid arguments, a tool that was not offered).
+
+**The crisis card.** Sent cards are rows in `crisis_resource_emits` (migration 149). On a
+database without the migration, or for a session from before it, a high-risk step reads
+"crisis card: no record that it was sent". The card may well have been sent; the record
+cannot say.
+
+**Order** (also returned by the API as `ordering`). By time. A row that names the message
+it is about never sorts before that message, whatever the two clocks say. A browser-clock
+time is kept inside its own session. Lines with the same time are ordered by session
+(earlier in the story first), then by causal rank (start, configuration, turn, score,
+integrity, flag, steer, tool, page, hand-off, end), then by row id. A line with no time of
+its own sits directly after the line it is about.
+
+**Which sessions are one story.** Backwards, `getIncidentChainSessionIds` (the same chain
+the paging policy and the hand-off read), bounded to 12 hours. Forwards, the session a
+hand-off or return-to-voice link row names, else a stamped recovery session of the same
+participant that the same chain function confirms. A link from a row is `recorded`; a link
+from the recovery stamp alone is `derived`. A session of another participant is never added.
+
+**Long stories.** One request returns up to 1,500 lines (`limit`, at most 3,000, and
+`offset`; `around=<event id>` returns the page holding a line). The header, the chain and
+the lane counts always cover the whole story.
+
+**A shorter view** (for example for on-call: the flagged turn, what was shown, who was
+paged) is a filter over the same events: `salient`, `lane` and `kind`. It is not built as a
+separate page yet.
+
+Not shown, because nothing records it: whether the browser displayed the crisis card;
+which clock a transcript row used (derived, above); that a tool call was allowed; steers
+that should have been sent and were not (only steers with a row appear).
 
 ## Verification Checklist
 
