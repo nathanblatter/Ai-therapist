@@ -2,7 +2,7 @@
 // active/all sessions, view a session's transcript, remotely end a session, and
 // edit/delete sessions and messages. Read queries live in
 // db/adminSessions.queries.ts; mutations reuse the db/ session helpers.
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { requireRole, requireFullContent } from '../../middleware/auth.js';
 import { broadcastAdminEventForSession } from '../../utils/adminBroadcast.js';
 import { requireSessionClientAccess, careTeamScopeId, requireMessageClientAccess } from '../../middleware/caseload.js';
@@ -45,7 +45,7 @@ import {
   getSessionConfigRecord,
 } from '../../db/sessionConfigRecords.queries.js';
 import { registrySwitchDescriptions, registrySwitchIds } from '../../utils/sessionConfigRecord.js';
-import type { ResearcherGateInfo } from '../../../shared/researcherRedactionGate.js';
+import { RAW_DERIVED_WITHHELD_REASON, type ResearcherGateInfo } from '../../../shared/researcherRedactionGate.js';
 import { researcherViewOfSession } from '../../services/researcherRedactionGate.service.js';
 import { gateSessionFeedback, gateSessionRow } from '../../utils/researcherGateScrub.js';
 import { transcriptContentColumn } from '../../utils/transcriptView.js';
@@ -57,6 +57,21 @@ const log = createLogger('adminSessionsRoutes');
 function parseList(value: unknown): string[] | null {
   if (!value) return null;
   return String(value).split(',').filter(Boolean);
+}
+
+/**
+ * The researcher redaction gate's decision for a session's raw audio: the
+ * decision the transcript route makes (researcherViewOfSession). `applies` is
+ * false with the switch off or for a caller who is not a researcher, and then
+ * nothing about the session was read.
+ */
+async function recordingGate(
+  req: Request,
+  sessionId: string,
+): Promise<{ withheld: boolean; applies: boolean; basis: string }> {
+  const view = await researcherViewOfSession({ role: req.session.userRole, userId: req.session.userId }, sessionId);
+  const applies = view.basis !== 'gate_off' && view.basis !== 'not_researcher';
+  return { withheld: !view.legacy, applies, basis: view.basis };
 }
 
 export default function adminSessionsRoutes(): Router {
@@ -424,6 +439,13 @@ export default function adminSessionsRoutes(): Router {
     async (req, res) => {
       const { sessionId } = req.params;
       try {
+        // Researcher redaction gate: raw audio is raw content and has no
+        // redacted copy. With the gate on a researcher is told it is withheld
+        // unless the transcript route would serve them this session raw now
+        // (the stream route below makes the same decision and audits it).
+        if ((await recordingGate(req, sessionId)).withheld) {
+          return res.json({ available: false, status: 'withheld', reason: RAW_DERIVED_WITHHELD_REASON });
+        }
         const rec = await getSessionRecording(sessionId);
         if (!rec || rec.status !== 'ready') {
           return res.json({ available: false, status: rec?.status ?? 'none' });
@@ -521,6 +543,29 @@ export default function adminSessionsRoutes(): Router {
         // `?track=participant` streams the participant-only track instead of the
         // mix (ai-therapist-206); same access gate, same audit, track noted.
         const track = req.query.track === 'participant' ? 'participant' : 'mixed';
+
+        // Researcher redaction gate (harness audit row 14; off unless
+        // system_config.researcher_redaction_gate is on, and then nothing
+        // here runs). Raw audio is raw content with no redacted copy: a
+        // researcher gets it only when the transcript route would serve them
+        // this session raw now (crisis response, or an active session while
+        // on safety-monitoring duty). A refusal is audited, and so is the
+        // ground of every stream that is served.
+        const gate = await recordingGate(req, sessionId);
+        if (gate.withheld) {
+          void logDataAccess({
+            accessedBy: req.session.userId ?? null,
+            role: req.session.userRole ?? null,
+            action: 'recording_withheld',
+            sessionId,
+            detail: { track, gate: gate.basis },
+          });
+          return res.status(403).json({
+            error: 'Recording withheld',
+            reason: RAW_DERIVED_WITHHELD_REASON,
+            gate: gate.basis,
+          });
+        }
         let objectKey: string | null = null;
         if (track === 'participant') {
           const pt = await getParticipantRecordingForSession(sessionId);
@@ -550,7 +595,9 @@ export default function adminSessionsRoutes(): Router {
           role: req.session.userRole ?? null,
           action: isDownload ? 'recording_download' : 'recording_stream',
           sessionId,
-          detail: { range: req.headers.range ?? null, track },
+          detail: gate.applies
+            ? { range: req.headers.range ?? null, track, gate: gate.basis }
+            : { range: req.headers.range ?? null, track },
         });
 
         const total = meta.contentLength;

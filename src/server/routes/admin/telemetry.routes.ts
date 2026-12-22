@@ -6,6 +6,7 @@
 // clinical material.
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
+import { mayAccessSession } from '../../utils/sessionOwnership.js';
 import {
   getAdminUsageStats,
   getAdminViewReach,
@@ -15,6 +16,7 @@ import {
   getLatencyStats,
   getLatencyDrift,
   getSessionLatency,
+  getSessionAccessInfo,
 } from '../../db/index.js';
 import { getSystemConfig } from '../../utils/sessionHelpers.js';
 
@@ -88,6 +90,16 @@ export default function telemetryRoutes(): Router {
       return res.status(400).json({ error: 'Invalid sessionId' });
     }
     try {
+      // One session's turns are that session's data: the same by-id rule as
+      // every other session read (the owner is in the caller's organisation,
+      // or the session is ownerless and the caller is irb-study). A session
+      // that does not exist and one the caller may not read both answer 404.
+      if (sessionId !== null) {
+        const info = await getSessionAccessInfo(sessionId);
+        if (!info || !(await mayAccessSession(req, info, sessionId))) {
+          return res.status(404).json({ error: 'Not found' });
+        }
+      }
       const [channels, drift, session] = await Promise.all([
         getLatencyStats(days),
         getLatencyDrift(days),

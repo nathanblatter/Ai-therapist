@@ -6,9 +6,7 @@ import { ladderReadings } from './RiskCheckLadder';
 // second is what code judges completion by. Each says what it means.
 describe('ladderReadings', () => {
   it('the recorded measure is labelled as what it is: an intent step is logged', () => {
-    expect(ladderReadings({ completed: true }).recorded).toBe(
-      'Recorded measure (an intent step is logged): completed',
-    );
+    expect(ladderReadings({ completed: true }).recorded).toBe('Recorded measure (an intent step is logged): completed');
     expect(ladderReadings({ completed: false }).recorded).toBe(
       'Recorded measure (an intent step is logged): not completed',
     );

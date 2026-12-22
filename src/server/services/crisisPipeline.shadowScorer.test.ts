@@ -160,6 +160,12 @@ function plain(value: unknown): unknown {
     JSON.stringify(value, function (this: Record<string, unknown>, key: string, v: unknown) {
       if (typeof v === 'function') return '[function]';
       if (this[key] instanceof Date) return '[date]';
+      // This file's db mock resolves no organization, so the dashboard alerts
+      // are the organization-unknown ones (utils/adminBroadcast.ts): each
+      // carries a fresh alert id and its own time, which differ between runs
+      // by construction.
+      if (key === 'redaction_withheld' && v && typeof v === 'object') return { ...v, alertId: '[alert]', at: '[date]' };
+      if (key === 'feed_delivery') return '[late copy]';
       return v === undefined ? '[undefined]' : v;
     }),
   );

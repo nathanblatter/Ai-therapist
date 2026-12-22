@@ -191,13 +191,21 @@ export function sessionConfigExportCells(r: SessionConfigExportRow): Row {
   return row;
 }
 
-async function fetchSessionConfig(asOf: string): Promise<Row[]> {
-  const { rows } = await getSessionConfigExportRows(asOf);
+// Both readers take the export's organisation scope (BuildOptions.orgId) and
+// apply it in SQL; without one the call is the one-argument call it was.
+const isOrgScoped = (orgId: number | null | undefined): orgId is number => orgId !== null && orgId !== undefined;
+
+async function fetchSessionConfig(asOf: string, orgId?: number | null): Promise<Row[]> {
+  const { rows } = isOrgScoped(orgId)
+    ? await getSessionConfigExportRows(asOf, orgId)
+    : await getSessionConfigExportRows(asOf);
   return rows.map(sessionConfigExportCells);
 }
 
-async function fetchPromptVersions(asOf: string): Promise<Row[]> {
-  const rows = await getPromptVersionsExportRows(asOf);
+async function fetchPromptVersions(asOf: string, orgId?: number | null): Promise<Row[]> {
+  const rows = isOrgScoped(orgId)
+    ? await getPromptVersionsExportRows(asOf, orgId)
+    : await getPromptVersionsExportRows(asOf);
   return rows.map((r) => ({
     prompt_hash: r.prompt_hash,
     kind: r.kind,

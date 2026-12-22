@@ -179,6 +179,21 @@ export async function careTeamScopeId(req: Request): Promise<number | null> {
   return null;
 }
 
+/**
+ * The caller's read scope for a bulk read (db/staffScope.ts): a care-team
+ * member's own id, or a researcher's organisation. orgIdFor throws when the
+ * organisation cannot be resolved and that must reach the route's catch
+ * (500); a caller with no organisation at all is refused here rather than
+ * read as "every organisation".
+ */
+export async function staffReadScope(req: Request): Promise<{ memberId: number } | { orgId: number }> {
+  const memberId = await careTeamScopeId(req);
+  if (memberId !== null) return { memberId };
+  const orgId = await orgIdFor(req);
+  if (orgId === null) throw new Error('[staffReadScope] the caller has no organisation');
+  return { orgId };
+}
+
 /** @deprecated Renamed careTeamScopeId (caseworker portal); same semantics. */
 export const therapistScopeId = careTeamScopeId;
 

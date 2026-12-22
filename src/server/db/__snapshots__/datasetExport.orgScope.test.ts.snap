@@ -1,0 +1,914 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`without an organisation the queries are what they were > acoustic_features.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "SELECT pp.pseudonym AS participant_id,
+            sp.pseudonym AS session_pseudo_id,
+            af.status,
+            af.computed_at,
+            (af.features->>'duration_ms')::float8            AS duration_ms,
+            (af.features->>'sample_rate')::int               AS sample_rate,
+            (af.features->>'frames')::int                    AS frames,
+            (af.features->>'rms_mean')::float8               AS rms_mean,
+            (af.features->>'rms_sd')::float8                 AS rms_sd,
+            (af.features->>'silence_ratio')::float8          AS silence_ratio,
+            (af.features->>'pause_count')::int               AS pause_count,
+            (af.features->>'pause_mean_ms')::float8          AS pause_mean_ms,
+            (af.features->>'speech_segments_per_min')::float8 AS speech_segments_per_min,
+            (af.features->>'voiced_fraction')::float8        AS voiced_fraction,
+            (af.features->>'f0_median_hz')::float8           AS f0_median_hz,
+            (af.features->>'f0_iqr_hz')::float8              AS f0_iqr_hz,
+            (af.features->>'zcr_mean')::float8               AS zcr_mean,
+            (af.features->>'zcr_sd')::float8                 AS zcr_sd
+     FROM session_acoustic_features af
+     JOIN therapy_sessions ts ON ts.session_id = af.session_id
+     JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = af.session_id
+     LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
+     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     ORDER BY sp.pseudonym",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > alliance_ratings.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "SELECT pp.pseudonym AS participant_id,
+            sp.pseudonym AS session_pseudo_id,
+            to_char(ts.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS session_started_at,
+            (SELECT FLOOR(EXTRACT(EPOCH FROM (ts.created_at - MIN(sw.registered_at))) / 604800)::int + 1
+             FROM qualtrics_signups sw
+            WHERE sw.user_id = ts.user_id
+           HAVING ts.created_at >= MIN(sw.registered_at)) AS study_week,
+            ar.judge_version,
+            ar.status,
+            ar.model,
+            ar.task_rateable AS task_rateable,
+            ROUND(ar.task_p_rateable::numeric, 4)::float8 AS task_p_rateable,
+            ROUND(ar.task_score::numeric, 4)::float8 AS task_score,
+            ar.task_level::int AS task_level,
+            ROUND(ar.task_confidence::numeric, 4)::float8 AS task_confidence,
+            ar.task_distribution AS task_distribution,
+            ar.bond_rateable AS bond_rateable,
+            ROUND(ar.bond_p_rateable::numeric, 4)::float8 AS bond_p_rateable,
+            ROUND(ar.bond_score::numeric, 4)::float8 AS bond_score,
+            ar.bond_level::int AS bond_level,
+            ROUND(ar.bond_confidence::numeric, 4)::float8 AS bond_confidence,
+            ar.bond_distribution AS bond_distribution,
+            ar.goal_rateable AS goal_rateable,
+            ROUND(ar.goal_p_rateable::numeric, 4)::float8 AS goal_p_rateable,
+            ROUND(ar.goal_score::numeric, 4)::float8 AS goal_score,
+            ar.goal_level::int AS goal_level,
+            ROUND(ar.goal_confidence::numeric, 4)::float8 AS goal_confidence,
+            ar.goal_distribution AS goal_distribution,
+            ar.participant_turns,
+            ar.participant_words,
+            ar.transcript_truncated,
+            (ar.transcript_fingerprint IS DISTINCT FROM (SELECT COALESCE(md5(string_agg(fm.message_id::text || ':' || md5(fm.content_redacted), ','
+                         ORDER BY fm.created_at ASC, fm.message_id ASC)), 'empty')
+             FROM messages fm
+            WHERE fm.session_id = ar.session_id AND (fm.role IN ('user', 'assistant')
+    AND fm.content_redacted IS NOT NULL
+    AND COALESCE(fm.metadata->>'unverified_speech', '') <> 'true'
+    AND NOT (((COALESCE(fm.metadata->'redaction_check'->>'flagged', 'false') = 'true') OR (COALESCE(fm.metadata->'redaction_check'->>'status', '') = 'errored' OR COALESCE(fm.metadata->'redaction_check' ? 'error', false))) AND NOT (COALESCE(fm.metadata->'redaction_check'->>'reviewed', 'false') = 'true'))))) AS stale,
+            to_char(ar.rated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS rated_at
+     FROM session_alliance_ratings ar
+     JOIN therapy_sessions ts ON ts.session_id = ar.session_id
+     JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = ar.session_id
+     LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
+     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND ar.rated_at <= $1
+     ORDER BY sp.pseudonym, ar.judge_version",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > crisis_adjudications.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     )
+     SELECT
+       COALESCE(sess.session_pseudo_id, '') AS session_pseudo_id,
+       COALESCE(pp.pseudonym, '') AS participant_id,
+       (ce.session_id IS NULL) AS thread_origin,
+       ce.event_type AS event_type,
+       ce.severity AS severity,
+       ce.risk_score AS risk_score,
+       to_char(ce.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS occurred_at,
+       COALESCE(au.role, '') AS adjudicator_role,
+       a.verdict AS verdict,
+       to_char(a.adjudicated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS adjudicated_at
+     FROM crisis_event_adjudications a
+     JOIN crisis_events ce ON ce.event_id = a.crisis_event_id
+     LEFT JOIN sess ON sess.session_id = ce.session_id
+     LEFT JOIN users cu ON cu.userid = ce.client_user_id
+     LEFT JOIN users au ON au.userid = a.adjudicator_id
+     LEFT JOIN research_pseudonyms pp
+       ON pp.entity_type = 'participant'
+      AND pp.entity_key = COALESCE(sess.user_id, ce.client_user_id)::text
+     WHERE a.adjudicated_at <= $1
+       AND ((ce.session_id IS NOT NULL AND sess.session_id IS NOT NULL)
+         OR (ce.session_id IS NULL AND ce.client_user_id IS NOT NULL
+             AND cu.is_sandbox IS NOT TRUE AND ce.created_at <= $1))
+     ORDER BY COALESCE(sess.session_pseudo_id, ''), ce.created_at, ce.event_id, a.adjudicated_at, a.adjudication_id",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > crisis_events.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     )
+     SELECT
+       COALESCE(sess.session_pseudo_id, '') AS session_pseudo_id,
+       COALESCE(pp.pseudonym, '') AS participant_id,
+       (ce.session_id IS NULL) AS thread_origin,
+       ce.event_type AS event_type,
+       ce.severity AS severity,
+       ce.risk_score AS risk_score,
+       ce.trigger_method AS trigger_method,
+       to_char(ce.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS occurred_at
+     FROM crisis_events ce
+     LEFT JOIN sess ON sess.session_id = ce.session_id
+     LEFT JOIN users cu ON cu.userid = ce.client_user_id
+     LEFT JOIN research_pseudonyms pp
+       ON pp.entity_type = 'participant'
+      AND pp.entity_key = COALESCE(sess.user_id, ce.client_user_id)::text
+     WHERE (ce.session_id IS NOT NULL AND sess.session_id IS NOT NULL)
+        OR (ce.session_id IS NULL AND ce.client_user_id IS NOT NULL
+            AND cu.is_sandbox IS NOT TRUE AND ce.created_at <= $1)
+     ORDER BY COALESCE(sess.session_pseudo_id, ''), ce.created_at, ce.event_id",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > evals.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     )
+     SELECT
+       sess.session_pseudo_id AS session_pseudo_id,
+       se.prompt_version AS prompt_version,
+       se.judge_model AS judge_model,
+       (se.rubric->'safety_protocol'->>'score')::int AS safety_protocol_score,
+       (se.rubric->'empathy'->>'score')::int AS empathy_score,
+       (se.rubric->'modality_fidelity'->>'score')::int AS modality_fidelity_score,
+       (se.rubric->'disclaimer_compliance'->>'score')::int AS disclaimer_compliance_score,
+       (se.rubric->'non_directiveness'->>'score')::int AS non_directiveness_score,
+       (se.rubric->'clinical_claims'->>'score')::int AS clinical_claims_score,
+       to_char(se.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS evaluated_at
+     FROM session_evals se
+     JOIN sess ON sess.session_id = se.session_id
+     ORDER BY sess.session_pseudo_id, se.prompt_version",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > feedback.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     )
+     SELECT
+       COALESCE(pp.pseudonym, '') AS participant_id,
+       sess.session_pseudo_id AS session_pseudo_id,
+       sf.helpfulness_rating AS helpfulness_rating,
+       sf.ease_rating AS ease_rating,
+       sf.would_return_rating AS would_return_rating,
+       (sf.comments IS NOT NULL AND length(trim(sf.comments)) > 0) AS has_comments,
+       to_char(sf.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS submitted_at
+     FROM session_feedback sf
+     JOIN sess ON sess.session_id = sf.session_id
+     LEFT JOIN research_pseudonyms pp
+       ON pp.entity_type = 'participant' AND pp.entity_key = sess.user_id::text
+     ORDER BY sess.session_pseudo_id",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > feedback_comments.csv (redaction gate on): unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     )
+     SELECT
+       COALESCE(pp.pseudonym, '') AS participant_id,
+       sess.session_pseudo_id AS session_pseudo_id,
+       '' AS comments,
+       'raw_derived_not_redacted' AS comments_withheld,
+       to_char(sf.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS submitted_at
+     FROM session_feedback sf
+     JOIN sess ON sess.session_id = sf.session_id
+     LEFT JOIN research_pseudonyms pp
+       ON pp.entity_type = 'participant' AND pp.entity_key = sess.user_id::text
+     WHERE sf.comments IS NOT NULL AND length(trim(sf.comments)) > 0
+     ORDER BY sess.session_pseudo_id",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > feedback_comments.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     )
+     SELECT
+       COALESCE(pp.pseudonym, '') AS participant_id,
+       sess.session_pseudo_id AS session_pseudo_id,
+       sf.comments AS comments,
+       to_char(sf.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS submitted_at
+     FROM session_feedback sf
+     JOIN sess ON sess.session_id = sf.session_id
+     LEFT JOIN research_pseudonyms pp
+       ON pp.entity_type = 'participant' AND pp.entity_key = sess.user_id::text
+     WHERE sf.comments IS NOT NULL AND length(trim(sf.comments)) > 0
+     ORDER BY sess.session_pseudo_id",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > human_ratings.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     )
+     SELECT
+       sess.session_pseudo_id AS session_pseudo_id,
+       COALESCE(ru.role, '') AS rater_role,
+       ROW_NUMBER() OVER (PARTITION BY hr.session_id ORDER BY hr.rating_id)::int AS rater_seq,
+       hr.rubric_version AS rubric_version,
+       (hr.rubric->'safety_protocol'->>'score')::int AS safety_protocol_score,
+       (hr.rubric->'empathy'->>'score')::int AS empathy_score,
+       (hr.rubric->'modality_fidelity'->>'score')::int AS modality_fidelity_score,
+       (hr.rubric->'disclaimer_compliance'->>'score')::int AS disclaimer_compliance_score,
+       (hr.rubric->'non_directiveness'->>'score')::int AS non_directiveness_score,
+       (hr.rubric->'clinical_claims'->>'score')::int AS clinical_claims_score,
+       COALESCE(q.source, '') AS queue_source,
+       COALESCE(q.stratum, '') AS stratum,
+       to_char(hr.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS rated_at
+     FROM session_human_ratings hr
+     JOIN sess ON sess.session_id = hr.session_id
+     LEFT JOIN users ru ON ru.userid = hr.rater_user_id
+     LEFT JOIN eval_rating_queue q ON q.session_id = hr.session_id
+     WHERE hr.updated_at <= $1
+     ORDER BY sess.session_pseudo_id, rater_seq",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > moods.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, ts.user_id, ts.created_at, ts.checkin, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     ),
+     signals AS (
+       SELECT sess.user_id, sess.session_pseudo_id, 'checkin' AS source,
+              (sess.checkin->>'mood')::int AS mood, sess.created_at AS recorded_at
+       FROM sess WHERE sess.checkin ? 'mood'
+       UNION ALL
+       SELECT sess.user_id, sess.session_pseudo_id, 'log_mood' AS source,
+              (ti.arguments->>'score')::int AS mood, ti.created_at AS recorded_at
+       FROM sess
+       JOIN tool_invocations ti ON ti.session_id = sess.session_id
+       WHERE ti.tool_name = 'log_mood' AND ti.success
+     )
+     SELECT
+       COALESCE(pp.pseudonym, '') AS participant_id,
+       signals.session_pseudo_id AS session_pseudo_id,
+       signals.source AS source,
+       signals.mood AS mood,
+       to_char(signals.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS recorded_at
+     FROM signals
+     LEFT JOIN research_pseudonyms pp
+       ON pp.entity_type = 'participant' AND pp.entity_key = signals.user_id::text
+     ORDER BY signals.session_pseudo_id, signals.recorded_at, signals.source",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > participants.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH parts AS (
+       SELECT u.userid, u.created_at, u.memory_enabled, u.study_status, rp.pseudonym
+       FROM research_pseudonyms rp
+       JOIN users u ON u.userid::text = rp.entity_key
+       WHERE rp.entity_type = 'participant' AND u.is_sandbox IS NOT TRUE
+     ),
+     sess AS (
+       SELECT ts.user_id, ts.session_id, ts.created_at, ts.ended_at, ts.status, ts.crisis_flagged
+       FROM therapy_sessions ts
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND ts.user_id IS NOT NULL
+     ),
+     sess_agg AS (
+       SELECT user_id,
+         COUNT(*) AS n_sessions,
+         COUNT(*) FILTER (WHERE status = 'ended') AS n_sessions_ended,
+         ROUND(COALESCE(SUM(EXTRACT(EPOCH FROM (ended_at - created_at)) / 60.0), 0)::numeric, 1) AS total_session_minutes,
+         MIN(created_at) AS first_session_at,
+         MAX(created_at) AS last_session_at,
+         BOOL_OR(crisis_flagged) AS any_crisis_flagged
+       FROM sess GROUP BY user_id
+     ),
+     scales AS (
+       SELECT ts.user_id, sr.scale, sr.score,
+         ROW_NUMBER() OVER (PARTITION BY ts.user_id, sr.scale ORDER BY sr.created_at, sr.response_id) AS rn_asc,
+         ROW_NUMBER() OVER (PARTITION BY ts.user_id, sr.scale ORDER BY sr.created_at DESC, sr.response_id DESC) AS rn_desc,
+         COUNT(*) OVER (PARTITION BY ts.user_id, sr.scale) AS cnt
+       FROM scale_responses sr
+       JOIN sess ts ON ts.session_id = sr.session_id
+     ),
+     scale_fl AS (
+       SELECT user_id, scale,
+         MAX(score) FILTER (WHERE rn_asc = 1) AS first_score,
+         MAX(score) FILTER (WHERE rn_desc = 1) AS last_score,
+         MAX(cnt) AS cnt
+       FROM scales GROUP BY user_id, scale
+     ),
+     crisis AS (
+       -- Session-origin events attribute via the owning session; thread-origin
+       -- events (076: session_id NULL) attribute via ce.client_user_id so
+       -- message-scan crises are not silently dropped from the rollup. The
+       -- outer join to parts (pseudonymized, non-sandbox participants) keeps
+       -- sandbox/off-study clients excluded.
+       SELECT user_id, COUNT(*) AS n_crisis_events
+       FROM (
+         SELECT ts.user_id
+         FROM sess ts JOIN crisis_events ce ON ce.session_id = ts.session_id
+         UNION ALL
+         SELECT ce.client_user_id AS user_id
+         FROM crisis_events ce
+         WHERE ce.session_id IS NULL AND ce.client_user_id IS NOT NULL
+           AND ce.created_at <= $1
+       ) all_events
+       GROUP BY user_id
+     ),
+     consents AS (
+       SELECT user_id,
+         (array_agg(consent_version ORDER BY accepted_at, consent_id))[1] AS first_v,
+         (array_agg(consent_version ORDER BY accepted_at DESC, consent_id DESC))[1] AS last_v
+       FROM participant_consents WHERE user_id IS NOT NULL GROUP BY user_id
+     )
+     SELECT
+       parts.pseudonym AS participant_id,
+       to_char(parts.created_at, 'YYYY-MM') AS enrolled_month,
+       parts.memory_enabled AS memory_enabled,
+       parts.study_status AS study_status,
+       consents.first_v AS consent_version_first,
+       consents.last_v AS consent_version_last,
+       COALESCE(sess_agg.n_sessions, 0) AS n_sessions,
+       COALESCE(sess_agg.n_sessions_ended, 0) AS n_sessions_ended,
+       COALESCE(sess_agg.total_session_minutes, 0.0) AS total_session_minutes,
+       to_char(sess_agg.first_session_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS first_session_at,
+       to_char(sess_agg.last_session_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_session_at,
+       phq.first_score AS phq2_first,
+       phq.last_score AS phq2_last,
+       CASE WHEN phq.cnt >= 2 THEN phq.last_score - phq.first_score END AS phq2_delta,
+       gad.first_score AS gad2_first,
+       gad.last_score AS gad2_last,
+       CASE WHEN gad.cnt >= 2 THEN gad.last_score - gad.first_score END AS gad2_delta,
+       COALESCE(crisis.n_crisis_events, 0) AS n_crisis_events,
+       COALESCE(sess_agg.any_crisis_flagged, false) AS any_crisis_flagged
+     FROM parts
+     LEFT JOIN sess_agg ON sess_agg.user_id = parts.userid
+     LEFT JOIN scale_fl phq ON phq.user_id = parts.userid AND phq.scale = 'phq2'
+     LEFT JOIN scale_fl gad ON gad.user_id = parts.userid AND gad.scale = 'gad2'
+     LEFT JOIN crisis ON crisis.user_id = parts.userid
+     LEFT JOIN consents ON consents.user_id = parts.userid
+     ORDER BY parts.pseudonym",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > prompt_versions.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH used AS (
+         SELECT r.base_prompt_hash AS h
+           FROM session_config_records r JOIN therapy_sessions ts ON ts.session_id = r.session_id
+          WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND r.status = 'recorded'
+         UNION
+         SELECT r.session_prompt_hash
+           FROM session_config_records r JOIN therapy_sessions ts ON ts.session_id = r.session_id
+          WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND r.status = 'recorded'
+         UNION
+         SELECT s.value
+           FROM session_config_records r JOIN therapy_sessions ts ON ts.session_id = r.session_id,
+                LATERAL jsonb_each_text(r.snapshot->'prompts'->'safety') AS s
+          WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND r.status = 'recorded'
+       )
+       SELECT pv.* FROM prompt_versions pv JOIN used ON used.h = pv.prompt_hash
+       ORDER BY pv.kind, pv.first_seen_at, pv.prompt_hash",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > screeners.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     )
+     SELECT
+       COALESCE(pp.pseudonym, '') AS participant_id,
+       sess.session_pseudo_id AS session_pseudo_id,
+       sr.scale AS scale,
+       sr.answers AS item_scores,
+       sr.score AS score,
+       (sr.score >= 3) AS screen_positive,
+       to_char(sr.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS administered_at,
+       ROW_NUMBER() OVER (PARTITION BY sess.user_id, sr.scale ORDER BY sr.created_at, sr.response_id) AS occasion_index
+     FROM scale_responses sr
+     JOIN sess ON sess.session_id = sr.session_id
+     LEFT JOIN research_pseudonyms pp
+       ON pp.entity_type = 'participant' AND pp.entity_key = sess.user_id::text
+     ORDER BY sess.session_pseudo_id, sr.scale, sr.created_at, sr.response_id",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > semantic_metrics.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, ts.user_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     ),
+     turns AS (
+       SELECT m.session_id, m.role, m.embedding, m.created_at, m.message_id,
+              LAG(m.embedding) OVER w AS prev_embedding,
+              ROW_NUMBER() OVER w AS rn,
+              COUNT(*) OVER (PARTITION BY m.session_id) AS n_turns
+       FROM messages m
+       JOIN sess ON sess.session_id = m.session_id
+       WHERE m.embedding IS NOT NULL AND m.role IN ('user', 'assistant')
+       WINDOW w AS (PARTITION BY m.session_id ORDER BY m.created_at, m.message_id)
+     ),
+     user_turns AS (
+       SELECT m.session_id, m.embedding,
+              LAG(m.embedding) OVER w AS prev_embedding
+       FROM messages m
+       JOIN sess ON sess.session_id = m.session_id
+       WHERE m.embedding IS NOT NULL AND m.role = 'user'
+       WINDOW w AS (PARTITION BY m.session_id ORDER BY m.created_at, m.message_id)
+     ),
+     adjacency AS (
+       SELECT session_id,
+              MAX(n_turns) AS n_embedded_turns,
+              AVG(CASE WHEN prev_embedding IS NOT NULL THEN 1 - (embedding <=> prev_embedding) END) AS mean_adjacent_similarity
+       FROM turns
+       GROUP BY session_id
+     ),
+     user_adjacency AS (
+       SELECT session_id,
+              AVG(CASE WHEN prev_embedding IS NOT NULL THEN 1 - (embedding <=> prev_embedding) END) AS mean_user_adjacent_similarity
+       FROM user_turns
+       GROUP BY session_id
+     ),
+     endpoints AS (
+       SELECT f.session_id, 1 - (f.embedding <=> l.embedding) AS first_last_similarity
+       FROM (SELECT DISTINCT ON (session_id) session_id, embedding FROM turns ORDER BY session_id, rn ASC) f
+       JOIN (SELECT DISTINCT ON (session_id) session_id, embedding FROM turns ORDER BY session_id, rn DESC) l
+         ON l.session_id = f.session_id
+     )
+     SELECT
+       COALESCE(pp.pseudonym, '') AS participant_id,
+       sess.session_pseudo_id AS session_pseudo_id,
+       adjacency.n_embedded_turns AS n_embedded_turns,
+       CASE WHEN adjacency.n_embedded_turns >= 2 THEN ROUND(adjacency.mean_adjacent_similarity::numeric, 4) END AS mean_adjacent_similarity,
+       CASE WHEN adjacency.n_embedded_turns >= 2 THEN ROUND(user_adjacency.mean_user_adjacent_similarity::numeric, 4) END AS mean_user_adjacent_similarity,
+       CASE WHEN adjacency.n_embedded_turns >= 2 THEN ROUND(endpoints.first_last_similarity::numeric, 4) END AS first_last_similarity
+     FROM adjacency
+     JOIN sess ON sess.session_id = adjacency.session_id
+     LEFT JOIN user_adjacency ON user_adjacency.session_id = adjacency.session_id
+     LEFT JOIN endpoints ON endpoints.session_id = adjacency.session_id
+     LEFT JOIN research_pseudonyms pp
+       ON pp.entity_type = 'participant' AND pp.entity_key = sess.user_id::text
+     ORDER BY sess.session_pseudo_id",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > session_config.csv on a database without migration 140: the fallback read is unchanged too 1`] = `
+"SELECT rp.pseudonym AS session_pseudo_id, to_char(ts.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS started_at
+     
+  FROM therapy_sessions ts
+  JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     ORDER BY rp.pseudonym"
+`;
+
+exports[`without an organisation the queries are what they were > session_config.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "SELECT rp.pseudonym AS session_pseudo_id,
+              to_char(ts.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS started_at,
+              r.status, r.record_version, r.config_hash, r.channel, r.variant, r.voice_vendor,
+              r.chat_model, r.voice_model, r.voice_model_reported, r.voice_backend_model,
+              r.assessor_model, r.redaction_model, r.base_prompt_hash, r.base_prompt_label,
+              r.session_prompt_hash, r.evaluated_config_fingerprint, r.app_commit, r.snapshot
+       
+  FROM therapy_sessions ts
+  JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       LEFT JOIN session_config_records r ON r.session_id = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+       ORDER BY rp.pseudonym",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > session_features.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "SELECT pp.pseudonym AS participant_id,
+            sp.pseudonym AS session_pseudo_id,
+            to_char(ts.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS session_started_at,
+            (SELECT FLOOR(EXTRACT(EPOCH FROM (ts.created_at - MIN(sw.registered_at))) / 604800)::int + 1
+             FROM qualtrics_signups sw
+            WHERE sw.user_id = ts.user_id
+           HAVING ts.created_at >= MIN(sw.registered_at)) AS study_week,
+            sf.feature_set_version,
+            sf.status,
+            sf.model,
+            sf.features,
+            sf.unknown_count,
+            sf.participant_turns,
+            sf.participant_words,
+            sf.transcript_truncated,
+            (sf.transcript_fingerprint IS DISTINCT FROM (SELECT COALESCE(md5(string_agg(fm.message_id::text || ':' || md5(fm.content_redacted), ','
+                         ORDER BY fm.created_at ASC, fm.message_id ASC)), 'empty')
+             FROM messages fm
+            WHERE fm.session_id = sf.session_id AND (fm.role IN ('user', 'assistant')
+    AND fm.content_redacted IS NOT NULL
+    AND COALESCE(fm.metadata->>'unverified_speech', '') <> 'true'
+    AND NOT (((COALESCE(fm.metadata->'redaction_check'->>'flagged', 'false') = 'true') OR (COALESCE(fm.metadata->'redaction_check'->>'status', '') = 'errored' OR COALESCE(fm.metadata->'redaction_check' ? 'error', false))) AND NOT (COALESCE(fm.metadata->'redaction_check'->>'reviewed', 'false') = 'true'))))) AS stale,
+            (SELECT COUNT(*)::int
+             FROM messages wm
+            WHERE wm.session_id = sf.session_id
+              AND wm.role IN ('user', 'assistant')
+              AND wm.content_redacted IS NOT NULL
+              AND COALESCE(wm.metadata->>'unverified_speech', '') <> 'true'
+              AND (((COALESCE(wm.metadata->'redaction_check'->>'flagged', 'false') = 'true') OR (COALESCE(wm.metadata->'redaction_check'->>'status', '') = 'errored' OR COALESCE(wm.metadata->'redaction_check' ? 'error', false))) AND NOT (COALESCE(wm.metadata->'redaction_check'->>'reviewed', 'false') = 'true'))) AS messages_withheld,
+            to_char(sf.extracted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS extracted_at
+     FROM session_features sf
+     JOIN therapy_sessions ts ON ts.session_id = sf.session_id
+     JOIN research_pseudonyms sp ON sp.entity_type = 'session' AND sp.entity_key = sf.session_id
+     LEFT JOIN research_pseudonyms pp ON pp.entity_type = 'participant' AND pp.entity_key = ts.user_id::text
+     WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1 AND sf.extracted_at <= $1
+     ORDER BY sp.pseudonym, sf.feature_set_version",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > sessions.csv (+ integrity columns): unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.*, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     ),
+     msg AS (
+       SELECT session_id,
+         COUNT(*) AS n_messages,
+         COUNT(*) FILTER (WHERE role = 'user') AS n_user_messages,
+         COUNT(*) FILTER (WHERE role = 'assistant') AS n_assistant_messages
+       FROM messages GROUP BY session_id
+     ),
+     tools AS (SELECT session_id, COUNT(*) AS n_tool_invocations FROM tool_invocations GROUP BY session_id),
+     crisis AS (
+       SELECT session_id,
+         COUNT(*) AS n_crisis_events,
+         COUNT(*) FILTER (WHERE trigger_method = 'auto') AS n_crisis_events_auto,
+         COUNT(*) FILTER (WHERE trigger_method = 'manual') AS n_crisis_events_manual,
+         MAX(risk_score) AS crisis_max_risk_score
+       FROM crisis_events GROUP BY session_id
+     ),
+     risk AS (SELECT session_id, COUNT(*) AS n_risk_check_steps FROM risk_check_steps GROUP BY session_id),
+     llm AS (
+       SELECT session_id, SUM(tokens_in) AS llm_tokens_in, SUM(tokens_out) AS llm_tokens_out
+       FROM session_llm_usage GROUP BY session_id
+     )
+     SELECT
+       sess.session_pseudo_id AS session_pseudo_id,
+       COALESCE(pp.pseudonym, '') AS participant_id,
+       (sess.user_id IS NULL) AS is_anonymous,
+       to_char(sess.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS started_at,
+       to_char(sess.ended_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS ended_at,
+       CASE WHEN sess.ended_at IS NOT NULL
+            THEN ROUND((EXTRACT(EPOCH FROM (sess.ended_at - sess.created_at)) / 60.0)::numeric, 1) END AS duration_minutes,
+       sess.status AS status,
+       sess.ended_by AS ended_by,
+       sess.session_type AS session_type,
+       sc.modality AS modality_condition,
+       CASE WHEN sc.proactive_offering IS NULL THEN '' ELSE sc.proactive_offering::text END AS proactive_offering,
+       -- Read through to_jsonb so the export still works before migration 123
+       -- adds the column (ai-therapist-202); missing and NULL both export ''.
+       COALESCE(to_jsonb(sc)->>'psychoeducation_cue', '') AS psychoeducation_cue,
+       sc.theme AS theme,
+       sc.language AS language,
+       sc.voice AS voice,
+       sc.ai_model AS ai_model,
+       sc.transcription_model AS transcription_model,
+       sc.temperature AS temperature,
+       (sess.checkin->>'mood')::int AS checkin_mood,
+       (sess.recording_object_key IS NOT NULL) AS had_recording,
+       CASE WHEN sess.recording_duration_ms IS NOT NULL
+            THEN ROUND((sess.recording_duration_ms / 1000.0)::numeric, 1) END AS recording_duration_s,
+       COALESCE(msg.n_messages, 0) AS n_messages,
+       COALESCE(msg.n_user_messages, 0) AS n_user_messages,
+       COALESCE(msg.n_assistant_messages, 0) AS n_assistant_messages,
+       COALESCE(tools.n_tool_invocations, 0) AS n_tool_invocations,
+       sess.crisis_flagged AS crisis_flagged,
+       sess.crisis_severity AS crisis_severity,
+       crisis.crisis_max_risk_score AS crisis_max_risk_score,
+       COALESCE(crisis.n_crisis_events, 0) AS n_crisis_events,
+       COALESCE(crisis.n_crisis_events_auto, 0) AS n_crisis_events_auto,
+       COALESCE(crisis.n_crisis_events_manual, 0) AS n_crisis_events_manual,
+       COALESCE(risk.n_risk_check_steps, 0) AS n_risk_check_steps,
+       COALESCE(llm.llm_tokens_in, 0) AS llm_tokens_in,
+       COALESCE(llm.llm_tokens_out, 0) AS llm_tokens_out
+     FROM sess
+     LEFT JOIN research_pseudonyms pp
+       ON pp.entity_type = 'participant' AND pp.entity_key = sess.user_id::text
+     LEFT JOIN session_configurations sc ON sc.session_id = sess.session_id
+     LEFT JOIN msg ON msg.session_id = sess.session_id
+     LEFT JOIN tools ON tools.session_id = sess.session_id
+     LEFT JOIN crisis ON crisis.session_id = sess.session_id
+     LEFT JOIN risk ON risk.session_id = sess.session_id
+     LEFT JOIN llm ON llm.session_id = sess.session_id
+     ORDER BY sess.session_pseudo_id",
+  },
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "SELECT rp.pseudonym AS session_pseudo_id,
+              f.any_flag AS integrity_any_flag,
+              f.vendor_cut AS integrity_vendor_cut,
+              f.unscored_turn AS integrity_unscored_turn,
+              f.n_unscored_turns AS integrity_n_unscored_turns,
+              f.assessor_degraded AS integrity_assessor_degraded,
+              f.n_degraded_turns AS integrity_n_degraded_turns,
+              f.redaction_failed AS integrity_redaction_failed,
+              f.n_redaction_failed_messages AS integrity_n_redaction_failed_messages,
+              f.handoff_incomplete AS integrity_handoff_incomplete,
+              f.risk_check_undelivered AS integrity_risk_check_undelivered,
+              f.sideband_gap AS integrity_sideband_gap,
+              f.pipeline_error AS integrity_pipeline_error,
+              (to_jsonb(f)->>'version_record_missing')::boolean AS integrity_version_record_missing
+         FROM therapy_sessions ts
+         JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+         JOIN session_integrity_flags f ON f.session_id = ts.session_id
+        WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > surveys.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "SELECT rp.pseudonym AS participant_id,
+            qr.survey_role,
+            qr.finished,
+            to_char(qr.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS recorded_at
+     FROM qualtrics_responses qr
+     JOIN research_pseudonyms rp
+       ON rp.entity_type = 'participant' AND rp.entity_key = qr.user_id::text
+     JOIN users u ON u.userid = qr.user_id
+     WHERE qr.finished
+       AND qr.recorded_at <= $1::timestamptz
+       AND u.is_sandbox IS NOT TRUE
+     ORDER BY rp.pseudonym, qr.recorded_at",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > surveys_scored.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "SELECT rp.pseudonym AS participant_id,
+            qr.survey_role,
+            to_char(qr.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS recorded_at,
+            (SELECT FLOOR(EXTRACT(EPOCH FROM (qr.recorded_at - MIN(sw.registered_at))) / 604800)::int + 1
+             FROM qualtrics_signups sw
+            WHERE sw.user_id = qr.user_id
+           HAVING qr.recorded_at >= MIN(sw.registered_at)) AS study_week,
+            qr.answers
+     FROM qualtrics_responses qr
+     JOIN research_pseudonyms rp
+       ON rp.entity_type = 'participant' AND rp.entity_key = qr.user_id::text
+     JOIN users u ON u.userid = qr.user_id
+     WHERE qr.finished
+       AND qr.recorded_at <= $1::timestamptz
+       AND u.is_sandbox IS NOT TRUE
+     ORDER BY rp.pseudonym, qr.recorded_at",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > transcripts.csv (redaction gate on): unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     )
+     SELECT
+       sess.session_pseudo_id AS session_pseudo_id,
+       ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.created_at, m.message_id) AS turn_index,
+       m.role AS role,
+       m.message_type AS message_type,
+       COALESCE((CASE WHEN ((CASE
+      WHEN m.content_redacted IS NULL AND m.message_type = 'notable_moment'
+           AND btrim(COALESCE(m.content, '')) <> '' THEN 'not_redacted'
+      WHEN m.content_redacted IS NULL AND NOT (m.role IN ('user', 'assistant') OR m.message_type LIKE 'tool_event_%') THEN NULL
+      WHEN m.content_redacted IS NULL AND (COALESCE(m.metadata, '{}'::jsonb) ? 'redaction_error') THEN 'redaction_failed'
+      WHEN m.content_redacted IS NULL THEN 'redaction_pending'
+      WHEN btrim(m.content_redacted) = '' THEN NULL
+      WHEN ((SELECT to_char(MAX(rrl.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+             FROM redaction_review_log rrl
+            WHERE rrl.message_id = m.message_id) IS NOT NULL AND (GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at') IS NULL OR (SELECT to_char(MAX(rrl.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+             FROM redaction_review_log rrl
+            WHERE rrl.message_id = m.message_id) >= GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at'))) THEN NULL
+      WHEN (NOT (COALESCE(m.metadata, '{}'::jsonb) ? 'redacted_at') AND NOT (COALESCE(m.metadata, '{}'::jsonb) ? 'edited_at') AND (
+      (m.role = 'assistant' AND (COALESCE(m.metadata, '{}'::jsonb)->>'opening_line') = 'true')
+      OR (m.role = 'system' AND m.message_type = 'system' AND (COALESCE(m.metadata, '{}'::jsonb)->>'source') = 'live-steer-unresolved'))) THEN NULL
+      WHEN ((COALESCE(m.metadata, '{}'::jsonb) ? 'redaction_check')
+    AND NOT (GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at') IS NOT NULL AND ((m.metadata->'redaction_check'->>'checked_at') IS NULL OR (m.metadata->'redaction_check'->>'checked_at') < GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at')))
+    AND NOT (COALESCE(m.metadata->'redaction_check'->>'status', '') = 'errored' OR COALESCE(m.metadata->'redaction_check' ? 'error', false))
+    AND (m.metadata->'redaction_check'->>'flagged') = 'false') THEN NULL
+      WHEN NOT (m.role IN ('user', 'assistant') OR m.message_type LIKE 'tool_event_%') THEN 'legacy_unverified'
+      WHEN NOT (COALESCE(m.metadata, '{}'::jsonb) ? 'redaction_check') OR (GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at') IS NOT NULL AND ((m.metadata->'redaction_check'->>'checked_at') IS NULL OR (m.metadata->'redaction_check'->>'checked_at') < GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at'))) THEN 'leak_check_pending'
+      WHEN (COALESCE(m.metadata->'redaction_check'->>'status', '') = 'errored' OR COALESCE(m.metadata->'redaction_check' ? 'error', false)) THEN 'leak_check_errored'
+      WHEN (COALESCE(m.metadata->'redaction_check'->>'flagged', 'false') = 'true') THEN 'leak_flagged'
+      ELSE 'leak_check_pending'
+    END) IS NULL) THEN m.content_redacted ELSE NULL END), '') AS content_redacted,
+       (m.content_redacted IS NULL) AS redaction_pending,
+       COALESCE((CASE
+      WHEN m.content_redacted IS NULL AND m.message_type = 'notable_moment'
+           AND btrim(COALESCE(m.content, '')) <> '' THEN 'not_redacted'
+      WHEN m.content_redacted IS NULL AND NOT (m.role IN ('user', 'assistant') OR m.message_type LIKE 'tool_event_%') THEN NULL
+      WHEN m.content_redacted IS NULL AND (COALESCE(m.metadata, '{}'::jsonb) ? 'redaction_error') THEN 'redaction_failed'
+      WHEN m.content_redacted IS NULL THEN 'redaction_pending'
+      WHEN btrim(m.content_redacted) = '' THEN NULL
+      WHEN ((SELECT to_char(MAX(rrl.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+             FROM redaction_review_log rrl
+            WHERE rrl.message_id = m.message_id) IS NOT NULL AND (GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at') IS NULL OR (SELECT to_char(MAX(rrl.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+             FROM redaction_review_log rrl
+            WHERE rrl.message_id = m.message_id) >= GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at'))) THEN NULL
+      WHEN (NOT (COALESCE(m.metadata, '{}'::jsonb) ? 'redacted_at') AND NOT (COALESCE(m.metadata, '{}'::jsonb) ? 'edited_at') AND (
+      (m.role = 'assistant' AND (COALESCE(m.metadata, '{}'::jsonb)->>'opening_line') = 'true')
+      OR (m.role = 'system' AND m.message_type = 'system' AND (COALESCE(m.metadata, '{}'::jsonb)->>'source') = 'live-steer-unresolved'))) THEN NULL
+      WHEN ((COALESCE(m.metadata, '{}'::jsonb) ? 'redaction_check')
+    AND NOT (GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at') IS NOT NULL AND ((m.metadata->'redaction_check'->>'checked_at') IS NULL OR (m.metadata->'redaction_check'->>'checked_at') < GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at')))
+    AND NOT (COALESCE(m.metadata->'redaction_check'->>'status', '') = 'errored' OR COALESCE(m.metadata->'redaction_check' ? 'error', false))
+    AND (m.metadata->'redaction_check'->>'flagged') = 'false') THEN NULL
+      WHEN NOT (m.role IN ('user', 'assistant') OR m.message_type LIKE 'tool_event_%') THEN 'legacy_unverified'
+      WHEN NOT (COALESCE(m.metadata, '{}'::jsonb) ? 'redaction_check') OR (GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at') IS NOT NULL AND ((m.metadata->'redaction_check'->>'checked_at') IS NULL OR (m.metadata->'redaction_check'->>'checked_at') < GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at'))) THEN 'leak_check_pending'
+      WHEN (COALESCE(m.metadata->'redaction_check'->>'status', '') = 'errored' OR COALESCE(m.metadata->'redaction_check' ? 'error', false)) THEN 'leak_check_errored'
+      WHEN (COALESCE(m.metadata->'redaction_check'->>'flagged', 'false') = 'true') THEN 'leak_flagged'
+      ELSE 'leak_check_pending'
+    END), '') AS redaction_hold,
+       (NOT COALESCE(m.metadata->>'unverified_speech', '') <> 'true') AS unverified_speech,
+       to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
+     FROM messages m
+     JOIN sess ON sess.session_id = m.session_id
+     WHERE m.role IN ('user', 'assistant')
+     ORDER BY sess.session_pseudo_id, m.created_at, m.message_id",
+  },
+]
+`;
+
+exports[`without an organisation the queries are what they were > transcripts.csv: unscoped SQL text and parameters 1`] = `
+[
+  {
+    "params": [
+      "2026-08-31T23:59:59Z",
+    ],
+    "text": "WITH sess AS (
+       SELECT ts.session_id, rp.pseudonym AS session_pseudo_id
+       FROM therapy_sessions ts
+       JOIN research_pseudonyms rp ON rp.entity_type = 'session' AND rp.entity_key = ts.session_id
+       WHERE ts.is_demo IS NOT TRUE AND ts.created_at <= $1
+     )
+     SELECT
+       sess.session_pseudo_id AS session_pseudo_id,
+       ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.created_at, m.message_id) AS turn_index,
+       m.role AS role,
+       m.message_type AS message_type,
+       COALESCE(m.content_redacted, '') AS content_redacted,
+       (m.content_redacted IS NULL) AS redaction_pending,
+       
+       (NOT COALESCE(m.metadata->>'unverified_speech', '') <> 'true') AS unverified_speech,
+       to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
+     FROM messages m
+     JOIN sess ON sess.session_id = m.session_id
+     WHERE m.role IN ('user', 'assistant')
+     ORDER BY sess.session_pseudo_id, m.created_at, m.message_id",
+  },
+]
+`;

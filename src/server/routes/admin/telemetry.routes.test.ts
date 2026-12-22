@@ -15,6 +15,11 @@ const mocks = vi.hoisted(() => ({
   getLatencyDrift: vi.fn(),
   getSessionLatency: vi.fn(),
   getSystemConfig: vi.fn(),
+  // The by-id session gate (utils/sessionOwnership.ts mayAccessSession).
+  getSessionAccessInfo: vi.fn(),
+  getOrganizationIdForUser: vi.fn(),
+  getIrbStudyOrgId: vi.fn(),
+  isAssigned: vi.fn(),
 }));
 
 vi.mock('../../db/index.js', () => mocks);
@@ -27,7 +32,7 @@ function appAs(role: string | null, userId: number | null = 1) {
   app.use((req, _res, next) => {
     (req as unknown as { session: Record<string, unknown> }).session = {
       ...(userId !== null ? { userId } : {}),
-      ...(role !== null ? { userRole: role } : {}),
+      ...(role !== null ? { userRole: role, orgId: 3 } : {}),
     };
     next();
   });
@@ -150,11 +155,32 @@ describe('GET /admin/api/telemetry/latency', () => {
     mocks.getSessionLatency.mockResolvedValue([
       { turn_index: 1, user_done_at: new Date().toISOString(), ttfa_ms: 900, total_ms: 4200, channel: 'realtime' },
     ]);
+    mocks.getSessionAccessInfo.mockResolvedValue({
+      status: 'ended',
+      user_id: 42,
+      session_type: 'voice',
+      owner_organization_id: 3,
+    });
     const res = await request(appAs('researcher')).get('/admin/api/telemetry/latency?days=30&sessionId=sess_abc123');
     expect(res.status).toBe(200);
     expect(mocks.getSessionLatency).toHaveBeenCalledWith('sess_abc123');
     expect(res.body.session.sessionId).toBe('sess_abc123');
     expect(res.body.session.turns).toHaveLength(1);
+  });
+
+  // Harness audit row 12 (b): one session's turns follow the by-id rule.
+  it.each([
+    [
+      "another organisation's session",
+      { status: 'ended', user_id: 42, session_type: 'voice', owner_organization_id: 9 },
+    ],
+    ['a session that does not exist', null],
+  ])('%s is 404 and its turns are not read', async (_label, info) => {
+    mocks.getSessionAccessInfo.mockResolvedValue(info);
+    const res = await request(appAs('researcher')).get('/admin/api/telemetry/latency?sessionId=sess_abc123');
+    expect(res.status).toBe(404);
+    expect(mocks.getSessionLatency).not.toHaveBeenCalled();
+    expect(mocks.getLatencyStats).not.toHaveBeenCalled();
   });
 
   it('400s a malformed sessionId before querying', async () => {

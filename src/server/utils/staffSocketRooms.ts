@@ -47,6 +47,9 @@ export interface StaffRoomOptions {
   retryDelaysMs?: readonly number[];
   /** Timer seam for tests. */
   schedule?: (fn: () => void, ms: number) => void;
+  /** Called once a researcher socket has joined its organization's room, with
+   *  that room (the duty rooms of utils/staffFeedGate.ts hang off it). */
+  onResearcherRoom?: (room: string) => void;
 }
 
 /** What a staff socket ended up in, for the disconnect notice. */
@@ -113,6 +116,11 @@ export async function joinStaffRooms(socket: StaffSocket, options: StaffRoomOpti
       if (room !== ADMIN_BROADCAST_ROOM) socket.join(OTHER_ORG_RESEARCHERS_ROOM);
       socket.leave(UNSCOPED_RESEARCHERS_ROOM);
       announce(room);
+      try {
+        options.onResearcherRoom?.(room);
+      } catch (err) {
+        log.error({ err }, `onResearcherRoom failed for researcher socket ${socket.id}`);
+      }
     } catch (err) {
       log.error(
         { err },

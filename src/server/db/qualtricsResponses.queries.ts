@@ -178,6 +178,17 @@ export function studyWeekSql(userIdExpr: string, atExpr: string): string {
            HAVING ${atExpr} >= MIN(sw.registered_at))`;
 }
 
+/**
+ * Organisation scope of the two dataset-export reads below (`$2`, after
+ * `asOf`): the shared researcher rule on the response's participant. Empty
+ * when unscoped (the operator CLI), so that SQL text is unchanged.
+ */
+const exportOrgAnd = (orgId: number | null | undefined, ownerIdExpr: string): string =>
+  orgId === null || orgId === undefined
+    ? ''
+    : `
+       AND ${ownerOrgScopeSql('$2', ownerIdExpr)}`;
+
 export interface SurveyAnswersExportRow {
   participant_id: string;
   survey_role: QualtricsSurveyRole;
@@ -190,7 +201,10 @@ export interface SurveyAnswersExportRow {
 /** Finished, linked, non-sandbox responses WITH answer payloads — input to
  *  the scored survey export (scores are computed in the export service; raw
  *  answers never leave the server). */
-export async function getSurveyAnswersForExport(asOf: string): Promise<SurveyAnswersExportRow[]> {
+export async function getSurveyAnswersForExport(
+  asOf: string,
+  orgId?: number | null,
+): Promise<SurveyAnswersExportRow[]> {
   const { rows } = await pool.query(
     `SELECT rp.pseudonym AS participant_id,
             qr.survey_role,
@@ -203,9 +217,9 @@ export async function getSurveyAnswersForExport(asOf: string): Promise<SurveyAns
      JOIN users u ON u.userid = qr.user_id
      WHERE qr.finished
        AND qr.recorded_at <= $1::timestamptz
-       AND u.is_sandbox IS NOT TRUE
+       AND u.is_sandbox IS NOT TRUE${exportOrgAnd(orgId, 'qr.user_id')}
      ORDER BY rp.pseudonym, qr.recorded_at`,
-    [asOf],
+    orgId === null || orgId === undefined ? [asOf] : [asOf, orgId],
   );
   return rows;
 }
@@ -291,7 +305,7 @@ export interface SurveyExportRow {
  * linkage, timing, and completeness leave the system here; scored values can
  * be added column-by-column as the analysis plan firms up.
  */
-export async function getSurveyResponsesExport(asOf: string): Promise<SurveyExportRow[]> {
+export async function getSurveyResponsesExport(asOf: string, orgId?: number | null): Promise<SurveyExportRow[]> {
   const { rows } = await pool.query(
     `SELECT rp.pseudonym AS participant_id,
             qr.survey_role,
@@ -303,9 +317,9 @@ export async function getSurveyResponsesExport(asOf: string): Promise<SurveyExpo
      JOIN users u ON u.userid = qr.user_id
      WHERE qr.finished
        AND qr.recorded_at <= $1::timestamptz
-       AND u.is_sandbox IS NOT TRUE
+       AND u.is_sandbox IS NOT TRUE${exportOrgAnd(orgId, 'qr.user_id')}
      ORDER BY rp.pseudonym, qr.recorded_at`,
-    [asOf],
+    orgId === null || orgId === undefined ? [asOf] : [asOf, orgId],
   );
   return rows;
 }
