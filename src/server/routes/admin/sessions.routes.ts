@@ -45,6 +45,7 @@ import {
   getSessionConfigRecord,
 } from '../../db/sessionConfigRecords.queries.js';
 import { registrySwitchDescriptions, registrySwitchIds } from '../../utils/sessionConfigRecord.js';
+import { transcriptContentColumn } from '../../utils/transcriptView.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('adminSessionsRoutes');
@@ -598,12 +599,12 @@ export default function adminSessionsRoutes(): Router {
         return res.status(404).json({ error: 'Session not found' });
       }
 
-      // Therapists always see raw content. Researchers see raw content while the
-      // session is still active (live monitoring is exempt from redaction by
-      // approval) and the redacted column only once the session has ended, when
-      // the per-session batch redaction has populated it.
-      const liveExempt = req.session.userRole === 'therapist' || session.status === 'active';
-      const contentColumn: MessageContentColumn = liveExempt ? 'content' : 'content_redacted';
+      // Raw or redacted, per viewer and session state: the one decision shared
+      // with the session trace (utils/transcriptView.ts).
+      const contentColumn: MessageContentColumn = transcriptContentColumn(
+        req.session.userRole,
+        session.status == null ? null : String(session.status),
+      );
       const messages = await getAdminSessionMessages(sessionId, contentColumn);
 
       // Access audit (091, fire-and-forget): who viewed this transcript and

@@ -49,6 +49,7 @@ import semanticSearchRoutes from './routes/admin/semanticSearch.routes.js';
 import adminRateLimitsRoutes from './routes/admin/rateLimits.routes.js';
 import rateLimitsRoutes from './routes/public/rateLimits.routes.js';
 import adminSessionsRoutes from './routes/admin/sessions.routes.js';
+import sessionTraceRoutes from './routes/admin/sessionTrace.routes.js';
 import sidebandRoutes from './routes/admin/sideband.routes.js';
 import insightsRoutes from './routes/admin/insights.routes.js';
 import participantProfileRoutes from './routes/admin/participantProfile.routes.js';
@@ -440,6 +441,8 @@ app.use(engagementEventsRoutes());
 
 // Admin session browser + message editing -> routes/admin/sessions.routes.ts.
 app.use(adminSessionsRoutes());
+// Session trace: one timeline per session and its story (harness PRD S1) -> routes/admin/sessionTrace.routes.ts.
+app.use(sessionTraceRoutes());
 
 // Admin analytics dashboard -> routes/admin/analytics.routes.ts.
 app.use(analyticsRoutes());
