@@ -120,6 +120,8 @@ function TranscriptNoticeCard({ variant }: { variant: 'caseworker-summary' | 'sa
 
 /** Socket events that change whether this session is open for crisis response. */
 const CRISIS_CHANGE_EVENTS = ['session:crisis-detected', 'session:crisis-flagged', 'session:crisis-unflagged'] as const;
+/** How long after a crisis event the session is read a second time. */
+const CRISIS_RECHECK_MS = 5_000;
 
 // Researcher redaction gate (harness PRD R3): which view of the session this
 // is, on what basis, and how much of it is withheld.
@@ -236,6 +238,13 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
   const [deniedJoinKey, setDeniedJoinKey] = useState<string | null>(null);
   const liveJoinDenied = deniedJoinKey === `${sessionId}:${dutyVersion}`;
   const loadedSessionRef = useRef<string | null>(null);
+  const crisisRecheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (crisisRecheckTimer.current) clearTimeout(crisisRecheckTimer.current);
+    },
+    [sessionId],
+  );
 
   const { socket } = useSocket();
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -363,7 +372,15 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
     // the live room again, so a view opened a moment too early recovers
     // without the reader closing and reopening it.
     const handleCrisisChange = (data: { sessionId?: string }) => {
-      if (data?.sessionId === sessionId) setDutyVersion((v) => v + 1);
+      if (data?.sessionId !== sessionId) return;
+      setDutyVersion((v) => v + 1);
+      // And once more a few seconds later: the alert can reach this page
+      // before the flag (or the risk row) it announces has been written.
+      if (crisisRecheckTimer.current) clearTimeout(crisisRecheckTimer.current);
+      crisisRecheckTimer.current = setTimeout(() => {
+        crisisRecheckTimer.current = null;
+        setDutyVersion((v) => v + 1);
+      }, CRISIS_RECHECK_MS);
     };
 
     const handleNewMessages = (data: NewMessagesData) => {
