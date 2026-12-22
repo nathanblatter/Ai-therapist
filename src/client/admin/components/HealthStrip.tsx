@@ -232,6 +232,10 @@ export function explain(pill: ComponentHealth): string {
     case 'output_guard':
       if (detail === 'not_in_use') return 'The output content guard is switched off, so nothing is being screened.';
       if (status === 'degraded') {
+        // Only what already went out unscreened, not the screener now.
+        if (detail && /^(unscreened_crisis_reply|voice_screen_failed): /.test(detail)) {
+          return `In the last hour the assistant said something the output content guard could not screen, and it was not withheld${cls}.`;
+        }
         return `The output content guard cannot screen what the assistant says: the moderation check is failing or has run out of its budget${cls}.`;
       }
       if (status === 'unknown') {

@@ -475,24 +475,54 @@ describe('summarizeEndings (sessions that ended on a generic message)', () => {
 
   it('counts by category and by the measure', async () => {
     m.getEndingScreenCounts.mockResolvedValue([
-      { category: 'finished', reason: 'participant_ended', screen: 'legacy', continued: false, sessions: 10 },
-      { category: 'paused_our_side', reason: 'connection_lost', screen: 'legacy', continued: false, sessions: 3 },
+      {
+        category: 'finished',
+        reason: 'participant_ended',
+        screen: 'legacy',
+        continued: false,
+        swept: false,
+        sessions: 10,
+      },
+      {
+        category: 'paused_our_side',
+        reason: 'connection_lost',
+        screen: 'legacy',
+        continued: false,
+        swept: false,
+        sessions: 3,
+      },
       {
         category: 'paused_our_side',
         reason: 'connection_lost',
         screen: 'honest_paused',
         continued: false,
+        swept: false,
         sessions: 2,
       },
-      { category: 'paused_our_side', reason: 'connection_lost', screen: null, continued: false, sessions: 1 },
+      {
+        category: 'paused_our_side',
+        reason: 'connection_lost',
+        screen: null,
+        continued: false,
+        swept: false,
+        sessions: 1,
+      },
       {
         category: 'paused_our_side',
         reason: 'vendor_cut_content',
         screen: 'continuation',
         continued: true,
+        swept: false,
         sessions: 4,
       },
-      { category: 'handed_to_person', reason: 'participant_ended', screen: 'legacy', continued: false, sessions: 1 },
+      {
+        category: 'handed_to_person',
+        reason: 'participant_ended',
+        screen: 'legacy',
+        continued: false,
+        swept: false,
+        sessions: 1,
+      },
     ]);
     const summary = await summarizeEndings(since, until);
     expect(summary).toMatchObject({
@@ -505,6 +535,17 @@ describe('summarizeEndings (sessions that ended on a generic message)', () => {
       endedOnGenericMessage: { yes: 4, no: 16, unknown: 1 },
     });
     expect(summary.groups).toHaveLength(6);
+  });
+
+  it('renaming what the abandon sweep ended does not move the count', async () => {
+    const swept = { screen: null, continued: false, sessions: 5 };
+    m.getEndingScreenCounts.mockResolvedValue([
+      { ...swept, category: 'unknown', reason: 'abandoned', swept: false },
+      { ...swept, category: 'paused_our_side', reason: 'server_restarted', swept: true },
+      { ...swept, category: 'paused_our_side', reason: 'vendor_cut_content', swept: true },
+      { ...swept, category: 'paused_our_side', reason: 'vendor_cut_content', swept: false, sessions: 2 },
+    ]);
+    expect((await summarizeEndings(since, until)).endedOnGenericMessage).toEqual({ yes: 0, no: 15, unknown: 2 });
   });
 
   it('migration 144 not applied: says nothing was recorded, not zero', async () => {

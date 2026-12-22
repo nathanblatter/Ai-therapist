@@ -39,7 +39,7 @@ const db = vi.hoisted(() => ({
   nextId: 1,
 }));
 
-const ALERTING = ['not_acknowledged', 'participant_unreachable', 'room_unreadable', 'legacy_client'];
+const ALERTING = ['not_acknowledged', 'participant_unreachable', 'room_unreadable', 'cannot_confirm'];
 /** db/crisisCardDelivery.queries notShownOpenSql. */
 const verdictOpen = (r: FakeRow, leaseSeconds: number) =>
   r.shown_at === null &&
@@ -733,9 +733,9 @@ describe('a HIGH card nobody confirmed: card_not_shown and the staff alert', () 
     roomSockets = [{ data: { participantSessions: ['live_1'], cardAck: false } }, { data: {} /* staff monitoring */ }];
     await vi.advanceTimersByTimeAsync(CARD_NOT_SHOWN_AFTER_MS);
     await settle();
-    expect(db.rows[0].not_shown_reason).toBe('legacy_client');
+    expect(db.rows[0].not_shown_reason).toBe('cannot_confirm');
     expect(alerts()).toHaveLength(1);
-    expect(alerts()[0]).toMatchObject({ status: 'not_shown', reason: 'legacy_client', sessionId: 'live_1' });
+    expect(alerts()[0]).toMatchObject({ status: 'not_shown', reason: 'cannot_confirm', sessionId: 'live_1' });
     expect(alerts()[0].message).toBe(
       'CRISIS CARD CANNOT BE CONFIRMED ON SCREEN: the crisis card (988, text line, 911) for this session was sent 20 s ago to ' +
         'a browser running a page loaded before display confirmation. That page shows the card as it always did, but it cannot ' +
@@ -744,7 +744,7 @@ describe('a HIGH card nobody confirmed: card_not_shown and the staff alert', () 
     );
     expect(noteIntegrityEvent).toHaveBeenCalledTimes(1);
     expect(noteIntegrityEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: 'card_not_shown', reason: 'legacy_client' }),
+      expect.objectContaining({ kind: 'card_not_shown', reason: 'cannot_confirm' }),
     );
     expect(db.rows[0].not_shown_alert_at).toBeInstanceOf(Date);
     // Once: neither the sweep nor time raises it again.

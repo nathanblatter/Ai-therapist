@@ -322,6 +322,14 @@ const LEGACY_SPECIFIC: ReadonlySet<EndReason> = new Set([
 ]);
 /** Reasons with nobody at the screen to read a message. */
 const NOBODY_PRESENT: ReadonlySet<EndReason> = new Set(['page_closed', 'abandoned']);
+/** What the server may rename a swept (`abandoned`) session to. The reason
+ *  alone does not say nobody was there: a vendor cut with the participant
+ *  still at the screen has the same one. Only together with `swept`. */
+const SWEPT_RENAMED_TO: ReadonlySet<EndReason> = new Set([
+  'server_restarted',
+  'vendor_cut_content',
+  'vendor_cut_expired',
+]);
 
 /**
  * Did this session end on a generic message (the PRD's measure: "no session
@@ -339,9 +347,15 @@ export function endedOnGenericMessage(input: {
   reason: EndReason;
   screen: EndScreen | null;
   continued: boolean;
+  /** The abandon sweep ended it (detail.reported_reason is `abandoned`),
+   *  whatever the server then named as the cause. */
+  swept?: boolean;
 }): 'yes' | 'no' | 'unknown' {
   if (input.continued || input.reason === 'continued_in_voice') return 'no';
-  if (input.screen === null) return NOBODY_PRESENT.has(input.reason) ? 'no' : 'unknown';
+  if (input.screen === null) {
+    const nobody = NOBODY_PRESENT.has(input.reason) || (input.swept === true && SWEPT_RENAMED_TO.has(input.reason));
+    return nobody ? 'no' : 'unknown';
+  }
   if (input.screen !== 'legacy') return 'no';
   if (input.category === 'handed_to_person') return 'yes';
   return LEGACY_SPECIFIC.has(input.reason) ? 'no' : 'yes';

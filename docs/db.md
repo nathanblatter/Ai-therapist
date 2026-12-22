@@ -503,7 +503,7 @@ kinds (they cannot be regenerated) and restores the CHECK without them.
 `risk_state_unreadable_at_end`, `reported_reason`, `reason_replaced_because`,
 `sideband_cause` (composed by server code, at most 200 characters, never vendor or
 participant text), `spanned_server_restart`, `server_process_started_at`,
-`client_crisis_active` and, on a row a background retry wrote, `recorded_late`,
+`client_crisis_active` and, only on a row a background retry created, `recorded_late`,
 `recorded_late_by_ms`, `recorded_late_first_attempt`, `recorded_late_attempts`.
 
 ## Owed safety steers and the sideband watch (migration 154, harness PRD rows 18 and 19)
@@ -650,7 +650,8 @@ where not null; NULL on rows from before and on legacy join-replay rows), `shown
 `ack_source` (`<socket|http>:<surface>`, or `covered_by_later_card`), `send_count` (1 + the
 re-sends), `last_sent_at`, `last_sent_via` (`join`, `timer`, `sweep`), `not_shown_at`
 and `not_shown_reason` (the verdict: `not_acknowledged`, `participant_unreachable`,
-`room_unreadable`, `legacy_client`, `harness_or_demo`; for a card below high, which never
+`room_unreadable`, `cannot_confirm`, `harness_or_demo`, and `legacy_client` on rows settled
+before harness wave 4, which owes no alert; for a card below high, which never
 alerts, `below_high_not_acknowledged`, `below_high_participant_unreachable`,
 `below_high_room_unreadable`, `below_high_legacy_client`), `not_shown_alert_at` (the staff alert
 was sent; the only column "staff were alerted" is read from), `not_shown_alert_try_at` (the

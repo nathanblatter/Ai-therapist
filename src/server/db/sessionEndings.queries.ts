@@ -42,15 +42,31 @@ export interface UpsertSessionEndingInput {
   detail: Record<string, unknown>;
 }
 
+/** The detail keys of a row a background retry created. */
+export const RECORDED_LATE_KEYS = [
+  'recorded_late',
+  'recorded_late_by_ms',
+  'recorded_late_first_attempt',
+  'recorded_late_attempts',
+] as const;
+
+export type StoredSessionEnding = SessionEndingRow & { inserted: boolean };
+
 /**
  * Record how a session ended. The first record stands, with one exception: a
  * cause the SERVER saw itself replaces one the browser only named. Detail is
  * merged either way (the keys already stored win), so a later, lower-priority
  * report still leaves its trace, for example the cause the browser gave for a
  * session the server had already ended.
+ *
+ * `inserted` says whether THIS call created the row. The `recorded_late` keys
+ * a background retry carries (sessionEnding.service) are kept only on a row
+ * it created: a row that was already there was written by somebody else, or by
+ * the first attempt landing after its caller stopped waiting, and is not a
+ * late record. Decided inside the statement, so no write can land in between.
  */
-export async function upsertSessionEnding(input: UpsertSessionEndingInput): Promise<SessionEndingRow | null> {
-  const result = await pool.query<SessionEndingRow>(
+export async function upsertSessionEnding(input: UpsertSessionEndingInput): Promise<StoredSessionEnding | null> {
+  const result = await pool.query<StoredSessionEnding>(
     `INSERT INTO session_endings (session_id, category, reason, source, safety_path, detail)
      VALUES ($1, $2, $3, $4, $5, $6::jsonb)
      ON CONFLICT (session_id) DO UPDATE SET
@@ -59,11 +75,19 @@ export async function upsertSessionEnding(input: UpsertSessionEndingInput): Prom
        reason = CASE WHEN session_endings.source = 'client' AND EXCLUDED.source = 'server'
                      THEN EXCLUDED.reason ELSE session_endings.reason END,
        safety_path = COALESCE(session_endings.safety_path, EXCLUDED.safety_path),
-       detail = EXCLUDED.detail || session_endings.detail,
+       detail = (EXCLUDED.detail - $7::text[]) || session_endings.detail,
        source = CASE WHEN session_endings.source = 'client' AND EXCLUDED.source = 'server'
                      THEN 'server' ELSE session_endings.source END
-     RETURNING *`,
-    [input.sessionId, input.category, input.reason, input.source, input.safetyPath, JSON.stringify(input.detail)],
+     RETURNING *, (xmax = 0) AS inserted`,
+    [
+      input.sessionId,
+      input.category,
+      input.reason,
+      input.source,
+      input.safetyPath,
+      JSON.stringify(input.detail),
+      [...RECORDED_LATE_KEYS],
+    ],
   );
   return result.rows[0] ?? null;
 }
@@ -229,6 +253,10 @@ export interface EndingScreenCountRow {
   reason: string;
   screen: string | null;
   continued: boolean;
+  /** The abandon sweep ended the session and the server then named the cause
+   *  (sessionEnding.service classifyEnding): `reason` is no longer
+   *  `abandoned`, and there was still nobody at the screen. */
+  swept: boolean;
   sessions: number;
 }
 
@@ -245,6 +273,7 @@ export async function getEndingScreenCounts(since: Date, until: Date): Promise<E
     reason: string;
     screen: string | null;
     continued: boolean;
+    swept: boolean;
     sessions: string | number;
   }>(
     `SELECT se.category, se.reason, se.screen,
@@ -253,13 +282,14 @@ export async function getEndingScreenCounts(since: Date, until: Date): Promise<E
                WHERE ia.action_details->>'event' IN ('voice_cut_text_handoff', 'voice_resumed_from_text')
                  AND ia.action_details->>'from' = se.session_id
             ) AS continued,
+            COALESCE(se.detail->>'reported_reason' = 'abandoned', FALSE) AS swept,
             count(*) AS sessions
        FROM session_endings se
        JOIN therapy_sessions ts ON ts.session_id = se.session_id
       WHERE se.recorded_at >= $1 AND se.recorded_at < $2
         AND ts.is_demo IS NOT TRUE
-      GROUP BY 1, 2, 3, 4
-      ORDER BY 1, 2, 3, 4`,
+      GROUP BY 1, 2, 3, 4, 5
+      ORDER BY 1, 2, 3, 4, 5`,
     [since, until],
   );
   return result.rows.map((r) => ({ ...r, sessions: Number(r.sessions) || 0 }));

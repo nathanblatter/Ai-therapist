@@ -1,5 +1,6 @@
 // Staff truth about the crisis card (harness PRD wave 3, audit rows 1 and 2):
 // "sent", "shown at <time>" and "not confirmed shown" must never read alike.
+import { staffFeedOperationalLine } from '../../../shared/staffFeed';
 import { describe, it, expect } from 'vitest';
 import { cardLine, CARD_REASON_LABEL, type CardDeliveryItem } from './CrisisCardDelivery';
 import {
@@ -93,7 +94,7 @@ describe('cardLine', () => {
     const told = cardLine({
       ...base,
       not_shown_at: '2026-12-22T18:00:20.000Z',
-      not_shown_reason: 'legacy_client',
+      not_shown_reason: 'cannot_confirm',
       not_shown_alert_at: '2026-12-22T18:00:21.000Z',
     });
     expect(told.state).toBe('unconfirmable');
@@ -128,7 +129,7 @@ describe('cardLine', () => {
   it('the reason for an unconfirmed card: high or below, from who is in the room', () => {
     const room = (participants: number, capable: number) => ({ participants, capable });
     expect(cardUnconfirmedReason(room(2, 1), true)).toBe('not_acknowledged');
-    expect(cardUnconfirmedReason(room(1, 0), true)).toBe('legacy_client');
+    expect(cardUnconfirmedReason(room(1, 0), true)).toBe('cannot_confirm');
     expect(cardUnconfirmedReason(room(0, 0), true)).toBe('participant_unreachable');
     expect(cardUnconfirmedReason(null, true)).toBe('room_unreadable');
     expect(cardUnconfirmedReason(room(2, 2), false)).toBe('below_high_not_acknowledged');
@@ -139,7 +140,7 @@ describe('cardLine', () => {
 
   it('which verdicts owe a staff alert: the high ones (the older browser included), never a below-high one', () => {
     expect([...CARD_NOT_SHOWN_ALERT_REASONS].sort()).toEqual([
-      'legacy_client',
+      'cannot_confirm',
       'not_acknowledged',
       'participant_unreachable',
       'room_unreadable',
@@ -151,10 +152,12 @@ describe('cardLine', () => {
       expect(reason.length).toBeLessThanOrEqual(40);
     }
     expect(isCardBelowHighVerdict('not_acknowledged')).toBe(false);
+    // The verdict as it was written before the notice existed: final, no alert owed.
+    expect((CARD_NOT_SHOWN_ALERT_REASONS as readonly string[]).includes('legacy_client')).toBe(false);
   });
 
   it('the notice for an older browser has its own words, and says the card is not re-sent', () => {
-    const message = cardNotShownMessage('legacy_client', 20_000);
+    const message = cardNotShownMessage('cannot_confirm', 20_000);
     expect(message).toBe(
       'CRISIS CARD CANNOT BE CONFIRMED ON SCREEN: the crisis card (988, text line, 911) for this session was sent 20 s ago to ' +
         'a browser running a page loaded before display confirmation. That page shows the card as it always did, but it cannot ' +
@@ -162,6 +165,14 @@ describe('cardLine', () => {
         'consider reaching the participant another way.',
     );
     expect(message).not.toEqual(cardNotShownMessage('not_acknowledged', 20_000));
+    // The fixed line of the researcher feed says the same thing, not "NOT CONFIRMED".
+    const line = (reason: string) =>
+      staffFeedOperationalLine('session:crisis-card-status', { status: 'not_shown', reason, message: 'ignored' });
+    expect(line('cannot_confirm')).toBe(
+      'CRISIS CARD CANNOT BE CONFIRMED ON SCREEN: whether the participant saw the crisis numbers (988, text line, 911) is not known. ' +
+        'Consider reaching the participant another way. (cannot_confirm)',
+    );
+    expect(line('not_acknowledged')).toMatch(/^CRISIS CARD NOT CONFIRMED ON SCREEN: /);
   });
 
   it('a row from before migration 153, or a legacy replay row: display not recorded, never "not shown"', () => {

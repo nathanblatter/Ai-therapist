@@ -62,7 +62,7 @@ export interface CardStaffNotice {
  * change does not send it; the server then never re-sends to that socket on
  * a timer (the old page would re-open a card the participant had closed).
  * A HIGH card that only such a browser could have received raises the
- * "cannot be confirmed" staff notice once (verdict `legacy_client`).
+ * "cannot be confirmed" staff notice once (verdict `cannot_confirm`).
  */
 export const CARD_ACK_CAPABILITY = 1;
 
@@ -178,18 +178,22 @@ export const CARD_ROOM_UNREADABLE_AFTER_MS = 60_000;
 /**
  * not_shown_reason values for which a staff alert is owed (HIGH cards only).
  *
- * `legacy_client` (harness wave 4): the only participant browser in the room
+ * `cannot_confirm` (harness wave 4): the only participant browser in the room
  * runs a page loaded before display confirmation. That page shows the card as
  * it always did, cannot confirm it and is not re-sent it on a timer, so
  * whether a HIGH card is on screen is not known. Staff are told once (the
- * "cannot be confirmed" notice, cardNotShownMessage); before, that verdict
- * was written and nobody was told.
+ * "cannot be confirmed" notice, cardNotShownMessage).
+ *
+ * `legacy_client` is the same finding as it was written BEFORE that rule: a
+ * final verdict nobody was told about. It is not in this list and no longer
+ * written, so the sweep never raises a notice for a row that was settled
+ * under the old rule (by an older build, during a blue-green deploy too).
  */
 export const CARD_NOT_SHOWN_ALERT_REASONS = [
   'not_acknowledged',
   'participant_unreachable',
   'room_unreadable',
-  'legacy_client',
+  'cannot_confirm',
 ] as const;
 export type CardNotShownAlertReason = (typeof CARD_NOT_SHOWN_ALERT_REASONS)[number];
 
@@ -210,7 +214,7 @@ export const CARD_BELOW_HIGH_VERDICTS = {
   not_acknowledged: 'below_high_not_acknowledged',
   participant_unreachable: 'below_high_participant_unreachable',
   room_unreadable: 'below_high_room_unreadable',
-  legacy_client: 'below_high_legacy_client',
+  cannot_confirm: 'below_high_legacy_client',
 } as const;
 export type CardBelowHighVerdict = (typeof CARD_BELOW_HIGH_VERDICTS)[keyof typeof CARD_BELOW_HIGH_VERDICTS];
 
@@ -228,7 +232,7 @@ export function cardUnconfirmedReason(room: { participants: number; capable: num
     room === null
       ? 'room_unreadable'
       : room.participants > 0 && room.capable === 0
-        ? 'legacy_client'
+        ? 'cannot_confirm'
         : room.capable > 0
           ? 'not_acknowledged'
           : 'participant_unreachable';
@@ -302,11 +306,13 @@ function timeOf(value: unknown): Date | null {
 
 const utcClock = (d: Date): string => `${d.toISOString().slice(11, 19)} UTC`;
 
+const CANNOT_CONFIRM_WORDS = 'the browser runs a page from before display confirmation and cannot confirm';
 const NOT_SHOWN_WORDS: Record<string, string> = {
   not_acknowledged: "the participant's browser was connected and did not confirm the card",
   participant_unreachable: 'no participant browser was connected to receive the card',
   room_unreadable: 'the server could not establish whether a participant browser was connected',
-  legacy_client: 'the browser runs a page from before display confirmation and cannot confirm',
+  cannot_confirm: CANNOT_CONFIRM_WORDS,
+  legacy_client: CANNOT_CONFIRM_WORDS,
   harness_or_demo: 'a demo or test-harness session: no alert is raised for it',
   // A medium or vendor-stop card: a verdict on the record, never an alert.
   below_high_not_acknowledged:
@@ -358,11 +364,11 @@ export function cardDeliveryStatus(
     : '';
   // A browser that cannot confirm: said as that, never as "not shown". From
   // harness wave 4 a HIGH card with this verdict also raises a staff notice.
-  if (notShownAt && reason === 'legacy_client') {
+  if (notShownAt && (reason === 'cannot_confirm' || reason === 'legacy_client')) {
     const told = alertAt ? ` Staff were told at ${formatTime(alertAt)} that it cannot be confirmed.` : '';
     return {
       state: 'unconfirmable',
-      text: `Sent, cannot be confirmed: ${NOT_SHOWN_WORDS.legacy_client}.${told}${closed}${resent}`,
+      text: `Sent, cannot be confirmed: ${CANNOT_CONFIRM_WORDS}.${told}${closed}${resent}`,
     };
   }
   if (notShownAt && isCardNotShownAlertReason(reason)) {
@@ -392,7 +398,7 @@ export function cardDeliveryStatus(
 /** The staff alert for a high card nobody confirmed. Fixed wording, no participant text. */
 export function cardNotShownMessage(reason: CardNotShownAlertReason, afterMs: number): string {
   const seconds = Math.round(afterMs / 1000);
-  if (reason === 'legacy_client') {
+  if (reason === 'cannot_confirm') {
     // Not "not shown": that page draws the card as it always did. What is
     // missing is the confirmation, and the timed re-send.
     return (

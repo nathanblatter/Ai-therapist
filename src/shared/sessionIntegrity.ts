@@ -159,10 +159,15 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 (migration 160; reason: the screen's
  *                                 failure; detail.crisis_turn)
  *   age_confirm_failed            the under-18 pattern screen matched and the
- *                                 confirmation could not be obtained; the
- *                                 session continued (migration 160; reason:
- *                                 confirm_error, handling_error; detail.channel,
- *                                 .attempts)
+ *                                 check did not finish (migration 160; reason:
+ *                                 confirm_error = no confirmation could be
+ *                                 obtained and the session continued;
+ *                                 handling_error = it answered, not a minor,
+ *                                 and what followed failed;
+ *                                 minor_confirmed_handling_failed = it found a
+ *                                 minor and ending the session failed
+ *                                 part-way; detail.channel, .attempts,
+ *                                 .session_status as read at that moment)
  */
 export const INTEGRITY_EVENT_KINDS_141 = [
   'turn_unscored',
@@ -263,10 +268,9 @@ const REASON_LABEL: Record<string, string> = {
   state_read_failed: 'the session-state read was failing',
   // Harness wave 4 (migration 160).
   write_failed: 'the first write failed; a background retry wrote it',
-  write_timed_out: 'the first write did not finish in time; a background retry wrote it',
+  write_timed_out: 'the first write did not finish in time and left no record; a background retry wrote it',
   confirm_error: 'the confirmation call failed',
-  handling_error: 'the check failed before it could finish',
-  legacy_client: 'the participant browser runs a page from before display confirmation and cannot confirm',
+  cannot_confirm: 'the participant browser runs a page from before display confirmation and cannot confirm',
 };
 
 /** Reasons that say more than their kind's label does: the whole line. */
@@ -287,6 +291,12 @@ const REASON_LINE: Record<string, string> = {
     'Corrected: the session was declared unmonitored, but its call had already finished (not a monitoring gap; it does not set the flag)',
   'handoff_incomplete_read:steer_never_injected':
     'Hand-off after a call that was owed a safety steer that never reached the model',
+  // The kind's label says there was no confirmation and the session went on:
+  // neither is true of these two (services/ageConfirmFailure.ts).
+  'age_confirm_failed:handling_error':
+    'Under-18 check: the confirmation ran and did not confirm a minor with enough confidence; handling its result failed',
+  'age_confirm_failed:minor_confirmed_handling_failed':
+    'Under-18 CONFIRMED, and ending the session for it failed part-way: check whether the session was ended',
   'handoff_incomplete_read:unmonitored_gap': 'Hand-off after a call with a declared monitoring gap',
 };
 

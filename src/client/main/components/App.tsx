@@ -63,6 +63,7 @@ import {
   screenShown,
   type ResolvedEnding,
 } from '../lib/sessionEnding';
+import { createCrisisSeenTracker } from '../lib/crisisSeen';
 import {
   acknowledgeOpeningContract,
   fetchOpeningContractStatus,
@@ -387,6 +388,10 @@ export default function App() {
   // conversation that must be recovered (ai-therapist-281). A recovery session
   // inherits it; a genuinely new session starts clear.
   const crisisActiveRef = useRef(false);
+  // The same signal, kept PER SESSION ID (lib/crisisSeen.ts): what an end
+  // request tells the server and what the end screen falls back on. Not the
+  // flag above, which is the page's and outlives the session it was set in.
+  const crisisSeenRef = useRef(createCrisisSeenTracker());
   const captionRowsRef = useRef<{ user: CaptionRow[]; assistant: CaptionRow[] }>({ user: [], assistant: [] });
   const [sessionSettings, setSessionSettings] = useState<SessionSettings>({
     voice: 'cedar',
@@ -1138,6 +1143,11 @@ export default function App() {
 
   // Chat-only therapy session (GPT-4 text completions)
   async function startChatSession(checkin: CheckinData | null = null) {
+    // A fresh typed chat, never a continuation (a hand-off chat is started by
+    // continueInChat and keeps the call's crisis): it starts clear, as a new
+    // voice session does. Without this a call flagged high earlier in this
+    // tab left the flag up for the chat that followed it.
+    crisisActiveRef.current = false;
     try {
       // Send the current language picker value (request body wins server-side)
       // so it also applies for anonymous participants without saved prefs.
@@ -1303,20 +1313,25 @@ export default function App() {
     // not had, which is every card when the connection works; 'skip' for a
     // re-send of one it has; 'reopen' only with crisis_card_redelivery on,
     // and then nothing on screen is replaced (ensureCrisisCardOnScreen).
-    const onCrisisEmergency = (verdict: CardVerdict) => {
+    const onCrisisEmergency = (data: { severity?: unknown } | undefined, verdict: CardVerdict) => {
+      // This chat's own high flag marks it as in crisis for its ending
+      // (lib/crisisSeen.ts), as the voice handler does for a call: a medium
+      // card or a vendor stop does not. Before the returns below: a re-send
+      // and a hand-off chat (whose card is pinned) are the same signal.
+      if (crisisEmergencyMarksCrisis(data)) crisisSeenRef.current.mark(chatSessionId);
       if (verdict === 'skip' || handoffRef.current) return;
       if (verdict === 'reopen') return ensureCrisisCardOnScreen();
       setToolUI({ kind: 'resource', resourceType: 'all' });
       ensureCrisisCardOnScreen(CARD_RENDER_SETTLE_MS);
     };
-    socket.on('session:crisis-emergency', (data: { emitId?: unknown } | undefined) => {
-      onCrisisEmergency(cardDelivery.receive(chatSessionId, data?.emitId));
+    socket.on('session:crisis-emergency', (data: { severity?: unknown; emitId?: unknown } | undefined) => {
+      onCrisisEmergency(data, cardDelivery.receive(chatSessionId, data?.emitId));
     });
     socket.on(CARD_DELIVERY_CONFIG_EVENT, (data: { represent?: unknown } | undefined) => {
       cardDelivery.setRepresent(data?.represent);
     });
     // While this socket is down the same card is asked for over HTTP.
-    cardDelivery.watch(chatSessionId, (_event, _payload, verdict) => onCrisisEmergency(verdict));
+    cardDelivery.watch(chatSessionId, (_event, payload, verdict) => onCrisisEmergency(payload, verdict));
 
     return socket;
   }
@@ -1431,6 +1446,8 @@ export default function App() {
     // The cut call carried on here: for the record, it did not end on a screen.
     reportTakeoverScreen(voiceSessionId, 'continuation');
     endCauseRef.current.reset(); // the chat is a new session with its own ending
+    // The chat continues the cut call: it has seen the crisis if the call had.
+    crisisSeenRef.current.carry(voiceSessionId, outcome.sessionId);
     setSessionId(outcome.sessionId);
     setSessionType('chat');
     setSessionEndTime(null);
@@ -2465,6 +2482,10 @@ export default function App() {
       setSessionId(newSessionId);
       setSessionType('realtime');
     }
+    // A recovery call continues the call that was cut, and a return to voice
+    // continues its hand-off chat: each has seen the crisis if that one had.
+    if (recovery) crisisSeenRef.current.carry(moderationVoiceSessionIdRef.current, newSessionId);
+    crisisSeenRef.current.carry(resumeFromChat, newSessionId);
     pendingStartSessionRef.current = { id: newSessionId, kind: 'realtime' };
 
     // Set up session timer if duration limit exists
@@ -2978,7 +2999,7 @@ export default function App() {
           await fetch(`/api/sessions/${endingSessionId}/end`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: endRequestBody(endCause, {}, crisisActiveRef.current),
+            body: endRequestBody(endCause, {}, crisisSeenRef.current.seenIn(endingSessionId)),
           });
         } catch (error) {
           console.error('Failed to end session:', error);
@@ -3119,7 +3140,10 @@ export default function App() {
     const onCrisisEmergency = (data: { severity?: unknown } | undefined, verdict: CardVerdict) => {
       if (verdict === 'skip') return;
       if (verdict === 'reopen') return ensureCrisisCardOnScreen();
-      if (crisisEmergencyMarksCrisis(data)) crisisActiveRef.current = true;
+      if (crisisEmergencyMarksCrisis(data)) {
+        crisisActiveRef.current = true;
+        crisisSeenRef.current.mark(newSessionId);
+      }
       openingCrisisRef.current = true;
       setToolUI({ kind: 'resource', resourceType: 'all' });
       ensureCrisisCardOnScreen(CARD_RENDER_SETTLE_MS);
@@ -3379,7 +3403,11 @@ export default function App() {
     let ending: ResolvedEnding | null = null;
     const honest = surfacesRef.current.endingHeader;
     if (honest) {
-      ending = resolveEnding(await fetchSessionEnding(endedSessionId), cause, crisisActiveRef.current);
+      ending = resolveEnding(
+        await fetchSessionEnding(endedSessionId),
+        cause,
+        crisisSeenRef.current.seenIn(endedSessionId),
+      );
       const resolved = ending;
       setPostSessionData((prev) => (prev && prev.sessionId === endedSessionId ? { ...prev, ending: resolved } : prev));
     }
@@ -3449,7 +3477,7 @@ export default function App() {
           await fetch('/api/chat/end', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: endRequestBody(endCause, { sessionId }, crisisActiveRef.current),
+            body: endRequestBody(endCause, { sessionId }, crisisSeenRef.current.seenIn(sessionId)),
           });
         } catch (error) {
           console.error('Failed to end chat session:', error);
@@ -3555,7 +3583,7 @@ export default function App() {
             await fetch(`/api/sessions/${endedSessionId}/end`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: endRequestBody(endCause, {}, crisisActiveRef.current),
+              body: endRequestBody(endCause, {}, crisisSeenRef.current.seenIn(endedSessionId)),
             });
           } catch (error) {
             console.error('Failed to end session:', error);
@@ -3643,9 +3671,12 @@ export default function App() {
         type: 'application/json',
       });
       // `cause`: the participant closed or left the page (harness PRD P3).
-      const endBlob = new Blob([endRequestBody('page_closed', { sessionId }, crisisActiveRef.current)], {
-        type: 'application/json',
-      });
+      const endBlob = new Blob(
+        [endRequestBody('page_closed', { sessionId }, crisisSeenRef.current.seenIn(sessionId))],
+        {
+          type: 'application/json',
+        },
+      );
 
       // The recording's unsent tail goes first, before the /end that finalises
       // it, inside what the browser's 64 KiB beacon budget leaves after the
@@ -4441,7 +4472,10 @@ export default function App() {
               header={
                 surfaces.endingHeader ? (
                   <SessionEndingHeader
-                    ending={postSessionData.ending ?? placeholderEnding(crisisActiveRef.current)}
+                    ending={
+                      postSessionData.ending ??
+                      placeholderEnding(crisisSeenRef.current.seenIn(postSessionData.sessionId))
+                    }
                     crisisContact={crisisContact}
                   />
                 ) : undefined

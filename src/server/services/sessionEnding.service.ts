@@ -44,9 +44,10 @@
 //     restartEvidence below says exactly when the server may claim it), and a
 //     `monitoring_lost` ending carries the specific cause in its detail.
 //   - A lost or timed-out ending write is counted (utils/safetyWriteLoss.ts
-//     `session_ending`), retried in the background, and when it lands late an
-//     integrity event says so (`ending_recorded_late`, migration 160) and the
-//     row's detail carries `recorded_late`.
+//     `session_ending`) and retried in the background. When a retry is what
+//     created the row, an integrity event says so (`ending_recorded_late`,
+//     migration 160) and the row's detail carries `recorded_late`; a row that
+//     was already there is not called late.
 import { createLogger } from '../utils/logger.js';
 import {
   countPagesThatReachedOnCall,
@@ -387,6 +388,15 @@ interface EndingContext {
 
 const CAUSE_MAX_CHARS = 200;
 
+interface ComposedEnding {
+  row: UpsertSessionEndingInput;
+  /** What the session still owed (closeOutSafetyDebts), as put in the row. */
+  debts: Record<string, unknown>;
+  /** The evidence (or, for a recovery session, its incident) could not be
+   *  read: the row says less than the database would have. */
+  degraded: boolean;
+}
+
 /** Read what bears on the ending, classify it and compose the row. Never throws. */
 async function buildEnding(
   sessionId: string,
@@ -394,7 +404,7 @@ async function buildEnding(
   source: 'server' | 'client',
   detail: Record<string, unknown>,
   context: EndingContext,
-): Promise<UpsertSessionEndingInput> {
+): Promise<ComposedEnding> {
   // Started alongside the evidence read, so it adds no wait of its own.
   const notAssessedRead = readTurnsNotAssessed(sessionId);
   const evidence = await readEvidence(sessionId);
@@ -420,7 +430,7 @@ async function buildEnding(
   // turns have no assessment of their risk on record when it ends (audit
   // row 16, path b). Absent when it could not be counted, never 0.
   const notAssessed = await notAssessedRead;
-  return {
+  const row: UpsertSessionEndingInput = {
     sessionId,
     category: classified.category,
     reason: classified.reason,
@@ -445,6 +455,30 @@ async function buildEnding(
         : {}),
     },
   };
+  return { row, debts, degraded: safetyPathFrom(evidence, incidentHigh) === null };
+}
+
+/**
+ * The row for a retry. The first one is kept when it was composed from
+ * evidence that could be read. When it was not (a database outage takes the
+ * read down with the write), it is composed again from what can be read now,
+ * so a late row is not stored without its safety path, its vendor cut or its
+ * restart. What the session owed is kept from the first reading where the
+ * second no longer says (the first one closed it out).
+ */
+async function endingForRetry(lost: LostEndingWrite): Promise<ComposedEnding> {
+  if (lost.composed && !lost.composed.degraded) return lost.composed;
+  const fresh = await buildEnding(lost.sessionId, lost.reported, lost.source, lost.detail, lost.context);
+  const kept = Object.fromEntries(
+    Object.entries(lost.composed?.debts ?? {}).filter(
+      ([key, was]) => was !== 'unknown' && (fresh.debts[key] === undefined || fresh.debts[key] === 'unknown'),
+    ),
+  );
+  return {
+    ...fresh,
+    debts: { ...fresh.debts, ...kept },
+    row: { ...fresh.row, detail: { ...fresh.row.detail, ...kept } },
+  };
 }
 
 async function store(
@@ -454,10 +488,10 @@ async function store(
   detail: Record<string, unknown>,
   context: EndingContext = {},
 ): Promise<void> {
-  let input: UpsertSessionEndingInput | null = null;
+  let composed: ComposedEnding | null = null;
   try {
-    input = await buildEnding(sessionId, reported, source, detail, context);
-    await bounded(upsertSessionEnding(input), 'ending write');
+    composed = await buildEnding(sessionId, reported, source, detail, context);
+    await bounded(upsertSessionEnding(composed.row), 'ending write');
   } catch (err) {
     if (isMissingEndingsTable(err)) {
       noteMissingTable();
@@ -466,6 +500,8 @@ async function store(
     // LOUD and counted: this session now reads "why it ended was not
     // recorded" on every staff surface until the retry below lands.
     noteSafetyWriteLost('session_ending');
+    // One that timed out may still land: whether it did is what the retry
+    // finds out. Until then it counts as lost (unknown is not "written").
     log.error({ err, sessionId, reported }, 'could not record how a session ended; retrying in the background');
     retryLostEndingWrite({
       sessionId,
@@ -473,9 +509,10 @@ async function store(
       source,
       detail,
       context,
-      input,
+      composed,
       firstFailedAt: Date.now(),
       timedOut: err instanceof Error && /timed out/.test(err.message),
+      retryTimedOut: false,
       attempt: 0,
     });
   }
@@ -487,21 +524,24 @@ interface LostEndingWrite {
   source: 'server' | 'client';
   detail: Record<string, unknown>;
   context: EndingContext;
-  /** The row as first composed; null when composing it is what failed. */
-  input: UpsertSessionEndingInput | null;
+  /** The row as last composed; null when composing it is what failed. */
+  composed: ComposedEnding | null;
   firstFailedAt: number;
   timedOut: boolean;
+  /** An earlier RETRY ran out of time: a row marked late may be its work. */
+  retryTimedOut: boolean;
   attempt: number;
 }
 
 /**
  * The ending write failed or timed out. Try again in the background on
  * ENDING_WRITE_RETRY_DELAYS_MS; nothing waits for it. The write is the same
- * upsert (the first record stands), so a first attempt that did land after
- * its caller stopped waiting is not overwritten: it only gains the
- * `recorded_late` keys. When a retry lands, an integrity event says the
- * ending was recorded late and by how much. When none does, that is logged
- * and counted once more, and the session keeps reading "not recorded".
+ * upsert (the first record stands). A timed-out write is not cancelled, and
+ * another end path may have written meanwhile: when the row is already there
+ * it was not recorded late, so it is not marked and no event is written. Only
+ * a row a retry CREATED carries the `recorded_late` keys and an integrity
+ * event saying by how much. When no retry gets through, that is logged and
+ * counted once more, and the session keeps reading "not recorded".
  * Never throws.
  */
 function retryLostEndingWrite(lost: LostEndingWrite): void {
@@ -519,13 +559,15 @@ function retryLostEndingWrite(lost: LostEndingWrite): void {
     void (async () => {
       const attempt = lost.attempt + 1;
       try {
-        const input =
-          lost.input ?? (await buildEnding(lost.sessionId, lost.reported, lost.source, lost.detail, lost.context));
+        lost.composed = await endingForRetry(lost);
+        const input = lost.composed.row;
         const lateByMs = Date.now() - lost.firstFailedAt;
         const first = lost.timedOut ? 'write_timed_out' : 'write_failed';
         let landTimer: ReturnType<typeof setTimeout> | undefined;
+        let stored: Awaited<ReturnType<typeof upsertSessionEnding>>;
         try {
-          await Promise.race([
+          stored = await Promise.race([
+            // The late keys are kept only if this write creates the row.
             upsertSessionEnding({
               ...input,
               detail: {
@@ -537,19 +579,28 @@ function retryLostEndingWrite(lost: LostEndingWrite): void {
               },
             }),
             new Promise<never>((_, reject) => {
-              landTimer = setTimeout(
-                () => reject(new Error(`ending write retry timed out after ${ENDING_RETRY_IO_TIMEOUT_MS} ms`)),
-                ENDING_RETRY_IO_TIMEOUT_MS,
-              );
+              landTimer = setTimeout(() => {
+                lost.retryTimedOut = true;
+                reject(new Error(`ending write retry timed out after ${ENDING_RETRY_IO_TIMEOUT_MS} ms`));
+              }, ENDING_RETRY_IO_TIMEOUT_MS);
               if (typeof landTimer.unref === 'function') landTimer.unref();
             }),
           ]);
         } finally {
           clearTimeout(landTimer);
         }
+        const recordedLate =
+          stored?.inserted === true || (lost.retryTimedOut && stored?.detail?.recorded_late === true);
+        if (!recordedLate) {
+          log.info(
+            { sessionId: lost.sessionId, reason: stored?.reason ?? null, attempt },
+            'the record of how a session ended was already there; it is not marked late',
+          );
+          return;
+        }
         log.warn(
           { sessionId: lost.sessionId, reason: input.reason, lateByMs, attempt },
-          'how a session ended was recorded LATE (the first write was lost)',
+          'how a session ended was recorded LATE (the first write left no record)',
         );
         noteIntegrityEvent({
           sessionId: lost.sessionId,
@@ -781,7 +832,13 @@ export async function getSessionEnding(sessionId: string): Promise<SessionEnding
     screenReportedAt: row?.screen_reported_at ?? null,
     continuedIn,
     endedOnGenericMessage: row
-      ? endedOnGenericMessage({ category, reason, screen, continued: continuedIn !== null })
+      ? endedOnGenericMessage({
+          category,
+          reason,
+          screen,
+          continued: continuedIn !== null,
+          swept: row.detail?.reported_reason === 'abandoned',
+        })
       : 'unknown',
     facts: { teamAlerted, saved },
   };
@@ -818,6 +875,7 @@ export interface EndingsSummary {
     reason: string;
     screen: string | null;
     continued: boolean;
+    swept: boolean;
     sessions: number;
     endedOnGenericMessage: 'yes' | 'no' | 'unknown';
   }>;
@@ -854,6 +912,7 @@ export async function summarizeEndings(since: Date, until: Date = new Date()): P
       reason,
       screen: isEndScreen(r.screen) ? r.screen : null,
       continued: r.continued,
+      swept: r.swept,
     });
     summary.total += r.sessions;
     if (r.continued || reason === 'continued_in_voice') summary.continued += r.sessions;

@@ -15,11 +15,11 @@
 --                                   be screened and was shown all the same
 --                                   (services/outputContentGuard.service.ts)
 --   age_confirm_failed              the participant's words matched the
---                                   under-18 pattern screen and the
---                                   confirmation could not be obtained; the
---                                   session continued (services/
---                                   crisisPipeline.service.ts, routes/public/
---                                   chat.routes.ts)
+--                                   under-18 pattern screen and the check
+--                                   did not finish: no confirmation could be
+--                                   obtained, or handling its answer failed
+--                                   (services/ageConfirmFailure.ts; `reason`
+--                                   says which)
 --
 -- The new CHECK is built from the kinds the constraint ALREADY allows plus
 -- these three, not from a list written here: another migration that added its

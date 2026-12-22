@@ -381,16 +381,16 @@ describe.skipIf(!LIVE)('crisis card delivery in Postgres (migration 153)', () =>
     // used to be a final verdict nobody was told about. It now owes the
     // "cannot be confirmed" notice like the other alerting verdicts: open
     // until the notice is recorded as sent, and once only.
-    it('an older browser (legacy_client) owes its notice: open until sent, then settled', async () => {
+    it('an older browser (cannot_confirm) owes its notice: open until sent, then settled', async () => {
       const s = await session('legacy');
       const legacy = await card(s, 'high_risk', 'high', 60);
-      expect(await claimCardNotShown(legacy, 'legacy_client', LEASE_S)).toEqual({
+      expect(await claimCardNotShown(legacy, 'cannot_confirm', LEASE_S)).toEqual({
         outcome: 'claimed',
-        reason: 'legacy_client',
+        reason: 'cannot_confirm',
         first: true,
       });
       // Inside the lease nobody else takes it.
-      expect(await claimCardNotShown(legacy, 'legacy_client', LEASE_S)).toEqual({ outcome: 'settled' });
+      expect(await claimCardNotShown(legacy, 'cannot_confirm', LEASE_S)).toEqual({ outcome: 'settled' });
       // The send was never recorded (a crash): the sweep finds it again, with the SAME verdict.
       await q(
         `UPDATE crisis_resource_emits SET not_shown_alert_try_at = now() - interval '10 minutes' WHERE emit_key = $1`,
@@ -401,7 +401,7 @@ describe.skipIf(!LIVE)('crisis card delivery in Postgres (migration 153)', () =>
       );
       expect(await claimCardNotShown(legacy, 'participant_unreachable', LEASE_S)).toEqual({
         outcome: 'claimed',
-        reason: 'legacy_client',
+        reason: 'cannot_confirm',
         first: false,
       });
       expect(await markCardNotShownAlertSent(legacy)).toBe(true);
@@ -409,13 +409,40 @@ describe.skipIf(!LIVE)('crisis card delivery in Postgres (migration 153)', () =>
         `UPDATE crisis_resource_emits SET not_shown_alert_try_at = now() - interval '10 minutes' WHERE emit_key = $1`,
         [legacy],
       );
-      expect(await claimCardNotShown(legacy, 'legacy_client', LEASE_S)).toEqual({ outcome: 'settled' });
+      expect(await claimCardNotShown(legacy, 'cannot_confirm', LEASE_S)).toEqual({ outcome: 'settled' });
       expect(
         (await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000, LEASE_S))?.some((r) => r.emit_key === legacy),
       ).toBe(false);
       const [traced] = (await getTraceCrisisCards([s])) ?? [];
       expect(cardDeliveryStatus(traced)).toMatchObject({ state: 'unconfirmable' });
       expect(cardDeliveryStatus(traced).text).toContain('Staff were told at');
+    });
+
+    // Review of PR 198, item (d): before the notice existed the same finding
+    // was written as `legacy_client`, a final verdict. The deploy that adds the
+    // notice must not raise one for each such row of the last hour.
+    it('a row settled under the OLD rule (legacy_client, nobody told) is never taken up: no retroactive notice', async () => {
+      const s = await session('old_rule');
+      const old = await card(s, 'high_risk', 'high', 60);
+      const open = await card(s, 'high_risk', 'high', 60);
+      // As the older build left it: a verdict, an attempt stamp, no alert.
+      await q(
+        `UPDATE crisis_resource_emits
+            SET not_shown_at = now() - interval '40 seconds', not_shown_reason = 'legacy_client',
+                not_shown_alert_try_at = now() - interval '40 seconds'
+          WHERE emit_key = $1`,
+        [old],
+      );
+      const listed = ((await getOverdueUnshownHighCards(20_000, 60 * 60 * 1000, LEASE_S)) ?? []).map((r) => r.emit_key);
+      expect(listed).not.toContain(old);
+      // A card with no verdict yet is still settled, under the new rule.
+      expect(listed).toContain(open);
+      expect(await claimCardNotShown(old, 'cannot_confirm', LEASE_S)).toEqual({ outcome: 'settled' });
+      expect((await rowOf(old)).not_shown_reason).toBe('legacy_client');
+      const traced = (await getTraceCrisisCards([s])) ?? [];
+      const line = cardDeliveryStatus(traced.find((r) => r.emit_key === old) as (typeof traced)[number]);
+      expect(line.state).toBe('unconfirmable');
+      expect(line.text).not.toContain('Staff were told');
     });
 
     // Harness wave 4: a card below high that nobody confirmed gets a verdict

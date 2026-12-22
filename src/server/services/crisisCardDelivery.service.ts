@@ -17,7 +17,7 @@
 //   the "not shown" verdict  a HIGH card unconfirmed after
 //                          CARD_NOT_SHOWN_AFTER_MS: an integrity event and a
 //                          staff alert (also when the only browser in the
-//                          room cannot confirm: 'legacy_client')
+//                          room cannot confirm: 'cannot_confirm')
 //   the below-high verdict  a MEDIUM or vendor-stop card unconfirmed after
 //                          the same time: a verdict on its row for the trace,
 //                          no alert (settleBelowHigh)
@@ -1037,7 +1037,7 @@ async function harnessOrDemoFromSessionRow(sessionId: string): Promise<boolean |
  *     instances). While it cannot be read no verdict is written, until the
  *     card is CARD_ROOM_UNREADABLE_AFTER_MS old: then 'room_unreadable'.
  *   - A participant browser is in the room and none of them can confirm (a
- *     page loaded before display confirmation): 'legacy_client'. That
+ *     page loaded before display confirmation): 'cannot_confirm'. That
  *     browser shows the card exactly as it always did, but nothing can say
  *     it did, so staff get the "cannot be confirmed" notice, once (harness
  *     wave 4; before, this verdict was written and nobody was told).

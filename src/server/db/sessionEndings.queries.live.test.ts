@@ -132,6 +132,38 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
       expect(await queries.getSessionEndingRow(s)).toMatchObject({ reason: 'connection_lost', source: 'client' });
     });
 
+    it('a late record: the recorded_late keys stay on a row the retry created, and never reach a row that was there', async () => {
+      const late = {
+        recorded_late: true,
+        recorded_late_by_ms: 2_000,
+        recorded_late_first_attempt: 'write_timed_out',
+        recorded_late_attempts: 2,
+      };
+      const input = (sessionId: string, source: 'server' | 'client', detail: Record<string, unknown>) =>
+        ({
+          sessionId,
+          category: 'finished',
+          reason: source === 'server' ? 'duration_limit' : 'participant_ended',
+          source,
+          safetyPath: false,
+          detail,
+        }) as const;
+
+      const created = await makeSession('late_created');
+      const first = await queries.upsertSessionEnding(input(created, 'server', { server_reason: 'x', ...late }));
+      expect(first).toMatchObject({ inserted: true, detail: { server_reason: 'x', ...late } });
+      // The timed-out first attempt landing after it changes nothing about that.
+      const again = await queries.upsertSessionEnding(input(created, 'server', { server_reason: 'x' }));
+      expect(again).toMatchObject({ inserted: false, detail: { ...late } });
+
+      const onTime = await makeSession('late_on_time');
+      await queries.upsertSessionEnding(input(onTime, 'client', { client_cause: 'participant_ended' }));
+      const retried = await queries.upsertSessionEnding(input(onTime, 'server', { server_reason: 'x', ...late }));
+      // The existing rule (a server cause replaces a browser's) still holds.
+      expect(retried).toMatchObject({ inserted: false, source: 'server', reason: 'duration_limit' });
+      expect(retried?.detail).toEqual({ client_cause: 'participant_ended', server_reason: 'x' });
+    });
+
     it('the screen: first report stands, an unknown value is refused, no row means not recorded', async () => {
       const s = await makeSession('screen');
       expect(await service.recordEndScreen(s, 'legacy')).toBe(false); // no ending row yet
@@ -417,6 +449,14 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
       await service.recordEndScreen(honest, 'honest_paused');
       const silent = await makeSession('sum_silent');
       await service.recordClientEnding(silent, 'connection_lost');
+      // Swept, and renamed by the server from what it holds; and the same
+      // cause with a participant who was at the screen and reported nothing.
+      const swept = await makeSession('sum_swept');
+      const present = await makeSession('sum_present');
+      for (const id of [swept, present])
+        await action(id, 'external_api_called', { event: 'moderation_terminated_session' });
+      await service.recordServerEnding(swept, 'abandoned', { endedBy: 'system' });
+      await service.recordClientEnding(present, 'connection_lost');
       const demo = await makeSession('sum_demo');
       await q(`UPDATE therapy_sessions SET is_demo = TRUE WHERE session_id = $1`, [demo]);
       await service.recordClientEnding(demo, 'connection_lost');
@@ -429,6 +469,10 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
       expect(mine('legacy')).toMatchObject({ endedOnGenericMessage: 'yes' });
       expect(mine('honest_paused')).toMatchObject({ endedOnGenericMessage: 'no' });
       expect(mine(null)).toMatchObject({ endedOnGenericMessage: 'unknown' });
+      const cut = (wasSwept: boolean) =>
+        summary.groups.find((g) => g.reason === 'vendor_cut_content' && g.screen === null && g.swept === wasSwept);
+      expect(cut(true)).toMatchObject({ endedOnGenericMessage: 'no' });
+      expect(cut(false)).toMatchObject({ endedOnGenericMessage: 'unknown' });
       // Totals add up, and the demo session is left out of the legacy group.
       const { yes, no, unknown } = summary.endedOnGenericMessage;
       expect(yes + no + unknown).toBe(summary.total);

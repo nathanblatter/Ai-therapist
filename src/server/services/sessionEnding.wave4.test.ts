@@ -108,7 +108,7 @@ beforeEach(() => {
   _resetSafetyWriteLossForTests();
   _setProcessStartedAtForTests(BOOT);
   m.getEndingEvidence.mockResolvedValue(evidence());
-  m.upsertSessionEnding.mockResolvedValue(null);
+  m.upsertSessionEnding.mockResolvedValue({ inserted: true });
   m.getSessionEndingRow.mockResolvedValue(null);
 });
 afterEach(() => {
@@ -533,6 +533,107 @@ describe('(iv) a lost ending write is counted, retried, and recorded as late', (
     expect(m.noteIntegrityEvent).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'ending_recorded_late', reason: 'write_timed_out' }),
     );
+  });
+
+  it('evidence that was unreadable at the first attempt is read again: the late row carries what the database says', async () => {
+    vi.useFakeTimers({ now: BOOT + 3_600_000 });
+    _retryLostEndingWritesInTests([2_000]);
+    m.getEndingEvidence.mockRejectedValueOnce(new Error('db down'));
+    m.upsertSessionEnding.mockRejectedValueOnce(new Error('db down'));
+    m.getEndingEvidence.mockResolvedValue(
+      evidence({
+        crisisFlagged: true,
+        crisisSeverity: 'high',
+        vendorEvents: ['moderation_terminated_session'],
+        createdAt: new Date(BOOT - 600_000),
+        lastMessageAt: new Date(BOOT - 30_000),
+      }),
+    );
+    await recordServerEnding('s1', 'abandoned', { endedBy: 'system', seenByThisProcess: false });
+    // What the first attempt would have stored: the bare report.
+    expect(written(0)).toMatchObject({ category: 'unknown', reason: 'abandoned', safetyPath: null });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(written(1)).toMatchObject({
+      category: 'handed_to_person',
+      reason: 'vendor_cut_content',
+      source: 'server',
+      safetyPath: true,
+    });
+    expect(written(1).detail).toMatchObject({
+      reported_reason: 'abandoned',
+      reason_replaced_because: 'vendor_evidence',
+      spanned_server_restart: true,
+      recorded_late: true,
+    });
+    expect(written(1).detail).not.toHaveProperty('risk_state_unreadable_at_end');
+  });
+
+  it('the same for a restart: the inference is made on the retry', async () => {
+    vi.useFakeTimers({ now: BOOT + 3_600_000 });
+    _retryLostEndingWritesInTests([2_000]);
+    m.getEndingEvidence.mockRejectedValueOnce(new Error('db down'));
+    m.upsertSessionEnding.mockRejectedValueOnce(new Error('db down'));
+    m.getEndingEvidence.mockResolvedValue(
+      evidence({ createdAt: new Date(BOOT - 600_000), lastMessageAt: new Date(BOOT - 30_000) }),
+    );
+    await recordServerEnding('s1', 'abandoned', { endedBy: 'system', seenByThisProcess: false });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(written(1)).toMatchObject({ reason: 'server_restarted', safetyPath: false });
+  });
+
+  it('a rebuilt row keeps what the first reading knew the session owed; evidence that WAS readable is not read again', async () => {
+    vi.useFakeTimers({ now: BOOT + 3_600_000 });
+    _retryLostEndingWritesInTests([2_000]);
+    const debts = vi.mocked((await import('./sessionSafetyDebts.service.js')).closeOutSafetyDebts);
+    debts.mockResolvedValueOnce({ ladder: 'incomplete', safety_steers_never_injected: 'unknown' });
+    debts.mockResolvedValueOnce({ ladder: 'unknown', safety_steers_never_injected: 2 });
+    m.getEndingEvidence.mockRejectedValueOnce(new Error('db down'));
+    m.upsertSessionEnding.mockRejectedValueOnce(new Error('db down'));
+    await recordServerEnding('s1', 'duration_limit', { endedBy: 'system' });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(written(1).detail).toMatchObject({ ladder: 'incomplete', safety_steers_never_injected: 2 });
+    expect(m.getEndingEvidence).toHaveBeenCalledTimes(2);
+
+    m.getEndingEvidence.mockClear();
+    m.upsertSessionEnding.mockClear();
+    m.upsertSessionEnding.mockRejectedValueOnce(new Error('db down'));
+    await recordServerEnding('s2', 'duration_limit', { endedBy: 'system' });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(m.upsertSessionEnding).toHaveBeenCalledTimes(2);
+    expect(m.getEndingEvidence).toHaveBeenCalledTimes(1);
+  });
+
+  it('the row is already there (the timed-out write landed, or another end path wrote it on time): no late event, no further retry', async () => {
+    vi.useFakeTimers({ now: BOOT + 3_600_000 });
+    _retryLostEndingWritesInTests([2_000, 2_000]);
+    m.upsertSessionEnding.mockReturnValueOnce(new Promise(() => {}));
+    m.upsertSessionEnding.mockResolvedValue({ inserted: false, reason: 'participant_ended', detail: {} });
+    const recording = recordClientEnding('s1', 'participant_ended');
+    await vi.advanceTimersByTimeAsync(ENDING_IO_TIMEOUT_MS);
+    await recording;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(m.upsertSessionEnding).toHaveBeenCalledTimes(2);
+    expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+  });
+
+  it('a RETRY that ran out of time and landed all the same is still reported late, once', async () => {
+    vi.useFakeTimers({ now: BOOT + 3_600_000 });
+    _retryLostEndingWritesInTests([2_000, 2_000]);
+    m.upsertSessionEnding.mockRejectedValueOnce(new Error('db down'));
+    m.upsertSessionEnding.mockReturnValueOnce(new Promise(() => {}));
+    m.upsertSessionEnding.mockResolvedValue({
+      inserted: false,
+      reason: 'duration_limit',
+      detail: { recorded_late: true, recorded_late_by_ms: 2_000 },
+    });
+    await recordServerEnding('s1', 'duration_limit', { endedBy: 'system' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(m.upsertSessionEnding).toHaveBeenCalledTimes(3);
+    expect(m.noteIntegrityEvent).toHaveBeenCalledTimes(1);
+    expect(m.noteIntegrityEvent.mock.calls[0][0]).toMatchObject({
+      kind: 'ending_recorded_late',
+      reason: 'write_failed',
+    });
   });
 
   it('every retry fails: counted once more, never an integrity event that claims it landed, never thrown', async () => {

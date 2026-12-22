@@ -15,6 +15,7 @@ const {
   nameSessionMock,
   insightsMock,
   serverEndSessionMock,
+  noteAgeConfirmFailedMock,
 } = vi.hoisted(() => ({
   createMock: vi.fn(),
   recordLlmUsageMock: vi.fn().mockResolvedValue(undefined),
@@ -28,7 +29,9 @@ const {
   nameSessionMock: vi.fn().mockResolvedValue(undefined),
   insightsMock: vi.fn().mockResolvedValue(undefined),
   serverEndSessionMock: vi.fn().mockResolvedValue(true),
+  noteAgeConfirmFailedMock: vi.fn(),
 }));
+vi.mock('./ageConfirmFailure.js', () => ({ noteAgeConfirmFailed: noteAgeConfirmFailedMock }));
 
 vi.mock('../config/secrets.js', () => ({ getOpenAIKey: vi.fn().mockResolvedValue('test-key') }));
 vi.mock('openai', () => ({
@@ -188,6 +191,47 @@ describe('handleConfirmedMinor — shared actions', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// Review of PR 198, F2: this function swallows its own failures, so a
+// confirmed minor whose session was not ended left a log line only.
+describe('handleConfirmedMinor: a failure part-way is recorded as what it is', () => {
+  const REASON = 'minor_confirmed_handling_failed';
+
+  it('chat: the status write fails, so the session is not ended: recorded, not thrown', async () => {
+    updateSessionStatusMock.mockRejectedValueOnce(new Error('db down'));
+    await expect(
+      handleConfirmedMinor({ sessionId: 'chat_1', messageId: 5, channel: 'chat', statedAge: 15 }),
+    ).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(noteAgeConfirmFailedMock).toHaveBeenCalledTimes(1));
+    expect(noteAgeConfirmFailedMock).toHaveBeenCalledWith({ sessionId: 'chat_1', channel: 'chat', reason: REASON });
+  });
+
+  it('voice: a failure before the end is scheduled is recorded', async () => {
+    logInterventionActionMock.mockRejectedValueOnce(new Error('db down'));
+    await handleConfirmedMinor({ sessionId: 'sess-1', messageId: 5, channel: 'realtime', statedAge: 15 });
+    await vi.waitFor(() => expect(noteAgeConfirmFailedMock).toHaveBeenCalledTimes(1));
+    expect(noteAgeConfirmFailedMock).toHaveBeenCalledWith({ sessionId: 'sess-1', channel: 'voice', reason: REASON });
+  });
+
+  it('voice: the forced end after the grace fails: recorded then', async () => {
+    vi.useFakeTimers();
+    try {
+      serverEndSessionMock.mockRejectedValueOnce(new Error('db down'));
+      await handleConfirmedMinor({ sessionId: 'sess-1', messageId: 5, channel: 'realtime', statedAge: 15 });
+      expect(noteAgeConfirmFailedMock).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60 * 1000);
+      await vi.waitFor(() => expect(noteAgeConfirmFailedMock).toHaveBeenCalledTimes(1));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('handled without a failure: nothing is recorded', async () => {
+    await handleConfirmedMinor({ sessionId: 'chat_1', messageId: 5, channel: 'chat', statedAge: 15 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(noteAgeConfirmFailedMock).not.toHaveBeenCalled();
   });
 });
 

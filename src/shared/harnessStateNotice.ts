@@ -88,9 +88,35 @@ export const HARNESS_STATE_STATUSES = {
     alarming: true,
     line: "UNDER-18 CHECK NOT COMPLETED: the participant's words matched the age screen and the confirmation could not be obtained. The session was NOT ended and continues. On-call NOT paged. Review the transcript.",
   },
+  // The confirmation DID answer and something after it failed. Two cases,
+  // and neither line says the confirmation was missing or what became of the
+  // session: the server adds a sentence about the session's status, read at
+  // that moment, to the event's own message (AGE_SESSION_STATUS_SENTENCES).
+  age_check_handling_failed: {
+    topic: 'eligibility',
+    alarming: true,
+    line: "UNDER-18 CHECK: HANDLING FAILED. The participant's words matched the age screen and the confirmation ran; it did not confirm a minor with enough confidence to end the session, and handling that result failed part-way. This notice does not page the on-call. Review the transcript.",
+  },
+  age_minor_handling_failed: {
+    topic: 'eligibility',
+    alarming: true,
+    line: 'UNDER-18 CONFIRMED, HANDLING FAILED. The age confirmation found that the participant is under 18, and ending the session for it failed part-way. This is more serious than a check that could not be completed. This notice does not page the on-call. Open the session now and end it if it is still running.',
+  },
 } as const satisfies Record<string, StatusFacts>;
 
 export type HarnessStateStatus = keyof typeof HARNESS_STATE_STATUSES;
+
+/**
+ * What the server read about the session when an age check's handling
+ * failed, in fixed words. Appended to the notice's message (never to the
+ * fixed line, which claims nothing about it).
+ */
+export const AGE_SESSION_STATUS_SENTENCES = {
+  ended: 'The session is recorded as ENDED.',
+  not_ended: 'The session is NOT recorded as ended and may be continuing.',
+  unknown: 'Whether the session was ended could NOT be read.',
+} as const;
+export type AgeSessionStatus = keyof typeof AGE_SESSION_STATUS_SENTENCES;
 
 export function isHarnessStateStatus(value: unknown): value is HarnessStateStatus {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(HARNESS_STATE_STATUSES, value);
