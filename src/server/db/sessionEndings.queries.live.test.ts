@@ -164,6 +164,111 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
       expect(retried?.detail).toEqual({ client_cause: 'participant_ended', server_reason: 'x' });
     });
 
+    describe('a retry with readable evidence meets its own first attempt, composed blind and landed late', () => {
+      const put = (
+        sessionId: string,
+        over: Partial<Parameters<typeof queries.upsertSessionEnding>[0]> = {},
+      ): ReturnType<typeof queries.upsertSessionEnding> =>
+        queries.upsertSessionEnding({
+          sessionId,
+          category: 'unknown',
+          reason: 'abandoned',
+          source: 'server',
+          safetyPath: null,
+          detail: { server_reason: 'abandoned', ladder: 'unknown' },
+          ...over,
+        });
+      const readable = {
+        category: 'paused_our_side',
+        reason: 'vendor_cut_content',
+        safetyPath: false,
+        detail: { server_reason: 'abandoned', reported_reason: 'abandoned', recorded_late: true },
+        replacesUnreadableFrom: 'server',
+      } as const;
+
+      it('reason, category, safety path and detail move together; what a browser added since is kept; not marked late', async () => {
+        const s = await makeSession('blind');
+        await put(s);
+        await put(s, { source: 'client', reason: 'connection_lost', detail: { client_cause: 'connection_lost' } });
+        const row = await put(s, readable);
+        expect(row).toMatchObject({
+          inserted: false,
+          category: 'paused_our_side',
+          reason: 'vendor_cut_content',
+          source: 'server',
+          safety_path: false,
+        });
+        expect(row?.detail).toEqual({
+          server_reason: 'abandoned',
+          reported_reason: 'abandoned',
+          client_cause: 'connection_lost',
+        });
+        // Once readable, it is an ordinary first record: nothing takes it again.
+        const again = await put(s, { ...readable, category: 'finished', reason: 'duration_limit' });
+        expect(again).toMatchObject({ reason: 'vendor_cut_content', category: 'paused_our_side' });
+      });
+
+      it('a browser report moves the same way', async () => {
+        const s = await makeSession('blind_client');
+        const mine = {
+          source: 'client',
+          reason: 'participant_ended',
+          detail: { client_cause: 'participant_ended' },
+        } as const;
+        await put(s, { ...mine, category: 'finished' });
+        const row = await put(s, {
+          ...mine,
+          category: 'handed_to_person',
+          safetyPath: true,
+          replacesUnreadableFrom: 'client',
+        });
+        expect(row).toMatchObject({ category: 'handed_to_person', safety_path: true, source: 'client' });
+      });
+
+      it('a blind row on the safety path (a crisis was known) never leaves it; a readable high drops only the "unreadable" note', async () => {
+        const known = {
+          category: 'handed_to_person',
+          safetyPath: true,
+          detail: {
+            server_reason: 'abandoned',
+            safety_path_from: 'server_memory',
+            risk_state_unreadable_at_end: true,
+          },
+        } as const;
+        const low = await makeSession('blind_known');
+        await put(low, known);
+        const kept = await put(low, readable);
+        expect(kept).toMatchObject({ category: 'handed_to_person', reason: 'vendor_cut_content', safety_path: true });
+        expect(kept?.detail).toMatchObject({ safety_path_from: 'server_memory', reported_reason: 'abandoned' });
+        const high = await makeSession('blind_known_high');
+        await put(high, known);
+        const confirmed = await put(high, { ...readable, category: 'handed_to_person', safetyPath: true });
+        expect(confirmed).toMatchObject({ category: 'handed_to_person', safety_path: true });
+        expect(confirmed?.detail).toEqual({ server_reason: 'abandoned', reported_reason: 'abandoned' });
+      });
+
+      it('nothing else changes about which row wins: a readable row, another path\u2019s report, and a retry that did not read again', async () => {
+        const good = await makeSession('blind_good');
+        await put(good, { safetyPath: false });
+        expect(await put(good, readable)).toMatchObject({ reason: 'abandoned', category: 'unknown' });
+
+        const other = await makeSession('blind_other');
+        await put(other, {
+          category: 'finished',
+          reason: 'duration_limit',
+          detail: { server_reason: 'duration_limit' },
+        });
+        expect(await put(other, readable)).toMatchObject({ reason: 'duration_limit', category: 'finished' });
+
+        const plain = await makeSession('blind_plain');
+        await put(plain);
+        expect(await put(plain, { ...readable, replacesUnreadableFrom: undefined })).toMatchObject({
+          reason: 'abandoned',
+          category: 'unknown',
+        });
+      });
+    });
+
     it('the screen: first report stands, an unknown value is refused, no row means not recorded', async () => {
       const s = await makeSession('screen');
       expect(await service.recordEndScreen(s, 'legacy')).toBe(false); // no ending row yet

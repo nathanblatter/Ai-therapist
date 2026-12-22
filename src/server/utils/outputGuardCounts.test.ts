@@ -58,6 +58,20 @@ describe('outputGuardFailureSnapshot', () => {
     expect(later.detail).toContain('voice_screen_failed: 1');
   });
 
+  it('an hour with none ends the run: `since` and its count start again, the total since the process started does not', () => {
+    noteOutputGuardFailure('voice_screen_failed', T0);
+    noteOutputGuardFailure('voice_screen_failed', T0 + OUTPUT_GUARD_FAILURE_WINDOW_MS); // still the same run
+    expect(outputGuardFailureSnapshot(T0 + OUTPUT_GUARD_FAILURE_WINDOW_MS).since).toBe('2026-12-22T10:00:00.000Z');
+    const next = T0 + 5 * OUTPUT_GUARD_FAILURE_WINDOW_MS;
+    noteOutputGuardFailure('voice_screen_failed', next);
+    expect(outputGuardFailureSnapshot(next + 1_000)).toMatchObject({
+      status: 'degraded',
+      since: '2026-12-22T15:00:00.000Z',
+      detail: 'voice_screen_failed: 1 since 2026-12-22T15:00:00.000Z',
+      voiceScreensFailed: 3,
+    });
+  });
+
   it('carries counts and times only', () => {
     noteOutputGuardFailure('unscreened_crisis_reply', T0);
     expect(JSON.stringify(outputGuardFailureSnapshot(T0))).not.toMatch(/session|sess_|text/i);

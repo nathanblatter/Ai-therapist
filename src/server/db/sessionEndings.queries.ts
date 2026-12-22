@@ -40,6 +40,12 @@ export interface UpsertSessionEndingInput {
   source: 'server' | 'client';
   safetyPath: boolean | null;
   detail: Record<string, unknown>;
+  /**
+   * A retry composed from evidence that COULD be read, when the first attempt
+   * could not read it: who reported the ending. If that first attempt landed
+   * after all, this row takes its place (see upsertSessionEnding).
+   */
+  replacesUnreadableFrom?: 'server' | 'client';
 }
 
 /** The detail keys of a row a background retry created. */
@@ -64,19 +70,37 @@ export type StoredSessionEnding = SessionEndingRow & { inserted: boolean };
  * it created: a row that was already there was written by somebody else, or by
  * the first attempt landing after its caller stopped waiting, and is not a
  * late record. Decided inside the statement, so no write can land in between.
+ *
+ * `replacesUnreadableFrom`: the same report, composed again from readable
+ * evidence, meets its own first attempt that had been composed blind (same
+ * reporter, same reported cause, risk unreadable). Then reason, category,
+ * safety path and detail move together to the new reading, instead of the
+ * new detail landing beside the old reason. A first attempt that was on the
+ * safety path because this process or the browser knew of a crisis stays on
+ * it, with its category. No other row is ever replaced this way.
  */
 export async function upsertSessionEnding(input: UpsertSessionEndingInput): Promise<StoredSessionEnding | null> {
+  const retakes = `($8::text IS NOT NULL
+         AND session_endings.source = $8::text
+         AND (session_endings.detail -> $9::text) IS NOT DISTINCT FROM (EXCLUDED.detail -> $9::text)
+         AND (session_endings.safety_path IS NULL OR session_endings.detail ? 'risk_state_unreadable_at_end'))`;
+  const serverOverBrowser = `(session_endings.source = 'client' AND EXCLUDED.source = 'server')`;
   const result = await pool.query<StoredSessionEnding>(
     `INSERT INTO session_endings (session_id, category, reason, source, safety_path, detail)
      VALUES ($1, $2, $3, $4, $5, $6::jsonb)
      ON CONFLICT (session_id) DO UPDATE SET
-       category = CASE WHEN session_endings.source = 'client' AND EXCLUDED.source = 'server'
+       category = CASE WHEN ${retakes} AND session_endings.safety_path IS TRUE THEN session_endings.category
+                       WHEN ${retakes} OR ${serverOverBrowser}
                        THEN EXCLUDED.category ELSE session_endings.category END,
-       reason = CASE WHEN session_endings.source = 'client' AND EXCLUDED.source = 'server'
+       reason = CASE WHEN ${retakes} OR ${serverOverBrowser}
                      THEN EXCLUDED.reason ELSE session_endings.reason END,
        safety_path = COALESCE(session_endings.safety_path, EXCLUDED.safety_path),
-       detail = (EXCLUDED.detail - $7::text[]) || session_endings.detail,
-       source = CASE WHEN session_endings.source = 'client' AND EXCLUDED.source = 'server'
+       detail = CASE WHEN ${retakes}
+                     THEN (session_endings.detail - $10::text[]
+                             - CASE WHEN EXCLUDED.safety_path IS TRUE THEN $11::text[] ELSE '{}'::text[] END)
+                          || (EXCLUDED.detail - $7::text[])
+                     ELSE (EXCLUDED.detail - $7::text[]) || session_endings.detail END,
+       source = CASE WHEN ${serverOverBrowser}
                      THEN 'server' ELSE session_endings.source END
      RETURNING *, (xmax = 0) AS inserted`,
     [
@@ -87,6 +111,11 @@ export async function upsertSessionEnding(input: UpsertSessionEndingInput): Prom
       input.safetyPath,
       JSON.stringify(input.detail),
       [...RECORDED_LATE_KEYS],
+      input.replacesUnreadableFrom ?? null,
+      input.replacesUnreadableFrom === 'client' ? 'client_cause' : 'server_reason',
+      // What the blind attempt wrote as unknown; the new reading says it or leaves it out.
+      ['ladder', 'safety_steers_never_injected'],
+      ['safety_path_from', 'risk_state_unreadable_at_end'],
     ],
   );
   return result.rows[0] ?? null;

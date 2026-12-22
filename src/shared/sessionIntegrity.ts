@@ -161,7 +161,7 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *   age_confirm_failed            the under-18 pattern screen matched and the
  *                                 check did not finish (migration 160; reason:
  *                                 confirm_error = no confirmation could be
- *                                 obtained and the session continued;
+ *                                 obtained and the check did not end the session;
  *                                 handling_error = it answered, not a minor,
  *                                 and what followed failed;
  *                                 minor_confirmed_handling_failed = it found a
@@ -216,7 +216,7 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   gate_state_unknown_view: 'Served to a researcher not on duty while its crisis state was unreadable',
   ending_recorded_late: 'How the session ended was recorded late',
   output_unscreened_crisis_reply: 'Assistant reply on a crisis turn shown without an output screen',
-  age_confirm_failed: 'Under-18 check could not be confirmed; the session continued',
+  age_confirm_failed: 'Under-18 check could not be confirmed',
 };
 
 const REASON_LABEL: Record<string, string> = {

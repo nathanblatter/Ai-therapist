@@ -81,17 +81,19 @@ export const HARNESS_STATE_STATUSES = {
     line: 'This session ended with the structured risk check it required not complete. On-call NOT paged. Review the session.',
   },
   // The age gate (services/ageConfirmFailure.ts): the pattern screen matched
-  // and the confirmation could not be obtained. The session continues by
-  // design; this is so a person reads the transcript.
+  // and the confirmation could not be obtained. This alone does not end the
+  // session; the notice is so a person reads the transcript. No line here
+  // says what became of the session or whether anybody was paged (the crisis
+  // pipeline may have paged for the same words): the server adds a sentence
+  // about the session's status, read at that moment, to the event's own
+  // message (AGE_SESSION_STATUS_SENTENCES).
   age_confirm_failed: {
     topic: 'eligibility',
     alarming: true,
-    line: "UNDER-18 CHECK NOT COMPLETED: the participant's words matched the age screen and the confirmation could not be obtained. The session was NOT ended and continues. On-call NOT paged. Review the transcript.",
+    line: "UNDER-18 CHECK NOT COMPLETED: the participant's words matched the age screen and the confirmation could not be obtained. This notice does not page the on-call. Review the transcript.",
   },
   // The confirmation DID answer and something after it failed. Two cases,
-  // and neither line says the confirmation was missing or what became of the
-  // session: the server adds a sentence about the session's status, read at
-  // that moment, to the event's own message (AGE_SESSION_STATUS_SENTENCES).
+  // and neither line says the confirmation was missing.
   age_check_handling_failed: {
     topic: 'eligibility',
     alarming: true,

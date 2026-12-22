@@ -477,7 +477,13 @@ async function endingForRetry(lost: LostEndingWrite): Promise<ComposedEnding> {
   return {
     ...fresh,
     debts: { ...fresh.debts, ...kept },
-    row: { ...fresh.row, detail: { ...fresh.row.detail, ...kept } },
+    row: {
+      ...fresh.row,
+      detail: { ...fresh.row.detail, ...kept },
+      // The blind attempt may have landed after its caller stopped waiting:
+      // then this reading takes its place as a whole.
+      ...(fresh.degraded ? {} : { replacesUnreadableFrom: lost.source }),
+    },
   };
 }
 

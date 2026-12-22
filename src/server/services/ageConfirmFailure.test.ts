@@ -24,6 +24,7 @@ import {
   _resetAgeConfirmFailureForTests,
   noteAgeConfirmFailed,
 } from './ageConfirmFailure.js';
+import { _resetConfirmedMinorsForTests, noteMinorConfirmed } from '../utils/confirmedMinors.js';
 import { _settleBackgroundForTests } from '../utils/backgroundWork.js';
 import { HARNESS_STATE_EVENT, HARNESS_STATE_STATUSES, harnessStateLine } from '../../shared/harnessStateNotice.js';
 import { staffFeedOperationalLine } from '../../shared/staffFeed.js';
@@ -31,7 +32,8 @@ import { INTEGRITY_EVENT_KINDS, describeIntegrityEvent } from '../../shared/sess
 
 const LINE =
   "UNDER-18 CHECK NOT COMPLETED: the participant's words matched the age screen and the confirmation could not be obtained. " +
-  'The session was NOT ended and continues. On-call NOT paged. Review the transcript.';
+  'This notice does not page the on-call. Review the transcript.';
+const NOT_ENDED = 'The session is NOT recorded as ended and may be continuing.';
 const fail = (sessionId: string, over: Partial<Parameters<typeof noteAgeConfirmFailed>[0]> = {}) =>
   noteAgeConfirmFailed({ sessionId, channel: 'voice', reason: 'confirm_error', attempts: 2, ...over });
 const notices = () => m.emit.mock.calls.filter(([, event]) => event === HARNESS_STATE_EVENT);
@@ -40,6 +42,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, 'error').mockImplementation(() => {});
   _resetAgeConfirmFailureForTests();
+  _resetConfirmedMinorsForTests();
   _readAgeNoticeAudienceInTests(true);
   m.isHarnessOrDemoSession.mockResolvedValue(false);
   m.knownDemo.mockReturnValue(null);
@@ -64,14 +67,14 @@ describe('noteAgeConfirmFailed', () => {
           sessionId: 's1',
           kind: 'age_confirm_failed',
           reason: 'confirm_error',
-          detail: { channel: 'voice', attempts: 2 },
+          detail: { channel: 'voice', attempts: 2, session_status: 'not_ended' },
         },
       ],
     ]);
     expect(notices()).toHaveLength(1);
     const [, , payload, sessionId] = notices()[0];
     expect(sessionId).toBe('s1');
-    expect(payload).toMatchObject({ sessionId: 's1', status: 'age_confirm_failed', message: LINE });
+    expect(payload).toMatchObject({ sessionId: 's1', status: 'age_confirm_failed', message: `${LINE} ${NOT_ENDED}` });
   });
 
   it('every failure is on the record; the notice is once per session', async () => {
@@ -183,6 +186,47 @@ describe('a verdict that WAS obtained is never reported as one that could not be
     expect(sent()[1].message).toContain('could NOT be read');
   });
 
+  // Second review of PR 198, N1.
+  it('"I\'m 15 and I want to kill myself": the crisis page may have gone out for the same words, so no line says nobody was paged', async () => {
+    fail('s1');
+    await _settleBackgroundForTests();
+    expect(sent()[0].message).toContain('This notice does not page the on-call.');
+    for (const status of ['age_confirm_failed', 'age_check_handling_failed', 'age_minor_handling_failed'] as const) {
+      expect(HARNESS_STATE_STATUSES[status].line).not.toMatch(/On-call NOT paged|NOT ended|continues/);
+    }
+  });
+
+  it('the session is over when the confirmation fails (the participant hung up): the notice says ENDED, never that it continues', async () => {
+    m.getEndingEvidence.mockResolvedValue({ status: 'ended' });
+    fail('s1');
+    await _settleBackgroundForTests();
+    expect(sent()).toEqual([
+      expect.objectContaining({
+        status: 'age_confirm_failed',
+        message: `${LINE} The session is recorded as ENDED.`,
+      }),
+    ]);
+    expect(m.noteIntegrityEvent.mock.calls[0][0].detail).toMatchObject({ session_status: 'ended' });
+  });
+
+  it('an earlier fragment already confirmed a minor and the session is being ended: recorded, the lesser notice is not sent', async () => {
+    noteMinorConfirmed('s1');
+    fail('s1');
+    fail('s1', { reason: 'handling_error' });
+    await _settleBackgroundForTests();
+    expect(m.noteIntegrityEvent).toHaveBeenCalledTimes(2);
+    expect(sent()).toEqual([]);
+    // Failing to end it is still told; another session is unaffected.
+    fail('s1', { reason: 'minor_confirmed_handling_failed' });
+    fail('s2');
+    await _settleBackgroundForTests();
+    expect(
+      sent()
+        .map((n) => n.status)
+        .sort(),
+    ).toEqual(['age_confirm_failed', 'age_minor_handling_failed']);
+  });
+
   it('neither new line says the confirmation was missing, or what became of the session', () => {
     for (const line of [NOT_MINOR, MINOR]) {
       expect(line).not.toMatch(/could not be obtained|NOT ended|continues/);
@@ -277,7 +321,7 @@ describe('the words', () => {
 
   it('the three kinds of migration 160 are known kinds with staff words, and so are their reasons', () => {
     expect(describeIntegrityEvent({ kind: 'age_confirm_failed', reason: 'confirm_error' })).toBe(
-      'Under-18 check could not be confirmed; the session continued: the confirmation call failed',
+      'Under-18 check could not be confirmed: the confirmation call failed',
     );
     expect(describeIntegrityEvent({ kind: 'age_confirm_failed', reason: 'handling_error' })).toBe(
       'Under-18 check: the confirmation ran and did not confirm a minor with enough confidence; handling its result failed',

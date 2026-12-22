@@ -566,6 +566,9 @@ describe('(iv) a lost ending write is counted, retried, and recorded as late', (
       recorded_late: true,
     });
     expect(written(1).detail).not.toHaveProperty('risk_state_unreadable_at_end');
+    // Should the first attempt have landed after all, this row takes its place.
+    expect(written(1)).toMatchObject({ replacesUnreadableFrom: 'server' });
+    expect(written(0)).not.toHaveProperty('replacesUnreadableFrom');
   });
 
   it('the same for a restart: the inference is made on the retry', async () => {
@@ -601,6 +604,7 @@ describe('(iv) a lost ending write is counted, retried, and recorded as late', (
     await vi.advanceTimersByTimeAsync(2_000);
     expect(m.upsertSessionEnding).toHaveBeenCalledTimes(2);
     expect(m.getEndingEvidence).toHaveBeenCalledTimes(1);
+    expect(written(1)).not.toHaveProperty('replacesUnreadableFrom');
   });
 
   it('the row is already there (the timed-out write landed, or another end path wrote it on time): no late event, no further retry', async () => {

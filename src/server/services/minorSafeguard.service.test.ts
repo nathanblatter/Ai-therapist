@@ -55,6 +55,7 @@ vi.mock('./sessionLifecycle.service.js', () => ({ serverEndSession: serverEndSes
 // Why the session ended is recorded (harness PRD P3); not under test here.
 vi.mock('./sessionEnding.service.js', () => ({ recordServerEnding: vi.fn(async () => undefined) }));
 
+const { _resetConfirmedMinorsForTests, minorConfirmedHere } = await import('../utils/confirmedMinors.js');
 const {
   detectMinorDisclosurePatterns,
   confirmMinorDisclosure,
@@ -191,6 +192,22 @@ describe('handleConfirmedMinor — shared actions', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// Second review of PR 198, N1: what services/ageConfirmFailure.ts asks.
+describe('a confirmed verdict is remembered for the session', () => {
+  it.each([
+    [{ is_minor: true, confidence: 'high' }, true],
+    [{ is_minor: true, confidence: 'medium' }, true],
+    [{ is_minor: true, confidence: 'low' }, false],
+    [{ is_minor: false, confidence: 'high' }, false],
+  ])('%j: %s', async (verdict, remembered) => {
+    _resetConfirmedMinorsForTests();
+    createMock.mockResolvedValue(llmResponse({ stated_age: 15, reasoning: 'x', ...verdict }));
+    await confirmMinorDisclosure("I'm 15", [], 's_verdict');
+    expect(minorConfirmedHere('s_verdict')).toBe(remembered);
+    expect(minorConfirmedHere('s_other')).toBe(false);
   });
 });
 

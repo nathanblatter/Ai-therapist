@@ -21,6 +21,7 @@ import { getOpenAIKey } from '../config/secrets.js';
 import { recordLlmUsage } from '../db/index.js';
 import { createLogger } from '../utils/logger.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
+import { noteMinorConfirmed } from '../utils/confirmedMinors.js';
 
 const log = createLogger('minorSafeguard');
 
@@ -170,6 +171,9 @@ export async function confirmMinorDisclosure(
     : 'low';
   const statedAge =
     typeof parsed.stated_age === 'number' && Number.isFinite(parsed.stated_age) ? parsed.stated_age : null;
+
+  // The same test the callers end a session on.
+  if (parsed.is_minor === true && confidence !== 'low') noteMinorConfirmed(sessionId);
 
   return {
     isMinor: parsed.is_minor === true,

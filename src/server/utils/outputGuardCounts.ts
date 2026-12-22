@@ -23,6 +23,9 @@ export type OutputGuardFailure = (typeof OUTPUT_GUARD_FAILURES)[number];
 export const OUTPUT_GUARD_FAILURE_WINDOW_MS = 60 * 60 * 1000;
 
 interface Count {
+  /** Since the process started. */
+  total: number;
+  /** In the current run: since `firstAt`. An hour with none starts a new one. */
   count: number;
   firstAt: number;
   lastAt: number;
@@ -40,11 +43,12 @@ export function _resetOutputGuardCountsForTests(): void {
 export function noteOutputGuardFailure(kind: OutputGuardFailure, now: number = Date.now()): void {
   try {
     const had = counts.get(kind);
-    if (had) {
+    if (had && now - had.lastAt <= OUTPUT_GUARD_FAILURE_WINDOW_MS) {
+      had.total += 1;
       had.count += 1;
       had.lastAt = now;
     } else {
-      counts.set(kind, { count: 1, firstAt: now, lastAt: now });
+      counts.set(kind, { total: (had?.total ?? 0) + 1, count: 1, firstAt: now, lastAt: now });
     }
   } catch {
     /* counting must never cost the guard anything */
@@ -62,6 +66,7 @@ export interface OutputGuardFailureSnapshot {
   unscreenedCrisisReplies: number;
   /** Assistant voice turns whose screen failed, since the process started. */
   voiceScreensFailed: number;
+  /** Each kind's latest run (its count since `firstAt`). */
   failures: Array<{ kind: OutputGuardFailure; count: number; firstAt: string; lastAt: string }>;
 }
 
@@ -83,8 +88,8 @@ export function outputGuardFailureSnapshot(now: number = Date.now()): OutputGuar
     status: recent.length === 0 ? 'ok' : 'degraded',
     since: new Date(recent.length === 0 ? startedAt : Math.min(...recent.map((c) => c.firstAt))).toISOString(),
     detail,
-    unscreenedCrisisReplies: counts.get('unscreened_crisis_reply')?.count ?? 0,
-    voiceScreensFailed: counts.get('voice_screen_failed')?.count ?? 0,
+    unscreenedCrisisReplies: counts.get('unscreened_crisis_reply')?.total ?? 0,
+    voiceScreensFailed: counts.get('voice_screen_failed')?.total ?? 0,
     failures,
   };
 }

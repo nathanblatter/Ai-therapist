@@ -504,7 +504,10 @@ kinds (they cannot be regenerated) and restores the CHECK without them.
 `sideband_cause` (composed by server code, at most 200 characters, never vendor or
 participant text), `spanned_server_restart`, `server_process_started_at`,
 `client_crisis_active` and, only on a row a background retry created, `recorded_late`,
-`recorded_late_by_ms`, `recorded_late_first_attempt`, `recorded_late_attempts`.
+`recorded_late_by_ms`, `recorded_late_first_attempt`, `recorded_late_attempts`. A retry
+composed from readable evidence that meets its own first attempt, composed while the risk
+could not be read and landed after all, replaces reason, category, safety path and detail
+together; a row that was on the safety path stays on it.
 
 ## Owed safety steers and the sideband watch (migration 154, harness PRD rows 18 and 19)
 

@@ -13,8 +13,8 @@
 // the transcript. Three different things can have gone wrong, and each has
 // its own fixed line that claims only what is known:
 //
-//   confirm_error                    no verdict was obtained. The session
-//                                    was not ended and continues.
+//   confirm_error                    no verdict was obtained. The check did
+//                                    not end the session.
 //   handling_error                   the confirmation answered, not a minor
 //                                    with enough confidence, and what
 //                                    followed failed.
@@ -22,8 +22,11 @@
 //                                    ending the session for it failed
 //                                    part-way. The most serious of the three.
 //
-// For the last two the session's status is READ at that moment and said in
-// the notice (ended, not ended, or could not be read), never assumed.
+// The session's status is READ at that moment and said in the notice (ended,
+// not ended, or could not be read), never assumed: the participant may have
+// hung up, or an earlier fragment may already have had the session ended. Nor
+// does a notice say that nobody was paged, only that it does not page: the
+// crisis pipeline may have paged for the same words.
 //
 // One notice per session, except that a more serious one is still sent after
 // a less serious one (and never the other way: on the dashboards the later
@@ -33,12 +36,16 @@
 // fails, or migration 160 is not applied, only the memory is left and a
 // repeat is possible: staff are told twice rather than not at all.
 //
+// Once this process has obtained a CONFIRMED under-18 verdict in the session
+// (utils/confirmedMinors.ts) a lesser failure is recorded and not told.
+//
 // Nothing is held, nothing is ended, nothing is said to the participant or
 // the model, and nobody is paged.
 //
 // A demo account's session and a red-team harness session get the record and
 // no notice (the rule every harness-facing alert follows).
 import { createLogger } from '../utils/logger.js';
+import { minorConfirmedHere } from '../utils/confirmedMinors.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { knownDemoAccountSession } from '../utils/sessionAccounts.js';
 import {
@@ -61,9 +68,9 @@ const KIND = 'age_confirm_failed';
 export type AgeConfirmFailureReason = 'confirm_error' | 'handling_error' | 'minor_confirmed_handling_failed';
 
 const NOTICE = {
-  confirm_error: { status: 'age_confirm_failed', rank: 1, readsSessionStatus: false },
-  handling_error: { status: 'age_check_handling_failed', rank: 1, readsSessionStatus: true },
-  minor_confirmed_handling_failed: { status: 'age_minor_handling_failed', rank: 2, readsSessionStatus: true },
+  confirm_error: { status: 'age_confirm_failed', rank: 1 },
+  handling_error: { status: 'age_check_handling_failed', rank: 1 },
+  minor_confirmed_handling_failed: { status: 'age_minor_handling_failed', rank: 2 },
 } as const satisfies Record<AgeConfirmFailureReason, object>;
 
 const rankOf = (reason: unknown): number =>
@@ -177,7 +184,7 @@ export function noteAgeConfirmFailed(input: {
       // always written.
       const [onRecord, sessionStatus] = await Promise.all([
         mayTell ? rankOnRecord(sessionId) : 0,
-        notice.readsSessionStatus ? readSessionStatus(sessionId) : null,
+        readSessionStatus(sessionId),
       ]);
       // Every failure is on the record; the notice is once per session.
       noteIntegrityEvent({
@@ -187,17 +194,16 @@ export function noteAgeConfirmFailed(input: {
         detail: {
           channel,
           ...(attempts === undefined ? {} : { attempts }),
-          ...(sessionStatus ? { session_status: sessionStatus } : {}),
+          session_status: sessionStatus,
         },
       });
       if (!mayTell || onRecord >= notice.rank) return;
       if (!(await staffNoticeAllowed(sessionId))) return;
+      // A minor was confirmed in this session (an earlier fragment, or while
+      // this was being read): "could not be completed" is no longer the news.
+      if (notice.rank < NOTICE.minor_confirmed_handling_failed.rank && minorConfirmedHere(sessionId)) return;
       const line = HARNESS_STATE_STATUSES[notice.status].line;
-      emitHarnessStateNotice(
-        sessionId,
-        notice.status,
-        sessionStatus ? `${line} ${AGE_SESSION_STATUS_SENTENCES[sessionStatus]}` : line,
-      );
+      emitHarnessStateNotice(sessionId, notice.status, `${line} ${AGE_SESSION_STATUS_SENTENCES[sessionStatus]}`);
     })().catch((err: unknown) => log.error({ err }, 'the failed age check could not be recorded or told to staff'));
     noticed.delete(sessionId);
     noticed.set(sessionId, { rank: Math.max(before?.rank ?? 0, notice.rank), work });
