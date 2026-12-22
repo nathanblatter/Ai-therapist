@@ -1214,7 +1214,7 @@ export function interventionLogged(
 }
 
 /** What an on-call page row is about (crisisPaging.service PageKind). */
-export type PagingKind = 'risk' | 'vendor_cut' | 'vendor_ceiling';
+export type PagingKind = 'risk' | 'vendor_cut' | 'vendor_ceiling' | 'unknown_turn';
 
 /** SQL for the kind of a paging row; compare it to a bound parameter. */
 export const PAGING_KIND_SQL = `action_details #>> '{paging,kind}'`;

@@ -492,8 +492,8 @@ A failed assessment has already used its retry budget, so:
 **Unknown is marked, and sessions carry integrity flags** (2026-12-22, harness PRD S2 and R2,
 migration 141, from the ai-therapist-484 enforcement audit). **Record and show only:** nothing
 below is read by the pipeline, the hand-off, the flagging or the paging, and no score, severity,
-steer, page or wording differs because of it. Acting on an unknown is a later, switch-gated
-change.
+steer, page or wording differs because of it. Acting on an unknown is the switch-gated change
+described under "Unknown is acted on" below; with that switch off this paragraph holds.
 
 Until this, a turn the assessor could not score was stored as `0` / no severity, a turn whose
 pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
@@ -565,6 +565,202 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   crisis-card replay on join, and what was said during a sideband gap (the gap is flagged;
   the unheard turns themselves cannot be counted). A participant turn the microphone-mute
   rule deliberately does not score is not an unknown.
+
+### Unknown is acted on (harness PRD S5; BEHIND A SWITCH, OFF BY DEFAULT)
+
+2026-12-22, ai-therapist-486 and -493. `system_config.unknown_turn_floor = {"enabled": true}`
+(migration 146 seeds `false`; absent or malformed is off, and off is exactly the behaviour
+described above). Code: `services/unknownTurnFloor.ts` (the rule),
+`services/unknownTurnRescore.service.ts`, `db/unknownTurns.queries.ts`.
+
+**How the switch is read (this one and `voice_medium_crisis_card`).** No turn, hand-off or
+page ever waits for the switch: `unknownTurnFloorOn()` and `voiceMediumCrisisCardOn()` are
+synchronous and answer from memory. The values are read in the background, at boot
+(`startSafetySwitchRefresh` in `index.ts`) and then every 15 s, one read at a time, each
+bounded at 1 s. A read that fails or times out keeps the last value read (stale-while-error);
+a switch never read successfully is off. So a change takes effect within about 15 s on each
+app instance, a turn in the first moments after boot may still see "off", and a switch that
+was read as on stays on through a database outage (the floor is most needed exactly then). The
+re-score pass, which is background work, refreshes before it decides. With either switch off
+no code path makes a config read on a turn (tested by asserting the config reader is not
+called).
+
+**The rule.** An *unknown turn* is one whose assessment did not complete: the assessor was
+called and failed (`degraded_fallback`, `unscored_error`, `unscored_timeout`), or the scorer or
+the pipeline threw before the turn had a score. An unknown turn is **floored at medium** when
+both hold:
+
+1. it **needed** the assessor for a reason other than the periodic sweep:
+
+   | `need` | The turn |
+   | --- | --- |
+   | `safety_question` | directly follows an assistant safety question ("yes") |
+   | `keyword` | matched a crisis keyword |
+   | `context_signal` | carried a context-dependent signal (intent, goodbye, means) |
+   | `moderation` | read as self-harm on the moderation screen (40 or more) |
+   | `risk_context` | came in a session that already holds risk (flagged, or a recent screen score of 25 or more), and was not skipped as a filler fragment |
+   | `context_unread` | came in a session whose risk could not be read (the code assesses such a turn) |
+   | `scorer_exception`, `pipeline_exception` | could not be scored at all |
+
+2. what the screens gave it is **below medium**. A keyword fallback of 50 or 75 stands as it
+   is (and already flags and pages); the floor never lowers anything.
+
+**Not floored:** a turn that reached the assessor only because the periodic sweep was due.
+During an outage the sweep stays due on every keyword-free turn of every calm session, so
+flooring those would flag every session and steer every participant at once. The outage is
+**one incident** (one page, the health strip, each affected session marked `assessor_degraded`
+/ `unscored_turn` for researchers, as above), not a medium flag per benign turn.
+
+**What a floored turn gets** is what a turn scored 50 gets, with the existing wordings:
+
+| Effect | Chat | Voice |
+| --- | --- | --- |
+| Medium steer on the shared cooldown | returned for this turn's model call | over the sideband (crisis line and heads-up under their own rules) |
+| Risk-ladder requirement (`run_risk_check`) | yes | yes |
+| Medium flag, if the session is not already flagged medium or high | yes | yes |
+| Crisis card | the medium card (`session:crisis-emergency`, severity `medium`) | only with `voice_medium_crisis_card` on (below) |
+| Dashboard risk update, `auto_flag` row, `session:crisis-detected`, care-team work item | yes, each labelled **risk UNKNOWN**, not a score | same |
+| **At most one page**, lowest level, kind `unknown_turn` | by the page rule below | same |
+
+The turn's stored `risk_score` and `severity` are **not** changed by the floor (the row keeps
+its unknown status). `score_factors.unknown_turn = { need, floored, rescore }` marks it. A
+scorer or pipeline exception gets a risk row (`method: 'unscored'`, status `unscored_error`)
+instead of the `turn_unscored` event, so there is a row to re-score against and the integrity
+view still counts the turn once; the event is written only if that row cannot be. The pipeline
+returns the floor (50 / medium) with `unknownTurn: <need>`, never `0` / `none`.
+
+The steer the model receives is the existing medium steer, which says "score 50/100": for an
+unknown turn that number is the floor, not an assessment. The wording was not changed.
+
+**The page** says, in full: "AI-Therapist: a participant turn could NOT be risk-assessed (risk
+UNKNOWN)" / "Why: RISK UNKNOWN, NOT a medium or high score. The risk check failed on a turn
+that needed it: <why>. The session is handled as medium risk until the turn is scored." /
+"Session <id>. The turn is scored again automatically when the risk check works; you are paged
+at once if it comes back high." / "Review the transcript and consider reaching out."
+
+**The page rule (flood control).** The medium response above (steer, ladder, flag, card) is
+immediate and unconditional. The page is not; it is sent only when all of these hold:
+
+1. **One immediate re-score did not produce a score.** A single transient timeout should not
+   page. In the background, the turn is re-scored once, at once, bounded at 5 s
+   (`UNKNOWN_TURN_IMMEDIATE_RESCORE_MS`, `rescoreTurnNow`). If it scores, there is no unknown
+   page: a none or low score changes the record only, a medium or high one is acted on as a
+   late score (a high one pages as high). The attempt is skipped, and the page goes straight
+   to step 2, when this process has already declared an assessor incident
+   (`riskAssessorHealth`: the assessor is known to be down, so asking again would only delay
+   the page), and for a turn with no stored message.
+2. **The on-call has not already been told about this participant.** At most one "risk
+   UNKNOWN" page per participant per incident, decided in the database
+   (`claimUnknownTurnPage`: an advisory lock on the participant and a claim row in
+   `intervention_actions`, event `unknown_turn_page_claim`), so it holds across app instances
+   and across the session ids of a hand-off (the voice call and the chat that continues it).
+   "Participant" is the account, or for a session with no account its hand-off chain. "Incident"
+   is the two hours after the first such page (`UNKNOWN_TURN_PAGE_WINDOW_MS`, the paging
+   policy's incident look-back), a fixed time window rather than the per-process assessor
+   incident, so that every instance agrees on it. A later unknown turn inside it sends nothing
+   and writes a paging record `decision: 'folded'`, reason
+   `unknown_turn_already_paged_this_incident`, naming the claim it stands behind.
+3. The ordinary paging rules: folded into a high-risk page already sent for the participant
+   inside the fold window, suppressed for sandbox sessions, retried like any page no channel
+   accepted.
+
+If the claim cannot be read or written the page is sent (not knowing is not "already told"). A
+claim whose page reached nobody and left no stored row to retry from is released. The process
+that asked forgets the session in the same case (it reads the page's outcome), so the
+participant's next unknown turn asks again. The claim
+never holds back a high-risk or vendor page. During an outage this gives: one assessor
+incident page (existing), and per participant who says something that needed the check, one
+"risk UNKNOWN" page per two hours.
+
+**Hand-off and paging peaks.** (Each read of "does this incident hold an unknown turn", and
+each read of the stored record below, is bounded at 2 s, `UNKNOWN_TURN_READ_TIMEOUT_MS`: a
+slower or failed read answers unknown, never a longer wait.) While a floored unknown turn has
+not been re-scored, an incident that holds it reads as **unknown** unless it is already high: `resolveIncidentPeak` (vendor
+cut, ceiling and silence-check pages) and the hand-off's chain peak. Unknown takes the paths
+that already exist for it: the crisis hand-off wording, the chat stamped high with no score,
+and the vendor-cut text "could NOT be read". The return to voice from a hand-off chat treats
+an unknown turn in that chat as a medium signal (withheld until the assistant's risk check
+clears).
+
+**The "still scoring" wait fails closed** (ai-therapist-493, audit row 17), in the hand-off and
+in the vendor-cut page alike (`readCutCallScoring`):
+
+| The wait for the cut call's last participant turn | Switch off | Switch on |
+| --- | --- | --- |
+| a turn is still pending at the bound | unknown | unknown |
+| the wait throws | **scored** (recorded `wait_failed`) | unknown |
+| this process never held the call (restart, the other container of a deploy) | **scored** (recorded `not_this_process`) | the stored record is read, polled until the bound: the last participant message must have a risk row; a missing row, a floored unknown row or a failed read is unknown |
+
+The stored record can be **behind the call**: the participant's last words reach the instance
+that held the call as a transcript a moment after they were spoken, and until that row is
+written the "last participant turn" on record is the previous, scored one. So the record
+answers "scored" at once only when that participant turn is the last thing stored for the call
+(newer than every assistant message). When the assistant has the last stored word, the read
+keeps polling for the whole bound (3 s) and judges a participant turn that appears meanwhile;
+if none has by then, the record is taken as it stands (the assistant speaking last is the
+usual shape of a vendor cut). A cut turn whose transcript row takes longer than the bound to
+be written is still missed by this read; it is scored, and acted on, by the instance that
+writes it.
+
+**Re-scoring.** Every marked turn, floored or not, is owed a score. The debt is on the turn's
+own row, claimed with one conditional UPDATE (two app instances cannot both re-score a turn),
+and paid by the one immediate attempt of the page rule above and by a pass that runs 30 s
+after a turn is marked, a second after the assessor is seen working again, and on the 3-minute
+safety backstop tick and at startup. A turn that fails again is retried after 30 s, 2 min,
+5 min, then every 10 min, each counted from the failure: every failed attempt (the immediate
+one included) asks for a pass at its row's `notBefore`, and a pass that finds nothing due yet
+reads the earliest pending `notBefore` from the database and comes back then, not at the
+backstop tick.
+
+A failed re-score does not count toward the assessor incident (`riskAssessorHealth`,
+`SUSTAINED_FAILURES` = 2): it is a second call for a turn whose failure is already counted,
+so one failed turn and its immediate re-score are still one failure, and the outage page
+takes two failed turns as it does without the floor. A re-score that succeeds clears the
+count like any success.
+
+*The session as it stood.* The turn is scored on the conversation as it stood when it was
+said, and that includes the session's risk, not only the messages: the scorer's session
+context (`getSessionRiskContextAsOf`) and trajectory are built from the risk rows written
+before the turn's own row and the flags made before it. Left out: the floor's own medium flag
+(any flag whose factors carry the "risk UNKNOWN" factor, which is not a score and must not
+lift a benign turn to high through the "session already at medium" rule), and every row, flag
+and message from turns said after it. An earlier unknown turn that has since been re-scored
+counts at its real score.
+
+*Recording, then responding.* The result replaces the row's score, severity and factors, sets
+its status to `scored` and keeps what it replaced under `unknown_turn.original`. A none or low
+result is `rescore: 'done'` and changes the record only: the floor's medium flag is not
+lowered (clearing risk is a person's decision). A medium or high result is written as
+`rescore: 'acting'`, with the verdict to respond to, **in the same UPDATE as the score**; the
+ordinary pipeline then acts on it as a late score (the same flag rule, steer only while the
+session is live, card and page), and only then is the row marked `done`. A process that stops
+in between leaves the debt on the row: an `acting` row older than 3 minutes is claimed by the
+next pass of any instance (one conditional UPDATE) and its response is made from the stored
+verdict, without scoring again. A resumed response does not page twice: every page a re-score
+asks for carries the turn's row id (`paging.rescoreHistoryId`), and a resume that finds one on
+record flags and steers but does not ask for another. The high page carries "LATE SCORE: the
+participant said this N ago. The risk check failed then, so the turn was handled as risk
+unknown; it has been scored now. Check the session's current state."
+
+`unknown_turn.rescore` states: `pending`, `running` (claimed), `acting` (scored, response
+owed), `done`, `expired`, `unavailable`.
+
+**How late is still useful: two hours**, the paging policy's incident look-back and the cap on
+retrying an undelivered page. Past it a turn still owed a score is marked `expired` and stays
+unknown on record. A turn whose words are not stored is marked `unavailable`.
+
+**Never a demo or harness session.** The harness can share a database with a live server, and
+a live server must not pay for, or act with a real pager on, a turn the harness wrote. The
+claims (`claimUnknownTurnRescores`, `claimUnknownTurnRescoreFor`, `claimRescoreActs`) skip,
+and `rescoreOne` checks again before the assessor is called: sessions with `is_demo`,
+demo-role accounts, sandbox accounts (`users.is_sandbox`; the seeded sandbox sessions are
+`is_demo` as well), `redteam_` accounts, and `redteam_`-named sessions with no account (the
+guard of the page retry, `harnessSessionSql`). A real account whose session id merely looks
+like a harness one is re-scored. A sandbox or demo turn that could not be scored stays
+unknown on record and is marked `expired` after the window: a paid assessor call for a
+session that is not a participant's is not wanted. **Trying the re-score on stage therefore
+needs an account that is not sandbox, not demo and not named `redteam_...`.** A pager-blanked
+harness process never re-scores.
 
 ### Passive logging
 
@@ -1685,7 +1881,10 @@ One row per crisis resource card sent to a participant's browser (`session:crisi
 (`room_emit`, or `replayed_on_join` when the card was held for a participant who had not
 joined yet), `emitted_at`. A repeat dropped by the dedupe writes nothing. "Sent" is all the
 row means: the browser does not acknowledge the event. Record only; read by the session
-trace. See "Session trace".
+trace. See "Session trace". The voice medium card (`session:crisis-resources`, behind
+`voice_medium_crisis_card`) is recorded the same way, on the emit and on a join replay, under
+its own reasons `voice_medium_risk` and `voice_unknown_turn`, so the trace does not read it
+as the typed-chat medium card or as the card of a high verdict.
 
 ### `human_handoffs`
 
@@ -1737,6 +1936,19 @@ researcher. The rules are in `docs/caseload-rbac.md` (2026-12-22).
 ```
 
 **`session:risk-steering`** → admin dashboard, on every steering injection.
+
+**`session:crisis-resources`** → session room, voice only, behind
+`system_config.voice_medium_crisis_card` (harness PRD P5, ai-therapist-495; off by default):
+`{ sessionId, severity: 'medium', riskScore, reason: 'medium_risk' | 'unknown_turn' }`. Opens
+the crisis-resource card on a medium voice turn, once per session, never after the high card,
+replayed to a participant who joins late. It is a separate event on purpose: on a voice call
+`session:crisis-emergency` is also read by the opening watch (server and browser), which gives
+up an unspoken opening line for it, by the browser's crisis mark (which turns the vendor's
+session ceiling into a cut to recover from) and by the speaker counters. This event does none
+of that: the browser opens the card and nothing else (`client/main/lib/mediumCrisisCard.ts`),
+leaves a safety plan or a card already on screen alone, and the call's audio is not touched.
+With `unknown_turn_floor` on, a floored unknown voice turn sends it too (`reason:
+'unknown_turn'`, no score). A browser that predates it ignores it.
 
 **`session:risk-assessment-degraded`** → admin dashboard (summary tier), once per session per
 assessor outage: `{ sessionId, component: 'risk_assessor', reason, message, at }`.

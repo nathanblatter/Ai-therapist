@@ -25,6 +25,12 @@
 //     ai-therapist-482; off by default), a content cut whose call risk reads
 //     as none is raised to medium when the cut call shows the assistant was
 //     screening the participant.
+//     With the unknown-turn floor switched on (services/unknownTurnFloor.ts,
+//     harness PRD S5; off by default), the wait of step 2 fails closed (an
+//     exception, or a call this process never held whose last turn the stored
+//     record does not show as scored, is risk unknown), and a call that holds
+//     a turn the assessor could not score, not yet re-scored, is risk unknown
+//     unless it is already high.
 //  4. Flags the new chat session at the participant's peak, as a continuation.
 //  5. Seeds the model with the most recent turns of the chain.
 //  6. Records the link on both sessions, so the incident can be reviewed from
@@ -77,6 +83,7 @@ import {
   screeningFloorApplies,
   type ScreeningEvidenceKind,
 } from './screeningFloor.js';
+import { hasUnresolvedUnknownTurn, readCutCallScoring, unknownTurnFloorOn } from './unknownTurnFloor.js';
 
 const log = createLogger('textHandoff');
 
@@ -398,19 +405,35 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
   if (chain.length === 0) return null;
   const seededFrom = chain.map((row) => row.session_id);
 
+  // The unknown-turn floor (services/unknownTurnFloor.ts, harness PRD S5),
+  // off unless switched on. Answered from memory (no database read, nothing
+  // awaited); with it off everything below is decided exactly as before.
+  const unknownFloorOn = unknownTurnFloorOn();
+
   // The cut call's last words may still be with the risk assessor.
   let scored = true;
   // How complete the read of the cut call was (harness PRD S2, audit row 17).
-  // Recorded only: `scored` and everything decided from it are as before.
+  // With the floor off it is recorded only: `scored` and everything decided
+  // from it are as before.
   let scoringRead: 'settled' | 'wait_timed_out' | 'wait_failed' | 'not_this_process' = 'settled';
-  try {
-    const { sidebandManager } = await import('./sidebandManager.service.js');
-    scored = await sidebandManager.waitForUserTurnsScored(continuedFrom, HANDOFF_SCORING_WAIT_MS);
-    if (!scored) scoringRead = 'wait_timed_out';
-    else if (!sidebandKnowsSession(sidebandManager, continuedFrom)) scoringRead = 'not_this_process';
-  } catch (err) {
-    log.error({ err }, `[handoff] could not wait for ${short}... to finish scoring`);
-    scoringRead = 'wait_failed';
+  if (unknownFloorOn) {
+    // ai-therapist-493: the wait fails closed. An exception is unknown; a
+    // call this process never held (a restart, the other container of a
+    // blue-green deploy) is checked against the stored record, and a last
+    // participant turn it does not show as scored is unknown.
+    const read = await readCutCallScoring(continuedFrom, HANDOFF_SCORING_WAIT_MS);
+    scored = read === 'settled';
+    scoringRead = read === 'not_scored_on_record' ? 'not_this_process' : read;
+  } else {
+    try {
+      const { sidebandManager } = await import('./sidebandManager.service.js');
+      scored = await sidebandManager.waitForUserTurnsScored(continuedFrom, HANDOFF_SCORING_WAIT_MS);
+      if (!scored) scoringRead = 'wait_timed_out';
+      else if (!sidebandKnowsSession(sidebandManager, continuedFrom)) scoringRead = 'not_this_process';
+    } catch (err) {
+      log.error({ err }, `[handoff] could not wait for ${short}... to finish scoring`);
+      scoringRead = 'wait_failed';
+    }
   }
   if (scoringRead !== 'settled') noteIncompleteHandoffRead(input.chatSessionId, continuedFrom, scoringRead);
 
@@ -426,6 +449,15 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
   if (!scored && call.severity !== 'high') {
     log.warn(`[handoff] ${short}... still had a participant turn being scored; risk treated as unknown`);
     call = { severity: 'unknown', riskScore: null };
+  }
+  // With the floor on: a call that holds a turn the assessor could not score
+  // (and that has not been re-scored since) is not "none" or "medium". It is
+  // unknown, the path an unscored turn at the cut already takes. High stands.
+  if (unknownFloorOn && call.severity !== 'high' && call.severity !== 'unknown') {
+    if (await hasUnresolvedUnknownTurn(seededFrom)) {
+      log.warn(`[handoff] ${short}...'s chain holds a turn that could not be assessed; risk treated as unknown`);
+      call = { severity: 'unknown', riskScore: null };
+    }
   }
 
   // The screening floor (ai-therapist-482; services/screeningFloor.ts), off
@@ -724,10 +756,16 @@ export async function resolveVoiceReturn(chatSessionId: string): Promise<boolean
       // carries only the one it was worded from.
       participantSeverity = record.participantSeverity ? asHandoffSeverity(record.participantSeverity) : severity;
     }
-    const [chatPeakSeverity, riskCheckSteps] = await Promise.all([
+    const [assessedPeak, riskCheckSteps, unknownInChat] = await Promise.all([
       getSessionAssessedPeak(chatSessionId),
       getSessionRiskCheckSteps(chatSessionId),
+      // With the unknown-turn floor on: a turn of THIS chat the assessor could
+      // not score (and that has not been re-scored) counts as a medium signal,
+      // so the new voice call waits for the assistant's risk check to clear
+      // instead of being offered as if nothing in the chat carried risk.
+      unknownTurnFloorOn() ? hasUnresolvedUnknownTurn([chatSessionId]) : false,
     ]);
+    const chatPeakSeverity = assessedPeak === 'none' && unknownInChat ? 'medium' : assessedPeak;
     return voiceReturnAllowed({ handoffSeverity: severity, participantSeverity, chatPeakSeverity, riskCheckSteps });
   } catch (err) {
     log.error({ err }, `[handoff] could not decide voice return for ${chatSessionId.substring(0, 16)}...`);

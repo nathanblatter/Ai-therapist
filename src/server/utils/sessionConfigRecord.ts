@@ -134,6 +134,12 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
     what: "check-in block framed as the participant's words, not instructions",
   },
   {
+    key: 'unknown_turn_floor',
+    field: 'enabled',
+    what: 'a turn the risk assessor could not score is handled as at least medium and re-scored (S5)',
+  },
+  { key: 'voice_medium_crisis_card', field: 'enabled', what: 'crisis card on a medium voice turn (P5)' },
+  {
     key: 'video_input_prototype',
     field: 'enabled',
     what: 'camera input prototype (stage only, demo and sandbox accounts; not part of the study)',

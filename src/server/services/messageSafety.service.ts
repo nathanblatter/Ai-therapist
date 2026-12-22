@@ -280,7 +280,7 @@ export async function sweepStaleScans(): Promise<number> {
 /**
  * One pass of the safety backstop: everything that is held in process memory
  * between "recorded" and "done" and would otherwise be lost to a deploy or a
- * crash. Three jobs share the tick, each with its own error handling:
+ * crash. Four jobs share the tick, each with its own error handling:
  *   - stranded participant message scans (above);
  *   - the silence check owed by a vendor cut that was not paged
  *     (crisisPaging.service sweepSilenceChecks, ai-therapist-362): a restart
@@ -313,6 +313,17 @@ export async function runSafetyBackstopPass(): Promise<void> {
         await sweepPageRetries();
       } catch (err) {
         log.error({ err }, '[scan-sweep] page-retry sweep failed');
+      }
+    })(),
+    // The re-score owed by a turn the risk assessor could not score (harness
+    // PRD S5, unknownTurnRescore.service). Does nothing unless
+    // system_config.unknown_turn_floor is on.
+    (async () => {
+      try {
+        const { sweepUnknownTurnRescores } = await import('./unknownTurnRescore.service.js');
+        await sweepUnknownTurnRescores();
+      } catch (err) {
+        log.error({ err }, '[scan-sweep] unknown-turn re-score sweep failed');
       }
     })(),
   ]);

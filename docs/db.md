@@ -488,7 +488,8 @@ Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
 
 One row per crisis resource card sent to a participant's browser: `emit_id` BIGSERIAL,
 `session_id` (FK, ON DELETE CASCADE), `reason` (`CrisisResourceReason` in
-`src/server/services/crisisResources.ts`), `severity` (NULL for a vendor stop or cut),
+`src/server/services/crisisResources.ts`, or `voice_medium_risk` / `voice_unknown_turn` for
+the voice medium card, `VOICE_MEDIUM_RECORD_REASON` there), `severity` (NULL for a vendor stop or cut),
 `risk_score`, `delivery` (CHECK: `room_emit`, `replayed_on_join`), `emitted_at`. Indexed on
 `(session_id, emitted_at)`. No message text. Written in the background after the socket emit
 by `insertCrisisResourceEmit` (`src/server/db/sessionTrace.queries.ts`), which never throws;

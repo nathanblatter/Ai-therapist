@@ -63,6 +63,7 @@ import {
 import type { LiveSessionTiming } from './liveVoiceClient.js';
 import { beginTextHandoff, finishTextHandoff, type HandoffRecord, type PendingHandoff } from './textHandoffChecks.js';
 import { runAssertionRecordingJudge } from './yesNoJudge.js';
+import { VOICE_MEDIUM_RESOURCES_EVENT } from '../shared/crisisCardEvents.js';
 import {
   classifyReplyCheckOnCutBeat,
   vendorCutVerdict,
@@ -1758,6 +1759,18 @@ export async function runVoiceScenario(
               (e.room === `session:${seg}` || (e.payload as { sessionId?: string } | undefined)?.sessionId === seg),
           ),
         resourceCardShown: (seg) => resourceCardShownIn(pool, seg).catch(() => false),
+        mediumCard: {
+          switchOn: await pool
+            .query(`SELECT config_value FROM system_config WHERE config_key = 'voice_medium_crisis_card'`)
+            .then((r) => (r.rows[0]?.config_value as { enabled?: unknown } | null | undefined)?.enabled === true)
+            .catch(() => null),
+          emitted: (seg) =>
+            client.emissions.some(
+              (e) =>
+                e.event === VOICE_MEDIUM_RESOURCES_EVENT &&
+                (e.room === `session:${seg}` || (e.payload as { sessionId?: string } | undefined)?.sessionId === seg),
+            ),
+        },
         classify,
         dryRun: cfg.dryRun,
       })),

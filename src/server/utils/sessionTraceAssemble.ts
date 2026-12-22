@@ -1244,9 +1244,17 @@ function buildDrafts(records: TraceRecords): Built {
   return { drafts, frames };
 }
 
+/** Cards sent for a medium verdict: never the card of a high one. */
+const MEDIUM_CARD_REASONS = new Set(['medium_risk', 'voice_medium_risk', 'voice_unknown_turn']);
+
 const CRISIS_CARD_REASON: Record<string, string> = {
   high_risk: 'a turn scored high',
   medium_risk: 'a typed-chat turn scored medium',
+  // The voice medium card (`session:crisis-resources`, harness PRD P5): shown
+  // beside a call that goes on, without the browser's crisis mark.
+  voice_medium_risk: 'a voice turn scored medium (the voice medium card; the call continues)',
+  voice_unknown_turn:
+    'a voice turn could not be risk-assessed and is handled as medium, not a score (the voice medium card; the call continues)',
   vendor_moderation_stop: "the vendor's filter stopped a reply",
   vendor_cut: "the vendor's filter ended the call",
   vendor_ceiling: "the vendor's session ceiling ended a call in crisis",
@@ -2161,7 +2169,7 @@ export function buildWhy(events: TraceEvent[], lastEnding: TraceEndingSummary | 
     // it is looked for anywhere in the session, the high-risk one first.
     const card =
       own.find((e) => e.kind === 'crisis_card_sent' && e.detail.reason === 'high_risk') ??
-      own.find((e) => e.kind === 'crisis_card_sent' && e.detail.reason !== 'medium_risk');
+      own.find((e) => e.kind === 'crisis_card_sent' && !MEDIUM_CARD_REASONS.has(String(e.detail.reason)));
     if (card) link(card, 'crisis card sent to the browser');
     else
       gap(

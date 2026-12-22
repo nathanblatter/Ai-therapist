@@ -102,7 +102,7 @@ export interface RecentSessionMessage {
  * explicit so a future writer that logs one under 'user'/'assistant' still
  * cannot crowd the window.
  */
-const BOOKKEEPING_MESSAGE_TYPES = [
+export const BOOKKEEPING_MESSAGE_TYPES = [
   'tool_call',
   'tool_response',
   'function_call',
