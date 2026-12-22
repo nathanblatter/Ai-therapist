@@ -36,6 +36,7 @@ vi.mock('../config/db.js', () => ({
 const hs = await import('./harnessState.queries.js');
 const { getSessionIntegrityFlags } = await import('./sessionIntegrity.queries.js');
 const { judgeLadder } = await import('../utils/riskLadder.js');
+const { getResponseRecord } = await import('./unknownTurns.queries.js');
 
 const tag = `hs154_${Date.now().toString(36)}`;
 let pool: pg.Pool;
@@ -828,6 +829,21 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
         expect(await hs.getSteerDebtSince(s, since)).toEqual({ steer: true, ladder: true });
         // Asked for BEFORE the turn: not this turn's steer.
         expect(await hs.getSteerDebtSince(s, new Date(Date.now() + 60_000))).toEqual({ steer: false, ladder: false });
+        // And the response record of the turn itself says so (getResponseRecord):
+        // a resumed pass reads the steer and the ladder requirement as on record.
+        const u = await session();
+        const historyId = (
+          await q(
+            `INSERT INTO risk_score_history (session_id, risk_score, severity, score_factors, calculated_at)
+             VALUES ($1, 90, 'high', '{}'::jsonb, now() - interval '30 seconds') RETURNING history_id`,
+            [u],
+          )
+        ).rows[0].history_id;
+        expect((await getResponseRecord(u, Number(historyId)))!.record).toMatchObject({ steer: false, ladder: false });
+        await owe(u, 'safety_protocol');
+        expect((await getResponseRecord(u, Number(historyId)))!.record).toMatchObject({ steer: true, ladder: false });
+        await owe(u, 'risk_check_required');
+        expect((await getResponseRecord(u, Number(historyId)))!.record).toMatchObject({ steer: true, ladder: true });
         // Never injected: not on record (it has its own never-injected record).
         const t = await session();
         const dropped = await owe(t, 'safety_protocol');
