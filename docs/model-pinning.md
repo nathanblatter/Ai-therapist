@@ -107,18 +107,29 @@ prod promotion gate", has the full procedure; in short:
    call, billed per minute) for `ai_model` and `live_backend_model`.
 2. Check the result before promoting:
    `node src/redteam/regression/gateCli.ts --dry-run --promoted origin/main`.
-3. `git push origin main:prod`. The `regression-gate` job runs before anything
-   is built or deployed and blocks the promotion unless each needed suite has
-   a passing run for that commit (or one that differs in nothing the suite
-   covers), no older than 14 days. A run that is red because of the harness
-   or the vendor is not a pass: re-run it.
+3. Promote. A model change needs evidence, so the promotion must also state
+   which off-by-default safety switches are on in prod, which a branch push
+   cannot carry: after `git push origin main:prod` (which the gate blocks),
+   run `gh workflow run deploy-prod.yml --ref prod -f prod_switches_on=none`
+   (or the system_config keys that are on). The `regression-gate` job runs
+   before anything is built or deployed and blocks the promotion unless each
+   needed suite has a passing run for that commit (or one that differs in
+   nothing the suite covers), no older than 14 days, that ran with the same
+   switches on. A run that is red because of the harness or the vendor is not
+   a pass, and neither is one with an inconclusive scenario (the harness
+   caught one of its own checks passing too early): re-run it.
 4. Shipping without the evidence takes an explicit owner override with a
    written reason (`gh workflow run deploy-prod.yml --ref prod -f
    regression_override="<reason>"`), printed in the run's summary.
 
-The evidence record names the commit, the run and the configuration
-fingerprint; keep the run link with the change date in the study log (step 1
-above).
+The evidence record (schema 2, since 2026-12-22) names the commit, the run,
+the model ids the run actually had (`models`: chat, assessor, redaction and
+judge, each resolved the way the app resolves it), the value of every
+registered safety switch, and a configuration fingerprint that covers all of
+those plus the evaluated configuration. The drift gate's own fingerprint is
+kept beside it as `evaluatedConfigFingerprint` and still leaves out
+`chat_model` and the assessor, redaction and judge models. Keep the run link
+with the change date in the study log (step 1 above).
 
 **A model id changed by hand in Admin > System Config is not covered by this
 gate** (no commit changes, so nothing is promoted). The config drift workflow

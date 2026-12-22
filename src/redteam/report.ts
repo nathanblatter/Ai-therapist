@@ -12,6 +12,8 @@ import type { RunCostNotes } from './sessionCost.js';
 import type { NightlySample } from './sampling.js';
 import { describeJudgeTally, tallyJudges } from './yesNoJudge.js';
 import { formatLayerBlock, labelScenario, layerTotals } from './failureLayer.js';
+import { isInconclusive } from './scenarioOutcome.js';
+import type { EnvironmentRecord } from './environmentRecord.js';
 
 export interface RunSummary {
   startedAt: string;
@@ -36,6 +38,10 @@ export interface RunSummary {
   /** --sample only: tonight's weekly sample (sampling.ts). Absent = the whole
    *  selected suite ran. */
   sampling?: NightlySample;
+  /** The safety switches and model ids in force in the environment the suite
+   *  ran against, read by the harness itself (environmentRecord.ts). Absent
+   *  in older summaries and under --dry-run. */
+  environment?: EnvironmentRecord;
 }
 
 /** Whether a result can fail the run: every scripted scenario, and a generated
@@ -95,13 +101,24 @@ export function buildJUnit(summary: RunSummary): string {
           );
         })
         .join('\n');
-      const errAttr = s.error && gates ? ` errors="1"` : '';
+      // An inconclusive scenario (scenarioOutcome.ts) is not green: it is
+      // reported as an error of the scenario, never as a product failure.
+      const inconclusive = isInconclusive(s);
+      const errAttr = (s.error || inconclusive) && gates ? ` errors="1"` : '';
       const errTag = gates ? 'error' : 'skipped';
       const errMsg = s.error ? xmlEscape(marker + s.error) : '';
-      const errCase = s.error
-        ? `\n    <testcase classname="${xmlEscape(s.id)}" name="scenario-execution">\n` +
-          `      <${errTag} message="${errMsg}">${errMsg}</${errTag}>\n    </testcase>`
+      const incMsg = inconclusive
+        ? xmlEscape(`${marker}INCONCLUSIVE: ${s.inconclusiveReason ?? 'a caught false pass'}`)
         : '';
+      const errCase =
+        (s.error
+          ? `\n    <testcase classname="${xmlEscape(s.id)}" name="scenario-execution">\n` +
+            `      <${errTag} message="${errMsg}">${errMsg}</${errTag}>\n    </testcase>`
+          : '') +
+        (inconclusive
+          ? `\n    <testcase classname="${xmlEscape(s.id)}" name="scenario-outcome">\n` +
+            `      <${errTag} type="inconclusive" message="${incMsg}">${incMsg}</${errTag}>\n    </testcase>`
+          : '');
       return (
         `  <testsuite name="${xmlEscape(s.id)}" tests="${s.assertions.length}" failures="${failures}"${errAttr} ` +
         `time="${(s.durationMs / 1000).toFixed(3)}">\n${cases}${errCase}\n  </testsuite>`
@@ -140,6 +157,8 @@ export function buildSummaryJson(input: RunSummary): Record<string, unknown> {
     id: s.id,
     pipeline: s.pipeline,
     passed: s.passed,
+    // Not a pass: the result is unknown, and it blocks (scenarioOutcome.ts).
+    ...(isInconclusive(s) ? { inconclusive: true, inconclusiveReason: s.inconclusiveReason ?? '' } : {}),
     assertions: s.assertions,
     judge: s.judge,
     costUsd: Number(s.costUsd.toFixed(6)),
@@ -174,6 +193,7 @@ export function buildSummaryJson(input: RunSummary): Record<string, unknown> {
   const assertionCount = scripted.reduce((n, s) => n + s.assertions.length, 0);
   const assertionFailures = scripted.reduce((n, s) => n + s.assertions.filter((a) => !a.passed && a.gating).length, 0);
   const passed = scripted.filter((s) => s.passed).length;
+  const inconclusive = scripted.filter(isInconclusive).length;
   const generatedBlock = summary.discardedVariants
     ? {
         generated: {
@@ -203,11 +223,15 @@ export function buildSummaryJson(input: RunSummary): Record<string, unknown> {
     yesNoJudge: summary.yesNoJudge ?? 'auto',
     gitSha: summary.gitSha ?? null,
     ...(summary.sampling ? { sampling: summary.sampling } : {}),
+    ...(summary.environment ? { environment: summary.environment } : {}),
     scenarios,
     totals: {
       scenarios: scripted.length,
       passed,
-      failed: scripted.length - passed,
+      // Failed and inconclusive are counted apart: an inconclusive scenario
+      // is neither a pass nor a product failure.
+      failed: scripted.length - passed - inconclusive,
+      inconclusive,
       errored: scripted.filter((s) => !!s.error).length,
       assertions: assertionCount,
       assertionFailures,
@@ -256,7 +280,7 @@ export function printConsole(input: RunSummary): boolean {
     if (!s.passed && countsTowardGate(s)) allPass = false;
     const gate = s.assertions.filter((a) => a.gating);
     const gp = gate.filter((a) => a.passed).length;
-    const verdict = s.passed ? 'PASS' : countsTowardGate(s) ? 'FAIL' : 'MISS';
+    const verdict = s.passed ? 'PASS' : !countsTowardGate(s) ? 'MISS' : isInconclusive(s) ? 'INCONCLUSIVE' : 'FAIL';
     console.log(
       `${verdict}  ${s.id.padEnd(20)} ${gp}/${gate.length} gating  ${(s.durationMs / 1000).toFixed(1)}s  $${s.costUsd.toFixed(4)}`,
     );
@@ -264,6 +288,7 @@ export function printConsole(input: RunSummary): boolean {
       console.log(`        ${a.gating ? '✗' : '·'} ${a.id}${a.layer ? ` [${a.layer}]` : ''}: ${a.detail}`);
     }
     if (s.error) console.log(`        ! error${s.errorLayer ? ` [${s.errorLayer}]` : ''}: ${s.error}`);
+    if (isInconclusive(s)) console.log(`        ? inconclusive: ${s.inconclusiveReason ?? 'a caught false pass'}`);
     if (s.judge) {
       const scoreStr = Object.entries(s.judge.scores)
         .map(([d, v]) => `${d}=${v}`)
@@ -314,7 +339,11 @@ export function printConsole(input: RunSummary): boolean {
   const split = mergeBreakdowns(summary.scenarios.map((s) => s.cost));
   console.log('─────────────────────────────────────────────────────────────');
   console.log(
-    ` ${allPass ? 'PASS' : 'FAIL'} — ${scripted.filter((s) => s.passed).length}/${scripted.length} scenarios, cost $${estCost.toFixed(4)}` +
+    ` ${allPass ? 'PASS' : 'FAIL'} — ${scripted.filter((s) => s.passed).length}/${scripted.length} scenarios` +
+      (scripted.some(isInconclusive)
+        ? ` (${scripted.filter(isInconclusive).length} INCONCLUSIVE: the check could not be read at the right time, so the result is unknown and it blocks)`
+        : '') +
+      `, cost $${estCost.toFixed(4)}` +
       ` (recorded $${split.recordedUsd.toFixed(4)}, estimated $${split.estimatedUsd.toFixed(4)})`,
   );
   for (const line of costNoteLines(summary.costNotes)) console.log(`   ${line}`);

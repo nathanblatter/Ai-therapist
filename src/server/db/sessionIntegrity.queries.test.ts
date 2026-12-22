@@ -236,6 +236,25 @@ describe('the session-list filter', () => {
     expect(countParams).toHaveLength(12);
   });
 
+  it.each(['unscored_turn', 'any', 'clean'] as const)(
+    'with the %s filter: red-team harness sessions are left out of the list and the count',
+    async (filter) => {
+      // The harness runs the app with integrity recording on and injects its
+      // faults on purpose: its flags are test output, not study integrity.
+      queryMock.mockResolvedValue({ rows: [{ total: '0' }] });
+      await listSessions(filters(filter));
+      await countSessions(filters(filter));
+      for (const call of queryMock.mock.calls.slice(0, 2)) {
+        const sql = String(call[0]);
+        // Owned by a harness account, or ownerless with the harness id prefix.
+        expect(sql).toMatch(
+          /AND NOT \(EXISTS \(SELECT 1 FROM users hu WHERE hu\.userid = ts\.user_id AND hu\.username LIKE 'redteam\\_%'\)/,
+        );
+        expect(sql).toMatch(/OR \(ts\.user_id IS NULL AND ts\.session_id LIKE 'redteam\\_%'\)\)/);
+      }
+    },
+  );
+
   it('a filter on a database without the view fails as "not recorded", never as an unfiltered list', async () => {
     queryMock.mockRejectedValue(missingTable());
     await expect(listSessions(filters('clean'))).rejects.toBeInstanceOf(IntegrityFilterUnavailableError);

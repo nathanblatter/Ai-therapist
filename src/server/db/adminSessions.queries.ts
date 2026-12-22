@@ -13,6 +13,7 @@ import {
   IntegrityFilterUnavailableError,
 } from './sessionIntegrity.queries.js';
 import type { IntegrityFilter } from '../../shared/sessionIntegrity.js';
+import { harnessSessionSql } from './paging.queries.js';
 
 export type AdminSessionRow = Record<string, unknown>;
 
@@ -119,11 +120,16 @@ const isConfigRecordMigrationMissing = (err: unknown): boolean => {
 const namesConfigRecords = (err: unknown): boolean =>
   /session_config_records|scr\./.test(String((err as { message?: string } | null)?.message ?? ''));
 
-/** The integrity clause of a list query (empty when no filter was asked for). */
+/** The integrity clause of a list query (empty when no filter was asked for).
+ *  A red-team harness session never matches an integrity filter, 'clean'
+ *  included (the guard of the page retry, db/paging.queries harnessSessionSql):
+ *  the harness runs the app with integrity recording on, and its faults are
+ *  injected on purpose, so its flags are test output, not study integrity. */
 function integrityClause(f: SessionListFilters): string {
   return f.integrity
     ? `
-        AND ${integrityFilterSql(f.integrity, 'ts.session_id')}`
+        AND ${integrityFilterSql(f.integrity, 'ts.session_id')}
+        AND NOT ${harnessSessionSql('ts')}`
     : '';
 }
 

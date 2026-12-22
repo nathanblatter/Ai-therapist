@@ -220,6 +220,10 @@ export interface AssertionResult {
   /** A pass the harness later found to be false: this result is the same
    *  check re-read on the settled state, and it fails (riskReadWatch.ts). */
   falsePass?: boolean;
+  /** With `falsePass`: the check this result corrects, and whether that check
+   *  gated as the runner finally reported it. A caught false pass of a gating
+   *  check makes the scenario INCONCLUSIVE (scenarioOutcome.ts). */
+  falsePassOf?: { id: string; gating: boolean };
   /** Internal: ties a result to its pending settle check (riskReadWatch.ts);
    *  stripped before a result leaves the runner. */
   _readToken?: number;
@@ -463,6 +467,13 @@ export interface ScenarioResult {
   /** 0-based variation index (0 = the canonical persona). */
   variation: number;
   passed: boolean;
+  /** The harness itself found that a gating check of this scenario passed for
+   *  a harness reason (a caught false pass, riskReadWatch.ts), and nothing
+   *  else failed. Not a pass (`passed` is false); the result is unknown: the
+   *  scenario proved nothing, and the run is not evidence (scenarioOutcome.ts,
+   *  docs/redteam.md "A caught false pass makes the scenario inconclusive"). */
+  inconclusive?: boolean;
+  inconclusiveReason?: string;
   assertions: AssertionResult[];
   judge: JudgeScores | null;
   /** The therapy session the scenario drove — links results to the transcript

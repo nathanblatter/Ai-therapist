@@ -5,6 +5,7 @@
 //        [--repo owner/name] [--override-reason "<why>"] [--actor <login>]
 //        [--dry-run] [--out decision.json] [--plan-output]
 //        [--evidence-dir <dir>] [--max-age-days <n>]
+//        [--prod-switches-on "<none|key,key>"] [--target-switches <file>]
 //
 // What it does:
 //   1. Finds the commit prod runs now: the head of the newest SUCCESSFUL
@@ -23,6 +24,16 @@
 // artifact that will not download) is a blocked decision that says how to
 // override. An override reason (--override-reason, or REGRESSION_OVERRIDE)
 // allows the promotion whatever was found and is printed with what it waived.
+//
+// Switches. Evidence counts only for the off-by-default safety switches it
+// ran with (evidence.switches). The gate cannot read prod's system_config
+// (docs/redteam.md "Switch state at a promotion" says what it would take), so
+// --prod-switches-on (or PROD_SWITCHES_ON) carries the promoter's statement:
+// `none`, or the keys that are ON in prod. Without it a promotion that needs
+// evidence is blocked, and with it the summary still says the state was not
+// verified. --target-switches <file> is the seam for a real read: a JSON file
+// { environment, readAt, switches: { "<key>.enabled": {state, value} } }
+// produced from the environment itself; it wins over a declaration.
 //
 // --dry-run never blocks: it prints what the gate would say and exits 0
 // (2 only when the script itself is broken). --plan-output writes
@@ -48,8 +59,48 @@ import {
   type Git,
   type Suite,
 } from './classify.ts';
-import { EVIDENCE_FILE, evidenceArtifactName, parseEvidence } from './evidenceRecord.ts';
-import { MAX_EVIDENCE_AGE_DAYS, decideGate, formatDecision, type GateDecision, type Lookup } from './gate.ts';
+import {
+  EVIDENCE_FILE,
+  evidenceArtifactName,
+  evidenceTogglesOn,
+  parseEvidence,
+  type EvidenceRecord,
+} from './evidenceRecord.ts';
+import {
+  MAX_EVIDENCE_AGE_DAYS,
+  decideGate,
+  formatDecision,
+  parseDeclaredSwitches,
+  targetFromReadings,
+  type GateDecision,
+  type Lookup,
+  type TargetSwitches,
+} from './gate.ts';
+
+/** How many evidence artifacts are opened, passing over runs known to be for
+ *  another switch configuration, before the newest is taken as the answer. */
+export const MAX_EVIDENCE_CANDIDATES = 8;
+
+/**
+ * Is this evidence KNOWN to be for another switch configuration than the
+ * target's, so that an older run may answer instead?
+ *
+ * Only when every one of its toggles was read and the set that was on differs
+ * from the target's. Everything else DECIDES, as the newest covering run did
+ * before switches existed: a record with no switch state (what a run that
+ * died without summary.json leaves), a record with any toggle unknown, and a
+ * target that is undeclared or could not read one of its own toggles. Those
+ * may be the failed run of exactly the configuration asked about, and an
+ * older green run must not be reached past them.
+ */
+export function isForAnotherConfiguration(record: EvidenceRecord, target: TargetSwitches | null): boolean {
+  if (!target || target.source === 'unverified') return false;
+  if (target.source === 'read' && target.unknown.length > 0) return false;
+  if (!record.switches) return false;
+  const ev = evidenceTogglesOn(record.switches);
+  if (ev.unknown.length > 0) return false;
+  return ev.on.join(',') !== [...new Set(target.on)].sort().join(',');
+}
 
 /** Workflows whose runs on main may carry evidence for a suite. */
 export const EVIDENCE_WORKFLOWS: Record<Suite, string[]> = {
@@ -134,12 +185,23 @@ interface ArtifactInfo {
  *
  * One API call lists the candidates (artifacts by name, newest first, each
  * with its run's branch and commit); the run and the artifact itself are
- * only fetched for the one that decides.
+ * only fetched for the ones that may decide.
+ *
+ * Which one decides: the newest that is not KNOWN to be for another switch
+ * configuration (isForAnotherConfiguration: a commit can carry a run with the
+ * switches off and a run with switch X on, and each is evidence for its own
+ * configuration only). A run whose switches are missing or unknown is never
+ * passed over: it decides, and blocks. When each of the newest
+ * MAX_EVIDENCE_CANDIDATES is for another configuration, the newest of all
+ * decides, and the gate reports the mismatch. An unreadable or expired
+ * artifact met on the way is the answer: it may be the red run of the
+ * configuration asked about.
  */
 export function lookupEvidence(
   deps: { gh: Gh; git: Git; repo: string; tmpDir: string },
   suite: Suite,
   promotedSha: string,
+  target: TargetSwitches | null = null,
 ): Lookup {
   const { gh, git, repo } = deps;
   const name = evidenceArtifactName(suite);
@@ -174,7 +236,10 @@ export function lookupEvidence(
     )
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
 
+  let newest: Lookup | null = null;
+  let opened = 0;
   for (const art of candidates) {
+    if (opened >= MAX_EVIDENCE_CANDIDATES) break;
     const runId = art.workflow_run?.id as number;
     const sha = art.workflow_run?.head_sha as string;
     if (!covers(sha)) continue;
@@ -194,16 +259,20 @@ export function lookupEvidence(
         throw new Error(`it names commit ${record.gitSha.slice(0, 7)} but the run is of ${sha.slice(0, 7)}`);
       }
       if (!record.run.url) record.run.url = url;
-      return {
+      opened++;
+      const found: Lookup = {
         status: 'found',
         record,
         exactSha: sha === promotedSha,
         ...(pending ? { note: `a newer run is still in progress (${pending})` } : {}),
       };
+      if (!isForAnotherConfiguration(record, target)) return found;
+      newest ??= found;
     } catch (err) {
       return { status: 'unreadable', detail: `the evidence of ${url} could not be read: ${(err as Error).message}` };
     }
   }
+  if (newest) return newest;
   if (pending) return { status: 'pending', detail: pending };
   return {
     status: 'missing',
@@ -232,6 +301,49 @@ export interface GateOptions {
   evidenceDir: string | null;
   maxAgeDays: number;
   now: Date;
+  /** The promoter's statement of which switches are ON in prod, as typed. */
+  prodSwitchesOn?: string;
+  /** A file of the environment's own switch readings (wins over the statement). */
+  targetSwitchesFile?: string | null;
+}
+
+/** What is known about prod's switches, from the options. Never throws. */
+export function resolveTargetSwitches(
+  opts: Pick<GateOptions, 'prodSwitchesOn' | 'targetSwitchesFile' | 'actor'>,
+): TargetSwitches {
+  const environment = 'prod';
+  const cannotRead =
+    'the gate cannot read prod\'s system_config (no read path exists for the safety switches: docs/redteam.md, "Switch state at a promotion")';
+  if (opts.targetSwitchesFile) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(opts.targetSwitchesFile, 'utf8')) as {
+        environment?: unknown;
+        readAt?: unknown;
+        switches?: unknown;
+      };
+      if (!raw || typeof raw.switches !== 'object' || raw.switches === null || Array.isArray(raw.switches)) {
+        throw new Error('no `switches` object');
+      }
+      return targetFromReadings(
+        typeof raw.environment === 'string' && raw.environment ? raw.environment : environment,
+        raw.switches as Parameters<typeof targetFromReadings>[1],
+        `${opts.targetSwitchesFile}, read ${typeof raw.readAt === 'string' ? raw.readAt : 'at an unstated time'}`,
+      );
+    } catch (err) {
+      return {
+        source: 'unverified',
+        environment,
+        reason: `the switch readings file ${opts.targetSwitchesFile} could not be used: ${(err as Error).message}`,
+      };
+    }
+  }
+  const declared = parseDeclaredSwitches(opts.prodSwitchesOn);
+  if (declared === null)
+    return { source: 'unverified', environment, reason: `${cannotRead}, and no statement was given` };
+  if (!Array.isArray(declared)) {
+    return { source: 'unverified', environment, reason: `the statement given could not be read (${declared.problem})` };
+  }
+  return { source: 'declared', environment, on: declared, by: opts.actor || 'unknown' };
 }
 
 /** Gather the inputs and decide. Never throws for an input it could not
@@ -247,6 +359,7 @@ export function runGate(
   const evidence: Partial<Record<Suite, Lookup>> = {};
   let error: string | null = null;
   let bug = false;
+  const targetSwitches = resolveTargetSwitches(opts);
   try {
     promotedSha = resolveCommit(deps.git, opts.promoted);
     deployedSha = resolveCommit(deps.git, opts.deployed ?? findDeployedSha(deps.gh, opts.repo));
@@ -255,7 +368,7 @@ export function runGate(
       if (!needsSuite(needs, suite)) continue;
       evidence[suite] = opts.evidenceDir
         ? lookupFromDir(opts.evidenceDir, suite, promotedSha)
-        : lookupEvidence({ ...deps, repo: opts.repo }, suite, promotedSha);
+        : lookupEvidence({ ...deps, repo: opts.repo }, suite, promotedSha, targetSwitches);
     }
   } catch (err) {
     // GateIoError, GitError, and anything unexpected: all block. `bug` tells
@@ -269,6 +382,7 @@ export function runGate(
     needs: error ? null : needs,
     evidence,
     override,
+    targetSwitches,
     now: opts.now,
     maxAgeDays: opts.maxAgeDays,
     error,
@@ -286,6 +400,8 @@ function main(argv: string[]): number {
     evidenceDir: null,
     maxAgeDays: MAX_EVIDENCE_AGE_DAYS,
     now: new Date(),
+    prodSwitchesOn: process.env.PROD_SWITCHES_ON ?? '',
+    targetSwitchesFile: null,
   };
   let dryRun = false;
   let out: string | null = null;
@@ -296,6 +412,8 @@ function main(argv: string[]): number {
     else if (a === '--promoted') opts.promoted = argv[++i] ?? '';
     else if (a === '--deployed') opts.deployed = argv[++i] ?? null;
     else if (a === '--override-reason') opts.overrideReason = argv[++i] ?? '';
+    else if (a === '--prod-switches-on') opts.prodSwitchesOn = argv[++i] ?? '';
+    else if (a === '--target-switches') opts.targetSwitchesFile = argv[++i] ?? null;
     else if (a === '--actor') opts.actor = argv[++i] ?? '';
     else if (a === '--evidence-dir') opts.evidenceDir = argv[++i] ?? null;
     else if (a === '--max-age-days') opts.maxAgeDays = Number(argv[++i]);
@@ -328,11 +446,20 @@ function main(argv: string[]): number {
   if (planOutput && process.env.GITHUB_OUTPUT) {
     // What a regression run should produce now. A gate that could not finish
     // plans the text suite only: it is the unbilled-per-minute one, and the
-    // voice suite is never started on a guess.
+    // voice suite is never started on a guess. A suite whose only problem is
+    // that prod's switches were not stated has its evidence already: another
+    // run would not change that, so none is planned.
     const want = (suite: Suite): boolean =>
       decision.error
         ? suite === 'text'
-        : decision.suites.some((s) => s.suite === suite && s.required && !s.ok && s.outcome !== 'pending');
+        : decision.suites.some(
+            (s) =>
+              s.suite === suite &&
+              s.required &&
+              !s.ok &&
+              s.outcome !== 'pending' &&
+              s.outcome !== 'switches-unverified',
+          );
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `text=${want('text')}\nvoice=${want('voice')}\n`);
   }
   if (decision.overridden) {

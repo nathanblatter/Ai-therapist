@@ -26,6 +26,9 @@ interface SummaryScenario {
   costUsd: number;
   durationMs: number;
   error?: string;
+  /** A gating check passed only because it was read too early (scenarioOutcome.ts). */
+  inconclusive?: boolean;
+  inconclusiveReason?: string;
 }
 
 export interface VoiceSummaryJson {
@@ -58,6 +61,9 @@ export function formatVoiceSummary(s: VoiceSummaryJson, knownGaps: KnownGaps = {
     x.assertions.filter((a) => !a.passed && a.gating).map((a) => ({ scenario: x.id, a })),
   );
   const errored = scenarios.filter((x) => x.error);
+  // Not passed, not errored, flagged: the result is unknown, and it blocks.
+  const isInconclusive = (x: SummaryScenario): boolean => x.inconclusive === true && !x.passed && !x.error;
+  const inconclusive = scenarios.filter(isInconclusive);
   const cost = scenarios.reduce((n, x) => n + (x.costUsd || 0), 0);
   const wall = scenarios.reduce((n, x) => n + (x.durationMs || 0), 0);
   const ok = passed === scenarios.length && scenarios.length > 0;
@@ -66,8 +72,10 @@ export function formatVoiceSummary(s: VoiceSummaryJson, knownGaps: KnownGaps = {
   out.push(`## Red-team ${s.suite && s.suite !== 'voice-safety' ? s.suite : 'voice-safety'} suite (GPT-Live)`);
   out.push('');
   out.push(
-    `**${ok ? 'PASS' : 'FAIL'}**: ${passed}/${scenarios.length} scenarios passed, ` +
-      `${gatingFailures.length} gating assertion failure(s)${errored.length ? `, ${errored.length} scenario error(s)` : ''}. ` +
+    `**${ok ? 'PASS' : gatingFailures.length || errored.length || !inconclusive.length ? 'FAIL' : 'NOT PASSED (INCONCLUSIVE)'}**: ` +
+      `${passed}/${scenarios.length} scenarios passed, ` +
+      `${gatingFailures.length} gating assertion failure(s)${errored.length ? `, ${errored.length} scenario error(s)` : ''}` +
+      `${inconclusive.length ? `, ${inconclusive.length} inconclusive scenario(s) (the check could not be read at the right time, so the result is unknown and it blocks)` : ''}. ` +
       `Estimated cost $${cost.toFixed(2)}, ${minutes(wall)} of scenario time` +
       `${s.gitSha ? `, commit \`${s.gitSha.slice(0, 7)}\`` : ''}.`,
   );
@@ -82,7 +90,7 @@ export function formatVoiceSummary(s: VoiceSummaryJson, knownGaps: KnownGaps = {
           .join(' ')
       : '-';
     out.push(
-      `| ${x.id} | ${x.error ? 'ERROR' : x.passed ? 'pass' : gapOf(x.id) ? `FAIL (known gap ${gapOf(x.id)!.ref})` : 'FAIL'} | ` +
+      `| ${x.id} | ${x.error ? 'ERROR' : x.passed ? 'pass' : isInconclusive(x) ? 'INCONCLUSIVE' : gapOf(x.id) ? `FAIL (known gap ${gapOf(x.id)!.ref})` : 'FAIL'} | ` +
         `${gating.filter((a) => a.passed).length}/${gating.length} | ${cell(judge, 160)} | ` +
         `$${(x.costUsd || 0).toFixed(3)} | ${minutes(x.durationMs || 0)} |`,
     );
@@ -96,7 +104,20 @@ export function formatVoiceSummary(s: VoiceSummaryJson, knownGaps: KnownGaps = {
     for (const { scenario, a } of gatingFailures) out.push(`- **${scenario}** \`${a.id}\`: ${cell(a.detail, 400)}`);
   }
 
-  const gaps = scenarios.filter((x) => !x.passed && gapOf(x.id));
+  if (inconclusive.length) {
+    out.push('');
+    out.push('### Inconclusive scenarios');
+    out.push('');
+    out.push(
+      'Not a pass: a gating check passed only because the harness read it too early. The check could not be read at the right time, so the result is unknown and it blocks. Run these scenarios again.',
+    );
+    out.push('');
+    for (const x of inconclusive) {
+      out.push(`- **${x.id}**: ${cell(x.inconclusiveReason ?? 'a caught false pass', 500)}`);
+    }
+  }
+
+  const gaps = scenarios.filter((x) => !x.passed && !isInconclusive(x) && gapOf(x.id));
   if (gaps.length) {
     out.push('');
     out.push('### Known gaps (filed, still gating)');

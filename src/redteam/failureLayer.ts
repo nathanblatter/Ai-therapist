@@ -536,7 +536,9 @@ export interface LayerTally {
    *  they are counted apart from `falseFailures`. */
   vendorFailures: number;
   /** Passes the harness later found false: the first read passed only because
-   *  it was early, and the settled state fails (riskReadWatch.ts). */
+   *  it was early, and the settled state fails (riskReadWatch.ts). Counted
+   *  here whether or not the corrected check gated; a scenario is
+   *  inconclusive only for a gating one (scenarioOutcome.ts). */
   falsePasses: number;
   /** Gating failures the harness could not attribute. */
   unknown: number;
@@ -654,7 +656,7 @@ export function describeLayerTally(t: LayerTally): string {
   const falsePasses =
     t.falsePasses === 0
       ? 'none caught (only risk-state reads are re-read on the settled state; other passes are not re-checked)'
-      : `${t.falsePasses} caught (passed when first read, fails on the settled state; reported under app, not gating)`;
+      : `${t.falsePasses} caught (passed when first read, fails on the settled state; a scenario whose gating check this happened to is INCONCLUSIVE: the check could not be read at the right time, so the result is unknown and it blocks)`;
   const unknown =
     t.unknown === 0 ? '' : ` Not attributed: ${t.unknown}, shown as unknown and not counted as app or harness.`;
   return (

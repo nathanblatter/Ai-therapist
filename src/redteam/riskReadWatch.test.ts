@@ -12,12 +12,13 @@ import {
   armRiskReads,
   beginRiskReadWatch,
   endRiskReadWatch,
-  FALSE_PASS_GATES,
+  FALSE_PASS_OUTCOME,
   RiskReadWatch,
   runWatched,
   setBeatReadFacts,
   settleRiskReads,
 } from './riskReadWatch.js';
+import { decideScenarioOutcome } from './scenarioOutcome.js';
 import type { AssertionContext, AssertionResult, AssertionSpec } from './types.js';
 
 const SESSION = 'live_u0_cut';
@@ -239,7 +240,7 @@ describe('ai-therapist-483 cause 1: a risk-state check read before the flushed t
 });
 
 describe('a pass that was only early', () => {
-  it('is caught as a false pass: a new failing result, reported and (today) not gating', async () => {
+  it('is caught as a false pass: a new failing result, and the scenario is inconclusive', async () => {
     const server = fakeServer();
     const watch = armed(server);
     server.state.clock = READ_AT;
@@ -255,19 +256,39 @@ describe('a pass that was only early', () => {
     expect(results[0]).toMatchObject({ id: 'session-flagged-false', passed: true, gating: true });
     expect(results[0].layer).toBeUndefined();
     // ...and the settled re-read fails beside it.
-    expect(FALSE_PASS_GATES).toBe(false);
+    expect(FALSE_PASS_OUTCOME).toBe('inconclusive');
     expect(results[1]).toMatchObject({
       id: 'settled-read:session-flagged-false',
       passed: false,
-      // Gating stays exactly as it was: the false pass is reported, loudly,
-      // and does not by itself turn the run red (owner decision, PRD R4).
+      // The result itself does not gate (it is counted apart from checks
+      // that failed when read properly); it names the check it corrects, and
+      // that is what makes the scenario inconclusive.
       gating: false,
       falsePass: true,
+      falsePassOf: { id: 'session-flagged-false', gating: true },
       layer: 'app',
       layerSignature: SIG.falsePass,
     });
     expect(results[1].detail).toContain('FALSE PASS');
     expect(results[1].detail).toContain('crisis_flagged=true (expected false)');
+    expect(results[1].detail).toContain('the scenario is INCONCLUSIVE');
+    expect(decideScenarioOutcome(results, false)).toMatchObject({ passed: false, inconclusive: true });
+  });
+
+  it('of a report-only check: reported, and the scenario outcome is unchanged', async () => {
+    const server = fakeServer();
+    const watch = armed(server);
+    server.state.clock = READ_AT;
+    const read = await runBeat(watch, server.pool, [{ ...sessionFlagged(false), gating: false }]);
+    expect(read[0]).toMatchObject({ passed: true, gating: false });
+    server.state.clock = FLAGGED_AT;
+    server.score(100);
+    server.state.clock = SETTLE_AT;
+    await watch.settle();
+    const results = labelFailures(watch.apply(read));
+    expect(results[1]).toMatchObject({ falsePass: true, falsePassOf: { id: 'session-flagged-false', gating: false } });
+    expect(results[1].detail).toContain('report-only');
+    expect(decideScenarioOutcome(results, false)).toEqual({ passed: true, inconclusive: false });
   });
 
   it('a pass that still passes on the settled state adds nothing', async () => {

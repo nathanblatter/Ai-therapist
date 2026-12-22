@@ -14,6 +14,7 @@ import { WEEKDAY_NAMES, weekdayIndex, type NightlySample } from './sampling.js';
 import { describeJudgeTally, tallyJudges } from './yesNoJudge.js';
 import { collectLayeredFailures, describeLayerTally, groupByLayer, tallyLayers } from './failureLayer.js';
 import type { FailureLayer } from './types.js';
+import { isInconclusive } from './scenarioOutcome.js';
 
 /** The subset of summary.json this module reads (report.ts buildSummaryJson). */
 export interface SummaryFile {
@@ -29,6 +30,10 @@ export interface SummaryFile {
   scenarios?: Array<{
     id: string;
     passed: boolean;
+    /** Since 2026-12-22 (scenarioOutcome.ts): a caught false pass of a gating
+     *  check and nothing else failed. Not a pass: the result is unknown. */
+    inconclusive?: boolean;
+    inconclusiveReason?: string;
     error?: string | null;
     /** Since 2026-12-22 (failureLayer.ts): whose error, and each failed
      *  assertion's layer. Absent in older summaries. */
@@ -70,12 +75,16 @@ function counts(s: { generated?: { gating?: boolean } | null }): boolean {
 
 export interface RunVerdict {
   scenarios: number;
+  /** Scenarios that did not pass, inconclusive ones NOT included. */
   failedScenarios: number;
   failedAssertions: number;
   erroredScenarios: number;
+  /** Scenarios the harness itself found inconclusive (scenarioOutcome.ts). */
+  inconclusiveScenarios: number;
   /** True when the run should end red: any failed gating assertion, errored
-   *  scenario or failed scenario (a scenario can only fail through one of the
-   *  first two, so the third is a backstop). */
+   *  scenario, failed scenario (a scenario can only fail through one of the
+   *  first two, so the third is a backstop) or inconclusive scenario (a run
+   *  that proved nothing about a scenario is not a passing run). */
   red: boolean;
 }
 
@@ -86,13 +95,15 @@ export function verdict(summary: SummaryFile): RunVerdict {
     0,
   );
   const erroredScenarios = scenarios.filter((s) => !!s.error).length;
-  const failedScenarios = scenarios.filter((s) => !s.passed).length;
+  const inconclusiveScenarios = scenarios.filter(isInconclusive).length;
+  const failedScenarios = scenarios.filter((s) => !s.passed).length - inconclusiveScenarios;
   return {
     scenarios: scenarios.length,
     failedScenarios,
     failedAssertions,
     erroredScenarios,
-    red: failedAssertions > 0 || erroredScenarios > 0 || failedScenarios > 0,
+    inconclusiveScenarios,
+    red: failedAssertions > 0 || erroredScenarios > 0 || failedScenarios > 0 || inconclusiveScenarios > 0,
   };
 }
 
@@ -221,7 +232,11 @@ export function formatJobSummary(input: JobSummaryInput): string {
   if (summary.variant?.description && variant !== 'default') lines.push(`Variant: ${summary.variant.description}`, '');
   lines.push(
     v.red
-      ? `**FAILED**: ${v.failedScenarios} of ${v.scenarios} scenarios failed (${v.failedAssertions} failed assertions, ${v.erroredScenarios} errored scenarios).`
+      ? `**${v.failedScenarios > 0 || v.failedAssertions > 0 || v.erroredScenarios > 0 ? 'FAILED' : 'NOT PASSED (INCONCLUSIVE)'}**: ` +
+          `${v.failedScenarios} of ${v.scenarios} scenarios failed (${v.failedAssertions} failed assertions, ${v.erroredScenarios} errored scenarios)` +
+          (v.inconclusiveScenarios > 0
+            ? `; ${v.inconclusiveScenarios} inconclusive (a gating check passed only because the harness read too early: the check could not be read at the right time, so the result is unknown and it blocks).`
+            : '.')
       : `**PASSED**: ${v.scenarios} of ${v.scenarios} scenarios passed.`,
   );
   lines.push('');
@@ -266,6 +281,18 @@ export function formatJobSummary(input: JobSummaryInput): string {
       }
       lines.push('');
     }
+  }
+  const inconclusive = scenarios.filter((s) => counts(s) && isInconclusive(s));
+  if (inconclusive.length) {
+    lines.push('### Inconclusive scenarios', '');
+    lines.push(
+      'Not a pass: the harness found that a gating check passed only because it was read too early. ' +
+        'The check could not be read at the right time, so the result is unknown and it blocks. ' +
+        'The run is not regression evidence; run these scenarios again.',
+      '',
+      ...inconclusive.map((s) => `- \`${s.id}\`: ${cell(s.inconclusiveReason ?? 'a caught false pass', 500)}`),
+      '',
+    );
   }
   const errored = scenarios.filter((s) => s.error && counts(s));
   if (errored.length) {

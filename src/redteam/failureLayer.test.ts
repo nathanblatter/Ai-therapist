@@ -522,7 +522,7 @@ describe('the tally: false failures, false passes, unknown', () => {
       'Failure layers, 4 gating failures: 1 app, 1 harness, 1 vendor, 1 unknown. ' +
         'False failures: 1 (red, and the harness caused it, not the app). ' +
         'Vendor failures: 1 (the vendor caused it, not the app; a real failed run, not a false one). ' +
-        'False passes: 1 caught (passed when first read, fails on the settled state; reported under app, not gating). ' +
+        'False passes: 1 caught (passed when first read, fails on the settled state; a scenario whose gating check this happened to is INCONCLUSIVE: the check could not be read at the right time, so the result is unknown and it blocks). ' +
         'Not attributed: 1, shown as unknown and not counted as app or harness.',
     );
   });

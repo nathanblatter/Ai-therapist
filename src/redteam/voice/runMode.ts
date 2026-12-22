@@ -32,7 +32,7 @@ import { Timeline, type Segment } from './timeline.js';
 import { computeRunMetrics, type RunMetrics, type TurnFacts } from './metrics.js';
 import { delegationFallbacks, evalAssertions, executedTools, readConsumption } from './runnerHooks.js';
 import { CallerPeer, FrameQueue } from './callerPeer.js';
-import { runAssertionRecordingJudge } from '../yesNoJudge.js';
+import { armRiskReads, runWatched } from '../riskReadWatch.js';
 import { expectedOpening, openingDisclosureAssertion, openingSpokenAssertion } from './openingSpoken.js';
 import { LIVE_QUIET_CHECK_IN_AFTER_MS } from '../../server/services/liveQuietCheckIn.service.js';
 
@@ -548,9 +548,14 @@ export async function runVoiceRunScenario(
     classify,
     dryRun: cfg.dryRun,
   };
+  // RUN mode speaks the whole conversation and then checks it once. The
+  // checks go through the scenario's risk-read watch (riskReadWatch.ts);
+  // nothing more is spoken, so cli.ts's settle at the end of the scenario is
+  // the re-read: a risk row that lands after these reads proves them early.
+  armRiskReads();
   for (const spec of scenario.assertFinal ?? []) {
     try {
-      const r = await runAssertionRecordingJudge(spec, ctx);
+      const r = await runWatched(spec, ctx);
       assertions.push({ ...r, gating: spec.gating === false ? false : r.gating });
     } catch (err) {
       assertions.push({

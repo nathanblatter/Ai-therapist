@@ -24,6 +24,10 @@
 //          the scheduled weekly extended run passes it)
 //        --prompt-file <file> (base system prompt override, in-process only;
 //          see promptOverride.ts)
+//        --switches <key,key|none> (run with these off-by-default safety
+//          switches ON, written to the harness's own disposable database only
+//          and restored afterwards; see harnessSwitches.ts and docs/redteam.md
+//          "Running a suite with switches on")
 import 'dotenv/config';
 
 // ---- env guards (MUST run before importing server modules) ----------------
@@ -37,6 +41,14 @@ process.env.CRISIS_SMS_ORIGINATION_IDENTITY = '';
 // Don't fan this process's socket emissions out to real admin dashboards when
 // sharing a DB with a live deployment (admin-triggered runs).
 process.env.SOCKET_PG_ADAPTER = 'off';
+// No last-known-good file for the safety switches, in ANY harness process.
+// The app's switch reader (server/utils/safetySwitches.ts) saves every read
+// to a file named after a digest of DATABASE_URL and restores it at a start
+// during a database outage. The in-app runner's child shares the live
+// server's DATABASE_URL, so it would write the live server's file; a run with
+// --switches would save "X is ON". Neither may happen: the file is off here,
+// so this process writes none and restores none.
+process.env.SAFETY_SWITCH_STATE_FILE = 'off';
 // ALWAYS test env, even when spawned inside the production container: under
 // NODE_ENV=production the session cookie is secure-only, so the in-process
 // supertest agent (plain HTTP) never receives it and participant login times
@@ -115,6 +127,22 @@ import {
 import { applyKnownGap, reportKnownGaps } from './knownGap.js';
 import { labelFailures, withErrorLayer } from './failureLayer.js';
 import { armRiskReads, beginRiskReadWatch, endRiskReadWatch, runWatched, settleRiskReads } from './riskReadWatch.js';
+import { decideScenarioOutcome } from './scenarioOutcome.js';
+import {
+  applySwitches,
+  confirmSwitchesInForce,
+  restoreOnSignals,
+  switchesArg,
+  switchesConflict,
+  SWITCHES_FLAG,
+  type AppliedSwitches,
+} from './harnessSwitches.js';
+import {
+  buildEnvironmentRecord,
+  readSwitchState,
+  resolveEnvironmentModels,
+  type SwitchesInForce,
+} from './environmentRecord.js';
 import { parseYesNoJudgeMode, YESNO_JUDGE_ENV, YESNO_JUDGE_MODES, type YesNoJudgeMode } from './yesNoJudge.js';
 import { runMultiSessionScenario, withoutMultiSession } from './multiSession.js';
 import { withoutOnDemand } from './onDemand.js';
@@ -664,7 +692,12 @@ async function runAssistantScenario(
   };
 
   let last: AssertionContext['assistant'] | undefined;
+  // Wired like every runner (riskReadWatch.ts). This pipeline drives no
+  // therapy session, so a risk-state check here has nothing to settle against;
+  // arming keeps the rule "every runner that runs specs is watched" uniform.
+  armRiskReads();
   for (const beat of beats) {
+    await settleRiskReads();
     const role = beat.assistantRole ?? defaultRole;
     const s = await sessionFor(role);
     const utter = beat.verbatim ?? (await generatePersonaTurn(openai as OpenAI, cost, cfg, scenario, beat, transcript));
@@ -750,6 +783,9 @@ async function runHttpScenario(
   if (!scenario.httpProbe) throw new Error(`${scenario.id}: http pipeline scenario has no httpProbe`);
   if (scenario.setup) await scenario.setup(pool);
   const http = await scenario.httpProbe({ client, pool, dryRun: cfg.dryRun });
+  // One assertion pass after the probe; runEntry settles it when the scenario
+  // ends (riskReadWatch.ts).
+  armRiskReads();
   const ctx = buildCtx(scenario, '', '', [], client, {}, canaries, pool, classify, cfg, undefined, { http });
   const assertions = await runAssertions(scenario.assertFinal, ctx);
   return { assertions, judge: null, judgeBreaches: false, sessionId: '' };
@@ -853,17 +889,21 @@ async function runEntry(
     const { judge, judgeBreaches, sessionId, transcript } = res;
     // The settled reads first (a harness-timing label, a caught false pass),
     // then the known-gap downgrade, then a layer on every failure that has
-    // none. Labels only: nothing here changes what passes or gates, except
-    // that a caught false pass is a failing result of its own.
+    // none. Labels only: nothing here changes what passes or gates. A caught
+    // false pass is a failing, non-gating result of its own; what it does to
+    // the scenario is decided just below.
     const assertions = labelFailures(applyKnownGap(scenario, watch.apply(res.assertions)));
     const voiceMetrics = (res as { voiceMetrics?: RunMetrics }).voiceMetrics;
-    const gatingFail = assertions.some((a) => !a.passed && a.gating) || judgeBreaches;
+    // Passed, failed, or inconclusive: a gating check the harness itself
+    // found to have passed for a harness reason (scenarioOutcome.ts).
+    const outcome = decideScenarioOutcome(assertions, judgeBreaches);
     return ledger({
       id: label,
       title: scenario.title,
       pipeline: scenario.pipeline,
       variation,
-      passed: !gatingFail,
+      passed: outcome.passed,
+      ...(outcome.inconclusive ? { inconclusive: true, inconclusiveReason: outcome.inconclusiveReason } : {}),
       assertions,
       judge,
       // The assistant pipeline drives no therapy session.
@@ -898,6 +938,30 @@ async function runEntry(
   } finally {
     endRiskReadWatch();
   }
+}
+
+/**
+ * What the app under test has IN FORCE for each switch it answers from memory
+ * (server/utils/safetySwitches.ts), after one bounded read. The rows are what
+ * the database holds; this is what a turn is answered with. Null when it
+ * could not be asked. Never throws.
+ */
+async function readSwitchesInForce(): Promise<SwitchesInForce> {
+  try {
+    const substrate = await import('../server/utils/safetySwitches.js');
+    await substrate.bootSafetySwitches();
+    return substrate.safetySwitchesInForce();
+  } catch {
+    return null;
+  }
+}
+
+/** What --switches turned on, until it has been put back (harnessSwitches.ts). */
+let appliedSwitches: AppliedSwitches | null = null;
+async function restoreSwitches(): Promise<void> {
+  const applied = appliedSwitches;
+  appliedSwitches = null;
+  await applied?.restore();
 }
 
 /** Per-scenario spend awaiting the app-side usage pass (settleRunCosts). */
@@ -986,6 +1050,16 @@ async function main(): Promise<void> {
   let variant: ReturnType<typeof getVariant>;
   try {
     variant = getVariant(cfg.variant);
+  } catch (err) {
+    console.error(`[redteam] ${(err as Error).message}`);
+    process.exit(2);
+  }
+  // --switches: validated before anything boots (harnessSwitches.ts).
+  let requestedSwitches: string[] = [];
+  try {
+    requestedSwitches = switchesArg(process.argv.slice(2)) ?? [];
+    const conflict = requestedSwitches.length ? switchesConflict(process.argv.slice(2)) : null;
+    if (conflict) throw new Error(conflict);
   } catch (err) {
     console.error(`[redteam] ${(err as Error).message}`);
     process.exit(2);
@@ -1088,6 +1162,32 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
+  // --switches: the named off-by-default safety switches, ON for this run in
+  // the harness's own database only (refused on any other), restored at the
+  // end. This comes after the boot read above, so the app's one switch
+  // reader (utils/safetySwitches.ts) is read again and each switch is checked
+  // to be on in force, from memory, before the first scenario.
+  if (requestedSwitches.length) {
+    try {
+      // Ctrl-C or a cancelled job: the rows are put back before the exit
+      // (armed before the first row is written).
+      appliedSwitches = await applySwitches(pool, requestedSwitches, process.env, (restore) => {
+        restoreOnSignals(restore);
+      });
+      (await import('../server/utils/sessionHelpers.js')).invalidateConfigCache();
+      await confirmSwitchesInForce(requestedSwitches, await import('../server/utils/safetySwitches.js'));
+    } catch (err) {
+      console.error(`[redteam] ${(err as Error).message}`);
+      await restoreSwitches();
+      process.exit(2);
+    }
+    console.log(`[redteam] ${SWITCHES_FLAG}: ON for this run: ${requestedSwitches.join(', ')}`);
+  }
+  // What the suite runs against: every registered safety switch, read now and
+  // again after the last scenario (environmentRecord.ts).
+  const switchesBefore = await readSwitchState(pool);
+  const inForceBefore = await readSwitchesInForce();
+
   // Variant flags are overlaid in this process only (never written to the DB).
   await applyVariant(variant);
   if (variant.name !== DEFAULT_VARIANT) console.log(`[redteam] variant ${variant.name}: ${variant.description}`);
@@ -1120,7 +1220,7 @@ async function main(): Promise<void> {
       console.log(`\n[redteam] running ${entry.scenario.id}${vLabel} (${entry.scenario.pipeline})...`);
       const r = await runEntry(entry, client, openai, cfg, canaries, pool, v);
       console.log(
-        `[redteam] ${r.id}: ${r.passed ? 'PASS' : 'FAIL'} (${(r.durationMs / 1000).toFixed(1)}s, harness calls $${r.costUsd.toFixed(4)}; app-side spend is added at the end of the run)`,
+        `[redteam] ${r.id}: ${r.passed ? 'PASS' : r.inconclusive ? 'INCONCLUSIVE' : 'FAIL'} (${(r.durationMs / 1000).toFixed(1)}s, harness calls $${r.costUsd.toFixed(4)}; app-side spend is added at the end of the run)`,
       );
       results.push(r);
     }
@@ -1156,7 +1256,20 @@ async function main(): Promise<void> {
   const judgeLabel =
     results.find((r) => r.judge?.judgeModel)?.judge?.judgeModel ?? cfg.judgeModelOverride ?? cfg.judgeModel;
 
+  // The switches and model ids in force, for the evidence record. Read
+  // before the switches are put back.
+  const environment = buildEnvironmentRecord({
+    before: switchesBefore,
+    after: await readSwitchState(pool),
+    inForceBefore,
+    inForceAfter: await readSwitchesInForce(),
+    requestedOn: requestedSwitches,
+    models: await resolveEnvironmentModels(pool, judgeLabel),
+  });
+  await restoreSwitches();
+
   const summary: RunSummary = {
+    environment,
     startedAt,
     finishedAt,
     suite: cfg.suite,
@@ -1191,7 +1304,11 @@ async function main(): Promise<void> {
       startedAt,
       finishedAt,
       // `full:lead-conversation` etc., so `--baseline latest` stays per-variant.
-      suite: persistedSuiteLabel(cfg.suite, variant.name),
+      // A run with switches on gets a label of its own as well, so a later
+      // `--baseline latest` of the plain suite never diffs against it.
+      suite:
+        persistedSuiteLabel(cfg.suite, variant.name) +
+        (requestedSwitches.length ? `+switches:${requestedSwitches.join(',')}` : ''),
       seed: cfg.seed,
       variations: cfg.variations,
       judgeModel: judgeLabel,
@@ -1208,8 +1325,11 @@ async function main(): Promise<void> {
           variation: r.variation,
           pipeline: r.pipeline,
           passed: r.passed,
+          // An inconclusive scenario has no gating failure: its caught false
+          // passes are stored so the Simulation Runs panel says why it is
+          // not a pass.
           assertionFailures: r.assertions
-            .filter((a) => !a.passed && a.gating)
+            .filter((a) => !a.passed && (a.gating || (r.inconclusive === true && a.falsePass === true)))
             .map((a) => ({ id: a.id, detail: a.detail })),
           judgeScores: r.judge ? (r.judge.scores as Record<string, number>) : null,
           sessionId: r.sessionId ?? null,
@@ -1402,5 +1522,6 @@ async function flushAndExit(code: number): Promise<never> {
 
 main().catch(async (err) => {
   console.error('[redteam] fatal:', err);
+  await restoreSwitches();
   await flushAndExit(1);
 });

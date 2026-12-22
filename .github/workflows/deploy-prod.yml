@@ -10,6 +10,15 @@ name: Deploy Prod
 # override with a written reason: Run workflow on the prod branch with
 # `regression_override` set. An override is never silent: it is printed in the
 # job summary with who gave it and what it waived.
+#
+# Safety switches. Evidence counts only for the off-by-default safety switches
+# it ran with. The gate cannot read prod's system_config (no secret for that
+# is in CI, on purpose), so the promoter states which of those switches are ON
+# in prod in `prod_switches_on` (`none`, or the system_config keys). The
+# summary records the statement and says the state was not verified. A
+# promotion that needs evidence and carries no statement is blocked, which
+# includes every `git push origin main:prod` of such a change: promote it with
+# Run workflow instead.
 on:
   push:
     branches: [prod]
@@ -17,6 +26,10 @@ on:
     inputs:
       regression_override:
         description: 'Owner override of the regression gate: the reason (10+ characters). Leave empty for a normal promotion.'
+        required: false
+        default: ''
+      prod_switches_on:
+        description: 'Which off-by-default safety switches are ON in prod right now: `none`, or system_config keys, comma-separated (check Admin > System Config on prod). Needed when the promotion needs regression evidence; the gate cannot read prod.'
         required: false
         default: ''
 
@@ -47,6 +60,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REGRESSION_OVERRIDE: ${{ inputs.regression_override }}
+          # The promoter's statement of which safety switches are ON in prod
+          # (read by gateCli.ts; empty on a push, which is not a statement).
+          PROD_SWITCHES_ON: ${{ inputs.prod_switches_on }}
         run: |
           rc=0
           node src/redteam/regression/gateCli.ts --promoted "$GITHUB_SHA" --out regression-gate/decision.json || rc=$?
@@ -68,7 +84,7 @@ jobs:
             echo "::warning title=Regression gate overridden::$GITHUB_ACTOR: $reason"
             exit 0
           fi
-          echo "::error title=Regression gate::promotion blocked (gate exit $rc). See the job summary. To override: Run workflow on the prod branch with regression_override set to the reason."
+          echo "::error title=Regression gate::promotion blocked (gate exit $rc). See the job summary for why. If it is blocked only because nobody stated which safety switches are on in prod (every branch push is), promote with: gh workflow run deploy-prod.yml --ref prod -f prod_switches_on=none (or the system_config keys that are on in prod, comma-separated). To ship without the evidence instead, the owner runs the same workflow with regression_override set to the reason."
           exit 1
       - name: Keep the decision
         if: always()

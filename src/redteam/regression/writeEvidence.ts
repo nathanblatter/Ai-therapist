@@ -13,10 +13,20 @@
 // run that died still leaves evidence saying so.
 //
 // --config-rows: a JSON array of { config_key, config_value } rows read from
-// the run's database (the workflow dumps system_config with psql). The
-// fingerprint is the same one the config drift gate uses
-// (src/server/utils/evaluatedConfig.ts). Without it the record says the
-// fingerprint was not read; it never guesses one.
+// the run's database (the workflow dumps system_config with psql). From it
+// comes `evaluatedConfigFingerprint`, the same fingerprint the config drift
+// gate uses (src/server/utils/evaluatedConfig.ts). Without it the record
+// says the fingerprint was not read; it never guesses one.
+//
+// Switches and models come from `environment` in summary.json, which the
+// harness wrote from its own database and process (environmentRecord.ts): the
+// value of every registered safety switch, and the chat, assessor, redaction
+// and judge model ids. `configFingerprint` covers all three (the evaluated
+// configuration, the switches, the models): two runs with the same
+// fingerprint ran the same prompts, models and switches. A summary without
+// `environment` (a run that died, an older harness) leaves `switches` and
+// `models` null and the fingerprint null; the prod gate then cannot compare
+// the run with prod and does not accept it.
 //
 // Cost is not recorded: a spend figure comes from the OpenAI costs API
 // (repo CLAUDE.md), read before and after the run, never from the harness's
@@ -25,27 +35,66 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { collectLayeredFailures, describeLayerTally, tallyLayers, type LayerSource } from '../failureLayer.js';
 import { verdict as runVerdict, type SummaryFile } from '../jobSummary.js';
-import { fingerprintConfigRows, type ConfigRowLike } from '../../server/utils/evaluatedConfig.js';
+import { canonicalJson, fingerprintConfigRows, type ConfigRowLike } from '../../server/utils/evaluatedConfig.js';
+import { sha256Hex } from '../../server/utils/crypto.js';
+import type { EnvironmentRecord } from '../environmentRecord.js';
+import { isInconclusive } from '../scenarioOutcome.js';
 import { isMain, type Suite } from './classify.ts';
 import {
   EVIDENCE_FILE,
   EVIDENCE_SCHEMA,
   formatEvidence,
   verdictFromFacts,
+  type EvidenceModels,
   type EvidenceRecord,
+  type EvidenceSwitches,
 } from './evidenceRecord.ts';
+
+/** Bump when what `configFingerprint` covers changes. */
+export const EVIDENCE_CONFIG_FINGERPRINT_VERSION = 2;
+
+/**
+ * The fingerprint of everything the run was configured with: the evaluated
+ * configuration (prompts, voice and backend models, crisis settings, tools),
+ * every registered safety switch, and the chat, assessor, redaction and judge
+ * model ids. Null unless all three are known: a fingerprint over a hole would
+ * match another run with the same hole.
+ */
+export function evidenceConfigFingerprint(
+  evaluated: string | null,
+  switches: EvidenceSwitches | null,
+  models: EvidenceModels | null,
+): string | null {
+  if (!evaluated || !switches || !models) return null;
+  return sha256Hex(
+    canonicalJson({ version: EVIDENCE_CONFIG_FINGERPRINT_VERSION, evaluated, switches: switches.readings, models }),
+  );
+}
 
 export interface EvidenceInput {
   suite: Suite;
   /** The harness suite the workflow meant to run (`full`, `voice-safety`). */
   expectSuite: string;
   /** Parsed summary.json, or null when the harness left none. */
-  summary: (SummaryFile & { startedAt?: string; finishedAt?: string; gitSha?: string | null }) | null;
+  summary:
+    | (SummaryFile & {
+        startedAt?: string;
+        finishedAt?: string;
+        gitSha?: string | null;
+        environment?: EnvironmentRecord | null;
+      })
+    | null;
   /** system_config rows of the run's database, or null when not read. */
   configRows: ConfigRowLike[] | null;
   configRowsNote?: string;
   env: Partial<Record<string, string | undefined>>;
   now: Date;
+}
+
+/** The in-force samples as the evidence stores them (value never undefined). */
+function inForceForEvidence(inForce: EnvironmentRecord['inForce']): EvidenceSwitches['inForce'] {
+  if (!inForce) return null;
+  return Object.fromEntries(Object.entries(inForce).map(([id, s]) => [id, { value: s.value ?? null, state: s.state }]));
 }
 
 export function buildEvidence(input: EvidenceInput): EvidenceRecord {
@@ -54,7 +103,14 @@ export function buildEvidence(input: EvidenceInput): EvidenceRecord {
   const tally = tallyLayers(collectLayeredFailures(scenarios));
   const v = summary
     ? runVerdict(summary)
-    : { scenarios: 0, failedScenarios: 0, erroredScenarios: 0, failedAssertions: 0 };
+    : { scenarios: 0, failedScenarios: 0, erroredScenarios: 0, failedAssertions: 0, inconclusiveScenarios: 0 };
+  // Counted from the scenarios themselves as well, so a summary whose
+  // verdict helper and scenario flags ever disagreed errs on the side of
+  // "inconclusive".
+  const inconclusive = Math.max(
+    v.inconclusiveScenarios,
+    (summary?.scenarios ?? []).filter((s) => (!s.generated || s.generated.gating === true) && isInconclusive(s)).length,
+  );
 
   let incompleteReason: string | null = null;
   if (!summary) incompleteReason = 'the harness left no readable summary.json (it did not finish)';
@@ -65,22 +121,41 @@ export function buildEvidence(input: EvidenceInput): EvidenceRecord {
     incompleteReason = `the run used the "${summary.variant?.name}" variant, not the migrated configuration`;
   }
 
-  let configFingerprint: string | null = null;
-  let configFingerprintNote = input.configRowsNote ?? 'system_config was not read after the run';
+  let evaluatedConfigFingerprint: string | null = null;
+  const notes: string[] = [];
   if (input.configRows) {
     try {
-      configFingerprint = fingerprintConfigRows(input.configRows);
-      configFingerprintNote = 'evaluated-configuration fingerprint of the run database after the run';
+      evaluatedConfigFingerprint = fingerprintConfigRows(input.configRows);
     } catch (err) {
-      configFingerprintNote = `fingerprint failed: ${(err as Error).message}`;
+      notes.push(`evaluated-configuration fingerprint failed: ${(err as Error).message}`);
     }
-  }
+  } else notes.push(input.configRowsNote ?? 'system_config was not read after the run');
+
+  const environment = summary?.environment ?? null;
+  const switches: EvidenceSwitches | null =
+    environment && environment.switches && Array.isArray(environment.promotionToggles)
+      ? {
+          readings: environment.switches,
+          promotionToggles: [...environment.promotionToggles],
+          requestedOn: [...(environment.requestedOn ?? [])],
+          inForce: inForceForEvidence(environment.inForce),
+          note: environment.switchesNote ?? '',
+        }
+      : null;
+  const models: EvidenceModels | null = environment?.models ? { ...environment.models } : null;
+  if (!switches) notes.push('the harness left no record of the safety switches the suite ran with');
+  if (!models) notes.push('the harness left no record of the model ids');
+  const configFingerprint = evidenceConfigFingerprint(evaluatedConfigFingerprint, switches, models);
+  const configFingerprintNote = configFingerprint
+    ? 'evaluated configuration of the run database after the run, every registered safety switch, and the chat, assessor, redaction and judge model ids'
+    : notes.join('; ');
 
   const facts = {
     scenarios: v.scenarios,
     failed: v.failedScenarios,
     errored: v.erroredScenarios,
     failedAssertions: v.failedAssertions,
+    inconclusive,
     gating: { ...tally.gating },
     complete: incompleteReason === null,
     incompleteReason,
@@ -96,6 +171,9 @@ export function buildEvidence(input: EvidenceInput): EvidenceRecord {
     gitSha: env.GITHUB_SHA || summary?.gitSha || 'unknown',
     configFingerprint,
     configFingerprintNote,
+    evaluatedConfigFingerprint,
+    switches,
+    models,
     run: {
       id: runId,
       attempt: env.GITHUB_RUN_ATTEMPT ?? '',
@@ -114,6 +192,7 @@ export function buildEvidence(input: EvidenceInput): EvidenceRecord {
       failed: facts.failed,
       errored: facts.errored,
       failedAssertions: facts.failedAssertions,
+      inconclusive: facts.inconclusive,
     },
     failureLayers: {
       gating: facts.gating,

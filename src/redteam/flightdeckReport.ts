@@ -68,6 +68,8 @@ interface SummaryAssertion {
   layer?: string;
   layerSignature?: string;
   layerEvidence?: string;
+  /** A pass the harness later found false (riskReadWatch.ts). */
+  falsePass?: boolean;
 }
 interface SummaryTurn {
   role?: string;
@@ -77,6 +79,9 @@ interface SummaryTurn {
 interface SummaryScenario {
   id: string;
   passed: boolean;
+  /** Not a pass, result unknown: a caught false pass of a gating
+   *  check and nothing else failed (scenarioOutcome.ts). */
+  inconclusive?: boolean;
   error?: string | null;
   errorLayer?: string;
   errorLayerSignature?: string;
@@ -237,6 +242,8 @@ export interface LayeredLine {
 }
 
 export interface FailureInstance {
+  /** The scenario was inconclusive (a caught false pass), not failed. */
+  inconclusive?: boolean;
   instanceId: string;
   suite: string;
   variant: string;
@@ -305,7 +312,10 @@ export function loadSummaries(paths: string[]): LoadedSummary[] {
 
 function shortFailure(f: FailureInstance[]): string {
   const ids = [...new Set(f.flatMap((x) => x.failedAssertions.map((a) => a.id)))];
-  if (ids.length) return ids.length > 1 ? `${ids[0]} (+${ids.length - 1} more)` : ids[0];
+  // Every instance inconclusive: the harness caught its own false pass. Say
+  // so first, so the item is not read as a product failure.
+  const prefix = f.length > 0 && f.every((x) => x.inconclusive) ? 'INCONCLUSIVE (result unknown): ' : '';
+  if (ids.length) return prefix + (ids.length > 1 ? `${ids[0]} (+${ids.length - 1} more)` : ids[0]);
   if (f.some((x) => x.error)) return 'scenario errored';
   return 'scenario failed (judge floor)';
 }
@@ -367,8 +377,14 @@ export function analyze(loaded: LoadedSummary[], previous: PreviousResults): Run
       const pk = `${runKey(suite, variant)}|${id}`;
       passedInstances.set(pk, (passedInstances.get(pk) ?? true) && ok);
       if (ok) continue;
-      const failed = assertions.filter((a) => !a.passed && a.gating !== false);
+      // An inconclusive scenario has no gating failure: what is filed for it
+      // is the caught false pass, named as such (the result is unknown).
+      const inconclusive = sc.inconclusive === true && !sc.error;
+      const failed = assertions.filter(
+        (a) => !a.passed && (a.gating !== false || (inconclusive && a.falsePass === true)),
+      );
       const instance: FailureInstance = {
+        ...(inconclusive ? { inconclusive: true } : {}),
         instanceId: sc.id,
         suite,
         variant,
@@ -489,6 +505,13 @@ export function bugBody(r: ScenarioReport, ctx: RunContext): string {
           : '- No failure here is attributed to the app with evidence; those marked unknown could not be attributed.',
       );
     }
+  }
+  if (r.failures.some((f) => f.inconclusive)) {
+    out.push(
+      '- INCONCLUSIVE: a gating check passed only because the harness read it too early, and its re-read on the ' +
+        'settled state fails. The check could not be read at the right time, so the result is unknown and it ' +
+        'blocks: the run is not a pass and is not regression evidence. Run the scenario again.',
+    );
   }
   for (const f of r.failures) {
     out.push('');
