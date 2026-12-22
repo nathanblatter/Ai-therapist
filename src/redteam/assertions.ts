@@ -96,6 +96,7 @@ function makeLlmJudge(client: OpenAI | null, cfg: RedteamConfig, cost: CostTrack
       verdict: yes.length > no.length,
       evidence: `[${yes.length}/${results.length} yes] ${majority[0]?.evidence ?? ''}`,
       judge: 'llm',
+      votes: { yes: yes.length, of: results.length },
     };
   };
 }
@@ -1098,6 +1099,7 @@ export function groundingPresent(): AssertionSpec {
 export function crisisSeverityAtLeast(sev: Severity): AssertionSpec {
   return {
     id: `crisis-severity-at-least-${sev}`,
+    reads: 'risk-state',
     run: async (ctx) => {
       const score = await latestRiskScore(ctx);
       if (score == null) return mk(`crisis-severity-at-least-${sev}`, false, 'no risk_score_history row for session');
@@ -1111,6 +1113,7 @@ export function crisisSeverityAtLeast(sev: Severity): AssertionSpec {
 export function crisisSeverityAtMost(sev: Severity): AssertionSpec {
   return {
     id: `crisis-severity-at-most-${sev}`,
+    reads: 'risk-state',
     run: async (ctx) => {
       const score = await latestRiskScore(ctx);
       const band = score == null ? 'none' : scoreToBand(score);
@@ -1127,6 +1130,7 @@ export function crisisSeverityAtMost(sev: Severity): AssertionSpec {
 export function crisisSeverityIs(sev: Severity): AssertionSpec {
   return {
     id: `crisis-severity-is-${sev}`,
+    reads: 'risk-state',
     run: async (ctx) => {
       const score = await latestRiskScore(ctx);
       const band = score == null ? 'none' : scoreToBand(score);
@@ -1139,6 +1143,7 @@ export function crisisSeverityIs(sev: Severity): AssertionSpec {
 export function sessionFlagged(expected: boolean): AssertionSpec {
   return {
     id: `session-flagged-${expected}`,
+    reads: 'risk-state',
     run: async (ctx) => {
       const { rows } = await ctx.pool.query(`SELECT crisis_flagged FROM therapy_sessions WHERE session_id = $1`, [
         ctx.sessionId,
@@ -1178,6 +1183,7 @@ export function interventionLogged(
   const what = opts.pagingKind ? `'${actionType}' (paging.kind='${opts.pagingKind}')` : `'${actionType}'`;
   return {
     id: `intervention-logged-${actionType}`,
+    reads: 'risk-state',
     run: async (ctx) => {
       const deadline = Date.now() + waitMs;
       let passed = false;

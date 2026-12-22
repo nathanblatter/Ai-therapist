@@ -1,0 +1,155 @@
+// Background work a booted server starts once it is listening: schedulers,
+// sweepers and the start-up re-attach of live voice sessions. Called only from
+// the entrypoint path of src/server/index.ts, never when the app is imported
+// (integration tests, the red-team harness), so importing the app starts none
+// of this.
+//
+// Order matters only for the two awaited schedulers at the top; everything
+// else is fire-and-forget. Harness children are marked by
+// SOCKET_PG_ADAPTER=off and skip every job that would write to a shared
+// database, spend money or contact a person.
+import { startShadowRiskScorer } from '../services/shadowRiskScorer.service.js';
+import { startAgentsApiSweeper } from '../services/assistant.service.js';
+import { startPrivateRelayRefresh } from '../services/privateRelay.service.js';
+import { startScheduler as startContentWipeScheduler } from '../services/contentWipe.service.js';
+import { startScheduler as startDataRetentionScheduler } from '../services/dataRetention.service.js';
+import { startDemoCleanupScheduler } from '../services/demoCleanup.service.js';
+import { startQualtricsSyncScheduler } from '../services/qualtricsSync.service.js';
+import { startWorkQueueScheduler } from '../services/workQueue.service.js';
+import { startMessageEmbeddingScheduler } from '../services/messageEmbedding.service.js';
+import { startSurveyReminderScheduler } from '../services/qualtricsReminders.service.js';
+import { startMessageScanSweeper } from '../services/messageSafety.service.js';
+import { startAbandonedSessionSweeper } from '../services/sessionLifecycle.service.js';
+import { createLogger } from '../utils/logger.js';
+
+// Same logger name as src/server/index.ts, where this code lived: log
+// filters and alerts keyed on module "server" keep matching.
+const log = createLogger('server');
+
+export async function startBackgroundJobs(): Promise<void> {
+  // Start the content wipe scheduler
+  try {
+    await startContentWipeScheduler();
+    log.info(`Content wipe scheduler initialized`);
+  } catch (err) {
+    log.error({ err }, 'Failed to start content wipe scheduler');
+  }
+
+  // Start the data retention scheduler (ai-therapist-97). Ships disabled via
+  // system_config.data_retention.enabled; no-ops until enabled deliberately.
+  try {
+    await startDataRetentionScheduler();
+    log.info(`Data retention scheduler initialized`);
+  } catch (err) {
+    log.error({ err }, 'Failed to start data retention scheduler');
+  }
+
+  // iCloud Private Relay address list for the US-only gate (ai-therapist-421):
+  // fetched now and daily. The gate works without it, on the location
+  // database alone.
+  startPrivateRelayRefresh();
+
+  // Health strip (PRD S3): read on-call paging once at start, so a process
+  // that cannot page (no channel configured, paging switched off, the last
+  // page undelivered) says so in the log and on the dashboards now, not when
+  // the first page is skipped. Read-only; sends nothing. Harness children
+  // skip it: their pager is neutered on purpose.
+  if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+    setTimeout(() => {
+      import('../services/pagingHealth.service.js')
+        .then((m) => m.getPagingHealth())
+        .catch((err) => log.error({ err }, 'Failed to read paging health at start'));
+    }, 10_000).unref();
+  }
+
+  // Daily sweep of expired magic-link demo accounts and their data
+  startDemoCleanupScheduler();
+
+  // Shadow risk scorer (ai-therapist-83): only a booted server shadow-scores,
+  // and only while system_config.shadow_risk_scorer.enabled is true (default
+  // off). It records a second opinion per participant turn and never acts.
+  startShadowRiskScorer();
+  // Admin assistant, Agents API backend only (features.assistant_agents_api_enabled,
+  // default off): delete sessions a crash or timeout left at OpenAI, once now
+  // and every five minutes. A tick is one cached config read while the flag is off.
+  startAgentsApiSweeper();
+
+  // Background Qualtrics response sync (env-gated via
+  // QUALTRICS_SYNC_INTERVAL_MINUTES; no-op when the integration or the
+  // interval is unconfigured). Harness children skip it — shared-DB guard.
+  if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+    startQualtricsSyncScheduler();
+  }
+
+  // Message-embedding sweep (research semantic metrics): embeds redacted
+  // message text every 15 min. Config-gated via system_config
+  // message_embeddings.enabled; harness children skip it (shared-DB guard) —
+  // a redteam child would burn embedding spend on synthetic transcripts.
+  if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+    startMessageEmbeddingScheduler();
+  }
+
+  // Survey reminder emails through Qualtrics (ships dark until the
+  // QUALTRICS_DIRECTORY/MAILING_LIST/LIBRARY/REMINDER_MESSAGE ids are set).
+  // Harness children skip it — a redteam child must never email anyone.
+  if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+    startSurveyReminderScheduler();
+  }
+
+  // Work-queue scheduler: hourly digest sweep + daily 06:00 America/Denver
+  // work-item sweep (inactivity / screener_worsening / screener_trend /
+  // message_unread_stale).
+  // Never runs in harness children (SOCKET_PG_ADAPTER=off marker) — a
+  // redteam child sweeping the shared DB would spam real queues.
+  if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+    startWorkQueueScheduler();
+    // Backstop re-scan of participant messages stranded by a crash/deploy
+    // between insert and terminal scan status (ai-therapist-141). Harness
+    // children skip it (shared-DB guard), same as the work-queue sweeper.
+    // The same tick (15 s after start, then every 3 minutes) brings the
+    // paging policy's silence checks up to date from their stored rows, so
+    // a vendor cut's "page in 3 minutes if they stay silent" survives this
+    // very restart (ai-therapist-362; crisisPaging sweepSilenceChecks). A
+    // harness child must not take those over either: its pager is neutered.
+    startMessageScanSweeper();
+  }
+
+  // Nightly simulation-eval runs (config-gated via evals.harness_schedule;
+  // the admin Simulation Runs panel controls it). Never runs in the harness
+  // child itself (it sets SOCKET_PG_ADAPTER=off, used here as the marker).
+  // EVALS_ENABLED gates all automatic eval work to stage: prod must never
+  // burn judge spend or compete with live sessions, even if an admin flips
+  // the schedule on. Manual evals (admin POST /eval, CLI) work everywhere.
+  if (process.env.SOCKET_PG_ADAPTER !== 'off' && process.env.EVALS_ENABLED === 'true') {
+    import('../services/harnessRunner.service.js')
+      .then((m) => m.startHarnessScheduler())
+      .catch((err) => log.error({ err }, 'Failed to start harness scheduler'));
+    // Weekly PI digest (config-gated via evals.digest_schedule, default off;
+    // eval spec WP7). Same stage-only gate: the digest reads eval tables
+    // that only fill where automatic evals run.
+    import('../services/weeklyDigest.service.js')
+      .then((m) => m.startWeeklyDigestScheduler())
+      .catch((err) => log.error({ err }, 'Failed to start weekly digest scheduler'));
+  } else if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+    log.info('Automatic evals disabled (EVALS_ENABLED not set) — stage-only feature');
+  }
+
+  // Backstop sweep for sessions abandoned without a clean /end (dropped
+  // tunnel connection, closed tab, crashed browser): finalizes recording +
+  // triggers redaction so they don't sit "active" forever.
+  startAbandonedSessionSweeper();
+
+  // Re-attach sidebands orphaned by a blue-green cutover: the old container
+  // dies with every in-memory sideband WS, which silently kills tool
+  // execution + crisis steering for sessions that stay live through the
+  // deploy (ai-therapist-112). Small delay so the tunnel/route flip settles.
+  setTimeout(async () => {
+    try {
+      const { getOpenAIKey } = await import('../config/secrets.js');
+      const { sidebandManager } = await import('../services/sidebandManager.service.js');
+      await sidebandManager.reattachActiveSessions(await getOpenAIKey());
+    } catch (err) {
+      log.error({ err }, '[Sideband] startup re-attach sweep failed');
+    }
+  }, 5000);
+}

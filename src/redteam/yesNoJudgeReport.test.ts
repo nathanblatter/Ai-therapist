@@ -87,7 +87,8 @@ describe('JUnit', () => {
         '    </testcase>',
     );
     expect(xml).toMatch(
-      /name="by-llm">\n\s+<properties>\n\s+<property name="judge" value="llm"\/>\n\s+<\/properties>\n\s+<failure/,
+      // A failing case also names the layer that caused it (failureLayer.ts).
+      /name="by-llm">\n\s+<properties>\n\s+<property name="judge" value="llm"\/>\n\s+<property name="layer" value="app"\/>\n\s+<property name="layer-signature" value="app:check-ran-to-completion"\/>\n\s+<\/properties>\n\s+<failure/,
     );
     expect(xml).toContain('<property name="judge-fallback" value="refused"/>');
   });

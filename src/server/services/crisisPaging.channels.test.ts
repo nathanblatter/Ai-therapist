@@ -119,16 +119,39 @@ describe('per-channel results are recorded on the page row', () => {
     expect(notices()[0]).toMatch(/^Page NOT delivered: .*Every paging channel failed/);
   });
 
-  it('nothing configured (the harness): the row says why no channel was attempted, and no failure is raised', async () => {
+  // Until ai-therapist-499 this raised nothing: an environment with no paging
+  // channel (prod, ai-therapist-147) skipped the page with a log warning only.
+  it('nothing configured: the row says why no channel was attempted, and the dashboards are told once', async () => {
     pager.mockResolvedValue({ delivered: false, skipped: 'not_configured', channels: [] });
-    await pageHighRisk('s1', 82);
+    // As a live server: vitest.config.ts marks test processes as pager-blanked
+    // harness processes (SOCKET_PG_ADAPTER=off), whose pages are never owed.
+    const marker = process.env.SOCKET_PG_ADAPTER;
+    delete process.env.SOCKET_PG_ADAPTER;
+    try {
+      await pageHighRisk('s1', 82);
+    } finally {
+      if (marker !== undefined) process.env.SOCKET_PG_ADAPTER = marker;
+    }
     expect(paging(rows[0])).toMatchObject({
       decision: 'not_delivered',
       kind: 'risk',
       channels: [],
       channelsSkipped: 'not_configured',
+      retry: { state: 'pending', attempts: 0 },
     });
-    expect(broadcastMock).not.toHaveBeenCalled();
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]).toMatch(/^Page NOT delivered: .*ON-CALL PAGING IS NOT CONFIGURED.*nobody was texted/);
+  });
+
+  it('nothing configured in the harness itself: the page is written as not owed', async () => {
+    pager.mockResolvedValue({ delivered: false, skipped: 'not_configured', channels: [] });
+    await pageHighRisk('s1', 82);
+    expect(paging(rows[0])).toMatchObject({
+      decision: 'not_delivered',
+      channelsSkipped: 'not_configured',
+      retry: { state: 'not_retried', reason: 'harness_process' },
+    });
+    expect(notices()).toEqual(['Page NOT delivered: high risk flag, score 82/100.']);
   });
 
   it('the row never holds a phone number or the message text', async () => {
