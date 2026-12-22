@@ -16,7 +16,8 @@
 // re-queue test passes a fake redactor and a fake verifier.
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import pg from 'pg';
-import { REDACTION_HOLD_REASONS } from '../../shared/researcherRedactionGate.js';
+import { createHash } from 'node:crypto';
+import { RECENT_HIGH_RISK_MINUTES, REDACTION_HOLD_REASONS } from '../../shared/researcherRedactionGate.js';
 
 const URL_ = process.env.REDACTION_GATE_SQL_DATABASE_URL ?? '';
 const dbName = (() => {
@@ -41,6 +42,9 @@ const { getTranscriptsExport, getFeedbackCommentsExport } = await import('./data
 const { getUnverifiedSessionBreakdown, getMonitoringDuty, recordMonitoringDuty, getSessionGateStates } = await import(
   './redactionGate.queries.js'
 );
+const { approveRedaction, recordRedactionApproval } = await import('./redaction.queries.js');
+const { getLastConfigChanges } = await import('./accessLog.queries.js');
+const { RE_REDACT_RESET_SQL } = await import('../../database/scripts/findInvalidRedactions.js');
 const { listErroredLeakChecks } = await import('../services/leakCheckRecheck.service.js');
 const { listLegacyNotableMoments, requeueLegacyNotableMoments } = await import(
   '../services/legacyNotableMoments.service.js'
@@ -53,6 +57,9 @@ let staffId = 0;
 const sessionId = `${tag}_s`;
 const cleanSessionId = `${tag}_clean`;
 const flaggedSessionId = `${tag}_flagged`;
+// Active, so the Data Retention breakdown (ended sessions) never counts it.
+const approvalSessionId = `${tag}_approval`;
+const liveSessions: string[] = [];
 const ids: Record<string, number> = {};
 const q = (text: string, params: unknown[] = []) => pool.query(text, params);
 
@@ -126,6 +133,43 @@ const SHAPES: Record<string, Shape> = {
     redacted: 'edited after review',
     metadata: { edited_at: '2999-01-01T00:00:00.000Z' },
     reviewed: true,
+    expected: 'leak_check_pending',
+  },
+  // The usual order: the redaction job wrote the text, then the check ran.
+  redactedThenChecked: {
+    redacted: 'redacted, then checked',
+    metadata: { ...clean, redacted_at: '2026-11-30T10:00:00.000Z' },
+    expected: null,
+  },
+  // Re-redacted after its check (findInvalidRedactions --re-redact before it
+  // cleared the verdict): the old flagged:false is about other text.
+  reRedactedAfterCheck: {
+    redacted: 're-redacted later',
+    metadata: { ...clean, redacted_at: LATER },
+    expected: 'leak_check_pending',
+  },
+  // A flagged row a person reviewed, then re-redacted: neither the review nor
+  // the reviewed flag is about the text now in the column.
+  reRedactedAfterReview: {
+    redacted: 're-redacted after review',
+    metadata: {
+      redaction_check: { status: 'checked', p_leak: 0.9, flagged: true, reviewed: true, ...CHECK },
+      redacted_at: '2999-01-01T00:00:00.000Z',
+    },
+    reviewed: true,
+    expected: 'leak_check_pending',
+  },
+  // Reviewed after the redaction job wrote it: the review stands.
+  redactedThenReviewed: {
+    redacted: 'redacted, then reviewed',
+    metadata: { redacted_at: AT },
+    reviewed: true,
+    expected: null,
+  },
+  // Edited by staff, then re-redacted later still: the newer of the two counts.
+  editedThenReRedacted: {
+    redacted: 'edited, then re-redacted',
+    metadata: { ...clean, edited_at: '2026-11-30T10:00:00.000Z', redacted_at: LATER },
     expected: 'leak_check_pending',
   },
   redactionFailed: { redacted: null, metadata: { redaction_error: 'model 404' }, expected: 'redaction_failed' },
@@ -247,6 +291,10 @@ describe.skipIf(!LIVE)('researcher redaction gate against a scratch Postgres (ha
         `S${id.slice(-6)}`,
       ]);
     }
+    await q(`INSERT INTO therapy_sessions (session_id, user_id, status) VALUES ($1, $2, 'active')`, [
+      approvalSessionId,
+      userId,
+    ]);
     for (const [name, shape] of Object.entries(SHAPES)) {
       const { rows } = await q(
         `INSERT INTO messages (session_id, role, message_type, content, content_redacted, metadata)
@@ -287,9 +335,10 @@ describe.skipIf(!LIVE)('researcher redaction gate against a scratch Postgres (ha
 
   afterAll(async () => {
     if (!pool) return;
-    const sessions = [sessionId, cleanSessionId, flaggedSessionId];
+    const sessions = [sessionId, cleanSessionId, flaggedSessionId, approvalSessionId, ...liveSessions];
     await q(`DELETE FROM redaction_review_log WHERE reviewed_by = $1`, [staffId]);
     await q(`DELETE FROM data_access_log WHERE accessed_by = $1`, [staffId]);
+    await q(`DELETE FROM redaction_review_log WHERE message_id IN (SELECT message_id FROM messages WHERE session_id = ANY($1::text[]))`, [sessions]);
     await q(`DELETE FROM session_feedback WHERE session_id = ANY($1::text[])`, [sessions]);
     await q(`DELETE FROM messages WHERE session_id = ANY($1::text[])`, [sessions]);
     await q(`DELETE FROM research_pseudonyms WHERE entity_key = ANY($1::text[])`, [sessions]);
@@ -431,9 +480,151 @@ describe.skipIf(!LIVE)('researcher redaction gate against a scratch Postgres (ha
 
   it('session gate states: status and the crisis flag, missing sessions absent', async () => {
     const states = await getSessionGateStates([sessionId, flaggedSessionId, 'no-such-session']);
-    expect(states.get(sessionId)).toEqual({ status: 'ended', crisisFlagged: false });
-    expect(states.get(flaggedSessionId)).toEqual({ status: 'ended', crisisFlagged: true });
+    expect(states.get(sessionId)).toEqual({ status: 'ended', crisisFlagged: false, recentHighRisk: false });
+    expect(states.get(flaggedSessionId)).toEqual({ status: 'ended', crisisFlagged: true, recentHighRisk: false });
     expect(states.has('no-such-session')).toBe(false);
+  });
+
+  // S1: a high alert goes out whether or not the flag row landed. An ACTIVE
+  // session with a high risk score or crisis event in the last
+  // RECENT_HIGH_RISK_MINUTES reads as recent high risk without the flag.
+  it('recent high risk: an active unflagged session with a fresh high score or event, and nothing else', async () => {
+    const mk = async (suffix: string, status: string, extra = '') => {
+      const id = `${tag}-${suffix}`;
+      liveSessions.push(id);
+      await q(
+        `INSERT INTO therapy_sessions (session_id, user_id, status, crisis_flagged${extra ? ', crisis_unflagged_at' : ''})
+         VALUES ($1, $2, $3, FALSE${extra ? `, ${extra}` : ''})`,
+        [id, userId, status],
+      );
+      return id;
+    };
+    const risk = (id: string, severity: string, age: string) =>
+      q(
+        `INSERT INTO risk_score_history (session_id, risk_score, severity, score_factors, calculated_at)
+         VALUES ($1, 90, $2, '{}'::jsonb, NOW() - $3::interval)`,
+        [id, severity, age],
+      );
+    const fresh = await mk('rh-fresh', 'active');
+    await risk(fresh, 'high', '2 minutes');
+    const old = await mk('rh-old', 'active');
+    await risk(old, 'high', `${RECENT_HIGH_RISK_MINUTES + 1} minutes`);
+    const medium = await mk('rh-medium', 'active');
+    await risk(medium, 'medium', '2 minutes');
+    const ended = await mk('rh-ended', 'ended');
+    await risk(ended, 'high', '2 minutes');
+    // Staff looked and removed the flag one minute ago: the score from before
+    // that no longer opens the session; one after it does.
+    const unflagged = await mk('rh-unflagged', 'active', `NOW() - interval '1 minute'`);
+    await risk(unflagged, 'high', '2 minutes');
+    const again = await mk('rh-again', 'active', `NOW() - interval '5 minutes'`);
+    await risk(again, 'high', '2 minutes');
+    // No risk row at all (its insert is non-fatal), only the crisis event.
+    const eventOnly = await mk('rh-event', 'active');
+    await q(
+      `INSERT INTO crisis_events (session_id, event_type, severity, risk_score, triggered_by, trigger_method)
+       VALUES ($1, 'flagged', 'high', 90, 'system', 'auto')`,
+      [eventOnly],
+    );
+    const quiet = await mk('rh-quiet', 'active');
+
+    const states = await getSessionGateStates([fresh, old, medium, ended, unflagged, again, eventOnly, quiet]);
+    const recent = (id: string) => states.get(id)?.recentHighRisk;
+    expect(recent(fresh)).toBe(true);
+    expect(recent(eventOnly)).toBe(true);
+    expect(recent(again)).toBe(true);
+    expect(recent(old)).toBe(false);
+    expect(recent(medium)).toBe(false);
+    expect(recent(ended)).toBe(false);
+    expect(recent(unflagged)).toBe(false);
+    expect(recent(quiet)).toBe(false);
+    expect(states.get(fresh)).toEqual({ status: 'active', crisisFlagged: false, recentHighRisk: true });
+  });
+
+  // A2: "last changed by" comes from the audit, not from updated_by.
+  it('last config changes: the newest row per key that records a change; a no-change save does not count', async () => {
+    const key = `${tag}_switch`;
+    const row = (detail: Record<string, unknown>, age: string) =>
+      q(
+        `INSERT INTO data_access_log (accessed_by, role, action, detail, created_at)
+         VALUES ($1, 'researcher', 'config_flag_change', $2::jsonb, NOW() - $3::interval)`,
+        [staffId, JSON.stringify({ key, ...detail }), age],
+      );
+    await row({ old: { enabled: false }, new: { enabled: true }, changed: true, actor_username: 'first' }, '3 hours');
+    await row({ old: { enabled: true }, new: { enabled: false }, changed: true, actor_username: 'second' }, '2 hours');
+    await row({ old: { enabled: false }, new: { enabled: false }, changed: false, actor_username: 'saver' }, '1 hour');
+    // A guarded-flag row has no `changed` field: it is written only for a change.
+    await row({ key: `${key}.guarded`, old: false, new: true }, '30 minutes');
+    const changes = await getLastConfigChanges();
+    expect(changes[key].by).toBe('second');
+    expect(new Date(changes[key].at).getTime()).toBeLessThan(Date.now() - 100 * 60_000);
+    // No actor_username in the detail: the account that wrote the row.
+    expect(changes[`${key}.guarded`].by).toBe(`${tag}_r`);
+    expect(changes[`${tag}_never`]).toBeUndefined();
+  });
+
+  // A4 / A5: an approval is of text that exists and that the reviewer saw,
+  // and stops counting when the text is re-redacted.
+  it('an approval is refused for a row with no redacted text or changed text, and a re-redaction makes it stale', async () => {
+    const reason = async (id: number) =>
+      (await q(`SELECT ${redactionHoldReasonSql('m')} AS r FROM messages m WHERE m.message_id = $1`, [id])).rows[0].r;
+    const logged = async (id: number) =>
+      Number((await q(`SELECT COUNT(*) AS n FROM redaction_review_log WHERE message_id = $1`, [id])).rows[0].n);
+    const insert = async (redacted: string | null) =>
+      Number(
+        (
+          await q(
+            `INSERT INTO messages (session_id, role, message_type, content, content_redacted, metadata)
+             VALUES ($1, 'user', 'text', 'RAW SECRET', $2, '{}'::jsonb) RETURNING message_id`,
+            [approvalSessionId, redacted],
+          )
+        ).rows[0].message_id,
+      );
+
+    // Nothing to approve: refused, bound or not, and no log row waits on it.
+    const empty = await insert(null);
+    expect(await approveRedaction(String(empty), staffId, null)).toBe('not_redacted');
+    expect(await recordRedactionApproval(String(empty), staffId)).toBe(false);
+    expect(await logged(empty)).toBe(0);
+    expect(await approveRedaction('999999999999', staffId, null)).toBe('not_found');
+
+    // The queue's fingerprint is the SHA-256 of the text shown.
+    const row = await insert('My friend [NAME] said so');
+    const sha = createHash('sha256').update('My friend [NAME] said so', 'utf8').digest('hex');
+    const shown = (
+      await q(`SELECT encode(sha256(convert_to(content_redacted, 'UTF8')), 'hex') AS s FROM messages WHERE message_id = $1`, [
+        row,
+      ])
+    ).rows[0].s;
+    expect(shown).toBe(sha);
+
+    // The text changed between the page load and the click: not approved.
+    await q(`UPDATE messages SET content_redacted = 'My friend Dana said so' WHERE message_id = $1`, [row]);
+    expect(await approveRedaction(String(row), staffId, sha)).toBe('text_changed');
+    expect(await logged(row)).toBe(0);
+    expect(await reason(row)).toBe('leak_check_pending');
+
+    // Approved as shown: verified.
+    await q(`UPDATE messages SET content_redacted = 'My friend [NAME] said so' WHERE message_id = $1`, [row]);
+    expect(await approveRedaction(String(row), staffId, sha)).toBe('recorded');
+    expect(await reason(row)).toBeNull();
+
+    // Re-redacted the way the script does it: the row is emptied (and its
+    // verdict with it), the job writes new text with a new redacted_at.
+    await q(`UPDATE messages SET metadata = metadata || $2::jsonb WHERE message_id = $1`, [row, JSON.stringify(clean)]);
+    await q(RE_REDACT_RESET_SQL, [[row]]);
+    const emptied = (await q(`SELECT content_redacted, metadata FROM messages WHERE message_id = $1`, [row])).rows[0];
+    expect(emptied.content_redacted).toBeNull();
+    expect(emptied.metadata.redaction_check).toBeUndefined();
+    expect(await reason(row)).toBe('redaction_pending');
+    await q(
+      `UPDATE messages SET content_redacted = 'My friend Dana said so',
+              metadata = metadata || jsonb_build_object('redacted_at', $2::text) WHERE message_id = $1`,
+      [row, new Date(Date.now() + 5_000).toISOString()],
+    );
+    // The approval is still in the log, and no longer verifies the row.
+    expect(await logged(row)).toBe(1);
+    expect(await reason(row)).toBe('leak_check_pending');
   });
 
   it('duty is read from the audit: off by default, on after a start, off after an end, and lapsed when old', async () => {

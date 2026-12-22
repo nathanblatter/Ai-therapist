@@ -40,7 +40,14 @@ export default function MonitoringDutyToggle() {
     void load();
     // Re-read every few minutes so a lapsed declaration stops showing as on.
     const timer = setInterval(() => void load(), 5 * 60_000);
-    return () => clearInterval(timer);
+    // The control can be on the page twice (the header, and the notice on a
+    // session whose live room was refused): each follows the other.
+    const onChanged = () => void load();
+    window.addEventListener(MONITORING_DUTY_CHANGED_EVENT, onChanged);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener(MONITORING_DUTY_CHANGED_EVENT, onChanged);
+    };
   }, [load]);
 
   if (!state || !state.gate_enabled) return null;

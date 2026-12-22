@@ -15,6 +15,7 @@
 // fans out the reads through the db barrel.
 import { ZipArchive } from 'archiver';
 import type { Writable } from 'node:stream';
+import { RAW_DERIVED_WITHHELD_REASON } from '../../shared/researcherRedactionGate.js';
 import { toCsv, type BuiltFile, type DatasetColumn } from './datasetExport.service.js';
 import {
   getClientSignedNotes,
@@ -53,6 +54,10 @@ export interface BuildChartOptions {
   orgId?: number | null;
   /** Overridable so tests can pin the README timestamp. */
   generatedAt?: string;
+  /** The researcher redaction gate is on and the exporter is a researcher:
+   *  crisis_history.csv leaves out risk_factors (see crisisHistoryRows).
+   *  Ignored for a therapist. */
+  redactionGated?: boolean;
 }
 
 export interface ClientChart {
@@ -65,6 +70,9 @@ export interface ClientChart {
   /** Archive entry names, in zip order. */
   manifest: string[];
   rowCounts: Record<string, number>;
+  /** True when crisis_history.csv was built without risk_factors (the
+   *  researcher redaction gate). */
+  redactionGated: boolean;
 }
 
 type Row = Record<string, unknown>;
@@ -210,17 +218,35 @@ export const CRISIS_HISTORY_HEADERS = [
   'notes',
 ];
 
+/** crisis_history.csv under the researcher redaction gate: one more column,
+ *  saying for each event that its risk factors exist and were not exported. */
+export const CRISIS_HISTORY_GATED_HEADERS = [...CRISIS_HISTORY_HEADERS, 'risk_factors_withheld'];
+
 /**
  * Events and interventions interleaved chronologically. The free-text
  * columns (notes, outcome) may quote the participant, so they are blanked
  * unless the viewer has full scope.
+ *
+ * `redactionGated` (a researcher, with the researcher redaction gate on):
+ * risk_factors is the assessor's wording about the unredacted conversation
+ * (matched phrases, its reasons) and has no redacted copy. It is withheld on
+ * every other researcher surface under the gate
+ * (utils/researcherGateScrub.ts), so it is left out here too and the
+ * `risk_factors_withheld` column says so. A bulk export is research use: no
+ * session state or duty opens it.
  */
 export function crisisHistoryRows(
   events: ClientCrisisEventRow[],
   interventions: ClientInterventionRow[],
   scope: 'full' | 'summary',
+  redactionGated = false,
 ): Row[] {
   const verbatim = scope === 'full';
+  const present = (v: unknown) =>
+    v != null &&
+    (Array.isArray(v) ? v.length > 0 : typeof v === 'object' ? Object.keys(v).length > 0 : String(v).trim() !== '');
+  const withheld = (factors: unknown) =>
+    redactionGated ? { risk_factors_withheld: present(factors) ? RAW_DERIVED_WITHHELD_REASON : null } : {};
   const rows: (Row & { _t: number })[] = [];
   for (const e of events) {
     rows.push({
@@ -237,9 +263,10 @@ export function crisisHistoryRows(
       previous_risk_score: e.previous_risk_score,
       actor: e.triggered_by,
       trigger_method: e.trigger_method,
-      risk_factors: joinList(e.risk_factors),
+      risk_factors: redactionGated ? null : joinList(e.risk_factors),
       outcome: null,
       notes: verbatim ? e.notes : null,
+      ...withheld(e.risk_factors),
     });
   }
   for (const a of interventions) {
@@ -260,6 +287,7 @@ export function crisisHistoryRows(
       risk_factors: null,
       outcome: verbatim ? a.outcome : null,
       notes: verbatim ? a.notes : null,
+      ...withheld(null),
     });
   }
   rows.sort((a, b) => a._t - b._t || String(a.kind).localeCompare(String(b.kind)) || Number(a.id) - Number(b.id));
@@ -387,6 +415,7 @@ export async function buildClientChart(
   opts: BuildChartOptions = {},
 ): Promise<ClientChart> {
   const scope = chartScopeFor(exporter.role);
+  const redactionGated = opts.redactionGated === true && exporter.role === 'researcher';
   const generatedAt = opts.generatedAt ?? new Date().toISOString();
   const clientId = client.userid;
 
@@ -411,8 +440,8 @@ export async function buildClientChart(
     { name: 'session_summaries.csv', headers: SESSION_SUMMARY_HEADERS, rows: sessionSummaryRows(sessions) },
     {
       name: 'crisis_history.csv',
-      headers: CRISIS_HISTORY_HEADERS,
-      rows: crisisHistoryRows(events, interventions, scope),
+      headers: redactionGated ? CRISIS_HISTORY_GATED_HEADERS : CRISIS_HISTORY_HEADERS,
+      rows: crisisHistoryRows(events, interventions, scope, redactionGated),
     },
     { name: 'assignments.csv', headers: ASSIGNMENTS_HEADERS, rows: assignmentRows(assignments) },
     { name: 'escalations.csv', headers: ESCALATIONS_HEADERS, rows: escalationRows(escalations as EscalationListRow[]) },
@@ -443,6 +472,12 @@ export async function buildClientChart(
     omitted.push('safety_plan.json (participant free text; treating clinician only)');
     omitted.push('notes.csv content column (note ledger only at this scope)');
   }
+  if (redactionGated) {
+    omitted.push(
+      'crisis_history.csv risk_factors column (the risk assessment\'s wording about the unredacted conversation; ' +
+        'no redacted copy exists; risk_factors_withheld marks the events that have it)',
+    );
+  }
 
   readmeFiles.push({ name: 'README.txt', rows: null });
   files.push({
@@ -458,6 +493,7 @@ export async function buildClientChart(
     files,
     manifest: files.map((f) => f.name),
     rowCounts,
+    redactionGated,
   };
 }
 

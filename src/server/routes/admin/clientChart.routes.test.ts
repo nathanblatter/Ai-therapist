@@ -3,7 +3,7 @@
 // researcher cross-org 404, the single audit row, and the zip manifest. The
 // db barrel is mocked; the service and archiver run for real so the test
 // unpacks the actual bytes.
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import type { Response as SuperagentResponse } from 'superagent';
@@ -29,6 +29,8 @@ const dbMocks = vi.hoisted(() => ({
   getEscalationById: vi.fn(),
   getOrganizationIdForUser: vi.fn(),
   getIrbStudyOrgId: vi.fn(),
+  // The researcher redaction gate's switch (absent row = off).
+  getSystemConfigByKey: vi.fn(),
 }));
 vi.mock('../../db/index.js', () => dbMocks);
 
@@ -260,6 +262,44 @@ describe('role matrix', () => {
     expect(entries['crisis_history.csv']).not.toContain('alert sent');
     expect(entries['README.txt']).toContain('Scope: summary');
     expect(entries['README.txt']).toContain('safety_plan.json (participant free text');
+    // Researcher redaction gate off (the default; here the mocked db has no
+    // switch to read): the risk factors are exported as they always were.
+    expect(entries['crisis_history.csv']).toContain('hopelessness');
+    expect(entries['crisis_history.csv']).not.toContain('risk_factors_withheld');
+    expect(entries['README.txt']).not.toContain('risk_factors column');
+  });
+
+  // Harness PRD R3 review, A6.
+  describe('researcher redaction gate on', () => {
+    beforeEach(() => {
+      dbMocks.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: true } });
+    });
+    afterEach(() => {
+      dbMocks.getSystemConfigByKey.mockResolvedValue(null);
+    });
+
+    it('a researcher\'s crisis_history.csv has no risk factors, a column saying so, and the README says why', async () => {
+      const res = await download(appAs('researcher', 3));
+      expect(res.status).toBe(200);
+      const entries = readZip(res.body as Buffer);
+      const csv = entries['crisis_history.csv'];
+      expect(csv).not.toContain('hopelessness');
+      expect(csv.split('\n')[0]).toMatch(/risk_factors,outcome,notes,risk_factors_withheld$/);
+      expect(csv).toContain('raw_derived_not_redacted');
+      expect(csv).toContain('flagged');
+      expect(entries['README.txt']).toContain('crisis_history.csv risk_factors column');
+      expect(dbMocks.logDataAccess).toHaveBeenCalledWith(
+        expect.objectContaining({ detail: expect.objectContaining({ kind: 'client_chart', gate: 'gated' }) }),
+      );
+    });
+
+    it('a therapist\'s bundle is unchanged', async () => {
+      const res = await download(appAs('therapist', 9));
+      const entries = readZip(res.body as Buffer);
+      expect(entries['crisis_history.csv']).toContain('hopelessness');
+      expect(entries['crisis_history.csv']).not.toContain('risk_factors_withheld');
+      expect(dbMocks.logDataAccess.mock.calls[0][0].detail).not.toHaveProperty('gate');
+    });
   });
 });
 

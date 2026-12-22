@@ -21,7 +21,7 @@
 //     scope (a machine-authored system row) and its redacted column is NULL
 //     (the reader gets NULL, as before), or the redacted text is empty;
 //   - a person reviewed it in Redaction Review (redaction_review_log) and the
-//     text has not been edited since;
+//     text has not changed since (see "changed" below);
 //   - it is machine-authored text the server wrote into both columns itself
 //     and that contains nothing of the participant (BY_CONSTRUCTION below);
 //   - the leak check ran on this text, answered, and did not flag it.
@@ -36,11 +36,23 @@
 //
 // Everything else is withheld. In particular a row that was never checked is
 // 'leak_check_pending': unknown, and unknown is not clean. So is a row whose
-// text was edited after its last check (metadata.edited_at is written by
-// db/messages.queries updateMessage): the check answered for other text.
+// text CHANGED after its last check or review: the verdict was about other
+// text. The redacted text changes in two ways, and each leaves a time in the
+// row's metadata:
+//   - edited_at: a member of staff edited it (db/messages.queries
+//     updateMessage);
+//   - redacted_at: the redaction job wrote it (sessionRedaction.service, and
+//     again whenever a row is re-redacted, for example by
+//     scripts/findInvalidRedactions.ts --re-redact, which empties the column
+//     and runs the job again).
+// A check or a review counts only if it is at least as new as both. Without
+// the second, an old `flagged: false` or an old approval would verify text
+// the redaction model wrote afterwards and nobody has looked at.
+// (A correction in Redaction Review writes the text and its review row in one
+// transaction, so the review is never older than the text it wrote.)
 //
-// Timestamps are compared as text. metadata.edited_at and
-// redaction_check.checked_at are both Date.toISOString() output, and the
+// Timestamps are compared as text. metadata.edited_at, metadata.redacted_at
+// and redaction_check.checked_at are all Date.toISOString() output, and the
 // review time is formatted to the same shape, so the comparison orders them
 // correctly; a malformed value can make a row read as unverified but can
 // never raise an error in a transcript query.
@@ -62,9 +74,12 @@ function prefix(alias?: string): string {
   return `${tableName(alias)}.`;
 }
 
-/** When the row's text was last edited by staff (ISO text), or NULL. */
-function editedAtSql(alias?: string): string {
-  return `(${prefix(alias)}metadata->>'edited_at')`;
+/** When the row's redacted text last changed (ISO text): the later of a
+ *  staff edit and a (re-)redaction, or NULL when neither is recorded.
+ *  GREATEST ignores a NULL argument and is NULL only when both are. */
+function textChangedAtSql(alias?: string): string {
+  const q = prefix(alias);
+  return `GREATEST(${q}metadata->>'edited_at', ${q}metadata->>'redacted_at')`;
 }
 
 /** ISO text of the newest Redaction Review action on the row, or NULL. */
@@ -75,18 +90,19 @@ function lastReviewedAtSql(alias?: string): string {
 }
 
 /** A person approved or corrected the row in Redaction Review, and the text
- *  has not been edited since. */
+ *  has not been edited or re-redacted since. */
 export function humanReviewedSql(alias?: string): string {
   const reviewed = lastReviewedAtSql(alias);
-  const edited = editedAtSql(alias);
-  return `(${reviewed} IS NOT NULL AND (${edited} IS NULL OR ${reviewed} >= ${edited}))`;
+  const changed = textChangedAtSql(alias);
+  return `(${reviewed} IS NOT NULL AND (${changed} IS NULL OR ${reviewed} >= ${changed}))`;
 }
 
-/** The leak check on record answered for text that has since been edited. */
+/** The leak check on record answered for text that has since been edited or
+ *  re-redacted. */
 function checkStaleSql(alias?: string): string {
-  const edited = editedAtSql(alias);
+  const changed = textChangedAtSql(alias);
   const checked = `(${prefix(alias)}metadata->'redaction_check'->>'checked_at')`;
-  return `(${edited} IS NOT NULL AND (${checked} IS NULL OR ${checked} < ${edited}))`;
+  return `(${changed} IS NOT NULL AND (${checked} IS NULL OR ${checked} < ${changed}))`;
 }
 
 function hasCheckSql(alias?: string): string {

@@ -14,6 +14,7 @@ import {
   sessionSummaryRows,
   SESSION_SUMMARY_HEADERS,
   crisisHistoryRows,
+  CRISIS_HISTORY_GATED_HEADERS,
   CRISIS_HISTORY_HEADERS,
   assignmentRows,
   escalationRows,
@@ -187,6 +188,40 @@ describe('crisisHistoryRows', () => {
       severity: 'high',
       risk_score: 80,
     });
+  });
+});
+
+// Researcher redaction gate (harness PRD R3 review, A6): risk_factors is the
+// assessor's wording about the unredacted conversation, withheld on every
+// other gated researcher surface.
+describe('crisisHistoryRows under the researcher redaction gate', () => {
+  it('leaves out risk_factors and says so per event; nothing else changes', () => {
+    const plain = crisisHistoryRows([event], [intervention], 'summary');
+    const gated = crisisHistoryRows([event], [intervention], 'summary', true);
+    expect(Object.keys(gated[0])).toEqual(CRISIS_HISTORY_GATED_HEADERS);
+    const gatedEvent = gated.find((r) => r.kind === 'event')!;
+    expect(gatedEvent.risk_factors).toBeNull();
+    expect(gatedEvent.risk_factors_withheld).toBe('raw_derived_not_redacted');
+    expect(gated.find((r) => r.kind === 'intervention')!.risk_factors_withheld).toBeNull();
+    for (const [i, row] of gated.entries()) {
+      const { risk_factors: _a, risk_factors_withheld: _b, ...rest } = row;
+      const { risk_factors: _c, ...plainRest } = plain[i];
+      expect(rest).toEqual(plainRest);
+    }
+  });
+
+  it('an event with no risk factors carries no marker; an object-shaped value counts as present', () => {
+    const none = crisisHistoryRows([{ ...event, risk_factors: [] as never }], [], 'summary', true);
+    expect(none[0].risk_factors_withheld).toBeNull();
+    const nul = crisisHistoryRows([{ ...event, risk_factors: null as never }], [], 'summary', true);
+    expect(nul[0].risk_factors_withheld).toBeNull();
+    const obj = crisisHistoryRows([{ ...event, risk_factors: { keywords: ['x'] } as never }], [], 'summary', true);
+    expect(obj[0].risk_factors_withheld).toBe('raw_derived_not_redacted');
+  });
+
+  it('without the flag the rows have exactly the columns they always had', () => {
+    expect(Object.keys(crisisHistoryRows([event], [intervention], 'summary')[0])).toEqual(CRISIS_HISTORY_HEADERS);
+    expect(CRISIS_HISTORY_GATED_HEADERS).toEqual([...CRISIS_HISTORY_HEADERS, 'risk_factors_withheld']);
   });
 });
 

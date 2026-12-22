@@ -89,11 +89,37 @@ export interface RedactionWithheldMarker {
  *   gate_off         the switch is off: the view is what it always was
  *   not_researcher   therapists and other roles are not subject to the gate
  *   crisis_response  the session carries a crisis flag nobody has removed
+ *   recent_high_risk the session is active and a high-severity risk score or
+ *                    crisis event was recorded for it in the last
+ *                    RECENT_HIGH_RISK_MINUTES (the alert can reach staff
+ *                    before the flag row lands)
  *   on_duty          the session is active and the researcher has declared
  *                    safety-monitoring duty
+ *   state_unknown    the session is active and whether it is flagged or at
+ *                    high risk could not be read: served, so an outage never
+ *                    blinds a response to a live session
  *   gated            none of the above: verified redacted content only
  */
-export type ResearcherViewBasis = 'gate_off' | 'not_researcher' | 'crisis_response' | 'on_duty' | 'gated';
+export type ResearcherViewBasis =
+  | 'gate_off'
+  | 'not_researcher'
+  | 'crisis_response'
+  | 'recent_high_risk'
+  | 'on_duty'
+  | 'state_unknown'
+  | 'gated';
+
+/**
+ * How long a high-severity risk score or crisis event keeps an ACTIVE session
+ * open to researchers without the flag. The flag write is retried in the
+ * background when it fails and the alert is sent regardless, so a researcher
+ * can follow a page to a session whose flag has not landed. Thirty minutes
+ * covers that retry and the time a paged responder takes to open the session;
+ * after it, either the flag is there (and governs, with no time limit) or
+ * staff have looked and the ordinary rule applies again. A staff unflag ends
+ * it at once: only records newer than the unflag count.
+ */
+export const RECENT_HIGH_RISK_MINUTES = 30;
 
 /** What the transcript route tells the client about the view it is showing. */
 export interface ResearcherGateInfo {

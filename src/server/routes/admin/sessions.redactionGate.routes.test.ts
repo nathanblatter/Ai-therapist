@@ -87,8 +87,31 @@ const GATED_ROWS = [
   { message_id: 3, role: 'user', message: null, redaction_hold: 'leak_flagged', content_wiped: false, extras: null },
 ];
 
+// The row as getSessionWithUser returns it (ts.* and the username), with every
+// free-text field the table has filled in.
+const SESSION_FREE_TEXT = {
+  session_name: 'Grief after losing Dana',
+  session_goal: 'Talk about my brother Dana and the funeral in Provo',
+  sideband_error: 'vendor said: unexpected text "my brother Dana"',
+  checkin: {
+    mood: 3,
+    topic: 'My brother Dana died last week',
+    goal: 'Get through the funeral in Provo',
+    submitted_at: '2026-12-20T10:00:00.000Z',
+    prompt_screen: { shadow: true, dropped: [{ field: 'goal', reason: 'instruction' }] },
+  },
+};
 function session(status: string, crisisFlagged = false) {
-  return { session_id: 's1', user_id: 42, status, crisis_flagged: crisisFlagged, username: 'p' };
+  return {
+    session_id: 's1',
+    user_id: 42,
+    status,
+    crisis_flagged: crisisFlagged,
+    username: 'p',
+    session_type: 'voice',
+    created_at: '2026-12-20T10:00:05.000Z',
+    ...SESSION_FREE_TEXT,
+  };
 }
 
 beforeEach(() => {
@@ -171,6 +194,74 @@ describe('switch on', () => {
     });
     expect(db.logDataAccess).toHaveBeenCalledWith(
       expect.objectContaining({ detail: { contentColumn: 'content_redacted', gate: 'gated', withheldMessages: 2 } }),
+    );
+  });
+
+  // A3: the session row carries free text of its own, with no redacted copy.
+  it.each(['ended', 'active'])(
+    'researcher, gated view of an %s session: the session row has its codes and times, none of its free text',
+    async (status) => {
+      db.getSessionWithUser.mockResolvedValue(session(status));
+      const res = await get('researcher');
+      expect(res.body.redaction_gate.basis).toBe('gated');
+      expect(res.body.session).toEqual({
+        session_id: 's1',
+        user_id: 42,
+        status,
+        crisis_flagged: false,
+        username: 'p',
+        session_type: 'voice',
+        created_at: '2026-12-20T10:00:05.000Z',
+        checkin: {
+          mood: 3,
+          submitted_at: '2026-12-20T10:00:00.000Z',
+          prompt_screen: { shadow: true, dropped: [{ field: 'goal', reason: 'instruction' }] },
+        },
+        redaction_withheld: {
+          fields: ['checkin.goal', 'checkin.topic', 'session_goal', 'session_name', 'sideband_error'],
+          reason: 'raw_derived_not_redacted',
+        },
+      });
+      const body = JSON.stringify(res.body);
+      for (const secret of ['Dana', 'Provo', 'funeral']) expect(body).not.toContain(secret);
+    },
+  );
+
+  it('the session row is whole on every ground that is not gated', async () => {
+    db.getMonitoringDuty.mockResolvedValue(ON_DUTY);
+    db.getSessionWithUser.mockResolvedValue(session('active'));
+    expect((await get('researcher')).body.session).toEqual(session('active'));
+    db.getMonitoringDuty.mockResolvedValue(OFF_DUTY);
+    db.getSessionWithUser.mockResolvedValue(session('ended', true));
+    expect((await get('researcher')).body.session).toEqual(session('ended', true));
+    db.getSessionWithUser.mockResolvedValue(session('ended'));
+    expect((await get('therapist')).body.session).toEqual(session('ended'));
+  });
+
+  // S1 / S3 on this route.
+  it('an active session at recent high risk is raw for a researcher without the flag or duty', async () => {
+    db.getSessionWithUser.mockResolvedValue(session('active'));
+    db.getSessionGateStates.mockResolvedValue(
+      new Map([['s1', { status: 'active', crisisFlagged: false, recentHighRisk: true }]]),
+    );
+    const res = await get('researcher');
+    expect(db.getAdminSessionMessages.mock.calls).toEqual([['s1', 'content']]);
+    expect(res.body.session).toEqual(session('active'));
+    expect(res.body.redaction_gate).toEqual({
+      basis: 'recent_high_risk',
+      live_requires_duty: false,
+      withheld_messages: 0,
+    });
+  });
+
+  it('an active session whose crisis state cannot be read is served, and the audit says on what basis', async () => {
+    db.getSessionWithUser.mockResolvedValue(session('active'));
+    db.getSessionGateStates.mockRejectedValue(new Error('db down'));
+    const res = await get('researcher');
+    expect(db.getAdminSessionMessages.mock.calls).toEqual([['s1', 'content']]);
+    expect(res.body.redaction_gate.basis).toBe('state_unknown');
+    expect(db.logDataAccess).toHaveBeenCalledWith(
+      expect.objectContaining({ detail: { contentColumn: 'content', gate: 'state_unknown', withheldMessages: 0 } }),
     );
   });
 

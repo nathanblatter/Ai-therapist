@@ -177,3 +177,114 @@ export function gateSessionFeedback(feedback: Row | null | undefined): Row | nul
     redaction_withheld: { fields: ['comments'], reason: RAW_DERIVED_WITHHELD_REASON } satisfies RedactionWithheldMarker,
   };
 }
+
+// therapy_sessions columns (plus the joined username) that are an id, a
+// code, a number, a flag or a time. Everything else on the row is withheld,
+// which today means:
+//   - session_name: a model's title for the conversation;
+//   - session_goal: the goal the model set through set_session_goal;
+//   - checkin.topic / checkin.goal: what the participant typed before the
+//     session (up to 300 characters each);
+//   - sideband_error: an error string from the voice vendor.
+// A column added to the table later is withheld until it is listed here.
+const SESSION_ROW_GATED_FIELDS = [
+  'session_id',
+  'user_id',
+  'username',
+  'status',
+  'session_type',
+  'is_demo',
+  'created_at',
+  'updated_at',
+  'ended_at',
+  'ended_by',
+  'crisis_flagged',
+  'crisis_severity',
+  'crisis_risk_score',
+  'crisis_flagged_at',
+  'crisis_flagged_by',
+  'crisis_unflagged_at',
+  'crisis_unflagged_by',
+  'monitoring_frequency',
+  'openai_call_id',
+  'openai_live_session_id',
+  'sideband_connected',
+  'sideband_connected_at',
+  'sideband_disconnected_at',
+  'recording_object_key',
+  'recording_status',
+  'recording_duration_ms',
+  'recording_sample_rate',
+  'recording_size_bytes',
+  'participant_recording_object_key',
+  'participant_recording_status',
+  'participant_recording_duration_ms',
+  'participant_recording_sample_rate',
+  'participant_recording_size_bytes',
+] as const;
+
+/**
+ * The session row beside a gated transcript (GET /admin/api/sessions/:id).
+ * The pre-session check-in keeps its mood rating, its time and the record of
+ * what the prompt screen flagged (field names and reason codes); the two text
+ * fields are withheld by name.
+ */
+export function gateSessionRow(row: Row): Row {
+  const checkin = row.checkin;
+  let safeCheckin: Row | null = null;
+  const withheldKeys: string[] = [];
+  if (checkin && typeof checkin === 'object' && !Array.isArray(checkin)) {
+    const c = checkin as Row;
+    safeCheckin = {};
+    for (const [key, value] of Object.entries(c)) {
+      if (key === 'mood' && typeof value === 'number') safeCheckin.mood = value;
+      else if (key === 'submitted_at' && isCodeValue(value)) safeCheckin.submitted_at = value;
+      else if (key === 'prompt_screen') {
+        const screen = promptScreenCodes(value);
+        if (screen) safeCheckin.prompt_screen = screen;
+        else if (hasValue(value)) withheldKeys.push('checkin.prompt_screen');
+      } else if (hasValue(value)) withheldKeys.push(`checkin.${key}`);
+    }
+  } else if (hasValue(checkin)) {
+    withheldKeys.push('checkin');
+  }
+  const out = gateProject(row, SESSION_ROW_GATED_FIELDS, { checkin: safeCheckin });
+  if (withheldKeys.length > 0) {
+    const existing = (out.redaction_withheld as RedactionWithheldMarker | undefined)?.fields ?? [];
+    out.redaction_withheld = {
+      fields: [...existing, ...withheldKeys].sort(),
+      reason: RAW_DERIVED_WITHHELD_REASON,
+    } satisfies RedactionWithheldMarker;
+  }
+  return out;
+}
+
+/** The check-in screen's record, rebuilt from codes only: which field, and
+ *  the reason code. Null when it is not that shape. */
+function promptScreenCodes(value: unknown): Row | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const v = value as Row;
+  if (typeof v.shadow !== 'boolean' || !Array.isArray(v.dropped)) return null;
+  const dropped: Row[] = [];
+  for (const d of v.dropped as unknown[]) {
+    const entry = (d ?? {}) as Row;
+    if (!isCodeValue(entry.field) || !isCodeValue(entry.reason)) return null;
+    dropped.push({ field: entry.field, reason: entry.reason });
+  }
+  return { shadow: v.shadow, dropped };
+}
+
+/**
+ * crisis_event_adjudications: who, the verdict and when. The `note` is a
+ * reviewer's free text about the event and the conversation around it (it
+ * can quote the transcript) and has no redacted copy.
+ */
+export function gateCrisisAdjudication(row: Row): Row {
+  const { note, ...rest } = row;
+  if (!hasValue(note)) return { ...rest, note: note ?? null };
+  return {
+    ...rest,
+    note: null,
+    redaction_withheld: { fields: ['note'], reason: RAW_DERIVED_WITHHELD_REASON } satisfies RedactionWithheldMarker,
+  };
+}

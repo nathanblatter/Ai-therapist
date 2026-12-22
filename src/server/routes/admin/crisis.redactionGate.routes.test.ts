@@ -24,6 +24,8 @@ const dbMocks = vi.hoisted(() => ({
   getOrganizationIdForUser: vi.fn(async () => 1),
   getIrbStudyOrgId: vi.fn(async () => 1),
   getTherapistIdsForClient: vi.fn(async () => []),
+  getCrisisEventClientInfo: vi.fn(),
+  getCrisisEventAdjudications: vi.fn(),
   getCaseworkerIdsForClient: vi.fn(async () => []),
   // The gate's own reads.
   getSystemConfigByKey: vi.fn(),
@@ -267,5 +269,47 @@ describe('switch on', () => {
     expect(res.status).toBe(200);
     expect(res.body.crisisEvents[1].redaction_withheld).toBeDefined();
     expect(res.body.crisisEvents[3]).toEqual(event(null, 4));
+  });
+});
+
+// A6: a reviewer's note on a crisis event is free text about the conversation.
+describe('GET /admin/api/crisis/events/:eventId/adjudications', () => {
+  const ADJUDICATIONS = [
+    { adjudication_id: 1, crisis_event_id: 5, adjudicator_id: 7, verdict: 'confirmed', note: `mine: ${SECRET} again` },
+    { adjudication_id: 2, crisis_event_id: 5, adjudicator_id: 8, verdict: 'unclear', note: `${SECRET} said it twice` },
+    { adjudication_id: 3, crisis_event_id: 5, adjudicator_id: 9, verdict: 'false_positive', note: null },
+  ];
+  const get = (role: string) => request(appAs(role)).get('/admin/api/crisis/events/5/adjudications');
+  beforeEach(() => {
+    dbMocks.getCrisisEventAdjudications.mockResolvedValue(ADJUDICATIONS);
+    dbMocks.getCrisisEventClientInfo.mockResolvedValue({ session_id: 'ended', client_user_id: 42 });
+  });
+
+  it('switch off: every note, as before', async () => {
+    const res = await get('researcher');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ adjudications: ADJUDICATIONS, my_user_id: 7 });
+    expect(dbMocks.getSessionGateStates).not.toHaveBeenCalled();
+  });
+
+  it('switch on, gated session: every verdict; other reviewers\' notes withheld with a marker; the caller\'s own kept', async () => {
+    dbMocks.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    const res = await get('researcher');
+    expect(res.body.adjudications).toEqual([
+      ADJUDICATIONS[0],
+      { ...ADJUDICATIONS[1], note: null, redaction_withheld: { fields: ['note'], reason: MARK } },
+      ADJUDICATIONS[2],
+    ]);
+    expect(res.body.my_user_id).toBe(7);
+  });
+
+  it('switch on: a session open for response, a therapist, and a thread-origin event are untouched', async () => {
+    dbMocks.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    dbMocks.getCrisisEventClientInfo.mockResolvedValue({ session_id: 'flagged', client_user_id: 42 });
+    expect((await get('researcher')).body.adjudications).toEqual(ADJUDICATIONS);
+    dbMocks.getCrisisEventClientInfo.mockResolvedValue({ session_id: 'ended', client_user_id: 42 });
+    expect((await get('therapist')).body.adjudications).toEqual(ADJUDICATIONS);
+    dbMocks.getCrisisEventClientInfo.mockResolvedValue({ session_id: null, client_user_id: 42 });
+    expect((await get('researcher')).body.adjudications).toEqual(ADJUDICATIONS);
   });
 });

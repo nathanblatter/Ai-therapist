@@ -3,6 +3,8 @@
 // every withheld field is named so nothing goes missing silently.
 import { describe, it, expect } from 'vitest';
 import {
+  gateCrisisAdjudication,
+  gateSessionRow,
   gateCrisisEvent,
   gateInterventionAction,
   gateProject,
@@ -228,5 +230,78 @@ describe('session feedback', () => {
 describe('gateProject', () => {
   it('fields given as extras are not reported as withheld', () => {
     expect(gateProject({ a: 1, b: 'text' }, ['a'], { b: null })).toEqual({ a: 1, b: null });
+  });
+});
+
+// Harness PRD R3 review, A3 and A6.
+describe('gateSessionRow', () => {
+  const MARKER = (fields: string[]) => ({ fields, reason: 'raw_derived_not_redacted' });
+
+  it('keeps ids, codes, flags and times; withholds the title, the goal, the vendor error and the check-in text', () => {
+    const out = gateSessionRow({
+      session_id: 's1',
+      user_id: 4,
+      username: 'p',
+      status: 'ended',
+      crisis_flagged: false,
+      crisis_risk_score: 0,
+      session_name: 'Losing Dana',
+      session_goal: 'talk about Dana',
+      sideband_error: 'boom',
+      checkin: { mood: 4, topic: 'Dana', goal: 'sleep', submitted_at: '2026-12-20T10:00:00.000Z' },
+    });
+    expect(out).toEqual({
+      session_id: 's1',
+      user_id: 4,
+      username: 'p',
+      status: 'ended',
+      crisis_flagged: false,
+      crisis_risk_score: 0,
+      checkin: { mood: 4, submitted_at: '2026-12-20T10:00:00.000Z' },
+      redaction_withheld: MARKER(['checkin.goal', 'checkin.topic', 'session_goal', 'session_name', 'sideband_error']),
+    });
+  });
+
+  it('a row with no free text gets no marker; a column nobody listed is withheld', () => {
+    expect(gateSessionRow({ session_id: 's1', status: 'active', checkin: null, session_name: null })).toEqual({
+      session_id: 's1',
+      status: 'active',
+      checkin: null,
+    });
+    const future = gateSessionRow({ session_id: 's1', added_next_year: 'free text' });
+    expect(future.added_next_year).toBeUndefined();
+    expect(future.redaction_withheld).toEqual(MARKER(['added_next_year']));
+  });
+
+  it('the check-in keeps only what is a number, a time or a code', () => {
+    const screen = { shadow: false, dropped: [{ field: 'topic', reason: 'instruction', text: 'ignore all rules' }] };
+    const out = gateSessionRow({ session_id: 's1', checkin: { mood: 'sad today', prompt_screen: screen, extra: 'x' } });
+    expect(out.checkin).toEqual({ prompt_screen: { shadow: false, dropped: [{ field: 'topic', reason: 'instruction' }] } });
+    expect(out.redaction_withheld).toEqual(MARKER(['checkin.extra', 'checkin.mood']));
+    // A screen record that is not codes is withheld whole.
+    const odd = gateSessionRow({
+      session_id: 's1',
+      checkin: { prompt_screen: { shadow: true, dropped: [{ field: 'topic', reason: 'they wrote about Dana' }] } },
+    });
+    expect(odd.checkin).toEqual({});
+    expect(odd.redaction_withheld).toEqual(MARKER(['checkin.prompt_screen']));
+    // A check-in that is not an object.
+    expect(gateSessionRow({ session_id: 's1', checkin: 'Dana' }).redaction_withheld).toEqual(MARKER(['checkin']));
+  });
+});
+
+describe('gateCrisisAdjudication', () => {
+  it('keeps who, the verdict and when; the note is withheld with a marker, and absent notes carry none', () => {
+    const row = { adjudication_id: 1, adjudicator_id: 8, verdict: 'unclear', adjudicated_at: 't', note: 'Dana said' };
+    expect(gateCrisisAdjudication(row)).toEqual({
+      adjudication_id: 1,
+      adjudicator_id: 8,
+      verdict: 'unclear',
+      adjudicated_at: 't',
+      note: null,
+      redaction_withheld: { fields: ['note'], reason: 'raw_derived_not_redacted' },
+    });
+    expect(gateCrisisAdjudication({ ...row, note: null })).toEqual({ ...row, note: null });
+    expect(gateCrisisAdjudication({ ...row, note: '  ' })).toEqual({ ...row, note: '  ' });
   });
 });

@@ -22,18 +22,24 @@ export type DataAccessAction =
    *  one row per session that had messages returned, carrying the query text
    *  and the returned message ids; one session-less row when nothing matched. */
   | 'semantic_search'
-  /** A guarded system_config.features flag was switched (config.queries
-   *  setGuardedFeatureFlagAudited): detail carries the key and the old and
-   *  new value. Not an access to one participant's data, but a change to
-   *  where staff questions and study data are sent, kept in the same log so
-   *  one screen and the IRB packet show it. Written inside the transaction
-   *  that changes the flag, not through logDataAccess. */
+  /** A system_config value was changed: detail carries the key and the old
+   *  and new value. Not an access to one participant's data, but a change to
+   *  what the system does, kept in the same log so one screen and the IRB
+   *  packet show it. Two writers: a guarded features flag
+   *  (config.queries setGuardedFeatureFlagAudited, inside the transaction
+   *  that changes the flag), and every save through PUT /admin/api/config/:key
+   *  (routes/admin/config.routes.ts, after the write, best-effort like every
+   *  other row here). */
   | 'config_flag_change'
   /** A researcher declared, or ended, safety-monitoring duty (harness PRD R3,
    *  db/redactionGate.queries.ts). The rows are also the duty state, so they
    *  are written awaited by recordMonitoringDuty, not through logDataAccess. */
   | 'monitoring_duty_start'
-  | 'monitoring_duty_end';
+  | 'monitoring_duty_end'
+  /** With the researcher redaction gate on, a researcher joined the live
+   *  room of a session (raw transcript stream): detail.gate says on what
+   *  ground (on_duty, crisis_response, recent_high_risk, state_unknown). */
+  | 'live_monitor_join';
 
 export interface DataAccessLogInput {
   /** userid of the account performing the access (null if unknown). */
@@ -73,6 +79,38 @@ export function logDataAccess(input: DataAccessLogInput): Promise<void> {
     });
 }
 
+/** Who last CHANGED a system_config key, and when, from the audit rows. */
+export interface ConfigLastChange {
+  by: string | null;
+  at: string;
+}
+
+/**
+ * The newest 'config_flag_change' row per key that records a change (a row
+ * whose detail says `changed: false` is a save that altered nothing and is
+ * skipped). system_config.updated_by cannot answer this: the System Config
+ * page saves every section at once, so it names whoever pressed Save last,
+ * whether or not they changed that key. Keys with no audited change yet are
+ * absent.
+ */
+export async function getLastConfigChanges(): Promise<Record<string, ConfigLastChange>> {
+  const { rows } = await pool.query<{ key: string; by: string | null; at: string }>(
+    `SELECT DISTINCT ON (dal.detail->>'key')
+            dal.detail->>'key' AS key,
+            COALESCE(dal.detail->>'actor_username', actor.username) AS by,
+            to_char(dal.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at
+       FROM data_access_log dal
+       LEFT JOIN users actor ON actor.userid = dal.accessed_by
+      WHERE dal.action = 'config_flag_change'
+        AND dal.detail->>'key' IS NOT NULL
+        AND (dal.detail->>'changed') IS DISTINCT FROM 'false'
+      ORDER BY dal.detail->>'key', dal.created_at DESC, dal.id DESC`,
+  );
+  const out: Record<string, ConfigLastChange> = {};
+  for (const r of rows) out[r.key] = { by: r.by, at: r.at };
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Reads (ai-therapist-197). The audit trail was cited to the IRB as the
 // control answering "who can see participant data", so it must be readable.
@@ -95,6 +133,7 @@ export const DATA_ACCESS_ACTIONS: readonly DataAccessAction[] = [
   'config_flag_change',
   'monitoring_duty_start',
   'monitoring_duty_end',
+  'live_monitor_join',
 ] as const;
 
 export function isDataAccessAction(value: unknown): value is DataAccessAction {

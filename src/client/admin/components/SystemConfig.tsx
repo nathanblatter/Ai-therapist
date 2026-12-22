@@ -1,7 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Save, RotateCcw, AlertCircle, CheckCircle } from 'react-feather';
 import { getJson, postJson } from '../../shared/http';
 import ConfigEvalNotice from './ConfigEvalNotice';
+import ConfigChangeLog from './ConfigChangeLog';
+import { useSocket } from '../hooks/useSocket';
 // Canonical config-blob shapes are shared with the server (src/shared).
 // Fields the stored blob may omit are optional there; the form state below
 // keeps every field present and default-fills on read.
@@ -293,12 +295,50 @@ export default function SystemConfig() {
     systemPromptAddition: '',
   });
 
+  // Bumped to read the configuration again without the loading state (a
+  // change made elsewhere).
+  const [quietReloads, setQuietReloads] = useState(0);
   useEffect(() => {
-    fetchConfig();
-  }, []);
+    fetchConfig({ quiet: quietReloads > 0 });
+  }, [quietReloads]);
 
-  const fetchConfig = async () => {
-    setLoading(true);
+  // Someone saved a setting (this tab included: the server announces every
+  // change to all signed-in researchers). The form is reloaded only when it
+  // holds no unsaved edits; otherwise the notice says who changed what, and
+  // the reload is the reader's to press, so nothing they typed is discarded.
+  const { socket } = useSocket();
+  const [remoteChange, setRemoteChange] = useState<{ key: string; changedBy: string | null } | null>(null);
+  const hasChangesRef = useRef(false);
+  const savingRef = useRef(false);
+  useEffect(() => {
+    hasChangesRef.current = hasChanges;
+    savingRef.current = saving;
+  }, [hasChanges, saving]);
+  useEffect(() => {
+    if (!socket) return;
+    const onChanged = (payload: { key?: unknown; changedBy?: unknown }) => {
+      if (savingRef.current) return; // our own save reloads when it finishes
+      const change = {
+        key: typeof payload?.key === 'string' ? payload.key : 'a setting',
+        changedBy: typeof payload?.changedBy === 'string' ? payload.changedBy : null,
+      };
+      if (hasChangesRef.current) {
+        setRemoteChange(change);
+      } else {
+        setRemoteChange(null);
+        setQuietReloads((n) => n + 1);
+      }
+    };
+    socket.on('system:config-changed', onChanged);
+    return () => {
+      socket.off('system:config-changed', onChanged);
+    };
+  }, [socket]);
+
+  const fetchConfig = async (opts: { quiet?: boolean } = {}) => {
+    // quiet: a reload caused by someone else's change keeps the page on
+    // screen instead of swapping it for the loading state.
+    if (!opts.quiet) setLoading(true);
     setError(null);
 
     try {
@@ -587,6 +627,33 @@ export default function SystemConfig() {
             <p className="text-red-800 font-semibold">Error</p>
             <p className="text-red-700 text-sm">{error}</p>
           </div>
+        </div>
+      )}
+
+      {remoteChange && (
+        <div
+          className="mb-4 p-4 bg-amber-50 border border-amber-200 rounded-lg flex items-start gap-3"
+          data-testid="config-remote-change"
+        >
+          <AlertCircle className="text-amber-600 flex-shrink-0 mt-0.5" size={20} />
+          <div className="flex-1">
+            <p className="text-amber-900 font-semibold">
+              {remoteChange.changedBy ?? 'Someone'} just changed {remoteChange.key}
+            </p>
+            <p className="text-amber-800 text-sm">
+              This page still shows the values from before that change, with your unsaved edits. Reloading discards
+              your edits; saving writes them over the sections you changed.
+            </p>
+          </div>
+          <button
+            onClick={() => {
+              setRemoteChange(null);
+              fetchConfig();
+            }}
+            className="px-3 py-1.5 text-sm border border-amber-300 rounded-lg hover:bg-amber-100 transition"
+          >
+            Reload
+          </button>
         </div>
       )}
 
@@ -1725,22 +1792,7 @@ export default function SystemConfig() {
         </div>
       </div>
 
-      {config && (
-        <div className="text-xs text-gray-500 mt-6">
-          Last updated:{' '}
-          {config.crisis_contact?.updated_at
-            ? new Date(config.crisis_contact.updated_at).toLocaleString('en-US', {
-                month: 'numeric',
-                day: 'numeric',
-                year: 'numeric',
-                hour: 'numeric',
-                minute: '2-digit',
-                hour12: true,
-              })
-            : 'Never'}
-          {config.crisis_contact?.updated_by && ` by ${config.crisis_contact.updated_by}`}
-        </div>
-      )}
+      <ConfigChangeLog config={config} />
     </div>
   );
 }

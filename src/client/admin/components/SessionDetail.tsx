@@ -24,7 +24,7 @@ import { toast } from '../../shared/components/Toast';
 import { deleteJson, getJson, postJson, HttpError } from '../../shared/http';
 import { formatDateTime } from '../../shared/format';
 import { severityBadgeClass } from '../../shared/severity';
-import { RawDerivedWithheldNote } from './RedactionWithheld';
+import { LiveJoinDeniedNotice, RawDerivedWithheldNote, redactionGateBannerText } from './RedactionWithheld';
 import { MONITORING_DUTY_CHANGED_EVENT } from './MonitoringDutyToggle';
 import type { RedactionWithheldMarker, ResearcherGateInfo } from '../../../shared/researcherRedactionGate';
 
@@ -78,6 +78,9 @@ interface Session {
   crisis_flagged_by?: string | null;
   checkin?: { mood?: number; topic?: string; goal?: string } | null;
   is_demo?: boolean;
+  /** Researcher redaction gate: free text on the session row (its title, the
+   *  goal, the check-in's wording) that was not sent. */
+  redaction_withheld?: RedactionWithheldMarker | null;
 }
 
 // One card, two uses (caseworker portal, spec section 4): the caseworker
@@ -115,23 +118,13 @@ function TranscriptNoticeCard({ variant }: { variant: 'caseworker-summary' | 'sa
   );
 }
 
+/** Socket events that change whether this session is open for crisis response. */
+const CRISIS_CHANGE_EVENTS = ['session:crisis-detected', 'session:crisis-flagged', 'session:crisis-unflagged'] as const;
+
 // Researcher redaction gate (harness PRD R3): which view of the session this
 // is, on what basis, and how much of it is withheld.
 function RedactionGateBanner({ gate }: { gate: ResearcherGateInfo }) {
-  let text: string;
-  if (gate.basis === 'crisis_response') {
-    text =
-      'Shown for crisis response: this session carries a crisis flag, so its content is not held back for verification. Remove the flag when the response is complete.';
-  } else if (gate.basis === 'on_duty') {
-    text = 'You are on safety-monitoring duty: this live session shows unredacted content. Your access is recorded.';
-  } else if (gate.live_requires_duty) {
-    text =
-      'This session is live. Unredacted live content is shown only to researchers on safety-monitoring duty: declare duty in the page header to monitor it. Until then messages appear only once redacted and verified.';
-  } else if (gate.withheld_messages > 0) {
-    text = `${gate.withheld_messages} message${gate.withheld_messages === 1 ? ' is' : 's are'} pending verification and not shown: text reaches this view only after redaction succeeded and was checked. Each one says why.`;
-  } else {
-    text = 'Every message shown here was redacted and verified.';
-  }
+  const text = redactionGateBannerText(gate);
   return (
     <div
       className="mb-4 flex items-start gap-2 bg-blue-50 border border-blue-200 text-blue-900 px-4 py-3 rounded text-sm"
@@ -230,7 +223,19 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
   const [feedback, setFeedback] = useState<SessionFeedback | null>(null);
   const [cost, setCost] = useState<SessionCost | null>(null);
   const [redactionGate, setRedactionGate] = useState<ResearcherGateInfo | null>(null);
+  // Bumped whenever what this viewer may see of the session can have changed:
+  // a duty declaration, or a crisis flag landing on (or leaving) this session.
+  // The transcript is read again and the live room joined again.
   const [dutyVersion, setDutyVersion] = useState(0);
+  // The server refused the live room (researcher redaction gate): said on the
+  // page, with the control that changes it, instead of a view that silently
+  // never updates.
+  // Keyed by session and version, so a refusal stops showing as soon as
+  // either changes (the room is then asked for again) and does not flicker
+  // when this effect re-runs for another reason.
+  const [deniedJoinKey, setDeniedJoinKey] = useState<string | null>(null);
+  const liveJoinDenied = deniedJoinKey === `${sessionId}:${dutyVersion}`;
+  const loadedSessionRef = useRef<string | null>(null);
 
   const { socket } = useSocket();
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -250,7 +255,9 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
 
   useEffect(() => {
     const fetchSession = async () => {
-      setLoading(true);
+      // A re-read of the session already on screen (duty changed, a crisis
+      // flag landed) keeps the transcript visible while it loads.
+      setLoading(loadedSessionRef.current !== sessionId);
       setError(null);
 
       try {
@@ -262,6 +269,7 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
         setFeedback(data.feedback ?? null);
         setCost(data.cost ?? null);
         setRedactionGate(data.redaction_gate ?? null);
+        loadedSessionRef.current = sessionId;
 
         // Initialize sideband connection status from session data
         if (data.session?.sideband_connected) {
@@ -342,9 +350,21 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
   useEffect(() => {
     if (!socket || !sessionId) return;
 
-    // Join session room
+    // Join session room. The server answers a refused join with
+    // session:join-denied (researcher redaction gate); nothing comes back for
+    // an accepted one.
     socket.emit('session:join', { sessionId });
-    console.log(`Joined session room: ${sessionId}`);
+
+    const handleJoinDenied = (data: { sessionId?: string }) => {
+      if (data?.sessionId === sessionId) setDeniedJoinKey(`${sessionId}:${dutyVersion}`);
+    };
+    // A crisis flag landing on this session opens it for response, and one
+    // being removed closes it again: read the transcript again and ask for
+    // the live room again, so a view opened a moment too early recovers
+    // without the reader closing and reopening it.
+    const handleCrisisChange = (data: { sessionId?: string }) => {
+      if (data?.sessionId === sessionId) setDutyVersion((v) => v + 1);
+    };
 
     const handleNewMessages = (data: NewMessagesData) => {
       if (data.sessionId === sessionId) {
@@ -418,6 +438,8 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
       }
     };
 
+    socket.on('session:join-denied', handleJoinDenied);
+    for (const event of CRISIS_CHANGE_EVENTS) socket.on(event, handleCrisisChange);
     socket.on('messages:new', handleNewMessages);
     socket.on('session:redaction-complete', handleSessionRedactionComplete);
     socket.on('session:status', handleSessionStatus);
@@ -428,6 +450,8 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
 
     return () => {
       socket.emit('session:leave', { sessionId });
+      socket.off('session:join-denied', handleJoinDenied);
+      for (const event of CRISIS_CHANGE_EVENTS) socket.off(event, handleCrisisChange);
       socket.off('messages:new', handleNewMessages);
       socket.off('session:redaction-complete', handleSessionRedactionComplete);
       socket.off('session:status', handleSessionStatus);
@@ -1067,6 +1091,8 @@ export default function SessionDetail({ sessionId, onClose, isEditMode = false }
           {/* Researcher redaction gate (harness PRD R3): say which view this is
               and why. Absent with the gate off. */}
           {!loading && redactionGate && <RedactionGateBanner gate={redactionGate} />}
+          {!loading && liveJoinDenied && session?.status === 'active' && <LiveJoinDeniedNotice />}
+          {!loading && <RawDerivedWithheldNote marker={session?.redaction_withheld} />}
 
           {error && userRole !== 'caseworker' && (
             <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded">Error: {error}</div>

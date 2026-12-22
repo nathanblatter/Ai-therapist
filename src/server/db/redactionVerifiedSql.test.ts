@@ -34,6 +34,18 @@ describe('redactionHoldReasonSql', () => {
     expect(named).toBeLessThan(sql.indexOf('THEN NULL'));
   });
 
+  it('a check or a review older than the last change to the text does not count: edit or re-redaction', () => {
+    const sql = redactionHoldReasonSql('m');
+    const changed = "GREATEST(m.metadata->>'edited_at', m.metadata->>'redacted_at')";
+    // Once in the review rule, twice in the stale-check rule (which appears
+    // in the passing-check rule and again where the reason is named).
+    expect(sql.split(changed).length - 1).toBeGreaterThanOrEqual(4);
+    expect(sql).toContain(`(m.metadata->'redaction_check'->>'checked_at') < ${changed}`);
+    expect(sql).toMatch(/rrl\.message_id = m\.message_id\) >= GREATEST\(/);
+    // No comparison against edited_at alone is left.
+    expect(sql.replaceAll(changed, '')).not.toMatch(/[<>]=?\s*\(?m\.metadata->>'edited_at'/);
+  });
+
   it('a passing check must be a literal false: null and absent are not', () => {
     expect(redactionHoldReasonSql('m')).toContain("(m.metadata->'redaction_check'->>'flagged') = 'false'");
   });

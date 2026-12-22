@@ -22,6 +22,7 @@ import {
 import { dataTierFor } from '../../../shared/roles.js';
 import { gatedSessionPredicate, researcherViewOfSession } from '../../services/researcherRedactionGate.service.js';
 import {
+  gateCrisisAdjudication,
   gateCrisisEvent,
   gateInterventionAction,
   gateRiskCheckLadder,
@@ -330,7 +331,24 @@ export default function crisisRoutes(): Router {
         const eventId = parseEventId(req.params.eventId);
         if (eventId === null) return res.status(400).json({ error: 'Invalid event id' });
         if (!(await mayAdjudicateEvent(req, eventId))) return res.status(404).json({ error: 'Not found' });
-        res.json({ adjudications: await getCrisisEventAdjudications(eventId), my_user_id: req.session.userId });
+        const adjudications = await getCrisisEventAdjudications(eventId);
+        // Researcher redaction gate: a reviewer's note is free text about the
+        // event and the conversation around it, with no redacted copy. When
+        // the event's session is gated for this researcher they get every
+        // verdict and a marker in place of other people's notes; their own
+        // note stays (they wrote it, and the widget edits it). A thread-origin
+        // event has no session and is outside the gate (docs 8.5).
+        const eventSessionId = (await getCrisisEventClientInfo(eventId))?.session_id ?? null;
+        if (eventSessionId && (await sessionIsGated(req, String(eventSessionId)))) {
+          const mine = req.session.userId;
+          return res.json({
+            adjudications: adjudications.map((a) =>
+              Number(a.adjudicator_id) === mine ? a : gateCrisisAdjudication(a as unknown as Record<string, unknown>),
+            ),
+            my_user_id: mine,
+          });
+        }
+        res.json({ adjudications, my_user_id: req.session.userId });
       } catch (err) {
         log.error({ err }, 'Failed to fetch crisis adjudications');
         res.status(500).json({ error: 'Failed to fetch crisis adjudications' });

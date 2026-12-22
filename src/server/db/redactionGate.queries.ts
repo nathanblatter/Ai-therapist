@@ -14,6 +14,7 @@ import { redactableRowsSql } from './redactionScope.js';
 import { redactionHoldReasonSql } from './redactionVerifiedSql.js';
 import {
   MONITORING_DUTY_HOURS,
+  RECENT_HIGH_RISK_MINUTES,
   REDACTION_HOLD_REASONS,
   type RedactionHoldReason,
 } from '../../shared/researcherRedactionGate.js';
@@ -75,23 +76,59 @@ export async function recordMonitoringDuty(
   );
 }
 
-/** The two facts about a session the gate decides on. */
+/**
+ * The facts about a session the gate decides on. `null` means the fact could
+ * not be established (the service fills that in when a read fails); a value
+ * read from the database is never null.
+ */
 export interface SessionGateState {
   status: string | null;
-  crisisFlagged: boolean;
+  crisisFlagged: boolean | null;
+  /** An ACTIVE session with a high-severity risk score or crisis event in the
+   *  last RECENT_HIGH_RISK_MINUTES that staff have not unflagged since. */
+  recentHighRisk?: boolean | null;
 }
 
-/** Status and crisis flag for each of the given sessions that exists. */
+/**
+ * Status, crisis flag and recent high risk for each of the given sessions
+ * that exists. Recent high risk covers the window in which a high alert has
+ * gone out but the flag row has not landed (the flag write is retried in the
+ * background): the risk score row and the crisis event are written by
+ * separate statements, so either is enough.
+ */
 export async function getSessionGateStates(sessionIds: string[]): Promise<Map<string, SessionGateState>> {
   const out = new Map<string, SessionGateState>();
   const ids = [...new Set(sessionIds.filter((id) => typeof id === 'string' && id.length > 0))];
   if (ids.length === 0) return out;
-  const { rows } = await pool.query<{ session_id: string; status: string | null; crisis_flagged: boolean | null }>(
-    `SELECT session_id, status, crisis_flagged FROM therapy_sessions WHERE session_id = ANY($1::text[])`,
-    [ids],
+  const { rows } = await pool.query<{
+    session_id: string;
+    status: string | null;
+    crisis_flagged: boolean | null;
+    recent_high_risk: boolean | null;
+  }>(
+    `SELECT ts.session_id, ts.status, ts.crisis_flagged,
+            (ts.status = 'active' AND (
+               EXISTS (SELECT 1 FROM risk_score_history h
+                        WHERE h.session_id = ts.session_id
+                          AND h.severity = 'high'
+                          AND h.calculated_at > NOW() - make_interval(mins => $2::int)
+                          AND (ts.crisis_unflagged_at IS NULL OR h.calculated_at > ts.crisis_unflagged_at))
+               OR EXISTS (SELECT 1 FROM crisis_events ce
+                           WHERE ce.session_id = ts.session_id
+                             AND ce.severity = 'high'
+                             AND ce.created_at > NOW() - make_interval(mins => $2::int)
+                             AND (ts.crisis_unflagged_at IS NULL OR ce.created_at > ts.crisis_unflagged_at))
+            )) AS recent_high_risk
+       FROM therapy_sessions ts
+      WHERE ts.session_id = ANY($1::text[])`,
+    [ids, RECENT_HIGH_RISK_MINUTES],
   );
   for (const r of rows) {
-    out.set(String(r.session_id), { status: r.status, crisisFlagged: r.crisis_flagged === true });
+    out.set(String(r.session_id), {
+      status: r.status,
+      crisisFlagged: r.crisis_flagged === true,
+      recentHighRisk: r.recent_high_risk === true,
+    });
   }
   return out;
 }

@@ -47,7 +47,7 @@ import {
 import { registrySwitchDescriptions, registrySwitchIds } from '../../utils/sessionConfigRecord.js';
 import type { ResearcherGateInfo } from '../../../shared/researcherRedactionGate.js';
 import { researcherViewOfSession } from '../../services/researcherRedactionGate.service.js';
-import { gateSessionFeedback } from '../../utils/researcherGateScrub.js';
+import { gateSessionFeedback, gateSessionRow } from '../../utils/researcherGateScrub.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('adminSessionsRoutes');
@@ -680,7 +680,16 @@ export default function adminSessionsRoutes(): Router {
         // The participant's free-text feedback comment has no redacted copy:
         // a gated researcher gets the ratings and a marker, not the comment.
         const shownFeedback = gated ? gateSessionFeedback(feedback as Record<string, unknown> | null) : feedback;
-        return res.json({ session, messages, feedback: shownFeedback, cost, redaction_gate: gateInfo });
+        // Nor has the session row's own free text: what the participant typed
+        // in the pre-session check-in, the goal and the title a model wrote.
+        const shownSession = gated ? gateSessionRow(session as unknown as Record<string, unknown>) : session;
+        return res.json({
+          session: shownSession,
+          messages,
+          feedback: shownFeedback,
+          cost,
+          redaction_gate: gateInfo,
+        });
       }
       res.json({ session, messages, feedback, cost });
     } catch (err) {

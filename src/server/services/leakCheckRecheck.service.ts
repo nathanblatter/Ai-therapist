@@ -50,6 +50,9 @@ export interface ListOptions {
    */
   includeUnchecked?: boolean;
 }
+// With includeUnchecked, a pending row is listed even when its old verdict
+// carries `reviewed: true`: it is pending because its text changed after that
+// verdict (edited or re-redacted), so the review was of other text.
 
 export async function listErroredLeakChecks(opts: ListOptions = {}): Promise<ErroredLeakCheckRow[]> {
   const { rows } = await pool.query<{
@@ -71,7 +74,8 @@ export async function listErroredLeakChecks(opts: ListOptions = {}): Promise<Err
         AND ${redactableRowsSql('m')}
         AND (${leakCheckErroredSql('m')}
              OR ($4::boolean AND ${redactionHoldReasonSql('m')} = 'leak_check_pending'))
-        AND ($1::boolean OR NOT ${leakCheckReviewedSql('m')})
+        AND ($1::boolean OR NOT ${leakCheckReviewedSql('m')}
+             OR ($4::boolean AND ${redactionHoldReasonSql('m')} = 'leak_check_pending'))
         AND ($2::text IS NULL OR m.session_id = $2::text)
       ORDER BY m.created_at, m.message_id
       LIMIT $3`,

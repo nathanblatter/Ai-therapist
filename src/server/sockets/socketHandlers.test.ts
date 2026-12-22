@@ -18,6 +18,7 @@ const m = vi.hoisted(() => ({
   getSystemConfigByKey: vi.fn(),
   getMonitoringDuty: vi.fn(),
   getSessionGateStates: vi.fn(),
+  logDataAccess: vi.fn(),
   canAdminAccessSessionLive: vi.fn(),
   orgIdFor: vi.fn(),
   joinStaffRooms: vi.fn(),
@@ -40,6 +41,7 @@ vi.mock('../db/index.js', () => ({
   getSystemConfigByKey: m.getSystemConfigByKey,
   getMonitoringDuty: m.getMonitoringDuty,
   getSessionGateStates: m.getSessionGateStates,
+  logDataAccess: m.logDataAccess,
   recordMonitoringDuty: vi.fn(),
   MONITORING_DUTY_START: 'monitoring_duty_start',
   MONITORING_DUTY_END: 'monitoring_duty_end',
@@ -274,7 +276,9 @@ describe('session:join', () => {
 // while on declared safety-monitoring duty.
 describe('session:join under the researcher redaction gate', () => {
   const GATE_ON = { config_value: { enabled: true } };
-  const state = (status: string, crisisFlagged: boolean) => new Map([['sess-a', { status, crisisFlagged }]]);
+  const state = (status: string, crisisFlagged: boolean, recentHighRisk = false) =>
+    new Map([['sess-a', { status, crisisFlagged, recentHighRisk }]]);
+  const audited = () => m.logDataAccess.mock.calls.map((c) => c[0]);
   const OFF_DUTY = { onDuty: false, since: null, expiresAt: null };
   const ON_DUTY = { onDuty: true, since: 'a', expiresAt: 'b' };
 
@@ -293,6 +297,8 @@ describe('session:join under the researcher redaction gate', () => {
     expect(denied).toEqual([]);
     expect(m.getMonitoringDuty).not.toHaveBeenCalled();
     expect(m.getSessionGateStates).not.toHaveBeenCalled();
+    // And nothing is written: with the switch off the join is what it was.
+    expect(m.logDataAccess).not.toHaveBeenCalled();
   });
 
   it('a switch that cannot be read is off', async () => {
@@ -308,20 +314,36 @@ describe('session:join under the researcher redaction gate', () => {
     expect(joined).toBe(false);
     expect(denied).toEqual([{ sessionId: 'sess-a', reason: 'monitoring_duty_required' }]);
     expect(m.getMonitoringDuty).toHaveBeenCalledWith(3);
+    expect(m.logDataAccess).not.toHaveBeenCalled();
   });
 
-  it('switch on, active session, on declared duty: joins', async () => {
+  it('switch on, active session, on declared duty: joins, and the join is in the audit for that session', async () => {
     m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
     m.getMonitoringDuty.mockResolvedValue(ON_DUTY);
     m.getSessionGateStates.mockResolvedValue(state('active', false));
     expect((await join('researcher')).joined).toBe(true);
+    expect(audited()).toEqual([
+      { accessedBy: 3, role: 'researcher', action: 'live_monitor_join', sessionId: 'sess-a', detail: { gate: 'on_duty' } },
+    ]);
   });
 
-  it('responder exception: a crisis-flagged session is joined without duty', async () => {
+  it('responder exception: a crisis-flagged session is joined without duty, audited as a crisis response', async () => {
     m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
     m.getMonitoringDuty.mockResolvedValue(OFF_DUTY);
     m.getSessionGateStates.mockResolvedValue(state('active', true));
     expect((await join('researcher')).joined).toBe(true);
+    expect(audited().map((a) => a.detail)).toEqual([{ gate: 'crisis_response' }]);
+  });
+
+  // S1: the page can arrive before the flag row does.
+  it('an active session with a high risk score in the last minutes is joined without the flag and without duty', async () => {
+    m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    m.getMonitoringDuty.mockResolvedValue(OFF_DUTY);
+    m.getSessionGateStates.mockResolvedValue(state('active', false, true));
+    const { joined, denied } = await join('researcher');
+    expect(joined).toBe(true);
+    expect(denied).toEqual([]);
+    expect(audited().map((a) => a.detail)).toEqual([{ gate: 'recent_high_risk' }]);
   });
 
   it('a failed duty read refuses an unflagged session and still admits a flagged one', async () => {
@@ -333,11 +355,23 @@ describe('session:join under the researcher redaction gate', () => {
     expect((await join('researcher')).joined).toBe(true);
   });
 
-  it('a session state that cannot be read is a refusal', async () => {
+  // S3: the access check has just said the session is ACTIVE; whether it is
+  // in crisis cannot be read. A responder is served, and the audit says why.
+  it('an active session whose crisis state cannot be read is joined, audited as state unknown', async () => {
+    m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
+    m.getMonitoringDuty.mockResolvedValue(OFF_DUTY);
+    m.getSessionGateStates.mockRejectedValue(new Error('db down'));
+    expect((await join('researcher')).joined).toBe(true);
+    expect(audited().map((a) => a.detail)).toEqual([{ gate: 'state_unknown' }]);
+  });
+
+  it('an ended session whose crisis state cannot be read is a refusal', async () => {
+    m.getSessionAccessInfo.mockResolvedValue({ status: 'ended', user_id: 42, owner_organization_id: 1 });
     m.getSystemConfigByKey.mockResolvedValue(GATE_ON);
     m.getMonitoringDuty.mockResolvedValue(ON_DUTY);
     m.getSessionGateStates.mockRejectedValue(new Error('db down'));
     expect((await join('researcher')).joined).toBe(false);
+    expect(m.logDataAccess).not.toHaveBeenCalled();
   });
 
   it('a therapist is never subject to it', async () => {

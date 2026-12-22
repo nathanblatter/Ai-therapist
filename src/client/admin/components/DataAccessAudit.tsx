@@ -40,6 +40,7 @@ const ACTIONS = [
   'config_flag_change',
   'monitoring_duty_start',
   'monitoring_duty_end',
+  'live_monitor_join',
 ];
 
 interface Column<Row> {
