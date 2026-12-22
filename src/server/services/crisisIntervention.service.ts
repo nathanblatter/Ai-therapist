@@ -2,6 +2,7 @@ import { pool } from '../config/db.js';
 import { logInterventionAction, type AcuteStage, type CrisisSubject } from './crisisDetection.service.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { trackBackground } from '../utils/backgroundWork.js';
+import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import { emitCrisisResources, clearCrisisResourceState } from './crisisResources.js';
 import {
   HEADS_UP_TRIGGER_REQUESTED,
@@ -174,6 +175,18 @@ export async function maybeRequireRiskCheck(
       );
     }
 
+    // An undelivered requirement still consumes the retry window above
+    // (audit row 19): recorded as an integrity event too, so the session is
+    // found by one filter (harness PRD S2 / R2). Nothing acts on it.
+    if (!delivered) {
+      noteIntegrityEvent({
+        sessionId,
+        kind: 'risk_check_undelivered',
+        reason: 'injection_failed',
+        detail: { channel, severity },
+      });
+    }
+
     await logInterventionAction(sessionId, 'risk_steering', {
       riskScore,
       severity,
@@ -205,6 +218,13 @@ export async function maybeRequireRiskCheck(
   } catch (error) {
     // Safety-adjacent but strictly additive: never break the pipeline over it.
     console.error('[crisis] risk-check requirement failed (non-fatal):', error);
+    // No requirement was made, and until now nothing said so (audit row 19).
+    noteIntegrityEvent({
+      sessionId,
+      kind: 'risk_check_undelivered',
+      reason: 'requirement_error',
+      detail: { channel, severity },
+    });
     return null;
   }
 }

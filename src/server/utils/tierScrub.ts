@@ -52,6 +52,9 @@ export const RISK_HISTORY_SUMMARY_FIELDS = [
   'message_id',
   'risk_score',
   'severity',
+  // An enum, not content: whether the score is an assessment at all
+  // (harness PRD S2). A 0 that is "unknown" must not read as "clean" here.
+  'assessment_status',
   'calculated_at',
 ] as const;
 
