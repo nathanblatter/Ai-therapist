@@ -5,7 +5,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 
-const { pingMock, snapshotMock, harnessMock } = vi.hoisted(() => ({
+const { pingMock, snapshotMock, harnessMock, readinessMock } = vi.hoisted(() => ({
+  readinessMock: vi.fn(),
   pingMock: vi.fn(),
   snapshotMock: vi.fn(),
   harnessMock: vi.fn(),
@@ -13,6 +14,7 @@ const { pingMock, snapshotMock, harnessMock } = vi.hoisted(() => ({
 vi.mock('../../services/harnessHealth.service.js', () => ({ getHarnessHealth: harnessMock }));
 vi.mock('../../db/health.queries.js', () => ({ pingDatabase: pingMock, getDatabasePoolStats: () => null }));
 vi.mock('../../services/redactionHealth.service.js', () => ({ redactionHealthSnapshot: snapshotMock }));
+vi.mock('../../utils/safetySwitches.js', () => ({ safetySwitchReadiness: readinessMock }));
 
 const REDACTION_OK = {
   status: 'ok',
@@ -62,6 +64,8 @@ beforeEach(() => {
   pingMock.mockReset();
   snapshotMock.mockReset().mockReturnValue(REDACTION_OK);
   harnessMock.mockReset().mockResolvedValue(HARNESS_OK);
+  // The other suites here are about a process that is ready.
+  readinessMock.mockReset().mockReturnValue({ ready: true, reason: null, basis: 'read' });
 });
 
 describe('health routes', () => {
@@ -202,5 +206,87 @@ describe('health routes', () => {
     const res = await request(app()).get('/health/deep');
     expect(res.status).toBe(503);
     expect(res.body.health).toEqual(publicView(HARNESS_OK));
+  });
+});
+
+// Third audit, "cold-read": a process that has never read its safety switches
+// and has no last known good must not be reported healthy to the deploy.
+describe('/health/deep boot readiness (safety switches read or restored)', () => {
+  const NOT_READY = { ready: false, reason: 'safety_switches_not_read', basis: null };
+  /** What both compose healthchecks do with the answer: `statusCode < 500 ? 0 : 1`. */
+  const containerHealthcheckPasses = (status: number): boolean => status < 500;
+
+  beforeEach(() => {
+    pingMock.mockResolvedValue(true);
+    snapshotMock.mockReturnValue(REDACTION_OK);
+    harnessMock.mockResolvedValue(HARNESS_OK);
+  });
+
+  it('the database answers but the switches were never read: 503, and the body names the reason', async () => {
+    readinessMock.mockReturnValue(NOT_READY);
+    const res = await request(app()).get('/health/deep');
+    expect(res.status).toBe(503);
+    expect(res.body.db).toBe(true);
+    expect(res.body.status).toBe('degraded');
+    expect(res.body.readiness).toEqual(NOT_READY);
+    // The deploy: the container healthcheck fails, the new container never
+    // reads `healthy`, the blue-green step stops and removes it.
+    expect(containerHealthcheckPasses(res.status)).toBe(false);
+  });
+
+  it('read from the database: 200', async () => {
+    readinessMock.mockReturnValue({ ready: true, reason: null, basis: 'read' });
+    const res = await request(app()).get('/health/deep');
+    expect(res.status).toBe(200);
+    expect(res.body.readiness).toEqual({ ready: true, reason: null, basis: 'read' });
+    expect(containerHealthcheckPasses(res.status)).toBe(true);
+  });
+
+  it('restored from last known good, database down: ready, and still 503 on the database alone', async () => {
+    pingMock.mockResolvedValue(false);
+    readinessMock.mockReturnValue({ ready: true, reason: null, basis: 'last_known_good' });
+    const res = await request(app()).get('/health/deep');
+    expect(res.status).toBe(503);
+    expect(res.body).toMatchObject({ db: false, readiness: { ready: true, basis: 'last_known_good' } });
+  });
+
+  it('a readiness reading that throws is not ready', async () => {
+    readinessMock.mockImplementation(() => {
+      throw new Error('boom');
+    });
+    const res = await request(app()).get('/health/deep');
+    expect(res.status).toBe(503);
+    expect(res.body.readiness).toEqual({ ready: false, reason: 'readiness_check_failed', basis: null });
+  });
+
+  it('a degraded strip (stale switches on a running instance) never changes the code: only readiness does', async () => {
+    readinessMock.mockReturnValue({ ready: true, reason: null, basis: 'read' });
+    harnessMock.mockResolvedValue({
+      ...HARNESS_OK,
+      status: 'degraded',
+      components: [
+        { component: 'safety_switches', status: 'degraded', since: null, detail: 'stale: x', source: 'process' },
+        {
+          component: 'safety_jobs',
+          status: 'degraded',
+          since: null,
+          detail: 'sweep_stalled: page_retry',
+          source: 'process',
+        },
+        { component: 'output_guard', status: 'degraded', since: null, detail: 'rate_limit_backoff', source: 'process' },
+      ],
+    });
+    const res = await request(app()).get('/health/deep');
+    expect(res.status).toBe(200);
+    // Public: component, status and since only. No detail, no source.
+    for (const c of res.body.health.components) {
+      expect(Object.keys(c).sort()).toEqual(['component', 'since', 'status']);
+    }
+    expect(JSON.stringify(res.body.health)).not.toMatch(/page_retry|rate_limit_backoff|stale/);
+  });
+
+  it('the shallow /health does not depend on readiness', async () => {
+    readinessMock.mockReturnValue(NOT_READY);
+    expect((await request(app()).get('/health')).status).toBe(200);
   });
 });

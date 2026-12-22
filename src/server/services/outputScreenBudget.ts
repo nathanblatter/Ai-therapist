@@ -47,6 +47,10 @@ const PRESSURE = new Set(['rate_limit', 'quota', 'overloaded']);
 
 let inFlight = 0;
 let backoffUntil = 0;
+/** When the back-off in force began (the health strip's `since`). */
+let backoffSince = 0;
+/** The last screen dropped by the process-wide per-minute cap. */
+let lastGlobalCapDropAt = 0;
 let globalStarts: number[] = [];
 const sessionStarts = new Map<string, number[]>();
 const dropped: Record<OutputScreenDenial, number> = {
@@ -62,6 +66,7 @@ const recent = (starts: number[], now: number): number[] => starts.filter((t) =>
 
 function deny(reason: OutputScreenDenial, now: number): { ok: false; reason: OutputScreenDenial } {
   dropped[reason] += 1;
+  if (reason === 'global_rate_cap') lastGlobalCapDropAt = now;
   // Said, but not once per dropped screen.
   if (now - dropLoggedAt >= WINDOW_MS) {
     dropLoggedAt = now;
@@ -119,6 +124,7 @@ export function takeOutputScreenSlot(sessionId: string, now: number = Date.now()
       inFlight = Math.max(0, inFlight - 1);
       if (errorKind && PRESSURE.has(errorKind)) {
         const at = Date.now();
+        if (at >= backoffUntil) backoffSince = at;
         backoffUntil = at + OUTPUT_SCREEN_BACKOFF_MS;
         log.warn(
           { errorKind, backoffMs: OUTPUT_SCREEN_BACKOFF_MS },
@@ -135,15 +141,29 @@ export function outputScreenBudgetStats(): {
   run: number;
   inFlight: number;
   backingOff: boolean;
+  /** When the back-off in force began (ms); null when not backing off. */
+  backoffSince: number | null;
+  /** The last screen dropped by the process-wide per-minute cap (ms); null when none. */
+  lastGlobalCapDropAt: number | null;
   dropped: Record<OutputScreenDenial, number>;
 } {
-  return { run, inFlight, backingOff: Date.now() < backoffUntil, dropped: { ...dropped } };
+  const backingOff = Date.now() < backoffUntil;
+  return {
+    run,
+    inFlight,
+    backingOff,
+    backoffSince: backingOff ? backoffSince : null,
+    lastGlobalCapDropAt: lastGlobalCapDropAt || null,
+    dropped: { ...dropped },
+  };
 }
 
 /** Test hook: forget everything. */
 export function _resetOutputScreenBudgetForTests(): void {
   inFlight = 0;
   backoffUntil = 0;
+  backoffSince = 0;
+  lastGlobalCapDropAt = 0;
   globalStarts = [];
   sessionStarts.clear();
   run = 0;

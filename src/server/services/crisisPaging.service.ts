@@ -47,6 +47,7 @@
 // in-process ledger that closes the gap between "send started" and "row
 // written". Two events one second apart (22:29:32 and 22:29:33 in the stage
 // test) would otherwise both find an empty table.
+import { beginSweepTick } from '../utils/sweepLiveness.js';
 import { createLogger } from '../utils/logger.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import os from 'node:os';
@@ -2858,6 +2859,9 @@ async function giveUp(
 export async function sweepPageRetries(): Promise<{ ran: number; armed: number }> {
   const done = { ran: 0, armed: 0 };
   if (isPagerBlankedHarnessProcess()) return done;
+  // Liveness (utils/sweepLiveness.ts): a pass that cannot read the undelivered
+  // pages is a failed pass.
+  const tick = beginSweepTick('page_retry');
   let rows: Awaited<ReturnType<typeof getOpenPageRetries>>;
   try {
     rows = await getOpenPageRetries(
@@ -2867,6 +2871,8 @@ export async function sweepPageRetries(): Promise<{ ran: number; armed: number }
     );
   } catch (err) {
     log.error({ err }, '[paging] could not read undelivered pages; will retry on the next sweep');
+    tick.fail();
+    tick.end();
     return done;
   }
   for (const row of rows) {
@@ -2891,6 +2897,7 @@ export async function sweepPageRetries(): Promise<{ ran: number; armed: number }
   if (done.ran + done.armed > 0) {
     log.warn(`[paging] page-retry sweep: ${done.ran} run, ${done.armed} re-armed`);
   }
+  tick.end();
   return done;
 }
 

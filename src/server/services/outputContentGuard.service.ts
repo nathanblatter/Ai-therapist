@@ -97,6 +97,7 @@ import {
   startPendingParticipantScreen,
 } from '../utils/outputGuardSwitch.js';
 import { takeOutputScreenSlot } from './outputScreenBudget.js';
+import { noteOutputScreenOutcome } from './outputGuardHealth.js';
 import { databaseRetryMessage } from '../utils/databaseRetryMessage.js';
 import { knownDemoAccountSession } from '../utils/sessionAccounts.js';
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
@@ -333,6 +334,15 @@ export async function screenOutputText(
     opts.inline?.status === 'scored'
       ? opts.inline
       : await callModerationWhole(text, opts.timeoutMs ?? OUTPUT_SCREEN_TIMEOUT_MS, opts.sessionId ?? 'no-session');
+  // The health strip's reading of the screener (outputGuardHealth.ts): every
+  // screen says whether it got a score. Changes nothing here.
+  noteOutputScreenOutcome(
+    moderation.status === 'scored'
+      ? null
+      : moderation.status === 'error'
+        ? (moderation.errorKind ?? 'error')
+        : 'absent',
+  );
   return verdictOf(moderation, patterns);
 }
 

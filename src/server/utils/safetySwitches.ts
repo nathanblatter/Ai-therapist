@@ -38,22 +38,45 @@
 // A value older than the switch's declared maximum age is STILL USED. It turns
 // the "Safety switches" component of the health strip to degraded, naming the
 // switch and since when (safetySwitchHealth; services/harnessHealth.service).
+// Two limits are the exception: a last-known-good file older than
+// SAFETY_SWITCH_RESTORE_MAX_AGE_MS is not restored at start, and a tool kill
+// list older than TOOL_KILL_LIST_MAX_AGE_MS refuses every non-safety tool.
 //
 // WHERE LAST KNOWN GOOD IS KEPT, AND WHY A FILE. A table cannot be read during
-// the database outage this exists for, and neither compose file mounts a
-// volume into the app container, so the simplest durable place is the
-// container's own filesystem: os.tmpdir()/ai-therapist/, one file per
-// database (the name carries a digest of DATABASE_URL, so a scratch database
-// on a developer machine never feeds another one). It survives everything
-// that restarts the same container: a crash, `restart: unless-stopped`, the
-// host's weekly reboot. It does NOT survive a deploy, which starts a new
-// container; that container cannot become healthy without the database
-// (/health/deep answers 503 and the blue-green step rolls back), so it has
-// read every switch before it serves anyone. SAFETY_SWITCH_STATE_FILE
-// overrides the path (to put it on a mounted volume, or '' / 'off' to disable).
-// Only declared fields are written: booleans, model ids, limits, the list of
-// disabled tools. A field recorded by presence (a phone number) is written as
-// true / false.
+// the database outage this exists for, so it is a small file. Both compose
+// files mount a named volume for it and set SAFETY_SWITCH_STATE_FILE
+// (docker-compose.yml, docker-compose.prod.yml), so it survives a restart of
+// the same container (a crash, `restart: unless-stopped`, the host's weekly
+// reboot) AND a deploy, which starts a new container. Without the variable
+// the file is os.tmpdir()/ai-therapist/, one per database (the name carries a
+// digest of DATABASE_URL, so a scratch database on a developer machine never
+// feeds another one); '' / 'off' disables it. The file itself names its
+// database and is ignored by a process on another one. Only declared fields
+// are written: booleans, model ids, limits, the list of disabled tools. A
+// field recorded by presence (a phone number) is written as true / false.
+//
+// The two containers of a blue-green deploy share the file. Each writes a
+// whole file beside it under a name of its own (host name and pid) and
+// renames it over: a reader sees one writer's file or the other's, never a
+// mix, and both wrote what they read from the same database within one
+// refresh of each other.
+//
+// A file older than SAFETY_SWITCH_RESTORE_MAX_AGE_MS is NOT restored: a value
+// nobody has been able to confirm for that long is not evidence of what the
+// study decided, and the process is then one that has never read its
+// switches (below), which the health strip says.
+//
+// READINESS (third audit, "cold-read"). A process that has neither read the
+// switches nor restored them answers every gate with its declared default,
+// which for a gate is OFF: the legacy path. Such a process must not be
+// reported healthy: safetySwitchReadiness() is false until the first
+// successful read or a restore, GET /health/deep answers 503 while it is, and
+// the blue-green step of both deploy workflows waits for that check, so a
+// deploy during a database outage with no usable file fails and rolls back
+// instead of serving with every gate off. It is a BOOT reading: once true it
+// stays true for the life of the process, whatever a later refresh does (a
+// running instance keeps its last values and is never taken out of service
+// by this).
 //
 // PROPAGATION. A change made in the admin UI reaches the instance that saved
 // it at once (invalidateConfigCache asks for a refresh) and every other
@@ -74,6 +97,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createLogger } from './logger.js';
+import { beginSweepTick, sweepStarted } from './sweepLiveness.js';
 import * as configQueries from '../db/config.queries.js';
 import * as dbBarrel from '../db/index.js';
 import { CONFIG_SWITCHES, configSwitchId } from './sessionConfigRecord.js';
@@ -96,6 +120,27 @@ export const SAFETY_SWITCH_UNREADABLE_LOG_MS = 10 * 60 * 1000;
 /** With nothing changed, how often the last-known-good file is rewritten (its
  *  read times are what a restarted process reports as the age). */
 export const SAFETY_SWITCH_PERSIST_MS = 60_000;
+
+/**
+ * Oldest last-known-good value a starting process will restore: 24 hours. The
+ * file is rewritten at least every SAFETY_SWITCH_PERSIST_MS by every running
+ * instance that can read the database, so its age is how long NO instance has
+ * been able to. Past a day that is no longer "the value in force before a
+ * blip": the switches are treated as never read (declared defaults, the
+ * process not ready, the strip says `last_known_good_too_old`).
+ */
+export const SAFETY_SWITCH_RESTORE_MAX_AGE_MS = 24 * 60 * 60_000;
+/**
+ * Oldest tool kill list (features.disabled_tools) that still lets a
+ * NON-SAFETY tool run: 10 minutes, the life of the config cache that answered
+ * this before the substrate. Older than that, a tool an administrator
+ * disabled during the outage could still be running, so every non-safety
+ * tool is refused exactly as on a list that was never read
+ * (toolRegistry.service executeTool). Safety tools are exempt, and a tool the
+ * old list names stays refused.
+ */
+export const TOOL_KILL_LIST_MAX_AGE_MS = 10 * 60_000;
+export const TOOL_KILL_LIST_ID = 'features.disabled_tools';
 
 /** Maximum age before staff are told: a switch that gates a safety behaviour. */
 export const SAFETY_SWITCH_MAX_AGE_MS = 60_000;
@@ -354,6 +399,22 @@ let stateFileOverride: string | null | undefined;
 const held = new Map<string, Held>();
 let started = false;
 let restored = false;
+/** How many switches the last-known-good file gave this process. */
+let restoredCount = 0;
+/** The file was there but too old to use: when it was saved, and how many values it held. */
+let restoreRefused: { savedAt: string | null; count: number; at: number } | null = null;
+/** Readiness, latched: what first made this process ready. */
+let readyBasis: 'read' | 'last_known_good' | null = null;
+/** Since when the last-known-good file cannot be written; null while it can. */
+let persistFailingSince: number | null = null;
+/**
+ * Rows whose last successful read did not say what a switch row says:
+ *   malformed    the row or its field is not the shape the switch needs
+ *   row_missing  the switch was ON (here, or in last known good) and the row
+ *                or field is now gone
+ * Both are a successful read of "off"; this is what tells staff.
+ */
+const rowFaults = new Map<string, { kind: 'malformed' | 'row_missing'; since: number }>();
 let bootedAt: number | null = null;
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
 let refreshInFlight: Promise<boolean> | null = null;
@@ -409,6 +470,44 @@ function interpret(
   return { present: value !== undefined, malformed: false, value };
 }
 
+/** Is this value, as read, something other than what the switch's row holds? */
+function nonConforming(spec: SafetySwitchSpec, h: Pick<Held, 'present' | 'malformed' | 'value'>): boolean {
+  if (h.malformed) return true;
+  // A kill list that is there and is not a list disables nothing: read as
+  // "nothing disabled" (as before), and nobody meant that either.
+  if (spec.id === TOOL_KILL_LIST_ID) return h.present && !Array.isArray(h.value);
+  // An `enabled` field that is there and is not a boolean ("true", 1, null
+  // inside an object): read as off, and nobody meant that.
+  return spec.reader === 'memory' && spec.field === 'enabled' && h.present && typeof h.value !== 'boolean';
+}
+
+function noteRowFault(
+  spec: SafetySwitchSpec,
+  before: Held | undefined,
+  next: Pick<Held, 'present' | 'malformed' | 'value'>,
+  now: number,
+): void {
+  const open = rowFaults.get(spec.id);
+  let kind: 'malformed' | 'row_missing' | null = null;
+  if (nonConforming(spec, next)) kind = 'malformed';
+  else if (!next.present && spec.field === 'enabled' && (before?.value === true || open?.kind === 'row_missing')) {
+    // Was ON, and the row (or the field) is gone: stays reported for as long
+    // as it stays gone.
+    kind = 'row_missing';
+  }
+  if (kind === null) {
+    rowFaults.delete(spec.id);
+    return;
+  }
+  if (open?.kind === kind) return;
+  rowFaults.set(spec.id, { kind, since: now });
+  log.error(
+    kind === 'malformed'
+      ? `safety switch ${spec.id}: the row was read but is not a valid switch value; it is read as off`
+      : `safety switch ${spec.id} was ON and its row is now missing; it is read as off`,
+  );
+}
+
 /** A row was read (or found absent): remember what each of its switches says. */
 function applyRow(key: string, rowPresent: boolean, raw: unknown, now: number): boolean {
   let changed = false;
@@ -425,6 +524,7 @@ function applyRow(key: string, rowPresent: boolean, raw: unknown, now: number): 
         log.warn(`safety switch ${spec.key} is now ${next.value === true ? 'ON' : 'off'}`);
       }
     }
+    noteRowFault(spec, before, next, now);
     held.set(spec.id, { ...next, readAt: now, origin: 'read' });
   }
   return changed;
@@ -588,10 +688,17 @@ function restoreLastKnownGood(): number {
     return 0;
   }
   let count = 0;
+  let tooOld = 0;
   const now = Date.now();
   for (const spec of SAFETY_SWITCHES) {
     const saved = parsed.switches[spec.id];
     if (!isPlainObject(saved) || typeof saved.readAt !== 'number' || held.has(spec.id)) continue;
+    // Older than the restore limit: not restored, for any switch. The switch
+    // is then one this process has never read.
+    if (now - saved.readAt > SAFETY_SWITCH_RESTORE_MAX_AGE_MS) {
+      tooOld += 1;
+      continue;
+    }
     held.set(spec.id, {
       present: saved.present === true,
       malformed: saved.malformed === true,
@@ -602,12 +709,32 @@ function restoreLastKnownGood(): number {
     });
     count += 1;
   }
+  if (tooOld > 0) {
+    restoreRefused = { savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : null, count: tooOld, at: now };
+    log.error(
+      `the last-known-good safety switches (${file}, saved ${parsed.savedAt}) are older than ` +
+        `${SAFETY_SWITCH_RESTORE_MAX_AGE_MS / 3_600_000} h: ${tooOld} values NOT restored; ` +
+        'those switches count as never read until the database answers',
+    );
+  }
   if (count > 0) {
     log.warn(
       `restored ${count} safety switches from last known good (saved ${parsed.savedAt}); ON: ${heldOn().join(', ') || 'none'}`,
     );
   }
+  restoredCount = count;
   return count;
+}
+
+/** This writer's own suffix for the temporary file: host name (the container
+ *  id under Docker) and pid, file-name safe. */
+function stateFileWriterId(): string {
+  const host =
+    os
+      .hostname()
+      .replace(/[^A-Za-z0-9_-]/g, '_')
+      .slice(0, 64) || 'host';
+  return `${host}.${process.pid}`;
 }
 
 async function writeStateFile(file: string): Promise<void> {
@@ -625,12 +752,21 @@ async function writeStateFile(file: string): Promise<void> {
     switches,
   };
   await fs.promises.mkdir(path.dirname(file), { recursive: true });
-  // Written beside the file and renamed over it: a reader (the other
-  // container of a blue-green pair shares nothing, but a crash mid-write must
-  // not leave half a file) sees the old one or the new one.
-  const tmp = `${file}.${process.pid}.tmp`;
-  await fs.promises.writeFile(tmp, JSON.stringify(body), { mode: 0o600 });
-  await fs.promises.rename(tmp, file);
+  // Written beside the file and renamed over it (rename within one directory
+  // is atomic): a reader sees the old file or the new one, never half of one.
+  // The two containers of a blue-green pair share the file through the
+  // mounted volume, and the node process has the same pid in both, so the
+  // temporary name also carries the host name (the container id): two writers
+  // never write the same temporary file. One write at a time per process
+  // (persistInFlight).
+  const tmp = `${file}.${stateFileWriterId()}.tmp`;
+  try {
+    await fs.promises.writeFile(tmp, JSON.stringify(body), { mode: 0o600 });
+    await fs.promises.rename(tmp, file);
+  } catch (err) {
+    await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
 }
 
 function schedulePersist(changed: boolean): void {
@@ -643,8 +779,16 @@ function schedulePersist(changed: boolean): void {
   persistDirty = false;
   persistedAt = now;
   const flight = writeStateFile(file)
+    .then(() => {
+      if (persistFailingSince !== null) {
+        log.warn(`the last-known-good safety switches (${file}) can be saved again`);
+        persistFailingSince = null;
+        persistFailureLoggedAt = 0;
+      }
+    })
     .catch((err: unknown) => {
       persistDirty = true;
+      persistFailingSince ??= Date.now();
       if (Date.now() - persistFailureLoggedAt >= SAFETY_SWITCH_UNREADABLE_LOG_MS) {
         persistFailureLoggedAt = Date.now();
         log.error(
@@ -674,6 +818,9 @@ export function refreshSafetySwitches(options: { afterChange?: boolean; timeoutM
     if (options.afterChange) refreshAgain = true;
     return refreshInFlight;
   }
+  // Liveness (utils/sweepLiveness.ts): a refresh that did not read is a
+  // failed pass of the 'switch_refresh' sweep.
+  const tick = beginSweepTick('switch_refresh');
   const flight: Promise<boolean> = (async () => {
     let ok = await readAll(options.timeoutMs ?? SAFETY_SWITCH_TIMEOUT_MS);
     while (refreshAgain) {
@@ -688,7 +835,12 @@ export function refreshSafetySwitches(options: { afterChange?: boolean; timeoutM
       log.error({ err }, 'safety switch refresh crashed');
       return false;
     })
+    .then((ok) => {
+      if (!ok) tick.fail();
+      return ok;
+    })
     .finally(() => {
+      tick.end();
       if (refreshInFlight === flight) refreshInFlight = null;
       evaluateAlert();
     });
@@ -698,6 +850,7 @@ export function refreshSafetySwitches(options: { afterChange?: boolean; timeoutM
 
 function startTimer(): void {
   if (refreshTimer) return;
+  sweepStarted('switch_refresh', SAFETY_SWITCH_REFRESH_MS);
   refreshTimer = setInterval(() => void refreshSafetySwitches(), SAFETY_SWITCH_REFRESH_MS);
   if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
 }
@@ -754,6 +907,59 @@ export async function bootSafetySwitches(): Promise<SafetySwitchBoot> {
 
 function ensureStarted(): void {
   if (!started && mode !== 'unit') startSafetySwitchRefresh();
+}
+
+// ---- readiness -------------------------------------------------------------
+
+export interface SafetySwitchReadiness {
+  /** This process may be reported healthy as far as its switches go. */
+  ready: boolean;
+  /** Why not; null when ready. */
+  reason: 'safety_switches_not_read' | null;
+  /**
+   * What made it ready: a successful read of the database, a restore of every
+   * gate from last known good, or 'not_applicable' in a unit test (no
+   * substrate runs there). Null while not ready.
+   */
+  basis: 'read' | 'last_known_good' | 'not_applicable' | null;
+}
+
+/**
+ * Has this process either read its switches or restored them? Synchronous,
+ * never throws, never reads the database.
+ *
+ * BOOT READINESS ONLY. It is latched: the first successful read (or the
+ * restore at start) makes it true for the life of the process, and no later
+ * failed refresh can make it false, so a running instance is never taken out
+ * of service by it. A restore counts only when it gave a value for EVERY
+ * switch answered from memory: a file that is too old
+ * (SAFETY_SWITCH_RESTORE_MAX_AGE_MS), for another database, or from an image
+ * with fewer switches does not make a process ready.
+ *
+ * Not ready is not for ever: the background refresh keeps asking every
+ * SAFETY_SWITCH_REFRESH_MS, and the first read that succeeds makes it ready.
+ */
+export function safetySwitchReadiness(): SafetySwitchReadiness {
+  if (mode !== 'production') return { ready: true, reason: null, basis: 'not_applicable' };
+  ensureStarted();
+  if (lastSuccessAt !== null) readyBasis = 'read';
+  else if (readyBasis === null && restoredCount > 0) {
+    const every = SAFETY_SWITCHES.every((s) => s.reader !== 'memory' || held.has(s.id));
+    if (every) readyBasis = 'last_known_good';
+  }
+  return readyBasis === null
+    ? { ready: false, reason: 'safety_switches_not_read', basis: null }
+    : { ready: true, reason: null, basis: readyBasis };
+}
+
+/**
+ * Is the tool kill list too old to let a non-safety tool run
+ * (TOOL_KILL_LIST_MAX_AGE_MS)? False when it was never read: that case is the
+ * caller's own ("killed until read"). Synchronous, from memory.
+ */
+export function toolKillListExpired(now: number = Date.now()): boolean {
+  const h = held.get(TOOL_KILL_LIST_ID);
+  return h !== undefined && now - h.readAt > TOOL_KILL_LIST_MAX_AGE_MS;
 }
 
 // ---- answers ---------------------------------------------------------------
@@ -890,7 +1096,26 @@ export interface SafetySwitchHealth {
   detail: string | null;
   /** The switches that are never read or over their maximum age. */
   problems: Array<{ id: string; state: 'never_read' | 'stale'; since: string | null }>;
+  /**
+   * What else staff must know, each with since when:
+   *   malformed                    rows read but not a valid switch value (read as off)
+   *   row_missing                  switches that were ON whose row is gone (read as off)
+   *   last_known_good_not_saved    the state file cannot be written: a restart in a
+   *                                database outage would start from an older file or none
+   *   last_known_good_too_old      the state file was older than the restore limit and
+   *                                was not used; nothing has been read since
+   *   tool_kill_list_expired       the kill list is older than TOOL_KILL_LIST_MAX_AGE_MS:
+   *                                every non-safety tool is refused
+   */
+  notes: Array<{ kind: SafetySwitchNoteKind; ids: string[]; since: string | null }>;
 }
+
+export type SafetySwitchNoteKind =
+  | 'malformed'
+  | 'row_missing'
+  | 'last_known_good_not_saved'
+  | 'last_known_good_too_old'
+  | 'tool_kill_list_expired';
 
 const MAX_NAMED = 6;
 const nameSome = (ids: string[]): string =>
@@ -917,12 +1142,39 @@ function problemsAt(now: number): SafetySwitchHealth['problems'] {
   return problems;
 }
 
+function notesAt(now: number): SafetySwitchHealth['notes'] {
+  const notes: SafetySwitchHealth['notes'] = [];
+  const at = (ms: number): string => new Date(ms).toISOString();
+  for (const kind of ['malformed', 'row_missing'] as const) {
+    const found = [...rowFaults].filter(([, f]) => f.kind === kind);
+    if (found.length === 0) continue;
+    notes.push({ kind, ids: found.map(([id]) => id), since: at(Math.min(...found.map(([, f]) => f.since))) });
+  }
+  if (persistFailingSince !== null) {
+    notes.push({ kind: 'last_known_good_not_saved', ids: [], since: at(persistFailingSince) });
+  }
+  // Only while it matters: once the database has answered, the old file is moot.
+  if (restoreRefused && lastSuccessAt === null) {
+    notes.push({ kind: 'last_known_good_too_old', ids: [], since: restoreRefused.savedAt ?? at(restoreRefused.at) });
+  }
+  const killList = held.get(TOOL_KILL_LIST_ID);
+  if (killList && now - killList.readAt > TOOL_KILL_LIST_MAX_AGE_MS) {
+    notes.push({
+      kind: 'tool_kill_list_expired',
+      ids: [TOOL_KILL_LIST_ID],
+      since: at(killList.readAt + TOOL_KILL_LIST_MAX_AGE_MS),
+    });
+  }
+  return notes;
+}
+
 export function safetySwitchHealth(now: number = Date.now()): SafetySwitchHealth {
-  if (!started) return { status: 'unknown', since: null, detail: 'not_started', problems: [] };
+  if (!started) return { status: 'unknown', since: null, detail: 'not_started', problems: [], notes: [] };
   const problems = problemsAt(now);
-  if (problems.length === 0) {
+  const notes = notesAt(now);
+  if (problems.length === 0 && notes.length === 0) {
     okSince ??= lastSuccessAt ?? now;
-    return { status: 'ok', since: new Date(okSince).toISOString(), detail: null, problems };
+    return { status: 'ok', since: new Date(okSince).toISOString(), detail: null, problems, notes };
   }
   okSince = null;
   // The switches that are ON come first and say so: those are the ones
@@ -937,11 +1189,11 @@ export function safetySwitchHealth(now: number = Date.now()): SafetySwitchHealth
   const parts: string[] = [];
   if (never.length) parts.push(`never_read: ${nameSome(never)}`);
   if (stale.length) parts.push(`stale: ${nameSome(stale)}`);
-  const since = problems
-    .map((p) => p.since)
+  for (const note of notes) parts.push(note.ids.length ? `${note.kind}: ${nameSome(note.ids)}` : note.kind);
+  const since = [...problems.map((p) => p.since), ...notes.map((n) => n.since)]
     .filter((s): s is string => s !== null)
     .sort()[0];
-  return { status: 'degraded', since: since ?? null, detail: parts.join('; '), problems };
+  return { status: 'degraded', since: since ?? null, detail: parts.join('; '), problems, notes };
 }
 
 /** Raise or clear the staff alert when the reading changes. The existing
@@ -963,8 +1215,10 @@ function evaluateAlert(): void {
           since: health.since ?? new Date().toISOString(),
           detail: health.detail,
           message:
-            'safety switches cannot be read from the database; each keeps its last known value ' +
-            `(${health.detail ?? 'unreadable'})`,
+            health.problems.length > 0
+              ? 'safety switches cannot be read from the database; each keeps its last known value ' +
+                `(${health.detail ?? 'unreadable'})`
+              : `the safety switches need attention (${health.detail ?? 'unknown'})`,
         }),
       )
       .catch((err: unknown) => log.error({ err }, 'could not raise the safety switch alert'));
@@ -986,6 +1240,11 @@ function forgetEverything(): void {
   refreshAgain = false;
   started = false;
   restored = false;
+  restoredCount = 0;
+  restoreRefused = null;
+  readyBasis = null;
+  persistFailingSince = null;
+  rowFaults.clear();
   bootedAt = null;
   lastSuccessAt = null;
   okSince = null;

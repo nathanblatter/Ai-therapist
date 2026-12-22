@@ -32,6 +32,7 @@
 //
 // Tolerates migration 154 not being applied: every function answers
 // 'unavailable' and the callers keep the in-memory behaviour they had.
+import { beginSweepTick } from '../utils/sweepLiveness.js';
 import os from 'node:os';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { emitHarnessStateNotice } from './harnessStateNotice.js';
@@ -442,6 +443,9 @@ export async function closeOwedSteersAtEnd(sessionId: string): Promise<number | 
  */
 export async function sweepOwedSteers(): Promise<{ closed: number; sessionsOwed: string[] }> {
   if (storeDisabled()) return { closed: 0, sessionsOwed: [] };
+  // Liveness (utils/sweepLiveness.ts). The store answers null when it could
+  // not be read or written: that is a failed pass, not "nothing owed".
+  const tick = beginSweepTick('owed_steer_sweep');
   try {
     const stale = await dropStaleOwedSteers(OWED_STEER_MAX_AGE_MS / 1000);
     let closed = 0;
@@ -450,10 +454,15 @@ export async function sweepOwedSteers(): Promise<{ closed: number; sessionsOwed:
       for (const row of stale.expired) await recordNeverInjected(row, 'expired');
       closed = stale.ended.length + stale.expired.length;
     }
-    return { closed, sessionsOwed: (await getSessionsWithOwedSteers()) ?? [] };
+    const sessionsOwed = await getSessionsWithOwedSteers();
+    if (stale === null || sessionsOwed === null) tick.fail();
+    return { closed, sessionsOwed: sessionsOwed ?? [] };
   } catch (err) {
+    tick.fail();
     console.error('[owed-steer] sweep failed:', err);
     return { closed: 0, sessionsOwed: [] };
+  } finally {
+    tick.end();
   }
 }
 
