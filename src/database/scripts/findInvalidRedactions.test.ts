@@ -5,6 +5,7 @@ import {
   describeTarget,
   findInvalidRedactions,
   reRedactRefusal,
+  RE_REDACT_RESET_SQL,
   summarize,
   type StoredRow,
 } from './findInvalidRedactions.js';
@@ -70,5 +71,17 @@ describe('target guard (review of PR #102)', () => {
     expect(reRedactRefusal(['--re-redact', '--db=rt_scratch'], 'ai_therapist_prod')).toMatch(/refused/);
     expect(reRedactRefusal(['--re-redact', '--db=x'], null)).toMatch(/names no database/);
     expect(reRedactRefusal(['--re-redact', '--db=ai_therapist_prod'], 'ai_therapist_prod')).toBeNull();
+  });
+});
+
+// Harness PRD R3 review, A4: the leak-check verdict is about the text that
+// was in the column; emptying the column for a re-redaction takes it along.
+describe('--re-redact reset', () => {
+  it('clears the leak-check verdict with the text, and the marks an earlier failure left', () => {
+    expect(RE_REDACT_RESET_SQL).toContain('content_redacted = NULL');
+    for (const key of ['redaction_rejected', 'redaction_error', 'redaction_check']) {
+      expect(RE_REDACT_RESET_SQL).toContain(`- '${key}'`);
+    }
+    expect(RE_REDACT_RESET_SQL).toContain('content IS NOT NULL');
   });
 });

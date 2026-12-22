@@ -20,6 +20,14 @@ import {
   RISK_CHECK_STEP_SUMMARY_FIELDS,
 } from '../../utils/tierScrub.js';
 import { dataTierFor } from '../../../shared/roles.js';
+import { gatedSessionPredicate, researcherViewOfSession } from '../../services/researcherRedactionGate.service.js';
+import {
+  gateCrisisAdjudication,
+  gateCrisisEvent,
+  gateInterventionAction,
+  gateRiskCheckLadder,
+  gateRiskHistoryRow,
+} from '../../utils/researcherGateScrub.js';
 import { storedAssessmentStatus } from '../../../shared/sessionIntegrity.js';
 import {
   sessionExists,
@@ -66,6 +74,46 @@ function scrubLadder(ladder: RiskCheckLadder, req: Request): RiskCheckLadder | R
     ...ladder,
     steps: projectRows(ladder.steps as unknown as Record<string, unknown>[], RISK_CHECK_STEP_SUMMARY_FIELDS),
   };
+}
+
+// ---- Researcher redaction gate (harness PRD R3, ai-therapist-491) ----------
+// Off unless system_config.researcher_redaction_gate is on; then nothing in
+// this file behaves differently. With it on, a researcher reading the crisis
+// records of a session gets the free text written from the raw conversation
+// (risk_factors, notes, intervention_details, action_details, the assessor's
+// reasoning in score_factors, a participant's verbatim ladder answers) only
+// while that session is open for response: it still carries a crisis flag, or
+// it is active and the researcher is on declared safety-monitoring duty.
+// Otherwise the structured part and a `redaction_withheld` marker
+// (utils/researcherGateScrub.ts). Thread-origin events (no session) are not
+// covered by this gate. Therapists are never gated; caseworkers keep their
+// own, stricter projection.
+
+type GateRow = Record<string, unknown>;
+
+function gateCaller(req: Request): { role: string | undefined; userId: number | undefined } {
+  return { role: req.session.userRole, userId: req.session.userId };
+}
+
+function rowSessionId(row: GateRow): string | null {
+  return typeof row.session_id === 'string' && row.session_id ? row.session_id : null;
+}
+
+/** Scrub the rows whose session is gated for this caller; the rest, and every
+ *  row when the gate does not apply, are returned as they are. */
+async function gateRowsBySession<T extends GateRow>(
+  req: Request,
+  rows: T[],
+  scrub: (row: GateRow) => GateRow,
+): Promise<T[]> {
+  const gate = await gatedSessionPredicate(gateCaller(req), rows.map(rowSessionId));
+  if (!gate.applies) return rows;
+  return rows.map((row) => (gate.isGated(rowSessionId(row)) ? (scrub(row) as T) : row));
+}
+
+/** Is this one session's view gated for the caller? */
+async function sessionIsGated(req: Request, sessionId: string): Promise<boolean> {
+  return !(await researcherViewOfSession(gateCaller(req), sessionId)).legacy;
 }
 
 export default function crisisRoutes(): Router {
@@ -288,7 +336,24 @@ export default function crisisRoutes(): Router {
         const eventId = parseEventId(req.params.eventId);
         if (eventId === null) return res.status(400).json({ error: 'Invalid event id' });
         if (!(await mayAdjudicateEvent(req, eventId))) return res.status(404).json({ error: 'Not found' });
-        res.json({ adjudications: await getCrisisEventAdjudications(eventId), my_user_id: req.session.userId });
+        const adjudications = await getCrisisEventAdjudications(eventId);
+        // Researcher redaction gate: a reviewer's note is free text about the
+        // event and the conversation around it, with no redacted copy. When
+        // the event's session is gated for this researcher they get every
+        // verdict and a marker in place of other people's notes; their own
+        // note stays (they wrote it, and the widget edits it). A thread-origin
+        // event has no session and is outside the gate (docs 8.5).
+        const eventSessionId = (await getCrisisEventClientInfo(eventId))?.session_id ?? null;
+        if (eventSessionId && (await sessionIsGated(req, String(eventSessionId)))) {
+          const mine = req.session.userId;
+          return res.json({
+            adjudications: adjudications.map((a) =>
+              Number(a.adjudicator_id) === mine ? a : gateCrisisAdjudication(a as unknown as Record<string, unknown>),
+            ),
+            my_user_id: mine,
+          });
+        }
+        res.json({ adjudications, my_user_id: req.session.userId });
       } catch (err) {
         log.error({ err }, 'Failed to fetch crisis adjudications');
         res.status(500).json({ error: 'Failed to fetch crisis adjudications' });
@@ -349,6 +414,17 @@ export default function crisisRoutes(): Router {
           data.interventionActions,
           INTERVENTION_SUMMARY_FIELDS,
         ) as typeof data.interventionActions;
+      } else {
+        // Researcher redaction gate: a no-op unless the switch is on and the
+        // caller is a researcher.
+        const [events, history, actions] = await Promise.all([
+          gateRowsBySession(req, data.crisisEvents as GateRow[], gateCrisisEvent),
+          gateRowsBySession(req, data.riskScoreHistory as GateRow[], gateRiskHistoryRow),
+          gateRowsBySession(req, data.interventionActions as GateRow[], gateInterventionAction),
+        ]);
+        data.crisisEvents = events as typeof data.crisisEvents;
+        data.riskScoreHistory = history as typeof data.riskScoreHistory;
+        data.interventionActions = actions as typeof data.interventionActions;
       }
       res.json(data);
     } catch (err: unknown) {
@@ -373,6 +449,9 @@ export default function crisisRoutes(): Router {
         }
         const { getSessionCrisisEvents } = await import('../../services/crisisDetection.service.js');
         const events = await getSessionCrisisEvents(String(sessionId));
+        if (!isSummaryTier && (await sessionIsGated(req, String(sessionId)))) {
+          return res.json({ events: (events as GateRow[]).map(gateCrisisEvent) });
+        }
         res.json({
           events: isSummaryTier
             ? projectRows(events as Record<string, unknown>[], CRISIS_EVENT_SUMMARY_FIELDS)
@@ -382,7 +461,11 @@ export default function crisisRoutes(): Router {
         const scope = await careTeamScopeId(req);
         const orgId = scope === null ? await orgIdFor(req) : null;
         const events = await getAllCrisisEvents(scope, orgId);
-        res.json({ events: isSummaryTier ? projectRows(events, CRISIS_EVENT_SUMMARY_FIELDS) : events });
+        res.json({
+          events: isSummaryTier
+            ? projectRows(events, CRISIS_EVENT_SUMMARY_FIELDS)
+            : await gateRowsBySession(req, events as GateRow[], gateCrisisEvent),
+        });
       }
     } catch (err) {
       log.error({ err }, 'Failed to fetch crisis events');
@@ -414,6 +497,9 @@ export default function crisisRoutes(): Router {
         if (dataTierFor(req.session.userRole) === 'summary') {
           return res.json({ history: projectRows(history as Record<string, unknown>[], RISK_HISTORY_SUMMARY_FIELDS) });
         }
+        if (await sessionIsGated(req, req.params.sessionId)) {
+          return res.json({ history: (history as GateRow[]).map(gateRiskHistoryRow) });
+        }
         res.json({ history });
       } catch (err) {
         log.error({ err }, 'Failed to fetch session risk history');
@@ -437,6 +523,9 @@ export default function crisisRoutes(): Router {
     async (req, res) => {
       try {
         const ladder = await getSessionRiskCheckLadder(req.params.sessionId);
+        if (dataTierFor(req.session.userRole) !== 'summary' && (await sessionIsGated(req, req.params.sessionId))) {
+          return res.json({ ladder: gateRiskCheckLadder(ladder) });
+        }
         res.json({ ladder: scrubLadder(ladder, req) });
       } catch (err) {
         log.error({ err }, 'Failed to fetch session risk check');
@@ -457,6 +546,17 @@ export default function crisisRoutes(): Router {
       }
       try {
         const ladders = await getParticipantRiskCheckLadders(userId);
+        if (dataTierFor(req.session.userRole) !== 'summary') {
+          const gate = await gatedSessionPredicate(
+            gateCaller(req),
+            ladders.map((l) => l.session_id),
+          );
+          if (gate.applies) {
+            return res.json({
+              ladders: ladders.map((l) => (gate.isGated(l.session_id) ? gateRiskCheckLadder(l) : l)),
+            });
+          }
+        }
         res.json({ ladders: ladders.map((ladder) => scrubLadder(ladder, req)) });
       } catch (err) {
         log.error({ err }, 'Failed to fetch participant risk checks');

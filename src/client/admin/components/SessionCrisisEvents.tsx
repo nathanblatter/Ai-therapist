@@ -7,6 +7,8 @@ import { ChevronDown, ChevronRight, AlertTriangle } from 'react-feather';
 import { getJson } from '../../shared/http';
 import { severityBadgeClass } from '../../shared/severity';
 import CrisisAdjudication, { type AdjudicationSummary } from './CrisisAdjudication';
+import { RawDerivedWithheldNote } from './RedactionWithheld';
+import type { RedactionWithheldMarker } from '../../../shared/researcherRedactionGate';
 
 interface CrisisEventRow {
   event_id: number | string;
@@ -17,6 +19,8 @@ interface CrisisEventRow {
   trigger_method: string;
   created_at: string;
   adjudications?: AdjudicationSummary[] | null;
+  /** Researcher redaction gate: fields that exist and were not sent. */
+  redaction_withheld?: RedactionWithheldMarker | null;
 }
 
 export default function SessionCrisisEvents({ sessionId }: { sessionId: string }) {
@@ -79,6 +83,7 @@ export default function SessionCrisisEvents({ sessionId }: { sessionId: string }
                   {event.triggered_by} via {event.trigger_method} · {new Date(event.created_at).toLocaleString()}
                 </span>
               </div>
+              <RawDerivedWithheldNote marker={event.redaction_withheld} />
               <CrisisAdjudication
                 eventId={event.event_id}
                 adjudications={event.adjudications}

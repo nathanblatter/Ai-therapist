@@ -17,6 +17,7 @@
 import { pool } from '../config/db.js';
 import { leakCheckErroredSql, leakCheckReviewedSql } from '../db/leakCheckSql.js';
 import { redactableRowsSql } from '../db/redactionScope.js';
+import { redactionHoldReasonSql } from '../db/redactionVerifiedSql.js';
 import { getBackendModel } from '../utils/backendModels.js';
 import {
   DECISIONS_MODEL,
@@ -41,7 +42,17 @@ export interface ListOptions {
   includeReviewed?: boolean;
   sessionId?: string | null;
   limit?: number | null;
+  /**
+   * Also list rows the leak check has not run on at all, or not since their
+   * last edit (harness PRD R3): under the researcher redaction gate those are
+   * withheld as `leak_check_pending`, and nothing else ever checks them.
+   * Default: no, the listing is what it was.
+   */
+  includeUnchecked?: boolean;
 }
+// With includeUnchecked, a pending row is listed even when its old verdict
+// carries `reviewed: true`: it is pending because its text changed after that
+// verdict (edited or re-redacted), so the review was of other text.
 
 export async function listErroredLeakChecks(opts: ListOptions = {}): Promise<ErroredLeakCheckRow[]> {
   const { rows } = await pool.query<{
@@ -61,12 +72,14 @@ export async function listErroredLeakChecks(opts: ListOptions = {}): Promise<Err
        FROM messages m
       WHERE m.content_redacted IS NOT NULL AND btrim(m.content_redacted) <> ''
         AND ${redactableRowsSql('m')}
-        AND ${leakCheckErroredSql('m')}
-        AND ($1::boolean OR NOT ${leakCheckReviewedSql('m')})
+        AND (${leakCheckErroredSql('m')}
+             OR ($4::boolean AND ${redactionHoldReasonSql('m')} = 'leak_check_pending'))
+        AND ($1::boolean OR NOT ${leakCheckReviewedSql('m')}
+             OR ($4::boolean AND ${redactionHoldReasonSql('m')} = 'leak_check_pending'))
         AND ($2::text IS NULL OR m.session_id = $2::text)
       ORDER BY m.created_at, m.message_id
       LIMIT $3`,
-    [opts.includeReviewed === true, opts.sessionId ?? null, opts.limit ?? null],
+    [opts.includeReviewed === true, opts.sessionId ?? null, opts.limit ?? null, opts.includeUnchecked === true],
   );
   return rows.map((r) => ({ ...r, message_id: Number(r.message_id), chars: Number(r.chars) }));
 }

@@ -18,7 +18,10 @@ export const DATA_ACCESS_ACTION_LABELS: Record<string, string> = {
   audit_log_view: 'Access history viewed',
   worksheet_review: 'Worksheet reviewed',
   semantic_search: 'Semantic search hit',
-  config_flag_change: 'Config flag switched',
+  config_flag_change: 'System configuration changed',
+  monitoring_duty_start: 'Safety-monitoring duty declared',
+  monitoring_duty_end: 'Safety-monitoring duty ended',
+  live_monitor_join: 'Joined the live session room',
 };
 
 /** Label for one row; the chart bundle (ai-therapist-199) shares the

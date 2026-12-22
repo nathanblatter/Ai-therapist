@@ -6,7 +6,7 @@
 // (whitelisted to three literals). Neither is raw user input.
 import { pool } from '../config/db.js';
 import { projectRowsMetadata } from './metadataProjection.js';
-import { messageTextSql } from './adminSessions.queries.js';
+import { messageTextSql, redactionHoldSelectSql, type RedactedReadOptions } from './adminSessions.queries.js';
 import { ownerOrgScopeSql } from './organizations.queries.js';
 import { withLongQueries } from '../config/dbLongQueries.js';
 
@@ -75,7 +75,9 @@ async function getAnonymizedExportUnbounded(
   f: ExportFilters,
   contentColumn: ExportContentColumn,
   orgId?: number | null,
+  opts: RedactedReadOptions = {},
 ): Promise<ExportRow[]> {
+  const verifiedOnly = opts.verifiedOnly === true;
   const result = await pool.query(
     `
     SELECT
@@ -86,7 +88,8 @@ async function getAnonymizedExportUnbounded(
            ELSE 'RID_' || LPAD(DENSE_RANK() OVER (ORDER BY u.userid)::TEXT, 3, '0') END as research_id,
       m.role,
       m.message_type,
-      ${messageTextSql(contentColumn, 'm')} as message,
+      ${messageTextSql(contentColumn, 'm', verifiedOnly)} as message,
+      ${redactionHoldSelectSql(contentColumn, 'm', verifiedOnly)}
       m.metadata as extras,
       m.created_at
     FROM messages m
@@ -148,7 +151,9 @@ async function getFullExportUnbounded(
   f: ExportFilters,
   contentColumn: ExportContentColumn,
   orgId?: number | null,
+  opts: RedactedReadOptions = {},
 ): Promise<ExportRow[]> {
+  const verifiedOnly = opts.verifiedOnly === true;
   if (f.sessionId) {
     // Org scoping must hold on the single-session fast path too: without the
     // EXISTS guard an org-scoped researcher could export any org's session by
@@ -161,7 +166,8 @@ async function getFullExportUnbounded(
         m.session_id,
         m.role,
         m.message_type,
-        ${messageTextSql(contentColumn, 'm')} as message,
+        ${messageTextSql(contentColumn, 'm', verifiedOnly)} as message,
+        ${redactionHoldSelectSql(contentColumn, 'm', verifiedOnly)}
         m.metadata as extras,
         m.created_at
       FROM messages m
@@ -186,7 +192,8 @@ async function getFullExportUnbounded(
       u.username,
       m.role,
       m.message_type,
-      ${messageTextSql(contentColumn, 'm')} as message,
+      ${messageTextSql(contentColumn, 'm', verifiedOnly)} as message,
+      ${redactionHoldSelectSql(contentColumn, 'm', verifiedOnly)}
       m.metadata as extras,
       m.created_at
     FROM messages m

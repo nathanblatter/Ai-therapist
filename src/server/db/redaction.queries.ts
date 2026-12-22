@@ -26,6 +26,13 @@ function sessionOrgScopeSql(orgParam: string): string {
 }
 
 /**
+ * Fingerprint of a row's redacted text as the reviewer was shown it. The
+ * review queue returns it with each row and an approval sends it back, so an
+ * approval is of that text and no other (approveRedaction).
+ */
+const REDACTED_TEXT_SHA256_SQL = `encode(sha256(convert_to(content_redacted, 'UTF8')), 'hex')`;
+
+/**
  * The review queue: leak-flagged messages first (ai-therapist-262), then
  * messages whose leak check errored (ai-therapist-288: never verified, so a
  * researcher must look), then a random sample. Reviewed rows drop back into
@@ -36,6 +43,7 @@ function sessionOrgScopeSql(orgParam: string): string {
 export async function getRandomRedactedMessages(orgId: number): Promise<Record<string, unknown>[]> {
   const result = await pool.query(
     `SELECT message_id, content_redacted, role, message_type, created_at,
+           ${REDACTED_TEXT_SHA256_SQL} AS redacted_sha256,
            metadata->'redaction_check' AS redaction_check,
            COALESCE((metadata->>'redaction_passthrough')::boolean, false) AS redaction_passthrough
     FROM messages
@@ -121,21 +129,71 @@ export async function updateRedactedContent(
   }
 }
 
+export type RedactionApprovalResult =
+  /** The approval row was written. */
+  | 'recorded'
+  /** No such message. */
+  | 'not_found'
+  /** The row has no redacted text (never redacted, wiped, or emptied for a
+   *  re-redaction): there is nothing to approve. */
+  | 'not_redacted'
+  /** The redacted text is not the text the reviewer was shown. */
+  | 'text_changed';
+
 /**
  * Record a no-change sign-off from the /redact verification tool: the reviewer
  * looked at the sampled message and approved the auto-redaction as-is.
- * Returns false if the message does not exist.
+ *
+ * An approval releases the row to research use (the leak-check review state,
+ * and under the researcher redaction gate the row's text), so it is only
+ * written for text that exists and that the reviewer saw (harness PRD R3
+ * review, A5):
+ *   - a row whose redacted column is NULL is refused: an approval of nothing
+ *     would otherwise wait on the row and verify whatever the redaction job
+ *     wrote into it next;
+ *   - `shownSha256` is the fingerprint the review queue sent with the row
+ *     (redacted_sha256). When given, the row is approved only while its text
+ *     still has that fingerprint, checked in the same statement that writes
+ *     the approval, so a row re-redacted or edited between the reviewer
+ *     loading the page and pressing approve is not approved.
+ * After the approval, a later re-redaction or edit makes it stale by time
+ * (db/redactionVerifiedSql.ts): the log row records when, the row's metadata
+ * records when its text last changed.
  */
-export async function recordRedactionApproval(messageId: string, reviewedBy: number | null): Promise<boolean> {
+export async function approveRedaction(
+  messageId: string,
+  reviewedBy: number | null,
+  shownSha256: string | null,
+): Promise<RedactionApprovalResult> {
   const result = await pool.query(
     `INSERT INTO redaction_review_log (message_id, reviewed_by, action)
-     SELECT message_id, $2, 'approved' FROM messages WHERE message_id = $1
+     SELECT message_id, $2, 'approved' FROM messages
+      WHERE message_id = $1
+        AND content_redacted IS NOT NULL
+        AND ($3::text IS NULL OR ${REDACTED_TEXT_SHA256_SQL} = $3::text)
      RETURNING review_id`,
-    [messageId, reviewedBy],
+    [messageId, reviewedBy, shownSha256],
   );
-  if ((result.rowCount ?? 0) === 0) return false;
+  if ((result.rowCount ?? 0) === 0) {
+    const why = await pool.query<{ has_text: boolean }>(
+      'SELECT content_redacted IS NOT NULL AS has_text FROM messages WHERE message_id = $1',
+      [messageId],
+    );
+    const row = why.rows?.[0];
+    if (!row) return 'not_found';
+    return row.has_text ? 'text_changed' : 'not_redacted';
+  }
   await pool.query(MARK_REVIEWED_SQL, [messageId]);
-  return true;
+  return 'recorded';
+}
+
+/**
+ * The same sign-off for a caller that has no fingerprint of what was shown
+ * (server-side callers and tests). True when the approval was recorded; false
+ * when the message does not exist or has no redacted text.
+ */
+export async function recordRedactionApproval(messageId: string, reviewedBy: number | null): Promise<boolean> {
+  return (await approveRedaction(messageId, reviewedBy, null)) === 'recorded';
 }
 
 // ---------------------------------------------------------------------------

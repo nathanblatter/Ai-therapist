@@ -44,7 +44,18 @@ describe('listErroredLeakChecks', () => {
     // Both errored shapes: status='errored' and the pre-288 `error` key.
     expect(sql).toContain("->>'status', '') = 'errored'");
     expect(sql).toContain("? 'error'");
-    expect(params).toEqual([false, 's', 5]);
+    // The never-checked rows are opt-in ($4): by default the listing is the
+    // errored rows only, as before.
+    expect(params).toEqual([false, 's', 5, false]);
+  });
+
+  it('--include-unchecked adds the rows the researcher redaction gate holds as leak_check_pending', async () => {
+    queryMock.mockResolvedValueOnce({ rows: [] });
+    await listErroredLeakChecks({ includeUnchecked: true });
+    const [sql, params] = queryMock.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain('OR ($4::boolean AND');
+    expect(sql).toContain("= 'leak_check_pending')");
+    expect(params).toEqual([false, null, null, true]);
   });
 });
 

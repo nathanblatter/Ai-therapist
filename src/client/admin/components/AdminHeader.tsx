@@ -5,6 +5,7 @@ import { HelpCircle, LogOut, Menu, Moon, Shield, Sun } from 'react-feather';
 import { getStoredTheme, setTheme, ADMIN_THEME_STORAGE_KEY } from '../../shared/theme';
 import NotificationBell from './NotificationBell';
 import useAuth from '../hooks/useAuth';
+import MonitoringDutyToggle from './MonitoringDutyToggle';
 
 interface AdminHeaderProps {
   onMenuClick?: () => void;
@@ -76,6 +77,9 @@ export default function AdminHeader({ onMenuClick, onMfaClick, onNotificationNav
               accounts — their /admin/api/* is fixture-intercepted and has no
               notifications surface. */}
           {userRole && userRole !== 'demo' && <NotificationBell onNavigate={() => onNotificationNavigate?.()} />}
+          {/* Safety-monitoring duty (harness PRD R3): researchers only, and it
+              renders nothing unless the researcher redaction gate is on. */}
+          {userRole === 'researcher' && <MonitoringDutyToggle />}
           {onMfaClick && (
             <button
               onClick={onMfaClick}

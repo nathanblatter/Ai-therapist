@@ -8,7 +8,13 @@ import {
   getWipeStats,
   getSchedulerStatus,
 } from '../../services/contentWipe.service.js';
-import { getContentWipeLog, getDataDeletionLog, getRedactionBacklog } from '../../db/index.js';
+import {
+  getContentWipeLog,
+  getDataDeletionLog,
+  getRedactionBacklog,
+  getUnverifiedSessionBreakdown,
+} from '../../db/index.js';
+import { researcherRedactionGateEnabled } from '../../services/researcherRedactionGate.service.js';
 import { redactionHealthSnapshot } from '../../services/redactionHealth.service.js';
 import {
   getDataRetentionSettings,
@@ -40,10 +46,22 @@ export default function contentRetentionRoutes(): Router {
       } catch (err) {
         log.error({ err }, 'Failed to count the redaction backlog');
       }
+      // Redaction verified before research use (harness PRD R3): how many
+      // ended sessions hold content a researcher would not be served under
+      // the redaction gate, by reason, so "0 or explained" can be answered
+      // from this page. Counted whether or not the gate is on. Best-effort,
+      // and null (never 0) when the count could not be made.
+      let unverified = null;
+      try {
+        unverified = await getUnverifiedSessionBreakdown();
+      } catch (err) {
+        log.error({ err }, 'Failed to count unverified sessions');
+      }
       res.json({
         ...stats,
         scheduler: schedulerStatus,
         redaction_health: { job: redactionHealthSnapshot(), backlog },
+        redaction_verification: { gate_enabled: await researcherRedactionGateEnabled(), unverified },
       });
     } catch (err) {
       log.error({ err }, 'Failed to fetch content retention stats');

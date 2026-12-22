@@ -11,6 +11,7 @@ import {
   Info,
   List,
   MessageSquare,
+  Lock,
 } from 'react-feather';
 import {
   describeTrack,
@@ -37,6 +38,9 @@ import { toast } from '../../shared/components/Toast';
 import { deleteJson, getJson, postJson, HttpError } from '../../shared/http';
 import { formatDateTime } from '../../shared/format';
 import { severityBadgeClass } from '../../shared/severity';
+import { LiveJoinDeniedNotice, RawDerivedWithheldNote, redactionGateBannerText } from './RedactionWithheld';
+import { MONITORING_DUTY_CHANGED_EVENT } from './MonitoringDutyToggle';
+import type { RedactionWithheldMarker, ResearcherGateInfo } from '../../../shared/researcherRedactionGate';
 
 interface Message {
   message_id: string;
@@ -50,6 +54,8 @@ interface Message {
   content_redacted?: string;
   /** Server flag: raw content wiped by retention, `message` is the redacted copy. */
   content_wiped?: boolean;
+  /** Researcher redaction gate: why this row's text is withheld. */
+  redaction_hold?: string | null;
 }
 
 interface RedactionStatus {
@@ -65,6 +71,8 @@ interface SessionBundle {
   messages: Message[];
   feedback?: SessionFeedback | null;
   cost?: SessionCost | null;
+  /** Present only when the researcher redaction gate applies to the caller. */
+  redaction_gate?: ResearcherGateInfo | null;
 }
 
 interface Session {
@@ -84,6 +92,9 @@ interface Session {
   crisis_flagged_by?: string | null;
   checkin?: { mood?: number; topic?: string; goal?: string } | null;
   is_demo?: boolean;
+  /** Researcher redaction gate: free text on the session row (its title, the
+   *  goal, the check-in's wording) that was not sent. */
+  redaction_withheld?: RedactionWithheldMarker | null;
 }
 
 // One card, two uses (caseworker portal, spec section 4): the caseworker
@@ -121,6 +132,26 @@ function TranscriptNoticeCard({ variant }: { variant: 'caseworker-summary' | 'sa
   );
 }
 
+/** Socket events that change whether this session is open for crisis response. */
+const CRISIS_CHANGE_EVENTS = ['session:crisis-detected', 'session:crisis-flagged', 'session:crisis-unflagged'] as const;
+/** How long after a crisis event the session is read a second time. */
+const CRISIS_RECHECK_MS = 5_000;
+
+// Researcher redaction gate (harness PRD R3): which view of the session this
+// is, on what basis, and how much of it is withheld.
+function RedactionGateBanner({ gate }: { gate: ResearcherGateInfo }) {
+  const text = redactionGateBannerText(gate);
+  return (
+    <div
+      className="mb-4 flex items-start gap-2 bg-blue-50 border border-blue-200 text-blue-900 px-4 py-3 rounded text-sm"
+      data-testid="redaction-gate-banner"
+    >
+      <Lock size={16} aria-hidden="true" className="shrink-0 mt-0.5" />
+      <span>{text}</span>
+    </div>
+  );
+}
+
 // Post-session feedback (ai-therapist-25b) shown in Session Detail.
 interface SessionFeedback {
   helpfulness_rating: number | null;
@@ -128,6 +159,8 @@ interface SessionFeedback {
   would_return_rating: number | null;
   comments: string | null;
   created_at: string;
+  /** Researcher redaction gate: a comment exists and was not sent. */
+  redaction_withheld?: RedactionWithheldMarker | null;
 }
 
 // Per-session cost/token summary (ai-therapist-25c) shown in Session Detail.
@@ -212,6 +245,27 @@ export default function SessionDetail({
   const [redactionStatus, setRedactionStatus] = useState<RedactionStatus | null>(null);
   const [feedback, setFeedback] = useState<SessionFeedback | null>(null);
   const [cost, setCost] = useState<SessionCost | null>(null);
+  const [redactionGate, setRedactionGate] = useState<ResearcherGateInfo | null>(null);
+  // Bumped whenever what this viewer may see of the session can have changed:
+  // a duty declaration, or a crisis flag landing on (or leaving) this session.
+  // The transcript is read again and the live room joined again.
+  const [dutyVersion, setDutyVersion] = useState(0);
+  // The server refused the live room (researcher redaction gate): said on the
+  // page, with the control that changes it, instead of a view that silently
+  // never updates.
+  // Keyed by session and version, so a refusal stops showing as soon as
+  // either changes (the room is then asked for again) and does not flicker
+  // when this effect re-runs for another reason.
+  const [deniedJoinKey, setDeniedJoinKey] = useState<string | null>(null);
+  const liveJoinDenied = deniedJoinKey === `${sessionId}:${dutyVersion}`;
+  const loadedSessionRef = useRef<string | null>(null);
+  const crisisRecheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (crisisRecheckTimer.current) clearTimeout(crisisRecheckTimer.current);
+    },
+    [sessionId],
+  );
   // Trace or the older panels and transcript (harness S1). Null: not chosen
   // yet, so the default below applies once the session has loaded.
   const [chosenView, setChosenView] = useState<'trace' | 'record' | null>(initialTraceEventId ? 'trace' : null);
@@ -229,6 +283,17 @@ export default function SessionDetail({
     if (view === 'record' && !loading) setRecordOpened(true);
   }, [view, loading]);
   const panelsReady = !loading && (view === 'record' || recordOpened);
+
+  // Researcher redaction gate (harness PRD R3): which view this is and why, a
+  // refused live room, and the session row's withheld fields. Shown over the
+  // transcript and over the trace. All absent with the gate off.
+  const gateNotices = loading ? null : (
+    <>
+      {redactionGate && <RedactionGateBanner gate={redactionGate} />}
+      {liveJoinDenied && session?.status === 'active' && <LiveJoinDeniedNotice />}
+      <RawDerivedWithheldNote marker={session?.redaction_withheld} />
+    </>
+  );
 
   const { socket } = useSocket();
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -248,7 +313,9 @@ export default function SessionDetail({
 
   useEffect(() => {
     const fetchSession = async () => {
-      setLoading(true);
+      // A re-read of the session already on screen (duty changed, a crisis
+      // flag landed) keeps the transcript visible while it loads.
+      setLoading(loadedSessionRef.current !== sessionId);
       setError(null);
 
       try {
@@ -259,6 +326,8 @@ export default function SessionDetail({
         setSession(data.session);
         setFeedback(data.feedback ?? null);
         setCost(data.cost ?? null);
+        setRedactionGate(data.redaction_gate ?? null);
+        loadedSessionRef.current = sessionId;
 
         // Initialize sideband connection status from session data
         if (data.session?.sideband_connected) {
@@ -273,7 +342,15 @@ export default function SessionDetail({
 
     fetchSession();
     fetchRedactionStatus();
-  }, [sessionId]);
+    // dutyVersion: declaring or ending safety-monitoring duty changes what
+    // this view may show, so it is read again (harness PRD R3).
+  }, [sessionId, dutyVersion]);
+
+  useEffect(() => {
+    const onDutyChanged = () => setDutyVersion((v) => v + 1);
+    window.addEventListener(MONITORING_DUTY_CHANGED_EVENT, onDutyChanged);
+    return () => window.removeEventListener(MONITORING_DUTY_CHANGED_EVENT, onDutyChanged);
+  }, []);
 
   // Load the session recording once it's available (ready only after the
   // session ends and the audio is uploaded to object storage).
@@ -331,9 +408,29 @@ export default function SessionDetail({
   useEffect(() => {
     if (!socket || !sessionId) return;
 
-    // Join session room
+    // Join session room. The server answers a refused join with
+    // session:join-denied (researcher redaction gate); nothing comes back for
+    // an accepted one.
     socket.emit('session:join', { sessionId });
-    console.log(`Joined session room: ${sessionId}`);
+
+    const handleJoinDenied = (data: { sessionId?: string }) => {
+      if (data?.sessionId === sessionId) setDeniedJoinKey(`${sessionId}:${dutyVersion}`);
+    };
+    // A crisis flag landing on this session opens it for response, and one
+    // being removed closes it again: read the transcript again and ask for
+    // the live room again, so a view opened a moment too early recovers
+    // without the reader closing and reopening it.
+    const handleCrisisChange = (data: { sessionId?: string }) => {
+      if (data?.sessionId !== sessionId) return;
+      setDutyVersion((v) => v + 1);
+      // And once more a few seconds later: the alert can reach this page
+      // before the flag (or the risk row) it announces has been written.
+      if (crisisRecheckTimer.current) clearTimeout(crisisRecheckTimer.current);
+      crisisRecheckTimer.current = setTimeout(() => {
+        crisisRecheckTimer.current = null;
+        setDutyVersion((v) => v + 1);
+      }, CRISIS_RECHECK_MS);
+    };
 
     const handleNewMessages = (data: NewMessagesData) => {
       if (data.sessionId === sessionId) {
@@ -407,6 +504,8 @@ export default function SessionDetail({
       }
     };
 
+    socket.on('session:join-denied', handleJoinDenied);
+    for (const event of CRISIS_CHANGE_EVENTS) socket.on(event, handleCrisisChange);
     socket.on('messages:new', handleNewMessages);
     socket.on('session:redaction-complete', handleSessionRedactionComplete);
     socket.on('session:status', handleSessionStatus);
@@ -417,6 +516,8 @@ export default function SessionDetail({
 
     return () => {
       socket.emit('session:leave', { sessionId });
+      socket.off('session:join-denied', handleJoinDenied);
+      for (const event of CRISIS_CHANGE_EVENTS) socket.off(event, handleCrisisChange);
       socket.off('messages:new', handleNewMessages);
       socket.off('session:redaction-complete', handleSessionRedactionComplete);
       socket.off('session:status', handleSessionStatus);
@@ -425,7 +526,9 @@ export default function SessionDetail({
       socket.off('sideband:error', handleSidebandError);
       socket.off('session:instructions-updated', handleInstructionsUpdated);
     };
-  }, [socket, sessionId, isAtBottom, userRole, session?.status]);
+    // dutyVersion: the live room is joined again after a duty declaration
+    // (a join made before it was denied).
+  }, [socket, sessionId, isAtBottom, userRole, session?.status, dutyVersion]);
 
   // Handle Escape key and auto-focus for Update Instructions modal
   useEffect(() => {
@@ -906,7 +1009,16 @@ export default function SessionDetail({
 
         {view === 'trace' && (
           <div className="flex-1 overflow-y-auto p-4" role="tabpanel" aria-labelledby="session-view-trace">
-            <SessionTrace sessionId={sessionId} initialEventId={initialTraceEventId} />
+            {/* Researcher redaction gate: the same notices as over the
+                transcript, since the trace is where an ended session opens. */}
+            {gateNotices}
+            {/* Keyed so the trace is read again when what this viewer may see
+                changes (duty declared, a crisis flag landing or leaving). */}
+            <SessionTrace
+              key={`${sessionId}:${dutyVersion}`}
+              sessionId={sessionId}
+              initialEventId={initialTraceEventId}
+            />
           </div>
         )}
 
@@ -994,6 +1106,7 @@ export default function SessionDetail({
                   {feedback.comments && (
                     <p className="text-sm text-gray-700 mt-2 italic">&ldquo;{feedback.comments}&rdquo;</p>
                   )}
+                  <RawDerivedWithheldNote marker={feedback.redaction_withheld} />
                 </div>
               )}
             </div>
@@ -1090,6 +1203,10 @@ export default function SessionDetail({
           {/* Caseworker tier: the session-detail transcript endpoint 404s for
               caseworkers by design — show the summary-view card, not an error. */}
           {!loading && userRole === 'caseworker' && <TranscriptNoticeCard variant="caseworker-summary" />}
+
+          {/* Researcher redaction gate (harness PRD R3): say which view this is
+              and why. Absent with the gate off. */}
+          {gateNotices}
 
           {error && userRole !== 'caseworker' && (
             <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded">Error: {error}</div>

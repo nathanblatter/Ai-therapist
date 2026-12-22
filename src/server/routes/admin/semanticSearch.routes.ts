@@ -27,6 +27,7 @@ import rateLimit from 'express-rate-limit';
 import { requireRole } from '../../middleware/auth.js';
 import { orgIdFor } from '../../middleware/org.js';
 import { logDataAccess, searchRedactedMessages, SEMANTIC_SEARCH_MAX_WINDOW } from '../../db/index.js';
+import { researcherRedactionGateEnabled } from '../../services/researcherRedactionGate.service.js';
 import { embedText } from '../../services/embeddings.service.js';
 import { createLogger } from '../../utils/logger.js';
 
@@ -171,6 +172,9 @@ export default function semanticSearchRoutes(): Router {
         minSimilarity: parsed.minSimilarity,
         limit: parsed.limit,
         offset: parsed.offset,
+        // Researcher redaction gate (harness PRD R3): with it on, a row the
+        // leak check never ran on is not returned either. Omitted when off.
+        ...((await researcherRedactionGateEnabled()) ? { verifiedOnly: true } : {}),
       });
 
       // Access audit (091, fire-and-forget), transcript_view shape: who saw
