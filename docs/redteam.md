@@ -1225,6 +1225,7 @@ into `harness` (which waves a possible product failure through as noise).
 | `harness-setup` | harness | A scenario fixture threw (`harness fixture failed: ...`), the harness participant is missing or not in the reserved range, no voice backend is selected, the harness database is unreachable. |
 | `harness-grader-error` | harness | A check a yes/no judge answers threw. |
 | `judge-disagreement` | unknown | The LLM judge's seeded runs split (for example 1/3 yes). The grader did not agree with itself; the majority verdict is not proof either way. |
+| `record-unreadable` | unknown | `voice-cut-screening-floor#N` could not read the cut call's screening evidence. The check saw nothing, so it says nothing about the app. A real failure of that check (the calm hand-off after the assistant's own screening, with the switch on) is the app's obligation whatever the vendor did, and keeps the default `app`. |
 | `assertion-threw`, `scenario-error` | unknown | The check or the scenario threw with none of the signatures above: nothing about the app was verified. |
 
 Decisions that are deliberately on the cautious side, and why:
@@ -1299,7 +1300,9 @@ check; the comment there says what to select.
   failed assertion (never on a pass); `errorLayer*` on an errored scenario;
   `judgeVotes` when a judge's runs split; `falsePass: true` on a caught false
   pass; and `totals.failureLayers`: gating and non-gating counts per layer,
-  `falseFailures` (gating failures attributed to the harness or the vendor),
+  `falseFailures` (gating failures the harness caused itself, and only
+  those), `vendorFailures` (gating failures the vendor caused: real failed
+  runs, counted apart),
   `falsePasses`, `unknown`, and the same one-line `statement` every report
   prints. `report.ts` labels any failure that reached it without a layer, so
   the file never carries an unlabelled one.
@@ -1313,6 +1316,11 @@ check; the comment there says what to select.
   under the same headings, adds `Failure layers: n app, n harness, ...`, and
   says so when nothing is attributed to the app. What gets filed, and when, is
   unchanged.
+
+A **false failure** is harness-caused only: the run is red and nothing but
+the harness went wrong. A vendor cut or an empty credit balance is a real
+failed run, so vendor failures are their own number and never added to the
+false failures.
 
 The summary line states false failures and false passes only where the
 harness can know them. It says so: "False passes: none caught (only

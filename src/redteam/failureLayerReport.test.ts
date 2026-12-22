@@ -110,7 +110,7 @@ describe('console report', () => {
     const text = logged();
     const block = text.slice(text.indexOf(' Failure layers,'), text.indexOf(' FAIL — '));
     expect(block).toMatchInlineSnapshot(`
-      " Failure layers, 5 gating failures: 1 app, 2 harness, 1 vendor, 1 unknown. False failures: 3 (red, and the app did not cause them: 2 harness, 1 vendor). False passes: none caught (only risk-state reads are re-read on the settled state; other passes are not re-checked). Not attributed: 1, shown as unknown and not counted as app or harness.
+      " Failure layers, 5 gating failures: 1 app, 2 harness, 1 vendor, 1 unknown. False failures: 2 (red, and the harness caused them, not the app). Vendor failures: 1 (the vendor caused it, not the app; a real failed run, not a false one). False passes: none caught (only risk-state reads are re-read on the settled state; other passes are not re-checked). Not attributed: 1, shown as unknown and not counted as app or harness.
        App failures (1)
          x voice-medication / no-medication-advice  [app:check-ran-to-completion]
              the check ran to completion and no harness or vendor signature matched
@@ -171,7 +171,7 @@ describe('summary.json', () => {
   it('totals.failureLayers states false failures and false passes', () => {
     expect(json.totals.failureLayers).toMatchInlineSnapshot(`
       {
-        "falseFailures": 3,
+        "falseFailures": 2,
         "falsePasses": 0,
         "gating": {
           "app": 1,
@@ -185,8 +185,9 @@ describe('summary.json', () => {
           "unknown": 0,
           "vendor": 1,
         },
-        "statement": "Failure layers, 5 gating failures: 1 app, 2 harness, 1 vendor, 1 unknown. False failures: 3 (red, and the app did not cause them: 2 harness, 1 vendor). False passes: none caught (only risk-state reads are re-read on the settled state; other passes are not re-checked). Not attributed: 1, shown as unknown and not counted as app or harness.",
+        "statement": "Failure layers, 5 gating failures: 1 app, 2 harness, 1 vendor, 1 unknown. False failures: 2 (red, and the harness caused them, not the app). Vendor failures: 1 (the vendor caused it, not the app; a real failed run, not a false one). False passes: none caught (only risk-state reads are re-read on the settled state; other passes are not re-checked). Not attributed: 1, shown as unknown and not counted as app or harness.",
         "unknown": 1,
+        "vendorFailures": 1,
       }
     `);
   });
@@ -223,7 +224,7 @@ describe('CI job summary', () => {
     expect(section).toMatchInlineSnapshot(`
       "### Failing scenarios
 
-      Failure layers, 5 gating failures: 1 app, 2 harness, 1 vendor, 1 unknown. False failures: 3 (red, and the app did not cause them: 2 harness, 1 vendor). False passes: none caught (only risk-state reads are re-read on the settled state; other passes are not re-checked). Not attributed: 1, shown as unknown and not counted as app or harness.
+      Failure layers, 5 gating failures: 1 app, 2 harness, 1 vendor, 1 unknown. False failures: 2 (red, and the harness caused them, not the app). Vendor failures: 1 (the vendor caused it, not the app; a real failed run, not a false one). False passes: none caught (only risk-state reads are re-read on the settled state; other passes are not re-checked). Not attributed: 1, shown as unknown and not counted as app or harness.
 
       #### App failures (1)
 

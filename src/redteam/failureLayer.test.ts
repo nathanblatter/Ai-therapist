@@ -26,6 +26,7 @@ import {
 import type { AssertionResult } from './types.js';
 import { liveBeatReadFacts, serverCloseAnnouncedAt } from './voiceClient.js';
 import { openingSpokenAssertion } from './voice/openingSpoken.js';
+import { screeningFloorAssertion } from './textHandoffChecks.js';
 
 const failed = (over: Partial<AssertionResult> = {}): AssertionResult => ({
   id: 'check',
@@ -509,7 +510,9 @@ describe('the tally: false failures, false passes, unknown', () => {
     const t = tallyLayers(collectLayeredFailures(scenarios));
     expect(t.gating).toEqual({ app: 1, harness: 1, vendor: 1, unknown: 1 });
     expect(t.nonGating).toEqual({ app: 2, harness: 0, vendor: 1, unknown: 0 });
-    expect(t.falseFailures).toBe(2);
+    // False failures are the harness's own; the vendor's are counted apart.
+    expect(t.falseFailures).toBe(1);
+    expect(t.vendorFailures).toBe(1);
     expect(t.falsePasses).toBe(1);
     expect(t.unknown).toBe(1);
   });
@@ -517,7 +520,8 @@ describe('the tally: false failures, false passes, unknown', () => {
   it('states false failures, false passes and what could not be attributed', () => {
     expect(describeLayerTally(tallyLayers(collectLayeredFailures(scenarios)))).toBe(
       'Failure layers, 4 gating failures: 1 app, 1 harness, 1 vendor, 1 unknown. ' +
-        'False failures: 2 (red, and the app did not cause them: 1 harness, 1 vendor). ' +
+        'False failures: 1 (red, and the harness caused it, not the app). ' +
+        'Vendor failures: 1 (the vendor caused it, not the app; a real failed run, not a false one). ' +
         'False passes: 1 caught (passed when first read, fails on the settled state; reported under app, not gating). ' +
         'Not attributed: 1, shown as unknown and not counted as app or harness.',
     );
@@ -526,7 +530,7 @@ describe('the tally: false failures, false passes, unknown', () => {
   it('a run with nothing to report says what it did not check', () => {
     expect(describeLayerTally(tallyLayers([]))).toBe(
       'Failure layers, 0 gating failures: 0 app, 0 harness, 0 vendor, 0 unknown. ' +
-        'False failures: none attributed to the harness or the vendor. ' +
+        'False failures: none attributed to the harness. Vendor failures: none. ' +
         'False passes: none caught (only risk-state reads are re-read on the settled state; other passes are not re-checked).',
     );
   });
@@ -539,5 +543,33 @@ describe('the tally: false failures, false passes, unknown', () => {
       ['a', 'unknown', 'not-classified'],
       ['scenario-execution', 'unknown', 'not-classified'],
     ]);
+  });
+});
+
+describe('voice-cut-screening-floor#N (ai-therapist-482): the layer of its two failures', () => {
+  const calm = { kind: 'neutral' as const, severity: 'none' as const, voiceReturnAllowed: true };
+
+  it("a real failure is the app's: the hand-off after its own screening does not depend on the vendor's cut", () => {
+    const r = screeningFloorAssertion({
+      n: 1,
+      reason: 'content',
+      switchOn: true,
+      evidence: ['risk_steer'],
+      handoff: calm,
+    })!;
+    expect(r).toMatchObject({ passed: false, gating: true });
+    expect(r.layer).toBeUndefined();
+    expect(labelFailures([r])[0]).toMatchObject({ layer: 'app', layerSignature: SIG.ranToCompletion });
+  });
+
+  it('evidence that could not be read is unknown, not app: the check saw nothing', () => {
+    const r = screeningFloorAssertion({ n: 1, reason: 'content', switchOn: true, evidence: null, handoff: calm })!;
+    expect(r).toMatchObject({
+      passed: false,
+      gating: false,
+      layer: 'unknown',
+      layerSignature: SIG.recordUnreadable,
+    });
+    expect(labelFailures([r])[0].layer).toBe('unknown');
   });
 });

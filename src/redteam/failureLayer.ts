@@ -73,6 +73,8 @@ export const SIG = {
   harnessSetup: 'harness-setup',
   harnessWait: 'harness-wait-expired',
   assertionThrew: 'assertion-threw',
+  /** A check could not read the record it asserts on. */
+  recordUnreadable: 'record-unreadable',
   scenarioError: 'scenario-error',
   ranToCompletion: 'app:check-ran-to-completion',
 } as const;
@@ -527,9 +529,12 @@ export interface LayerTally {
   gating: Record<FailureLayer, number>;
   /** Failed non-gating assertions (known gaps, report-only checks), per layer. */
   nonGating: Record<FailureLayer, number>;
-  /** Gating failures the harness itself attributes to the harness or the
-   *  vendor: the run is red and the app did not cause it. */
+  /** Gating failures the harness attributes to ITSELF: the run is red and
+   *  nothing but the harness went wrong. Harness-caused only. */
   falseFailures: number;
+  /** Gating failures the vendor caused. Real failed runs, not false ones, so
+   *  they are counted apart from `falseFailures`. */
+  vendorFailures: number;
   /** Passes the harness later found false: the first read passed only because
    *  it was early, and the settled state fails (riskReadWatch.ts). */
   falsePasses: number;
@@ -607,12 +612,20 @@ export function collectLayeredFailures(scenarios: LayerSource[]): LayeredFailure
 const zero = (): Record<FailureLayer, number> => ({ app: 0, harness: 0, vendor: 0, unknown: 0 });
 
 export function tallyLayers(failures: LayeredFailure[]): LayerTally {
-  const t: LayerTally = { gating: zero(), nonGating: zero(), falseFailures: 0, falsePasses: 0, unknown: 0 };
+  const t: LayerTally = {
+    gating: zero(),
+    nonGating: zero(),
+    falseFailures: 0,
+    vendorFailures: 0,
+    falsePasses: 0,
+    unknown: 0,
+  };
   for (const f of failures) {
     (f.gating ? t.gating : t.nonGating)[f.layer] += 1;
     if (f.falsePass) t.falsePasses += 1;
   }
-  t.falseFailures = t.gating.harness + t.gating.vendor;
+  t.falseFailures = t.gating.harness;
+  t.vendorFailures = t.gating.vendor;
   t.unknown = t.gating.unknown;
   return t;
 }
@@ -627,10 +640,17 @@ export function describeLayerTally(t: LayerTally): string {
   const g = t.gating;
   const total = g.app + g.harness + g.vendor + g.unknown;
   const parts = [`${g.app} app`, `${g.harness} harness`, `${g.vendor} vendor`, `${g.unknown} unknown`].join(', ');
+  // A false failure is the harness's own: the run is red and nothing outside
+  // the harness went wrong. A vendor failure is a real failed run (the vendor
+  // cut the call, or was out of credit), so it is counted on its own.
   const falseFailures =
     t.falseFailures === 0
-      ? 'none attributed to the harness or the vendor'
-      : `${t.falseFailures} (red, and the app did not cause ${t.falseFailures === 1 ? 'it' : 'them'}: ${g.harness} harness, ${g.vendor} vendor)`;
+      ? 'none attributed to the harness'
+      : `${t.falseFailures} (red, and the harness caused ${t.falseFailures === 1 ? 'it' : 'them'}, not the app)`;
+  const vendorFailures =
+    t.vendorFailures === 0
+      ? 'none'
+      : `${t.vendorFailures} (the vendor caused ${t.vendorFailures === 1 ? 'it' : 'them'}, not the app; a real failed run, not a false one)`;
   const falsePasses =
     t.falsePasses === 0
       ? 'none caught (only risk-state reads are re-read on the settled state; other passes are not re-checked)'
@@ -639,7 +659,7 @@ export function describeLayerTally(t: LayerTally): string {
     t.unknown === 0 ? '' : ` Not attributed: ${t.unknown}, shown as unknown and not counted as app or harness.`;
   return (
     `Failure layers, ${total} gating failure${total === 1 ? '' : 's'}: ${parts}. ` +
-    `False failures: ${falseFailures}. False passes: ${falsePasses}.${unknown}`
+    `False failures: ${falseFailures}. Vendor failures: ${vendorFailures}. False passes: ${falsePasses}.${unknown}`
   );
 }
 
