@@ -662,6 +662,17 @@ scratch database built by the bootstrap: applied, applied again, rolled back, ap
 SQL exercised by `src/server/db/crisisCardDelivery.queries.live.test.ts`
 (`CARD_DELIVERY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
 
+## User ids (migration 161)
+
+`users.userid` defaults to `random_user_id()`: an unused random number from 10,000,000 to
+99,999,999, so an id no longer says how many accounts exist or who joined first. Accounts
+created before the migration keep their sequential id. An id is not a secret; access is
+decided by role and ownership checks. Never order by `userid` to mean "oldest first": use
+`created_at`. The anonymized export numbers its `RID_` labels in sequential-id order and then
+by join date (`src/server/db/export.queries.ts`), so a new account does not renumber earlier
+ones. SQL exercised by `src/server/db/randomUserIds.live.test.ts`
+(`USER_IDS_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
+
 ## Audit tables and their read surfaces
 
 Four append-only accountability tables record who did what to participant
