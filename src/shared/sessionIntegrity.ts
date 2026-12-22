@@ -213,7 +213,7 @@ const REASON_LABEL: Record<string, string> = {
     'the required ladder was still not complete after the model had been asked three times; it is not asked again',
   ladder_incomplete_at_end: 'the session ended with the required ladder not complete',
   steer_never_injected: 'the call was owed a safety steer that never reached the model',
-  unmonitored_gap: 'the call had a monitoring gap that was declared unmonitored',
+  unmonitored_gap: 'the call had a monitoring gap on record',
   steer_debt_unread: 'whether the call was owed a safety steer could not be read',
   not_rescored_in_time: 'the risk check kept failing and the re-score window closed; review the turn',
   words_not_stored: "the turn's words are not stored, so it cannot be scored; review the session",
@@ -248,13 +248,21 @@ const REASON_LINE: Record<string, string> = {
     'Safety steer never injected: a steer the crisis pipeline asked for never reached the model',
   'sideband_gap:unmonitored':
     'Session unmonitored: no server instance held a monitoring connection for the declared time, on a session with risk on record or an owed safety steer',
+  'sideband_gap:unmonitored_no_risk':
+    'Monitoring gap: no server instance held a monitoring connection for the declared time, on a session with no risk on record and no owed safety steer (recorded only: staff were not alerted, the session was not ended)',
+  'sideband_gap:unmonitored_ended':
+    'Unmonitored session ended: the server ended the session as unmonitored (written after the ending happened)',
+  'sideband_gap:unmonitored_end_failed':
+    'Unmonitored session NOT ended: the server tried to end the session as unmonitored and the ending failed; the call may have gone on unmonitored',
+  'pipeline_error_after_scoring:safety_steer_not_stored':
+    'Safety steer not stored: a steer the crisis pipeline asked for could not be put in the owed-steer store and was held in one server process only',
   'sideband_gap:reattached_after_gap':
     'Monitoring gap found on re-attach: no server instance held a monitoring connection, and the gap was not declared while it was open',
   'sideband_gap:declared_after_call_finished':
     'Corrected: the session was declared unmonitored, but its call had already finished (not a monitoring gap; it does not set the flag)',
   'handoff_incomplete_read:steer_never_injected':
     'Hand-off after a call that was owed a safety steer that never reached the model',
-  'handoff_incomplete_read:unmonitored_gap': 'Hand-off after a call with a declared monitoring gap',
+  'handoff_incomplete_read:unmonitored_gap': 'Hand-off after a call with a monitoring gap on record',
 };
 
 /** "Unknown" lines are built from a fixed vocabulary only: never free text. */

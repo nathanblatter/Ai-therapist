@@ -800,7 +800,7 @@ it was already owed, is behind one of two switches, both seeded `{"enabled": fal
 
 | Switch | Off (default) | On |
 |---|---|---|
-| `sideband_gap_enforcement` | A sustained gap on a risk session is recorded and staff are alerted; the call keeps running. A hand-off records a steer debt and decides as before. | The session is ended as unmonitored (the existing fail-closed path, which pages). A hand-off after a call that was owed a steer, or had a declared gap, treats a none or medium call as risk unknown. |
+| `sideband_gap_enforcement` | A sustained gap on a risk session is recorded and staff are alerted; the call keeps running. A gap on a session with no risk on record is recorded only. A hand-off records a steer debt or a gap and decides as before. | The session is ended as unmonitored (the existing fail-closed path, which pages); "ended, paged" is recorded and said only after it happened, and a failed ending is retried. A hand-off after a call that was owed a steer, or had any monitoring gap longer than the vendor's 3-second replay, treats a none or medium call as risk unknown; with `unknown_turn_floor` also on, such a gap holds the paging peak as an unresolved unknown turn. |
 | `ladder_completion_enforced` | The ladder requirement stops at the first logged step (as before). `end_session` does not look at the ladder. | The requirement stops only at a complete ladder and is repeated past its window, at most 3 times in all, after which staff are told and the model is not asked again; `end_session` refuses a model-initiated end while a ladder whose requirement reached the model is incomplete. |
 
 Both are read like `unknown_turn_floor`: answered from memory, refreshed in the background at
@@ -996,6 +996,64 @@ a session nobody ends does not keep the pill degraded.
   cannot be read is unknown, never "none". The read waits for this process's own writes for
   the chain first, and the turn the vendor cut off creates no debt (above), so the answer
   does not depend on whether a background write had landed.
+
+##### Outcomes are true, undeclared gaps are known (audit 484 recount 3, package X2)
+
+- **The ending returns what became of it.** `sidebandManager.failClosedUnmonitored` (and
+  `endUnmonitoredSession`) returns `{ result: ended | not_active | failed, page: delivered |
+  not_delivered | not_attempted }`; it used to return nothing and swallow a failed status
+  read, page or ending. `unmonitoredEnding.service.ts` is the one place that acts on it.
+  The declaration event never says `enforced` (with the switch on it carries
+  `enforcement: attempting`); `sideband_watch.enforced` and the integrity event
+  `sideband_gap` / `unmonitored_ended` are written, and staff read "It was ended ... and the
+  on-call was paged", only AFTER the ending and the page happened. A page that was not
+  delivered is said (`unmonitored_ended_not_paged`). An ending that FAILED writes
+  `sideband_gap` / `unmonitored_end_failed`, tells staff the call may still be running
+  (`unmonitored_end_failed`), sends ONE correction page when the first page (which says
+  "was ended automatically") had gone out, and is tried again: the gap watch puts the gap
+  back in the queue (`settleEnforcement`, so ANY instance retries it) with a backoff of
+  10 s doubling to 5 minutes kept in each process; the sideband's own callers (attach
+  rejected, reconnect exhausted) retry in their process, seven attempts. A retry never
+  pages a second time from the same process. This record is unconditional; the ending
+  itself is still only behind `sideband_gap_enforcement` (the gap watch) or the existing
+  sideband paths.
+- **A gap found at attach is on the record the hand-off reads.** `takeAttachGaps` now also
+  writes `unmonitored_gap_ms` (basis `undeclared`); it wrote `last_gap_ms` only, which
+  `getSteerDebt` does not read, so the hand-off read "no gap".
+- **A gap on a session with no risk on record is recorded.** It was never judged. The gap
+  watch now records it (`recordCalmGap`): the watch row with basis `no_risk` and the
+  integrity event `sideband_gap` / `unmonitored_no_risk` (trace line, `sideband_gap` flag).
+  No staff notice, no health-strip reading, no page, never an ending, switch on or off. If
+  risk comes onto the record while the gap is open the ordinary declaration takes the row
+  over.
+- **A gap as an unknown turn (switch on).** With `sideband_gap_enforcement` on, any gap
+  longer than the vendor's 3-second replay (a declared or recorded gap, a gap found at
+  attach, a reconnect or re-attach event) is read by `hasUnresolvedUnknownTurn` beside the
+  floored unknown turns, so the paging peak (which also needs `unknown_turn_floor`) and the
+  typed hand-off treat the session as holding speech of unknown risk; the hand-off's own
+  debt read asks for any such gap, not only a declared one. Switch off: neither read is
+  made.
+- **Owed steers keep a memory copy.** A steer whose injection threw, and the ladder
+  requirement, are now held in the process as well as owed on the record; a held copy that
+  could not be sent is kept and tried again by the sweep (which also visits sessions with
+  a held copy the store does not list). The stored write is retried once after 1 s, and a
+  steer that still was not stored, or that the store refused for a session this process
+  holds open, is recorded (`pipeline_error_after_scoring` / `safety_steer_not_stored`) and
+  staff are told once (`steer_not_stored`).
+- **The gap store unreadable.** After three passes in a row that could not read it, the
+  Voice vendor reading is `unknown` with `sideband_gap:unreadable` (it kept its last value);
+  with migration 154 not applied it reads `sideband_gap:migration_154_missing` at once.
+  One alert per incident.
+- **The reason of a typed hand-off (row 25).** The browser gives it. With
+  `vendor_cut_screening_floor` on, a browser that says `expired` for a call whose vendor
+  close the server holds as the content filter's or as unrecognised (this process's memory
+  of `session.closed`, else the stored `session_closed` evidence, else
+  `sideband_watch.closed_reason = vendor_content_close`) is decided as `content`, and so is
+  one whose record cannot be read; the link row keeps `clientReason` and
+  `reasonDecidedBy: server_cut_record`. A browser that says `content` is never overridden.
+  Switch off: nothing is read. Grok has no vendor content-cut path (its moderation shows as
+  refusals, handled by the refusal detector), so the server holds no class for a Grok call
+  and the browser's reason stands.
 
 #### Ladder completion (row 19)
 

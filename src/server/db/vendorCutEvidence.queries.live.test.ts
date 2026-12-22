@@ -35,8 +35,13 @@ vi.mock('./config.queries.js', () => ({
   getSystemConfigByKey: vi.fn(async () => ({ config_value: { enabled: true } })),
 }));
 
-const { countCutOnlyFloorPaging, getVendorCutEvidence, insertVendorCutEvidence, isVendorCutEvidenceMissing } =
-  await import('./vendorCutEvidence.queries.js');
+const {
+  countCutOnlyFloorPaging,
+  getVendorCloseClass,
+  getVendorCutEvidence,
+  insertVendorCutEvidence,
+  isVendorCutEvidenceMissing,
+} = await import('./vendorCutEvidence.queries.js');
 const { recordVendorCut, readStoredVendorCut, _recordVendorCutEvidenceInTests } = await import(
   '../services/vendorCutEvidence.js'
 );
@@ -177,6 +182,36 @@ describe.skipIf(!LIVE)('vendor_cut_evidence in Postgres (migration 152)', () => 
     await insertVendorCutEvidence(cut(s));
     await q(`DELETE FROM therapy_sessions WHERE session_id = $1`, [s]);
     expect((await q(`SELECT 1 FROM vendor_cut_evidence WHERE session_id = $1`, [s])).rows).toEqual([]);
+  });
+
+  // Audit 484 recount 3, row 25: the class of the vendor's CLOSE, for a
+  // hand-off whose browser says the call expired.
+  it("the class of the vendor's close: the newest close row; a filter error alone is not a close", async () => {
+    const s = await session();
+    const t = Date.now();
+    expect(await getVendorCloseClass(s)).toBeNull();
+    await insertVendorCutEvidence(cut(s, { cutAt: new Date(t - 60_000) }));
+    expect(await getVendorCloseClass(s)).toBeNull();
+    await insertVendorCutEvidence(
+      cut(s, {
+        vendorSignal: 'session_closed',
+        vendorReason: 'odd_reason',
+        cutClass: 'unknown',
+        cutAt: new Date(t - 30_000),
+      }),
+    );
+    expect(await getVendorCloseClass(s)).toBe('unknown');
+    await insertVendorCutEvidence(
+      cut(s, {
+        vendorSignal: 'session_closed',
+        vendorReason: 'content',
+        cutClass: 'safety',
+        cutAt: new Date(t - 1_000),
+      }),
+    );
+    expect(await getVendorCloseClass(s)).toBe('safety');
+    // Another session's close is not this one's.
+    expect(await getVendorCloseClass(await session())).toBeNull();
   });
 
   it('a missing table is recognised (migration 152 not applied)', async () => {

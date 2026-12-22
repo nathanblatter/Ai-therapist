@@ -103,6 +103,9 @@ vi.mock('../db/harnessState.queries.js', () => ({
     },
   ),
   takeAttachGaps: vi.fn(async () => []),
+  getCalmGapCandidates: vi.fn(async () => []),
+  settleEnforcement: vi.fn(async () => true),
+  harnessStateKnownMissing: vi.fn(() => false),
   getEnforcementPending: vi.fn(async () => []),
   claimEnforcement: vi.fn(async () => false),
   recordInstanceBoot: vi.fn(async () => true),
@@ -259,6 +262,19 @@ describe('the call is known to be over BEFORE its last turn is scored', () => {
     };
     await sb.handleEvent(id, { type: 'session.closed', reason: 'content' });
     expect(finishedAtFlush).toBe(true);
+  });
+
+  // Audit 484 recount 3, row 25: the server keeps how the vendor closed the
+  // call, for a hand-off whose browser gives another reason.
+  it.each([
+    ['content', 'safety'],
+    ['expired', 'not_safety'],
+    ['a_reason_nobody_knows', 'unknown'],
+  ])("session.closed with reason '%s': the server holds the close as %s", async (reason, held) => {
+    const { readVendorCloseClass } = await import('./vendorCutEvidence.js');
+    const id = await riskCall();
+    await sb.handleEvent(id, { type: 'session.closed', reason });
+    expect(await readVendorCloseClass(id)).toBe(held);
   });
 
   it('a call that is running, and one this process never held, are not "finished"', async () => {

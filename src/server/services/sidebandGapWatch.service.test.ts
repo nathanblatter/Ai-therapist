@@ -13,6 +13,11 @@ const m = vi.hoisted(() => ({
   recordInstanceBoot: vi.fn(),
   instanceBootedWithin: vi.fn(),
   getGapCandidates: vi.fn(),
+  getCalmGapCandidates: vi.fn(),
+  settleEnforcement: vi.fn(),
+  harnessStateKnownMissing: vi.fn(() => false),
+  sendCrisisAlert: vi.fn(),
+  heldSessions: vi.fn(() => [] as string[]),
   getUnmonitoredNow: vi.fn(),
   sweepOwedSteers: vi.fn(),
   deliverPendingSteer: vi.fn(),
@@ -25,7 +30,12 @@ const m = vi.hoisted(() => ({
     getDelegationMode: vi.fn((_id: string): string | null => 'responses'),
     isConnected: vi.fn(() => false),
     callFinished: vi.fn((_id: string) => false),
-    endUnmonitoredSession: vi.fn(async () => undefined),
+    endUnmonitoredSession: vi.fn(
+      async (_id: string, _reason: string, _opts?: { skipPage?: boolean }): Promise<unknown> => ({
+        result: 'ended',
+        page: 'delivered',
+      }),
+    ),
   },
 }));
 
@@ -40,10 +50,17 @@ vi.mock('../db/harnessState.queries.js', () => ({
   instanceBootedWithin: m.instanceBootedWithin,
   GAP_MAX_AGE_SECONDS: 7200,
   getGapCandidates: m.getGapCandidates,
+  getCalmGapCandidates: m.getCalmGapCandidates,
+  settleEnforcement: m.settleEnforcement,
+  harnessStateKnownMissing: m.harnessStateKnownMissing,
   getUnmonitoredNow: m.getUnmonitoredNow,
 }));
+vi.mock('./crisisAlert.service.js', () => ({ sendCrisisAlert: m.sendCrisisAlert }));
 vi.mock('./owedSteers.service.js', () => ({ sweepOwedSteers: m.sweepOwedSteers }));
-vi.mock('./crisisIntervention.service.js', () => ({ deliverPendingSteer: m.deliverPendingSteer }));
+vi.mock('./crisisIntervention.service.js', () => ({
+  deliverPendingSteer: m.deliverPendingSteer,
+  sessionsWithHeldSteer: m.heldSessions,
+}));
 vi.mock('./sidebandManager.service.js', () => ({ sidebandManager: m.sideband }));
 vi.mock('./sessionIntegrity.service.js', () => ({ noteIntegrityEvent: m.noteIntegrityEvent }));
 vi.mock('./healthAlert.service.js', () => ({ raiseComponentDegraded: m.raise, clearComponentDegraded: m.clear }));
@@ -57,6 +74,8 @@ vi.mock('../utils/adminBroadcast.js', () => ({
 import {
   runSidebandGapWatch,
   declareUnmonitored,
+  recordCalmGap,
+  GAP_STORE_UNREADABLE_PASSES,
   noteSidebandAttached,
   noteSidebandCallOver,
   startSidebandGapWatch,
@@ -73,6 +92,11 @@ import {
 import { _forceHarnessStateSwitchForTests, SIDEBAND_GAP_ENFORCEMENT_CONFIG_KEY } from './harnessStateSwitches.js';
 import { vendorHealthSnapshot, noteVendorSuccess, _resetVendorHealthForTests } from './vendorHealth.service.js';
 import type { GapCandidate } from '../db/harnessState.queries.js';
+import {
+  _resetUnmonitoredEndingsForTests,
+  unmonitoredEndBackoffMs,
+  UNMONITORED_END_RETRY_BASE_MS,
+} from './unmonitoredEnding.service.js';
 
 type Sideband = Parameters<typeof declareUnmonitored>[1];
 const sideband = m.sideband as unknown as Sideband;
@@ -100,7 +124,14 @@ beforeEach(() => {
   m.instanceBootedWithin.mockResolvedValue(false);
   m.sideband.callFinished.mockReturnValue(false);
   _resetSidebandGapWatchForTests();
+  _resetUnmonitoredEndingsForTests();
   m.getGapCandidates.mockResolvedValue([]);
+  m.getCalmGapCandidates.mockResolvedValue([]);
+  m.settleEnforcement.mockResolvedValue(true);
+  m.harnessStateKnownMissing.mockReturnValue(false);
+  m.sendCrisisAlert.mockResolvedValue(true);
+  m.heldSessions.mockReturnValue([]);
+  m.sideband.endUnmonitoredSession.mockResolvedValue({ result: 'ended', page: 'delivered' });
   m.getUnmonitoredNow.mockResolvedValue({ sessions: 0, longestGapMs: 0, since: null });
   m.sweepOwedSteers.mockResolvedValue({ closed: 0, sessionsOwed: [] });
   m.deliverPendingSteer.mockResolvedValue(true);
@@ -153,17 +184,173 @@ describe('switch OFF (the default): recorded and alerted, nothing a participant 
 describe('switch ON: the session is treated as unmonitored', () => {
   beforeEach(() => enforce(true));
 
-  it('ends it through the existing fail-closed path, after recording and telling staff', async () => {
+  it('ends it through the existing fail-closed path; "ended, paged" is recorded and said only AFTER it happened', async () => {
+    // What was on record and on the dashboards at the moment the ending ran.
+    let atEnding: { events: unknown[]; notices: unknown[]; settled: number } | null = null;
+    m.sideband.endUnmonitoredSession.mockImplementation(async () => {
+      atEnding = {
+        events: m.noteIntegrityEvent.mock.calls.map((c) => c[0]),
+        notices: notices(),
+        settled: m.settleEnforcement.mock.calls.length,
+      };
+      return { result: 'ended', page: 'delivered' };
+    });
     expect(await declareUnmonitored(candidate(), sideband)).toBe(true);
-    expect(m.noteIntegrityEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ reason: 'unmonitored', detail: expect.objectContaining({ enforced: true }) }),
-    );
+    // The claim never says `enforced`.
+    expect(m.claimUnmonitored.mock.calls[0][0]).toMatchObject({ enforced: false, enforcePending: false });
+    expect(atEnding).not.toBeNull();
+    expect(atEnding!.events).toEqual([
+      expect.objectContaining({
+        reason: 'unmonitored',
+        detail: expect.objectContaining({ enforced: false, enforcement: 'attempting' }),
+      }),
+    ]);
+    expect(atEnding!.notices).toEqual([]);
+    expect(atEnding!.settled).toBe(0);
+    // After it: the row, the event and the notice.
+    expect(m.settleEnforcement.mock.calls).toEqual([['sess_gap_1', true]]);
+    expect(m.noteIntegrityEvent.mock.calls.map((c) => c[0].reason)).toEqual(['unmonitored', 'unmonitored_ended']);
+    expect(m.noteIntegrityEvent.mock.calls[1][0].detail).toMatchObject({
+      gap_ms: 41_000,
+      basis: 'risk_on_record',
+      page: 'delivered',
+      attempts: 1,
+      source: 'gap_watch',
+    });
     expect(notices()).toEqual([expect.objectContaining({ status: 'unmonitored_ended' })]);
+    expect(notices()[0].message).toMatch(/It was ended as an unmonitored session and the on-call was paged\./);
     expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledTimes(1);
     expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledWith(
       'sess_gap_1',
       'no monitoring connection for 41 s on a session with risk on record',
+      { skipPage: false },
     );
+  });
+
+  it('ended, but the page was not delivered: staff read exactly that', async () => {
+    m.sideband.endUnmonitoredSession.mockResolvedValue({ result: 'ended', page: 'not_delivered' });
+    await declareUnmonitored(candidate(), sideband);
+    expect(m.settleEnforcement.mock.calls).toEqual([['sess_gap_1', true]]);
+    expect(notices()).toEqual([expect.objectContaining({ status: 'unmonitored_ended_not_paged' })]);
+    expect(notices()[0].message).toMatch(/The on-call page was NOT delivered/);
+    expect(notices()[0].message).not.toMatch(/was paged/);
+  });
+
+  it('the session had already ended: nothing is claimed, nobody is told it was ended or paged', async () => {
+    m.sideband.endUnmonitoredSession.mockResolvedValue({ result: 'not_active', page: 'not_attempted' });
+    await declareUnmonitored(candidate(), sideband);
+    expect(m.settleEnforcement).not.toHaveBeenCalled();
+    expect(m.noteIntegrityEvent.mock.calls.map((c) => c[0].reason)).toEqual(['unmonitored']);
+    expect(notices()).toEqual([]);
+  });
+
+  it.each([
+    ['the status read failed', { result: 'failed', page: 'not_attempted', failure: 'status_unreadable' }],
+    ['the ending itself failed after the page', { result: 'failed', page: 'delivered', failure: 'end_failed' }],
+    ['the ending said nothing (an outcome that is not known is not "ended")', undefined],
+  ])('THE ENDING FAILED (%s): not recorded as enforced, re-queued, an event, a notice that says so', async (_n, o) => {
+    m.sideband.endUnmonitoredSession.mockResolvedValue(o);
+    expect(await declareUnmonitored(candidate(), sideband)).toBe(true);
+    // Back in the queue, and NOT enforced.
+    expect(m.settleEnforcement.mock.calls).toEqual([['sess_gap_1', false]]);
+    expect(m.noteIntegrityEvent.mock.calls.map((c) => c[0].reason)).toEqual(['unmonitored', 'unmonitored_end_failed']);
+    expect(m.noteIntegrityEvent.mock.calls[1][0]).toMatchObject({
+      kind: 'sideband_gap',
+      detail: { attempts: 1, retry_in_s: UNMONITORED_END_RETRY_BASE_MS / 1000, source: 'gap_watch' },
+    });
+    const all = notices();
+    expect(all).toEqual([expect.objectContaining({ status: 'unmonitored_end_failed' })]);
+    expect(all[0].message).toMatch(/Ending it FAILED/);
+    expect(all[0].message).toMatch(/may still be running/);
+    expect(all[0].message).not.toMatch(/was ended|is being ended/);
+  });
+
+  it('the ending threw: the same as failed', async () => {
+    m.sideband.endUnmonitoredSession.mockRejectedValue(new Error('boom'));
+    await declareUnmonitored(candidate(), sideband);
+    expect(m.settleEnforcement.mock.calls).toEqual([['sess_gap_1', false]]);
+    expect(notices()).toEqual([expect.objectContaining({ status: 'unmonitored_end_failed' })]);
+  });
+
+  it('a page that said "was ended automatically" is corrected, once, when the ending then failed', async () => {
+    m.sideband.endUnmonitoredSession.mockResolvedValue({ result: 'failed', page: 'delivered', failure: 'end_failed' });
+    await declareUnmonitored(candidate(), sideband);
+    await vi.waitFor(() => expect(m.sendCrisisAlert).toHaveBeenCalledTimes(1));
+    expect(String(m.sendCrisisAlert.mock.calls[0][0])).toMatch(/CORRECTION/);
+    expect(String(m.sendCrisisAlert.mock.calls[0][0])).toMatch(/could NOT be ended automatically/);
+    expect(notices()[0].message).toMatch(/The on-call was paged\./);
+  });
+
+  it('no page went out and the ending failed: no correction page; the notice says the page was not delivered', async () => {
+    m.sideband.endUnmonitoredSession.mockResolvedValue({
+      result: 'failed',
+      page: 'not_attempted',
+      failure: 'status_unreadable',
+    });
+    await declareUnmonitored(candidate(), sideband);
+    await Promise.resolve();
+    expect(m.sendCrisisAlert).not.toHaveBeenCalled();
+    expect(notices()[0].message).toMatch(/The on-call page was NOT delivered/);
+  });
+
+  it('the re-queued gap is retried with a backoff, without a second page, and recorded as ended when it works', async () => {
+    vi.useFakeTimers();
+    try {
+      m.sideband.endUnmonitoredSession.mockResolvedValue({
+        result: 'failed',
+        page: 'delivered',
+        failure: 'end_failed',
+      });
+      await declareUnmonitored(candidate(), sideband);
+      // It is in the queue (another instance, or this one, picks it up).
+      m.getEnforcementPending.mockResolvedValue([{ session_id: 'sess_gap_1', gap_ms: 52_000 }]);
+      // Inside this process's backoff: not tried.
+      expect((await runSidebandGapWatch({ judge: true })).enforced).toBe(0);
+      expect(m.claimEnforcement).not.toHaveBeenCalled();
+      expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledTimes(1);
+      // The backoff is over: tried again, and it fails again (longer backoff).
+      vi.advanceTimersByTime(unmonitoredEndBackoffMs(1) + 1);
+      expect((await runSidebandGapWatch({ judge: true })).enforced).toBe(0);
+      expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledTimes(2);
+      expect(m.sideband.endUnmonitoredSession.mock.calls[1][2]).toEqual({ skipPage: true });
+      expect(m.settleEnforcement.mock.calls).toEqual([
+        ['sess_gap_1', false],
+        ['sess_gap_1', false],
+      ]);
+      vi.advanceTimersByTime(unmonitoredEndBackoffMs(1) + 1);
+      expect((await runSidebandGapWatch({ judge: true })).enforced).toBe(0);
+      expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledTimes(2);
+      // Then it works.
+      m.sideband.endUnmonitoredSession.mockResolvedValue({ result: 'ended', page: 'not_attempted' });
+      vi.advanceTimersByTime(unmonitoredEndBackoffMs(2));
+      expect((await runSidebandGapWatch({ judge: true })).enforced).toBe(1);
+      expect(m.settleEnforcement.mock.calls.at(-1)).toEqual(['sess_gap_1', true]);
+      const last = notices().at(-1)!;
+      expect(last.status).toBe('unmonitored_ended');
+      expect(last.message).toMatch(
+        /It was ended as an unmonitored session \(on attempt 3\) and the on-call was paged\./,
+      );
+      expect(m.noteIntegrityEvent.mock.calls.at(-1)![0]).toMatchObject({
+        reason: 'unmonitored_ended',
+        detail: { attempts: 3, page: 'delivered' },
+      });
+      // One correction page for the whole episode.
+      expect(m.sendCrisisAlert).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('monitoring came back: what this process remembers of the failed ending is forgotten', async () => {
+    m.sideband.endUnmonitoredSession.mockResolvedValue({ result: 'failed', page: 'delivered', failure: 'end_failed' });
+    await declareUnmonitored(candidate(), sideband);
+    m.sideband.getActiveConnections.mockReturnValue(['sess_gap_1']);
+    m.beatSidebandWatch.mockResolvedValue([{ session_id: 'sess_gap_1', gap_ms: 60_000, basis: 'risk_on_record' }]);
+    await runSidebandGapWatch({ judge: false });
+    // A later gap on the same session starts from nothing: it pages again.
+    m.sideband.endUnmonitoredSession.mockResolvedValue({ result: 'ended', page: 'delivered' });
+    await declareUnmonitored(candidate(), sideband);
+    expect(m.sideband.endUnmonitoredSession.mock.calls.at(-1)![2]).toEqual({ skipPage: false });
   });
 });
 
@@ -524,8 +711,9 @@ describe('the restart grace (enforcement ON only): the surviving instance does n
   it('no instance booted recently: ended at once, as before', async () => {
     m.instanceBootedWithin.mockResolvedValue(false);
     await declareUnmonitored(candidate(), sideband);
-    expect(m.claimUnmonitored.mock.calls[0][0]).toMatchObject({ enforced: true, enforcePending: false });
+    expect(m.claimUnmonitored.mock.calls[0][0]).toMatchObject({ enforced: false, enforcePending: false });
     expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledTimes(1);
+    expect(m.settleEnforcement.mock.calls).toEqual([['sess_gap_1', true]]);
   });
 
   it('the boots cannot be read: waits (never read as "none"), up to the same limit', async () => {
@@ -540,8 +728,9 @@ describe('the restart grace (enforcement ON only): the surviving instance does n
   it('an instance that keeps restarting does not hold enforcement off: at 120 s of gap the session is ended', async () => {
     m.instanceBootedWithin.mockResolvedValue(true);
     await declareUnmonitored(candidate({ gap_ms: 120_000 }), sideband);
-    expect(m.claimUnmonitored.mock.calls[0][0]).toMatchObject({ enforced: true, enforcePending: false });
+    expect(m.claimUnmonitored.mock.calls[0][0]).toMatchObject({ enforced: false, enforcePending: false });
     expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledTimes(1);
+    expect(m.settleEnforcement.mock.calls).toEqual([['sess_gap_1', true]]);
   });
 
   it('the replacement re-attached in the grace: nothing is waiting, nothing is ended', async () => {
@@ -563,6 +752,8 @@ describe('the restart grace (enforcement ON only): the surviving instance does n
     expect(m.claimEnforcement).toHaveBeenCalledWith('s-wait');
     expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledTimes(1);
     expect(notices().at(-1)).toMatchObject({ sessionId: 's-wait', status: 'unmonitored_ended' });
+    expect(notices().at(-1)!.message).toMatch(/It was ended as an unmonitored session and the on-call was paged\./);
+    expect(m.settleEnforcement.mock.calls).toEqual([['s-wait', true]]);
     // Another instance took it first: this one ends nothing.
     m.claimEnforcement.mockResolvedValue(false);
     expect((await runSidebandGapWatch({ judge: true })).enforced).toBe(0);
@@ -655,5 +846,175 @@ describe("the health strip's vendor component", () => {
     await runSidebandGapWatch({ judge: false });
     expect(vendorHealthSnapshot()).toMatchObject({ status: 'unknown', detail: 'no_session_since_start' });
     expect(m.raise).not.toHaveBeenCalled();
+  });
+});
+
+// Audit 484 recount 3, row 18 residual 3: a gap on a session with no risk on
+// record used never to be declared, so nothing said the session had run
+// unmonitored.
+describe('a gap on a session with no risk on record: recorded, never alerted on, never ended', () => {
+  const calm = (over: Partial<GapCandidate> = {}): GapCandidate =>
+    candidate({ session_id: 'sess_calm', risk_on_record: false, steer_owed: false, ...over });
+
+  it.each([true, false])(
+    'enforcement %s: the watch row and an integrity event; no notice, no page, no end',
+    async (on) => {
+      enforce(on);
+      m.getCalmGapCandidates.mockResolvedValue([calm()]);
+      const out = await runSidebandGapWatch({ judge: true });
+      expect(out).toMatchObject({ recorded: 1, declared: 0, enforced: 0 });
+      expect(m.claimUnmonitored.mock.calls).toEqual([
+        [{ sessionId: 'sess_calm', afterSeconds: 30, basis: 'no_risk', enforced: false, enforcePending: false }],
+      ]);
+      expect(m.noteIntegrityEvent.mock.calls).toEqual([
+        [
+          {
+            sessionId: 'sess_calm',
+            kind: 'sideband_gap',
+            reason: 'unmonitored_no_risk',
+            detail: { gap_ms: 41_000, basis: 'no_risk', enforced: false, declared_after_s: 30 },
+          },
+        ],
+      ]);
+      expect(notices()).toEqual([]);
+      expect(m.raise).not.toHaveBeenCalled();
+      expect(m.sendCrisisAlert).not.toHaveBeenCalled();
+      expect(m.sideband.endUnmonitoredSession).not.toHaveBeenCalled();
+      expect(m.settleEnforcement).not.toHaveBeenCalled();
+      expect(vendorHealthSnapshot().status).not.toBe('degraded');
+    },
+  );
+
+  it('once: an instance that loses the claim records nothing', async () => {
+    m.claimUnmonitored.mockResolvedValue(null);
+    expect(await recordCalmGap(calm(), sideband)).toBe(false);
+    expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+  });
+
+  it('not for a session this instance holds open, or whose call it saw finish', async () => {
+    m.sideband.isConnected.mockReturnValue(true);
+    expect(await recordCalmGap(calm(), sideband)).toBe(false);
+    m.sideband.isConnected.mockReturnValue(false);
+    m.sideband.callFinished.mockReturnValue(true);
+    expect(await recordCalmGap(calm(), sideband)).toBe(false);
+    expect(m.claimUnmonitored).not.toHaveBeenCalled();
+  });
+
+  it('monitoring back after a recorded-only gap: no "monitoring is back" notice either', async () => {
+    m.sideband.getActiveConnections.mockReturnValue(['sess_calm']);
+    m.beatSidebandWatch.mockResolvedValue([{ session_id: 'sess_calm', gap_ms: 50_000, basis: 'no_risk' }]);
+    expect((await runSidebandGapWatch({ judge: false })).recovered).toBe(1);
+    expect(notices()).toEqual([]);
+  });
+
+  it('a false recorded-only declaration that is corrected is not announced to staff', async () => {
+    vi.useFakeTimers();
+    try {
+      startSidebandGapWatch();
+      m.closeSidebandWatch.mockResolvedValue({
+        outcome: 'written',
+        corrected: [{ gapMs: 40_000, enforced: false, declaredAt: new Date(), recordedOnly: true }],
+      });
+      noteSidebandCallOver('sess_calm', 'vendor_closed');
+      await vi.advanceTimersByTimeAsync(5);
+      expect(notices()).toEqual([]);
+    } finally {
+      stopSidebandGapWatch();
+      vi.useRealTimers();
+    }
+  });
+});
+
+// Audit 484 recount 3, path 16: a steer whose stored row could not be
+// written is in no list but the memory of the process that holds it.
+describe('the sweep also tries the steers this process holds in memory', () => {
+  it('a session the store does not list, with a held copy and an open sideband here, is delivered to', async () => {
+    m.sweepOwedSteers.mockResolvedValue({ closed: 0, sessionsOwed: ['s-stored'] });
+    m.heldSessions.mockReturnValue(['s-held', 's-stored', 's-not-here']);
+    m.sideband.isConnected.mockImplementation((id?: string) => id !== 's-not-here');
+    const out = await runSidebandGapWatch({ judge: false });
+    expect(m.deliverPendingSteer.mock.calls).toEqual([
+      ['s-stored', 'sweep'],
+      ['s-held', 'sweep'],
+    ]);
+    expect(out.delivered).toBe(2);
+  });
+});
+
+// Audit 484 recount 3, row 18 residual 5.
+describe('the gap store cannot be read: the health reading ages to unknown', () => {
+  beforeEach(() => noteVendorSuccess('sideband'));
+
+  it('keeps the last reading for fewer passes than the limit, then reads unknown, with one alert', async () => {
+    m.getUnmonitoredNow.mockResolvedValue({ sessions: 1, longestGapMs: 45_000, since: new Date() });
+    await runSidebandGapWatch({ judge: true });
+    expect(vendorHealthSnapshot().status).toBe('degraded');
+    m.raise.mockClear();
+    m.getUnmonitoredNow.mockResolvedValue(null);
+    for (let i = 1; i < GAP_STORE_UNREADABLE_PASSES; i++) {
+      await runSidebandGapWatch({ judge: true });
+      expect(vendorHealthSnapshot().detail).toMatch(/sideband_gap:1_unmonitored/);
+    }
+    await runSidebandGapWatch({ judge: true });
+    expect(vendorHealthSnapshot()).toMatchObject({ status: 'unknown', detail: 'sideband_gap:unreadable' });
+    await runSidebandGapWatch({ judge: true });
+    expect(m.raise).toHaveBeenCalledTimes(1);
+    expect(m.raise.mock.calls[0][0]).toBe('vendor');
+    expect(String(m.raise.mock.calls[0][1].message)).toMatch(
+      /cannot read whether live voice sessions have a monitoring/,
+    );
+  });
+
+  it('a healthy "ok" reading does not stand either: unknown, never ok', async () => {
+    await runSidebandGapWatch({ judge: true });
+    expect(vendorHealthSnapshot().status).toBe('ok');
+    m.getGapCandidates.mockResolvedValue(null);
+    for (let i = 0; i < GAP_STORE_UNREADABLE_PASSES; i++) await runSidebandGapWatch({ judge: true });
+    expect(vendorHealthSnapshot()).toMatchObject({ status: 'unknown', detail: 'sideband_gap:unreadable' });
+  });
+
+  it('one pass that works in between starts the count again', async () => {
+    m.getUnmonitoredNow.mockResolvedValue(null);
+    await runSidebandGapWatch({ judge: true });
+    await runSidebandGapWatch({ judge: true });
+    m.getUnmonitoredNow.mockResolvedValue({ sessions: 0, longestGapMs: 0, since: null });
+    await runSidebandGapWatch({ judge: true });
+    m.getUnmonitoredNow.mockResolvedValue(null);
+    await runSidebandGapWatch({ judge: true });
+    await runSidebandGapWatch({ judge: true });
+    expect(vendorHealthSnapshot().status).toBe('ok');
+  });
+
+  it('the next reading that works ends it, with the restored notice', async () => {
+    m.getUnmonitoredNow.mockResolvedValue(null);
+    for (let i = 0; i < GAP_STORE_UNREADABLE_PASSES; i++) await runSidebandGapWatch({ judge: true });
+    expect(vendorHealthSnapshot().status).toBe('unknown');
+    m.getUnmonitoredNow.mockResolvedValue({ sessions: 0, longestGapMs: 0, since: null });
+    await runSidebandGapWatch({ judge: true });
+    expect(vendorHealthSnapshot().status).toBe('ok');
+    expect(m.clear).toHaveBeenCalledWith('vendor');
+  });
+
+  it('migration 154 is not applied: said at once and once, as its own reading, never "no gaps"', async () => {
+    m.harnessStateKnownMissing.mockReturnValue(true);
+    m.getGapCandidates.mockResolvedValue(null);
+    m.getCalmGapCandidates.mockResolvedValue(null);
+    m.getUnmonitoredNow.mockResolvedValue(null);
+    await runSidebandGapWatch({ judge: true });
+    expect(vendorHealthSnapshot()).toMatchObject({ status: 'unknown', detail: 'sideband_gap:migration_154_missing' });
+    await runSidebandGapWatch({ judge: true });
+    await runSidebandGapWatch({ judge: true });
+    expect(m.raise).toHaveBeenCalledTimes(1);
+    expect(String(m.raise.mock.calls[0][1].message)).toMatch(/migration 154 is not applied/);
+  });
+
+  it('a vendor signal that is failing still reads degraded, with the unknown gap reading beside it', async () => {
+    const { noteVendorFailure } = await import('./vendorHealth.service.js');
+    noteVendorFailure('mint', 'quota');
+    noteVendorFailure('mint', 'quota');
+    m.getUnmonitoredNow.mockResolvedValue(null);
+    for (let i = 0; i < GAP_STORE_UNREADABLE_PASSES; i++) await runSidebandGapWatch({ judge: true });
+    expect(vendorHealthSnapshot().status).toBe('degraded');
+    expect(vendorHealthSnapshot().detail).toMatch(/mint:quota, sideband_gap:unreadable/);
   });
 });

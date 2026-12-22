@@ -5,6 +5,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   noteVendorFailure,
   noteVendorSuccess,
+  noteSidebandGapSessions,
+  noteSidebandGapUnreadable,
   vendorHealthSnapshot,
   _resetVendorHealthForTests,
   SUSTAINED_VENDOR_FAILURES,
@@ -118,5 +120,57 @@ describe('vendor health', () => {
       noteVendorFailure('mint', 'timeout');
       noteVendorSuccess('mint');
     }).not.toThrow();
+  });
+});
+
+// Audit 484 recount 3, row 18 residual 5: with the gap store unreadable the
+// component kept its last reading (often "ok").
+describe('the monitoring-gap reading when its store cannot be read', () => {
+  const alerts = () => events('system:health-degraded').length;
+
+  it('ok becomes unknown, not ok; one alert however often it is said', () => {
+    noteVendorSuccess('sideband');
+    expect(vendorHealthSnapshot().status).toBe('ok');
+    noteSidebandGapUnreadable('unreadable');
+    const first = vendorHealthSnapshot();
+    expect(first).toMatchObject({ status: 'unknown', detail: 'sideband_gap:unreadable' });
+    const raised = alerts();
+    expect(raised).toBe(1);
+    expect(String(events('system:health-degraded')[0][1].message)).toMatch(/the last reading is no longer shown/);
+    noteSidebandGapUnreadable('unreadable');
+    noteSidebandGapUnreadable('unreadable');
+    expect(alerts()).toBe(raised);
+    expect(vendorHealthSnapshot().since).toBe(first.since);
+  });
+
+  it('a degraded gap reading is dropped too: the number it showed is no longer known', () => {
+    noteVendorSuccess('sideband');
+    noteSidebandGapSessions({ sessions: 2, longestGapMs: 50_000, since: new Date() });
+    expect(vendorHealthSnapshot().detail).toMatch(/2_unmonitored/);
+    noteSidebandGapUnreadable('unreadable');
+    expect(vendorHealthSnapshot()).toMatchObject({ status: 'unknown', detail: 'sideband_gap:unreadable' });
+  });
+
+  it('migration 154 missing is its own reading', () => {
+    noteSidebandGapUnreadable('migration_154_missing');
+    expect(vendorHealthSnapshot()).toMatchObject({ status: 'unknown', detail: 'sideband_gap:migration_154_missing' });
+  });
+
+  it('a vendor success while it is unreadable does not make the component ok', () => {
+    noteSidebandGapUnreadable('unreadable');
+    noteVendorSuccess('sideband');
+    noteVendorSuccess('mint');
+    expect(vendorHealthSnapshot().status).toBe('unknown');
+  });
+
+  it('the next reading that works ends it', () => {
+    noteVendorSuccess('sideband');
+    noteSidebandGapUnreadable('unreadable');
+    noteSidebandGapSessions({ sessions: 0, longestGapMs: 0, since: null });
+    expect(vendorHealthSnapshot().status).toBe('ok');
+    expect(events('system:health-restored')).toHaveLength(1);
+    noteSidebandGapUnreadable('unreadable');
+    noteSidebandGapSessions({ sessions: 1, longestGapMs: 31_000, since: new Date() });
+    expect(vendorHealthSnapshot().status).toBe('degraded');
   });
 });

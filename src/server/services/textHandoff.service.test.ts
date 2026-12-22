@@ -40,10 +40,11 @@ vi.mock('../db/paging.queries.js', () => ({ ...pq, INCIDENT_CHAIN_BACKSTOP_MS: 1
 vi.mock('./crisisPaging.service.js', () => paging);
 vi.mock('./sidebandManager.service.js', () => ({ sidebandManager: sideband }));
 // The stored record of the cut (vendor_cut_evidence, migration 152).
-const cutStore = vi.hoisted(() => ({ readStoredVendorCut: vi.fn() }));
+const cutStore = vi.hoisted(() => ({ readStoredVendorCut: vi.fn(), readVendorCloseClass: vi.fn() }));
 vi.mock('./vendorCutEvidence.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./vendorCutEvidence.js')>()),
   readStoredVendorCut: cutStore.readStoredVendorCut,
+  readVendorCloseClass: cutStore.readVendorCloseClass,
 }));
 vi.mock('../db/config.queries.js', () => cfg);
 vi.mock('../utils/adminBroadcast.js', () => ({
@@ -152,6 +153,8 @@ beforeEach(() => {
   });
   sideband.untranscribedTurnAtCut.mockReturnValue(null);
   cutStore.readStoredVendorCut.mockResolvedValue(storedCut('safety'));
+  // What the server holds of how the vendor closed the call: nothing.
+  cutStore.readVendorCloseClass.mockResolvedValue(null);
   (globalThis as { io?: unknown }).io = undefined;
 });
 
@@ -1135,7 +1138,112 @@ describe('ai-therapist-482: the screening floor (behind a switch, off by default
     arrange({ peak: { severity: 'none', riskScore: null } });
     const result = await start({ reason: 'expired' });
     expect(result!.payload.severity).toBe('none');
-    expect(cfg.getSystemConfigByKey).not.toHaveBeenCalled();
+    expect(q.getScreeningEvidence).not.toHaveBeenCalled();
+    expect(linkFacts()).not.toHaveProperty('screeningFloor');
+  });
+
+  // Audit 484 recount 3, row 25 residual 2: the reason is the browser's word
+  // (chat.routes.ts). One that says `expired` for a call the vendor's filter
+  // cut skipped the floor and got the time-limit wording.
+  describe("the browser says 'expired' for a call the server saw the vendor cut", () => {
+    it.each([
+      ['its content filter', 'safety', 'vendor_safety_cut'],
+      ['a close it does not recognise', 'unknown', 'cut_reason_unknown'],
+    ] as const)('the server holds the close as %s: decided as a content cut, floored', async (_n, held, kind) => {
+      switchOn();
+      evidence({ riskCheck: true });
+      cutStore.readVendorCloseClass.mockResolvedValue(held);
+      cutStore.readStoredVendorCut.mockResolvedValue(storedCut(held));
+      arrange({ peak: { severity: 'none', riskScore: null } });
+      const result = await start({ reason: 'expired' });
+      expect(cutStore.readVendorCloseClass).toHaveBeenCalledWith('live_A');
+      expect(result!.payload).toMatchObject({ kind: 'neutral', severity: 'medium', voiceReturnAllowed: false });
+      expect(result!.firstMessage).toBe(HANDOFF_NEUTRAL_FIRST_MESSAGE_NO_VOICE);
+      // The record says what was decided on, what the browser said, and who decided.
+      expect(linkFacts()).toMatchObject({
+        reason: 'content',
+        clientReason: 'expired',
+        reasonDecidedBy: 'server_cut_record',
+        screeningFloor: ['risk_check', kind],
+      });
+      expect(q.markTextHandoffContinuation).toHaveBeenCalledWith(
+        'chat_new',
+        expect.objectContaining({ reason: 'content', severity: 'medium' }),
+      );
+    });
+
+    it("the server's record cannot be read: not knowing how the call ended is not 'it reached the time limit'", async () => {
+      switchOn();
+      evidence({ riskCheck: true });
+      cutStore.readVendorCloseClass.mockResolvedValue('unreadable');
+      arrange({ peak: { severity: 'none', riskScore: null } });
+      const result = await start({ reason: 'expired' });
+      expect(result!.payload.severity).toBe('medium');
+      expect(linkFacts()).toMatchObject({ reason: 'content', clientReason: 'expired' });
+    });
+
+    it.each([
+      ['no close of that kind (the call reached its limit, or was ended here)', null],
+      ['a close that is not a risk signal', 'not_safety'],
+    ] as const)('the server holds %s: the browser stands, exactly as before', async (_n, held) => {
+      switchOn();
+      evidence({ riskCheck: true });
+      cutStore.readVendorCloseClass.mockResolvedValue(held);
+      arrange({ peak: { severity: 'none', riskScore: null } });
+      const result = await start({ reason: 'expired' });
+      expect(result!.payload.severity).toBe('none');
+      expect(linkFacts()).toMatchObject({ reason: 'expired' });
+      expect(linkFacts()).not.toHaveProperty('clientReason');
+      expect(linkFacts()).not.toHaveProperty('reasonDecidedBy');
+      expect(q.getScreeningEvidence).not.toHaveBeenCalled();
+    });
+
+    it("a read that throws: the browser's reason stands and the hand-off is not lost", async () => {
+      switchOn();
+      cutStore.readVendorCloseClass.mockRejectedValue(new Error('boom'));
+      arrange({ peak: { severity: 'none', riskScore: null } });
+      const result = await start({ reason: 'expired' });
+      expect(result).not.toBeNull();
+      expect(linkFacts()).toMatchObject({ reason: 'expired' });
+    });
+
+    it("a browser that says 'content' is never overridden, and nothing is read for it", async () => {
+      switchOn();
+      cutStore.readVendorCloseClass.mockResolvedValue(null);
+      arrange({ peak: { severity: 'none', riskScore: null } });
+      await start({ reason: 'content' });
+      expect(cutStore.readVendorCloseClass).not.toHaveBeenCalled();
+      expect(linkFacts()).toMatchObject({ reason: 'content' });
+      expect(linkFacts()).not.toHaveProperty('clientReason');
+    });
+
+    it('SWITCH OFF: the record is not read and the hand-off is byte-identical whatever the server holds', async () => {
+      const run = async (held: string | null) => {
+        vi.clearAllMocks();
+        _resetTextHandoffStateForTests();
+        cfg.getSystemConfigByKey.mockResolvedValue(null);
+        q.insertHandoffLink.mockResolvedValue(undefined);
+        q.markTextHandoffContinuation.mockResolvedValue(undefined);
+        q.getSessionAssessedPeak.mockResolvedValue('none');
+        q.getSessionRiskCheckSteps.mockResolvedValue([]);
+        evidence({ riskCheck: true });
+        cutStore.readVendorCloseClass.mockResolvedValue(held);
+        arrange({ peak: { severity: 'none', riskScore: null } });
+        const result = await start({ reason: 'expired' });
+        expect(cutStore.readVendorCloseClass).not.toHaveBeenCalled();
+        return JSON.stringify({
+          result,
+          links: q.insertHandoffLink.mock.calls,
+          stamps: q.markTextHandoffContinuation.mock.calls,
+        });
+      };
+      const nothing = await run(null);
+      expect(await run('safety')).toBe(nothing);
+      expect(await run('unknown')).toBe(nothing);
+      expect(await run('unreadable')).toBe(nothing);
+      expect(nothing).not.toMatch(/clientReason|reasonDecidedBy|screeningFloor/);
+      expect(nothing).toMatch(/"reason":"expired"/);
+    });
   });
 
   it('switch off (absent row, false, malformed, unreadable): byte-identical to the behaviour before, no evidence read', async () => {

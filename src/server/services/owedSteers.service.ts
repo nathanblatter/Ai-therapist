@@ -48,8 +48,9 @@ import {
   markOwedSteerInjected,
   markOwedSteersInjected,
   releaseOwedSteer,
-  upsertOwedSteer,
+  upsertOwedSteerDetailed,
   type DroppedOwedSteer,
+  type OwedSteerWrite,
   type OwedSteerKind,
   type OwedSteerRow,
   type OweSteerInput,
@@ -69,6 +70,78 @@ export const OWED_STEER_CLAIM_SECONDS = 30;
 
 /** Longest a delivery waits for this process's own write of the debt. */
 const PENDING_WRITE_WAIT_MS = 1_500;
+
+/** A failed write of a debt is tried once more after this long. */
+export const OWED_STEER_WRITE_RETRY_MS = 1_000;
+
+/**
+ * Debts this process could NOT put in the store, by session: the write
+ * failed twice, or the store kept nothing for a session this process holds a
+ * live call to. Such a debt lives in this process's memory only
+ * (crisisIntervention holds the copy), so it is counted here for tests and
+ * the caller, and said where staff read it (noteOwedSteerNotStored).
+ */
+const notStored = new Map<string, { at: number; why: string }>();
+
+/** Test hook: sessions whose debt this process could not store. */
+export function _owedSteersNotStoredForTests(): Array<{ sessionId: string; why: string }> {
+  return [...notStored].map(([sessionId, v]) => ({ sessionId, why: v.why }));
+}
+
+/** Does this process hold an open sideband for the session? False when unknown. Never throws. */
+async function liveCallHere(sessionId: string): Promise<boolean> {
+  try {
+    const { sidebandManager } = await import('./sidebandManager.service.js');
+    return sidebandManager.isConnected(sessionId) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A steer the pipeline asked for is NOT in the store (audit 484 recount 3,
+ * path 16): the write failed twice, or the store kept nothing although this
+ * process holds a live call for the session. Until now the first was a log
+ * line and a counter and the second was silent, both indistinguishable from
+ * "nothing owed". Recorded on the session (an integrity event; best effort,
+ * it uses the same database) and told to staff once per session and reason.
+ * The steer itself is still held in this process's memory and delivered from
+ * there. Never throws.
+ */
+function noteOwedSteerNotStored(input: OweSteerInput, why: string): void {
+  try {
+    const { sessionId } = input;
+    const prior = notStored.get(sessionId);
+    notStored.set(sessionId, { at: Date.now(), why });
+    if (notStored.size > 1000) {
+      for (const id of notStored.keys()) {
+        if (notStored.size <= 500) break;
+        if (id !== sessionId) notStored.delete(id);
+      }
+    }
+    console.error(
+      `[owed-steer] ${KIND_LABEL[input.kind]} for session ${sessionId.substring(0, 12)}... is NOT STORED (${why}): ` +
+        'it is held in this process only and is lost if this process stops before it is delivered.',
+    );
+    noteIntegrityEvent({
+      sessionId,
+      kind: 'pipeline_error_after_scoring',
+      reason: 'safety_steer_not_stored',
+      detail: { steer: input.kind, why },
+    });
+    if (prior && prior.why === why && Date.now() - prior.at < OWED_STEER_MAX_AGE_MS) return;
+    emitHarnessStateNotice(
+      sessionId,
+      'steer_not_stored',
+      `Not paged: ${KIND_LABEL[input.kind]} this session's risk asked for has not reached the voice model yet and could not be stored ` +
+        `for a later delivery (${why === 'write_failed' ? 'the database refused the write' : 'the session record says there is no live call'}). ` +
+        'It is held in the memory of one server only and is lost if that server restarts. Review the session.',
+      { riskScore: num(input.detail?.riskScore) ?? null },
+    );
+  } catch (err) {
+    console.error('[owed-steer] could not record that an owed steer is not stored:', err);
+  }
+}
 
 const INSTANCE = `${os.hostname()}:${process.pid}`;
 
@@ -146,12 +219,38 @@ export function oweSteer(input: OweSteerInput): void {
       // (the record of the finish may not have landed yet): asked here as
       // well as by the callers, so no path stores a debt for a finished call.
       if (await callFinishedHere(input.sessionId)) return;
-      const id = await upsertOwedSteer(input);
+      let write: OwedSteerWrite = await upsertOwedSteerDetailed(input);
+      // The write failed: once more, a moment later (a dropped connection, a
+      // failover). The caller holds the steer in memory meanwhile.
+      if (write.outcome === 'failed') {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, OWED_STEER_WRITE_RETRY_MS);
+          timer.unref?.();
+        });
+        if (await callFinishedHere(input.sessionId)) return;
+        write = await upsertOwedSteerDetailed(input);
+      }
+      if (write.outcome === 'failed') {
+        noteOwedSteerNotStored(input, 'write_failed');
+      } else if (
+        write.outcome === 'not_owed' &&
+        (write.reason === 'session_not_active' ||
+          write.reason === 'call_closed' ||
+          write.reason === 'no_session' ||
+          write.reason === 'unknown') &&
+        (await liveCallHere(input.sessionId))
+      ) {
+        // The store says there is no live call to owe it to, and this
+        // process is holding one open: the record is wrong, not the debt.
+        noteOwedSteerNotStored(input, write.reason);
+      } else if (write.outcome === 'stored') {
+        notStored.delete(input.sessionId);
+      }
       // A newer request cancels older debts of a lower level at the moment
       // it is made (the same level is replaced by the upsert itself): once
       // the protocol is asked for, an ordinary steer for an earlier turn must
       // not be what the model receives.
-      if (id !== null && input.kind === 'safety_protocol') {
+      if (write.outcome === 'stored' && input.kind === 'safety_protocol') {
         await dropOwedSteers(input.sessionId, ['risk_steering'], 'superseded');
       }
     });
@@ -179,6 +278,21 @@ export async function closeOwedAfterMemoryDelivery(
     if (kind === 'safety_protocol') await dropOwedSteers(sessionId, ['risk_steering'], 'superseded');
   } catch (err) {
     console.error(`[owed-steer] could not close the stored copy of a delivered steer:`, err);
+  }
+}
+
+/**
+ * This process delivered the ladder requirement from the copy it held in
+ * memory (the store had no row for it when it looked): a row that landed in
+ * the meantime is the same debt and is closed as injected. Never throws.
+ */
+export async function closeOwedLadderAfterMemoryDelivery(sessionId: string): Promise<void> {
+  if (storeDisabled()) return;
+  try {
+    await settleOwnWrites(sessionId);
+    await markOwedSteersInjected(sessionId, ['risk_check_required']);
+  } catch (err) {
+    console.error(`[owed-steer] could not close the stored copy of a delivered ladder requirement:`, err);
   }
 }
 
@@ -461,15 +575,22 @@ export async function sweepOwedSteers(): Promise<{ closed: number; sessionsOwed:
  * What a typed hand-off needs to know about the call it continues: does the
  * chain hold a safety steer that never reached the model (still owed, or
  * closed as never injected), or a declared monitoring gap?
- *   'none'         nothing of the kind is on record (or migration 154 is not
- *                  applied: nothing was ever recorded)
- *   'unavailable'  not read (unit tests without the store)
+ *   'none'         nothing of the kind is on record
+ *   'unavailable'  not read: unit tests without the store, or migration 154
+ *                  is not applied (nothing was ever recorded; reported on the
+ *                  health strip, and the hand-off decides without it as it
+ *                  did before the store existed)
  *   'unknown'      the read failed or ran out of time: NOT "none"
+ * `anyGap` (the caller passes it only with sideband_gap_enforcement on):
+ * count ANY monitoring gap longer than the vendor's replay as a gap, not
+ * only one on the watch row (a reconnect of a few seconds, a re-attach of
+ * unknown length): speech in it was never transcribed or scored.
  * Never throws.
  */
 export async function readHandoffSteerDebt(
   sessionIds: string[],
   timeoutMs: number,
+  opts: { anyGap?: boolean } = {},
 ): Promise<{ steerNeverInjected: boolean; unmonitoredGap: boolean } | 'none' | 'unknown' | 'unavailable'> {
   if (storeDisabled()) return 'unavailable';
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -483,10 +604,14 @@ export async function readHandoffSteerDebt(
         timer.unref?.();
       }),
     ]);
-    if (debt === null) return 'none';
+    // Migration 154 is not applied: nothing was ever recorded, which is not
+    // the same answer as "nothing is owed" (the health strip says so:
+    // sidebandGapWatch noteGapStoreRead).
+    if (debt === null) return 'unavailable';
     const steerNeverInjected = debt.owed + debt.neverInjected > 0;
-    if (!steerNeverInjected && !debt.unmonitoredGap) return 'none';
-    return { steerNeverInjected, unmonitoredGap: debt.unmonitoredGap };
+    const gap = opts.anyGap === true ? debt.unmonitoredGap || debt.gapOnRecord : debt.unmonitoredGap;
+    if (!steerNeverInjected && !gap) return 'none';
+    return { steerNeverInjected, unmonitoredGap: gap };
   } catch (err) {
     console.error('[owed-steer] could not read the steer debt for a hand-off; it is unknown:', err);
     return 'unknown';

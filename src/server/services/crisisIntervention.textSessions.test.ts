@@ -89,59 +89,77 @@ vi.mock('./sidebandManager.service.js', () => ({
     participantLastSpokeAt: () => 0,
   },
 }));
-vi.mock('../db/harnessState.queries.js', () => ({
-  upsertOwedSteer: vi.fn(async (input: { sessionId: string; kind: string; detail?: Record<string, unknown> }) => {
-    const session = db.sessions.get(input.sessionId);
-    if (!session || session.type !== 'realtime' || session.status !== 'active') return null;
-    const open = table().find((r) => r.session_id === input.sessionId && r.kind === input.kind && r.state === 'owed');
-    if (open) return open.owed_id;
-    const row: Row = {
-      owed_id: String(++db.seq),
-      session_id: input.sessionId,
-      kind: input.kind,
-      detail: input.detail ?? {},
-      state: 'owed',
-      outcome_reason: null,
-      requested_at: Date.now(),
-    };
-    table().push(row);
-    return row.owed_id;
-  }),
-  dropOwedSteers: vi.fn(async (sessionId: string, kinds: string[], reason: string) =>
-    table()
-      .filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed')
-      .map((r) => closed(r, reason)),
-  ),
-  dropOwedSteersOfEndedSession: vi.fn(async (sessionId: string) =>
-    table()
-      .filter((r) => r.session_id === sessionId && r.state === 'owed' && db.sessions.get(sessionId)?.status === 'ended')
-      .map((r) => closed(r, 'call_ended')),
-  ),
-  dropStaleOwedSteers: vi.fn(async (maxAgeSeconds: number) => ({
-    ended: table()
-      .filter((r) => r.state === 'owed' && db.sessions.get(r.session_id)?.status === 'ended')
-      .map((r) => closed(r, 'call_ended')),
-    expired: table()
-      .filter((r) => r.state === 'owed' && Date.now() - r.requested_at > maxAgeSeconds * 1000)
-      .map((r) => closed(r, 'expired')),
-  })),
-  getSessionsWithOwedSteers: vi.fn(async () => [
-    ...new Set(
+// upsertOwedSteerDetailed over the fake upsert below: the store's answer with
+// its reason (db/harnessState.queries OwedSteerWrite).
+const withDetailedUpsert = vi.hoisted(
+  () =>
+    <T extends { upsertOwedSteer: (input: never) => Promise<string | null> }>(fake: T) => ({
+      ...fake,
+      upsertOwedSteerDetailed: async (input: never) => {
+        const id = await fake.upsertOwedSteer(input);
+        return id === null
+          ? { outcome: 'not_owed' as const, id: null, reason: 'not_voice' as const }
+          : { outcome: 'stored' as const, id };
+      },
+    }),
+);
+vi.mock('../db/harnessState.queries.js', () =>
+  withDetailedUpsert({
+    upsertOwedSteer: vi.fn(async (input: { sessionId: string; kind: string; detail?: Record<string, unknown> }) => {
+      const session = db.sessions.get(input.sessionId);
+      if (!session || session.type !== 'realtime' || session.status !== 'active') return null;
+      const open = table().find((r) => r.session_id === input.sessionId && r.kind === input.kind && r.state === 'owed');
+      if (open) return open.owed_id;
+      const row: Row = {
+        owed_id: String(++db.seq),
+        session_id: input.sessionId,
+        kind: input.kind,
+        detail: input.detail ?? {},
+        state: 'owed',
+        outcome_reason: null,
+        requested_at: Date.now(),
+      };
+      table().push(row);
+      return row.owed_id;
+    }),
+    dropOwedSteers: vi.fn(async (sessionId: string, kinds: string[], reason: string) =>
       table()
-        .filter((r) => r.state === 'owed')
-        .map((r) => r.session_id),
+        .filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed')
+        .map((r) => closed(r, reason)),
     ),
-  ]),
-  getSteerDebt: vi.fn(async (ids: string[]) => {
-    const mine = table().filter((r) => ids.includes(r.session_id));
-    return {
-      owed: mine.filter((r) => r.state === 'owed').length,
-      neverInjected: mine.filter((r) => r.state === 'dropped' && r.outcome_reason !== 'superseded').length,
-      unmonitoredGap: false,
-    };
+    dropOwedSteersOfEndedSession: vi.fn(async (sessionId: string) =>
+      table()
+        .filter(
+          (r) => r.session_id === sessionId && r.state === 'owed' && db.sessions.get(sessionId)?.status === 'ended',
+        )
+        .map((r) => closed(r, 'call_ended')),
+    ),
+    dropStaleOwedSteers: vi.fn(async (maxAgeSeconds: number) => ({
+      ended: table()
+        .filter((r) => r.state === 'owed' && db.sessions.get(r.session_id)?.status === 'ended')
+        .map((r) => closed(r, 'call_ended')),
+      expired: table()
+        .filter((r) => r.state === 'owed' && Date.now() - r.requested_at > maxAgeSeconds * 1000)
+        .map((r) => closed(r, 'expired')),
+    })),
+    getSessionsWithOwedSteers: vi.fn(async () => [
+      ...new Set(
+        table()
+          .filter((r) => r.state === 'owed')
+          .map((r) => r.session_id),
+      ),
+    ]),
+    getSteerDebt: vi.fn(async (ids: string[]) => {
+      const mine = table().filter((r) => ids.includes(r.session_id));
+      return {
+        owed: mine.filter((r) => r.state === 'owed').length,
+        neverInjected: mine.filter((r) => r.state === 'dropped' && r.outcome_reason !== 'superseded').length,
+        unmonitoredGap: false,
+      };
+    }),
+    getLadderRequirementEvidence: vi.fn(async () => ({ required: false, delivered: false, deliveredCount: 0 })),
   }),
-  getLadderRequirementEvidence: vi.fn(async () => ({ required: false, delivered: false, deliveredCount: 0 })),
-}));
+);
 
 const { executeGraduatedResponse, maybeRequireRiskCheck } = await import('./crisisIntervention.service.js');
 const owed = await import('./owedSteers.service.js');

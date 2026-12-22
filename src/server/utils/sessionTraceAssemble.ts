@@ -1006,7 +1006,38 @@ function buildDrafts(records: TraceRecords): Built {
         const gap = num(detail.gap_ms);
         extra =
           ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} when declared`}` +
-          `; ${detail.enforced === true ? 'the session was ended as unmonitored' : 'recorded and staff alerted, the call kept running'})`;
+          `; ${
+            detail.enforced === true
+              ? 'the session was ended as unmonitored'
+              : detail.enforcement === 'attempting'
+                ? 'recorded and staff alerted; the server then went to end the session as unmonitored (what became of that is its own entry)'
+                : 'recorded and staff alerted, the call kept running'
+          })`;
+      } else if (kind === 'sideband_gap' && str(row.reason) === 'unmonitored_no_risk') {
+        const gap = num(detail.gap_ms);
+        extra = ` (${gap === null ? 'gap length not recorded' : `no monitoring connection for ${formatDuration(gap / 1000)} when recorded`})`;
+      } else if (
+        kind === 'sideband_gap' &&
+        (str(row.reason) === 'unmonitored_ended' || str(row.reason) === 'unmonitored_end_failed')
+      ) {
+        const attempts = num(detail.attempts);
+        const retry = num(detail.retry_in_s);
+        extra =
+          ` (attempt ${attempts === null ? 'not recorded' : attempts}` +
+          `; on-call page ${detail.page === 'delivered' ? 'delivered' : 'NOT delivered'}` +
+          (str(row.reason) === 'unmonitored_end_failed'
+            ? `; ${retry === null ? 'the server did not try again' : `tried again after ${formatDuration(retry)}`}`
+            : '') +
+          ')';
+      } else if (
+        kind === 'sideband_gap' &&
+        str(row.reason) === 'declared_after_call_finished' &&
+        str(detail.was) !== null
+      ) {
+        extra =
+          str(detail.was) === 'unmonitored_ended'
+            ? ' (what followed that declaration: the session was ended as unmonitored)'
+            : ' (what followed that declaration: an attempt to end the session as unmonitored failed)';
       } else if (kind === 'sideband_gap' && str(row.reason) === 'reattached_after_gap') {
         const gap = num(detail.gap_ms);
         extra =

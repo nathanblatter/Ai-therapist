@@ -73,62 +73,78 @@ vi.mock('./crisisPaging.service.js', () => ({ pageVendorTermination: vi.fn(), pa
 vi.mock('./crisisResources.js', () => ({ emitCrisisResources: vi.fn(), clearCrisisResourceState: vi.fn() }));
 vi.mock('./sessionIntegrity.service.js', () => ({ noteIntegrityEvent: m.noteIntegrityEvent }));
 vi.mock('./sidebandGapWatch.service.js', () => ({ noteSidebandAttached: vi.fn(), noteSidebandCallOver: vi.fn() }));
-vi.mock('../db/harnessState.queries.js', () => ({
-  upsertOwedSteer: vi.fn(async (input: { sessionId: string; kind: Row['kind']; steerText: string }) => {
-    const row: Row = {
-      owed_id: String(++db.seq),
-      session_id: input.sessionId,
-      kind: input.kind,
-      steer_text: input.steerText,
-      detail: {},
-      state: 'owed',
-      outcome_reason: null,
-      attempts: 0,
-      claimed_until: null,
-      requested_at: Date.now(),
-    };
-    table().push(row);
-    return row.owed_id;
+// upsertOwedSteerDetailed over the fake upsert below: the store's answer with
+// its reason (db/harnessState.queries OwedSteerWrite).
+const withDetailedUpsert = vi.hoisted(
+  () =>
+    <T extends { upsertOwedSteer: (input: never) => Promise<string | null> }>(fake: T) => ({
+      ...fake,
+      upsertOwedSteerDetailed: async (input: never) => {
+        const id = await fake.upsertOwedSteer(input);
+        return id === null
+          ? { outcome: 'not_owed' as const, id: null, reason: 'not_voice' as const }
+          : { outcome: 'stored' as const, id };
+      },
+    }),
+);
+vi.mock('../db/harnessState.queries.js', () =>
+  withDetailedUpsert({
+    upsertOwedSteer: vi.fn(async (input: { sessionId: string; kind: Row['kind']; steerText: string }) => {
+      const row: Row = {
+        owed_id: String(++db.seq),
+        session_id: input.sessionId,
+        kind: input.kind,
+        steer_text: input.steerText,
+        detail: {},
+        state: 'owed',
+        outcome_reason: null,
+        attempts: 0,
+        claimed_until: null,
+        requested_at: Date.now(),
+      };
+      table().push(row);
+      return row.owed_id;
+    }),
+    getOpenOwedSteers: vi.fn(async (sessionId: string) =>
+      table()
+        .filter((r) => r.session_id === sessionId && r.state === 'owed')
+        .map(view),
+    ),
+    claimOwedSteer: vi.fn(async (owedId: string, by: string, seconds: number) => {
+      const r = table().find((x) => x.owed_id === owedId);
+      if (!r || r.state !== 'owed' || (r.claimed_until !== null && r.claimed_until > Date.now())) return false;
+      r.claimed_until = Date.now() + seconds * 1000;
+      r.attempts += 1;
+      db.claims.push(by);
+      return true;
+    }),
+    markOwedSteerInjected: vi.fn(async (owedId: string) => {
+      const r = table().find((x) => x.owed_id === owedId);
+      if (!r || r.state !== 'owed') return false;
+      r.state = 'injected';
+      return true;
+    }),
+    markOwedSteersInjected: vi.fn(async (sessionId: string, kinds: string[]) => {
+      const rows = table().filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed');
+      for (const r of rows) r.state = 'injected';
+      return rows.length;
+    }),
+    releaseOwedSteer: vi.fn(async (owedId: string) => {
+      const r = table().find((x) => x.owed_id === owedId);
+      if (r && r.state === 'owed') r.claimed_until = null;
+    }),
+    dropOwedSteers: vi.fn(async (sessionId: string, kinds: string[], reason: string) =>
+      table()
+        .filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed')
+        .map((r) => dropped(r, reason)),
+    ),
+    dropOwedSteerById: vi.fn(async (owedId: string, reason: string) => {
+      const r = table().find((x) => x.owed_id === owedId);
+      return r && r.state === 'owed' ? dropped(r, reason) : null;
+    }),
+    getLadderRequirementEvidence: vi.fn(async () => ({ required: false, delivered: false, deliveredCount: 0 })),
   }),
-  getOpenOwedSteers: vi.fn(async (sessionId: string) =>
-    table()
-      .filter((r) => r.session_id === sessionId && r.state === 'owed')
-      .map(view),
-  ),
-  claimOwedSteer: vi.fn(async (owedId: string, by: string, seconds: number) => {
-    const r = table().find((x) => x.owed_id === owedId);
-    if (!r || r.state !== 'owed' || (r.claimed_until !== null && r.claimed_until > Date.now())) return false;
-    r.claimed_until = Date.now() + seconds * 1000;
-    r.attempts += 1;
-    db.claims.push(by);
-    return true;
-  }),
-  markOwedSteerInjected: vi.fn(async (owedId: string) => {
-    const r = table().find((x) => x.owed_id === owedId);
-    if (!r || r.state !== 'owed') return false;
-    r.state = 'injected';
-    return true;
-  }),
-  markOwedSteersInjected: vi.fn(async (sessionId: string, kinds: string[]) => {
-    const rows = table().filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed');
-    for (const r of rows) r.state = 'injected';
-    return rows.length;
-  }),
-  releaseOwedSteer: vi.fn(async (owedId: string) => {
-    const r = table().find((x) => x.owed_id === owedId);
-    if (r && r.state === 'owed') r.claimed_until = null;
-  }),
-  dropOwedSteers: vi.fn(async (sessionId: string, kinds: string[], reason: string) =>
-    table()
-      .filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed')
-      .map((r) => dropped(r, reason)),
-  ),
-  dropOwedSteerById: vi.fn(async (owedId: string, reason: string) => {
-    const r = table().find((x) => x.owed_id === owedId);
-    return r && r.state === 'owed' ? dropped(r, reason) : null;
-  }),
-  getLadderRequirementEvidence: vi.fn(async () => ({ required: false, delivered: false, deliveredCount: 0 })),
-}));
+);
 
 import { sidebandManager } from './sidebandManager.service.js';
 import { _owedSteersInTests } from './owedSteers.service.js';

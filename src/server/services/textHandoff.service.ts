@@ -82,7 +82,9 @@ import {
   readScreeningFloor,
   screeningFloorApplies,
   type ScreeningEvidenceKind,
+  screeningFloorEnabled,
 } from './screeningFloor.js';
+import { readVendorCloseClass, vendorCutIsRiskSignal } from './vendorCutEvidence.js';
 import { hasUnresolvedUnknownTurn, readCutCallScoring, unknownTurnFloorOn } from './unknownTurnFloor.js';
 import { sidebandGapEnforcementOn } from './harnessStateSwitches.js';
 import { readHandoffSteerDebt } from './owedSteers.service.js';
@@ -389,6 +391,9 @@ export interface PrepareHandoffInput {
   /** The voice session the vendor just ended. */
   continuedFrom: string;
   reason: HandoffReason;
+  /** Set by the server when its own record of the cut replaced the reason
+   *  the browser gave (serverCutReason): what the browser said. Recorded. */
+  clientReason?: HandoffReason;
   canAccess: SessionAccessCheck;
   crisisContact?: RecoveryCrisisContact | null;
   /** Whether this deployment has a voice mode to go back to. */
@@ -402,6 +407,44 @@ export interface PreparedHandoff {
   /** Steering for the model, with the seeded transcript; null when there was
    *  no transcript to carry. */
   guidance: string | null;
+}
+
+/**
+ * The reason the hand-off is decided on, when the browser says `expired`
+ * (audit 484 recount 3, row 25 residual 2). Only with
+ * system_config.vendor_cut_screening_floor on (answered from memory; off:
+ * the browser's reason, nothing read):
+ *   - the server holds the vendor's close of that call as its content
+ *     filter's, or as one it does not recognise (vendorCutEvidence
+ *     readVendorCloseClass): the server's record decides, the reason is
+ *     `content`;
+ *   - the server's record could not be read: `content` too. Not knowing how
+ *     the call ended is not "it reached the time limit";
+ *   - the server holds no such close (it saw the call end another way, or
+ *     both stored records were read and show none): the browser's `expired`
+ *     stands.
+ * A browser that says `content` is never overridden: that is the cautious
+ * side already. Never throws.
+ */
+async function serverCutReason(continuedFrom: string, reason: HandoffReason): Promise<HandoffReason> {
+  if (reason !== 'expired') return reason;
+  try {
+    if (!(await screeningFloorEnabled())) return reason;
+    const held = await readVendorCloseClass(continuedFrom);
+    if (held === null) return reason;
+    if (held !== 'unreadable' && !vendorCutIsRiskSignal(held)) return reason;
+    log.warn(
+      `[handoff] the browser gave 'expired' for ${continuedFrom.substring(0, 12)}..., ` +
+        (held === 'unreadable'
+          ? "and the server's record of how the call ended could not be read"
+          : `and the server holds the vendor's close as a ${held === 'safety' ? 'content-filter' : 'unrecognised'} close`) +
+        "; decided as 'content' (vendor_cut_screening_floor is on)",
+    );
+    return 'content';
+  } catch (err) {
+    log.error({ err }, `[handoff] could not check the reason given for ${continuedFrom.substring(0, 12)}...`);
+    return reason;
+  }
 }
 
 /**
@@ -421,6 +464,15 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
   const chain = await resolveIncidentChain(continuedFrom, input.canAccess);
   if (chain.length === 0) return null;
   const seededFrom = chain.map((row) => row.session_id);
+
+  // Why the call ended is the BROWSER's word (audit 484 recount 3, row 25):
+  // one that says `expired` for a call the vendor's filter cut would skip the
+  // screening floor and get the time-limit wording. With
+  // system_config.vendor_cut_screening_floor on, the server's own record of
+  // the vendor's close decides (serverCutReason). With it off nothing is
+  // read and the reason is the browser's, as before.
+  const reason = await serverCutReason(continuedFrom, input.reason);
+  const decided = reason === input.reason ? input : { ...input, reason, clientReason: input.reason };
 
   // The unknown-turn floor (services/unknownTurnFloor.ts, harness PRD S5),
   // off unless switched on. Answered from memory (no database read, nothing
@@ -488,7 +540,10 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
   // never "none". With the switch off the read is off the hand-off's path
   // and nothing below it differs.
   if (sidebandGapEnforcementOn()) {
-    const debt = await readHandoffSteerDebt(seededFrom, HANDOFF_RISK_READ_TIMEOUT_MS);
+    // With the switch on, ANY gap longer than the vendor's replay counts
+    // (audit 484 recount 3, row 18 residual 3): what was said in it was
+    // never scored and cannot be scored later.
+    const debt = await readHandoffSteerDebt(seededFrom, HANDOFF_RISK_READ_TIMEOUT_MS, { anyGap: true });
     if (debt !== 'none' && debt !== 'unavailable') {
       noteIncompleteHandoffRead(input.chatSessionId, continuedFrom, handoffDebtReason(debt));
       if (call.severity !== 'high' && call.severity !== 'unknown') {
@@ -513,7 +568,7 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
   // screening the participant is worded and flagged as medium, not as "no
   // risk". Read only where it could change something.
   let screeningFloor: ScreeningEvidenceKind[] | null = null;
-  if (input.reason === 'content' && call.severity === 'none') {
+  if (decided.reason === 'content' && call.severity === 'none') {
     const floor = await readScreeningFloor(continuedFrom);
     if (floor.enabled && screeningFloorApplies(floor)) {
       screeningFloor = floor.kinds;
@@ -531,7 +586,7 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
     participant = maxPeak({ severity: 'unknown', riskScore: null }, call);
   }
 
-  return await applyHandoff(input, {
+  return await applyHandoff(decided, {
     seededFrom,
     call,
     participant,
@@ -638,7 +693,10 @@ async function recordClientHandoffFallbackOnce(input: ClientFallbackInput): Prom
  *  hold the in-process state. Shared by the chat start and the browser's
  *  fallback. */
 async function applyHandoff(
-  input: Pick<PrepareHandoffInput, 'chatSessionId' | 'continuedFrom' | 'reason' | 'crisisContact' | 'voiceEnabled'>,
+  input: Pick<
+    PrepareHandoffInput,
+    'chatSessionId' | 'continuedFrom' | 'reason' | 'clientReason' | 'crisisContact' | 'voiceEnabled'
+  >,
   facts: {
     seededFrom: string[];
     call: Peak;
@@ -694,6 +752,7 @@ async function applyHandoff(
     scoringSettled: scored,
     source,
     ...(screeningFloor ? { screeningFloor } : {}),
+    ...(input.clientReason ? { clientReason: input.clientReason, reasonDecidedBy: 'server_cut_record' } : {}),
   };
   await Promise.all([
     insertHandoffLink(chatSessionId, {

@@ -12,6 +12,7 @@ const m = vi.hoisted(() => ({
   supersedeOwedSteers: vi.fn(),
   deliverOwedSteers: vi.fn(),
   closeOwedAfterMemoryDelivery: vi.fn(),
+  closeOwedLadderAfterMemoryDelivery: vi.fn(),
   sideband: {
     callFinished: vi.fn(() => false),
     getActiveConnections: vi.fn(() => [] as string[]),
@@ -44,6 +45,7 @@ vi.mock('./owedSteers.service.js', () => ({
   supersedeOwedSteers: m.supersedeOwedSteers,
   deliverOwedSteers: m.deliverOwedSteers,
   closeOwedAfterMemoryDelivery: m.closeOwedAfterMemoryDelivery,
+  closeOwedLadderAfterMemoryDelivery: m.closeOwedLadderAfterMemoryDelivery,
 }));
 vi.mock('../utils/sessionHelpers.js', () => ({
   getSystemConfig: m.getSystemConfig,
@@ -64,6 +66,9 @@ const {
   steeringGuidance,
   SAFETY_PROTOCOL_GUIDANCE,
   RISK_CHECK_REQUIRED_GUIDANCE,
+  sessionsWithHeldSteer,
+  clearSteeringState,
+  _pendingLadderCountForTests,
 } = await import('./crisisIntervention.service.js');
 const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
 
@@ -485,5 +490,183 @@ describe('delivering what is owed when a sideband opens', () => {
 
   it('the requirement text is the one the pipeline composed', () => {
     expect(RISK_CHECK_REQUIRED_GUIDANCE).toContain('begin the ladder');
+  });
+});
+
+// Audit 484 recount 3, path 16 (row 18 residual 4): the stored row of a debt
+// is written in the background and can fail. A steer whose injection THREW,
+// and the ladder requirement, had no other copy: in a database outage they
+// were gone. Each now has a copy in this process, as a steer held for a
+// socket that was not open always had.
+describe('a memory copy for the debts that had none', () => {
+  const ladderRow = () => ({
+    owed_id: '9',
+    session_id: 's',
+    kind: 'risk_check_required',
+    steer_text: 't',
+    detail: {},
+    attempts: 0,
+    requested_at: new Date(),
+    age_ms: 0,
+  });
+  const noStore = () => m.deliverOwedSteers.mockResolvedValue('unavailable');
+  const texts = () => m.sideband.tryInject.mock.calls.map((c) => c[2] as string);
+
+  it('a risk steer whose injection threw: held here, and delivered from here when the store has nothing', async () => {
+    const id = fresh();
+    m.sideband.injectMessage.mockRejectedValue(new Error('socket is not open'));
+    expect(await maybeSteerSession(id, 55, 'medium')).toBe(false);
+    // Owed on the record as before, with the same facts.
+    expect(m.oweSteer).toHaveBeenCalledTimes(1);
+    expect(m.oweSteer.mock.calls[0][0]).toMatchObject({ sessionId: id, kind: 'risk_steering' });
+    expect(sessionsWithHeldSteer()).toContain(id);
+    // The stored row never landed (database outage): the sweep still delivers.
+    noStore();
+    expect(await deliverPendingSteer(id, 'sweep')).toBe(true);
+    expect(m.sideband.tryInject).toHaveBeenCalledTimes(1);
+    expect(m.sideband.tryInject.mock.calls[0]).toEqual([id, 'system', m.oweSteer.mock.calls[0][0].steerText, false]);
+    expect(sessionsWithHeldSteer()).not.toContain(id);
+  });
+
+  it('the safety protocol whose injection threw: the same, at the protocol rank', async () => {
+    const id = fresh();
+    m.sideband.getActiveConnections.mockReturnValue([id]);
+    m.sideband.injectMessage.mockRejectedValue(new Error('socket is not open'));
+    await executeGraduatedResponse(id, 'high', 92);
+    await _settleBackgroundForTests();
+    const owed = m.oweSteer.mock.calls.map((c) => c[0]).find((o) => o.kind === 'safety_protocol');
+    expect(owed).toMatchObject({ sessionId: id, steerText: SAFETY_PROTOCOL_GUIDANCE });
+    expect(sessionsWithHeldSteer()).toContain(id);
+    noStore();
+    expect(await deliverPendingSteer(id, 'sweep')).toBe(true);
+    expect(texts()).toContain(SAFETY_PROTOCOL_GUIDANCE);
+    expect(m.logInterventionAction).toHaveBeenCalledWith(
+      id,
+      'safety_protocol',
+      expect.objectContaining({ delivered: true, deliveredOn: 'sweep' }),
+    );
+  });
+
+  it('a held copy that cannot be sent is KEPT and tried again (it used to be dropped after one attempt)', async () => {
+    const id = fresh();
+    m.sideband.isConnected.mockReturnValue(false);
+    await maybeSteerSession(id, 55, 'medium');
+    m.sideband.isConnected.mockReturnValue(true);
+    noStore();
+    m.logInterventionAction.mockClear();
+    m.sideband.tryInject.mockResolvedValue(false);
+    expect(await deliverPendingSteer(id, 'sweep')).toBe(false);
+    expect(await deliverPendingSteer(id, 'sweep')).toBe(false);
+    expect(sessionsWithHeldSteer()).toContain(id);
+    // The failure is on record once, not once per sweep.
+    expect(m.logInterventionAction.mock.calls.filter((c) => c[2].delivered === false)).toHaveLength(1);
+    m.sideband.tryInject.mockResolvedValue(true);
+    expect(await deliverPendingSteer(id, 'sweep')).toBe(true);
+    expect(sessionsWithHeldSteer()).not.toContain(id);
+    expect(m.logInterventionAction).toHaveBeenCalledWith(
+      id,
+      'risk_steering',
+      expect.objectContaining({ delivered: true, deliveredOn: 'sweep' }),
+    );
+  });
+
+  describe('the ladder requirement', () => {
+    const oweLadder = async (id: string) => {
+      m.sideband.tryInject.mockResolvedValue(false);
+      await maybeRequireRiskCheck(id, 60, 'medium', 'realtime');
+      m.sideband.tryInject.mockClear();
+      m.sideband.tryInject.mockResolvedValue(true);
+      m.logInterventionAction.mockClear();
+    };
+
+    it('not injected: owed on the record AND held here', async () => {
+      const id = fresh();
+      await oweLadder(id);
+      expect(m.oweSteer).toHaveBeenCalledWith(expect.objectContaining({ sessionId: id, kind: 'risk_check_required' }));
+      expect(sessionsWithHeldSteer()).toContain(id);
+    });
+
+    it('the store has no row for it (its write was lost, or the store is not there): sent from the held copy', async () => {
+      for (const store of ['unavailable', { delivered: [], stillOwed: [], hadRows: false }] as const) {
+        const id = fresh();
+        await oweLadder(id);
+        m.deliverOwedSteers.mockResolvedValue(store);
+        await deliverPendingSteer(id, 'sweep');
+        expect(m.sideband.tryInject).toHaveBeenCalledTimes(1);
+        expect(m.sideband.tryInject.mock.calls[0]).toEqual([
+          id,
+          'system',
+          m.oweSteer.mock.calls.at(-1)![0].steerText,
+          false,
+        ]);
+        expect(m.logInterventionAction).toHaveBeenCalledWith(
+          id,
+          'risk_steering',
+          expect.objectContaining({ trigger: 'risk_check_required', delivered: true, deliveredOn: 'sweep' }),
+        );
+        // A row that landed late is the same debt: closed, not sent again.
+        expect(m.closeOwedLadderAfterMemoryDelivery).toHaveBeenCalledWith(id);
+        expect(sessionsWithHeldSteer()).not.toContain(id);
+        // Its window started when it was injected: not asked again inside it.
+        m.sideband.tryInject.mockClear();
+        await maybeRequireRiskCheck(id, 60, 'medium', 'realtime');
+        expect(m.sideband.tryInject).not.toHaveBeenCalled();
+      }
+    });
+
+    it('the store HAS the row: the row is what is delivered, the held copy is never sent on top of it', async () => {
+      const id = fresh();
+      await oweLadder(id);
+      m.deliverOwedSteers.mockResolvedValue({ delivered: [ladderRow()], stillOwed: [], hadRows: true });
+      await deliverPendingSteer(id, 'sweep');
+      expect(m.sideband.tryInject).not.toHaveBeenCalled();
+      expect(m.closeOwedLadderAfterMemoryDelivery).not.toHaveBeenCalled();
+      expect(sessionsWithHeldSteer()).not.toContain(id);
+    });
+
+    it('the store still owes the row (this instance could not send it): the held copy is not sent either, and is kept', async () => {
+      const id = fresh();
+      await oweLadder(id);
+      m.deliverOwedSteers.mockResolvedValue({ delivered: [], stillOwed: [ladderRow()], hadRows: true });
+      await deliverPendingSteer(id, 'sweep');
+      expect(m.sideband.tryInject).not.toHaveBeenCalled();
+      expect(sessionsWithHeldSteer()).toContain(id);
+    });
+
+    it('the ladder has moved on since: the held copy is dropped, not sent', async () => {
+      const id = fresh();
+      await oweLadder(id);
+      m.getRiskCheckSteps.mockResolvedValue([{ step: 'ideation', risk_band: 'high' }]);
+      noStore();
+      await deliverPendingSteer(id, 'sweep');
+      expect(m.sideband.tryInject).not.toHaveBeenCalled();
+      expect(sessionsWithHeldSteer()).not.toContain(id);
+    });
+
+    it('no open sideband here, or an injection that fails: kept for the next attempt', async () => {
+      const id = fresh();
+      await oweLadder(id);
+      noStore();
+      m.sideband.isConnected.mockReturnValue(false);
+      await deliverPendingSteer(id, 'sweep');
+      expect(m.sideband.tryInject).not.toHaveBeenCalled();
+      expect(sessionsWithHeldSteer()).toContain(id);
+      m.sideband.isConnected.mockReturnValue(true);
+      m.sideband.tryInject.mockResolvedValue(false);
+      await deliverPendingSteer(id, 'sweep');
+      expect(sessionsWithHeldSteer()).toContain(id);
+      m.sideband.tryInject.mockResolvedValue(true);
+      await deliverPendingSteer(id, 'sweep');
+      expect(sessionsWithHeldSteer()).not.toContain(id);
+    });
+
+    it('the session is cleaned up: no copy is left behind', async () => {
+      const id = fresh();
+      await oweLadder(id);
+      const before = _pendingLadderCountForTests();
+      clearSteeringState(id);
+      expect(_pendingLadderCountForTests()).toBe(before - 1);
+      expect(sessionsWithHeldSteer()).not.toContain(id);
+    });
   });
 });

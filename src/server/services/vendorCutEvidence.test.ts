@@ -8,6 +8,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const m = vi.hoisted(() => ({
   insertVendorCutEvidence: vi.fn(),
   getVendorCutEvidence: vi.fn(),
+  getVendorCloseClass: vi.fn(),
+  getSidebandCloseReason: vi.fn(),
   screeningFloorEnabled: vi.fn(),
 }));
 const logged = vi.hoisted(() => ({ warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() }));
@@ -15,14 +17,19 @@ vi.mock('../utils/logger.js', () => ({ createLogger: () => logged }));
 vi.mock('../db/vendorCutEvidence.queries.js', () => ({
   insertVendorCutEvidence: m.insertVendorCutEvidence,
   getVendorCutEvidence: m.getVendorCutEvidence,
+  getVendorCloseClass: m.getVendorCloseClass,
   isVendorCutEvidenceMissing: (err: unknown) => (err as { code?: string } | null)?.code === '42P01',
 }));
+vi.mock('../db/harnessState.queries.js', () => ({ getSidebandCloseReason: m.getSidebandCloseReason }));
 vi.mock('./screeningFloor.js', () => ({ screeningFloorEnabled: m.screeningFloorEnabled }));
 
 import {
   classifyVendorClose,
   lostVendorCutEvidenceWrites,
   readStoredVendorCut,
+  readVendorCloseClass,
+  noteVendorCloseSeen,
+  _resetVendorCloseClassesForTests,
   recordVendorCut,
   safeCloseReason,
   unrecognisedCloseIsSafetyCut,
@@ -48,6 +55,9 @@ beforeEach(() => {
   _recordVendorCutEvidenceInTests(true);
   m.insertVendorCutEvidence.mockResolvedValue(undefined);
   m.getVendorCutEvidence.mockResolvedValue(null);
+  m.getVendorCloseClass.mockResolvedValue(null);
+  m.getSidebandCloseReason.mockResolvedValue(null);
+  _resetVendorCloseClassesForTests();
   m.screeningFloorEnabled.mockResolvedValue(false);
 });
 afterEach(() => {
@@ -238,5 +248,75 @@ describe('a close with a reason the app does not recognise', () => {
   it('a switch that cannot be read: as before (never throws)', async () => {
     m.screeningFloorEnabled.mockRejectedValue(new Error('boom'));
     expect(await unrecognisedCloseIsSafetyCut('live_session_A', 'policy_v2')).toBe(false);
+  });
+});
+
+// Audit 484 recount 3, row 25 residual 2: what the SERVER holds of how the
+// vendor closed a call, for a hand-off whose browser says the call expired.
+describe("the server's record of the vendor's close", () => {
+  it('a close this process saw is answered from memory, whatever its class, with no read', async () => {
+    noteVendorCloseSeen('s-content', 'content');
+    noteVendorCloseSeen('s-odd', 'some_new_reason');
+    noteVendorCloseSeen('s-limit', [...NOT_SAFETY_CLOSE_REASONS][0]);
+    expect(await readVendorCloseClass('s-content')).toBe('safety');
+    expect(await readVendorCloseClass('s-odd')).toBe('unknown');
+    expect(await readVendorCloseClass('s-limit')).toBe('not_safety');
+    expect(m.getVendorCloseClass).not.toHaveBeenCalled();
+    expect(m.getSidebandCloseReason).not.toHaveBeenCalled();
+  });
+
+  it('the newest close this process saw is the one held', async () => {
+    noteVendorCloseSeen('s1', 'content');
+    noteVendorCloseSeen('s1', [...NOT_SAFETY_CLOSE_REASONS][0]);
+    expect(await readVendorCloseClass('s1')).toBe('not_safety');
+  });
+
+  it('another instance saw it: the stored close row answers', async () => {
+    m.getVendorCloseClass.mockResolvedValue('unknown');
+    expect(await readVendorCloseClass('s-elsewhere')).toBe('unknown');
+    expect(m.getVendorCloseClass).toHaveBeenCalledWith('s-elsewhere');
+  });
+
+  it('the close after a filter error has no stored evidence row: the watch row says the vendor closed it for content', async () => {
+    m.getSidebandCloseReason.mockResolvedValue('vendor_content_close');
+    expect(await readVendorCloseClass('s-elsewhere')).toBe('safety');
+  });
+
+  it.each([null, 'ended', 'vendor_closed', 'call_over'])(
+    'both records read, the call finished another way (%s): the server holds no cut',
+    async (closed) => {
+      m.getSidebandCloseReason.mockResolvedValue(closed);
+      expect(await readVendorCloseClass('s-elsewhere')).toBeNull();
+    },
+  );
+
+  it('the watch row cannot be read (or migration 154 is not applied): unreadable, never "no cut"', async () => {
+    m.getSidebandCloseReason.mockResolvedValue('unreadable');
+    expect(await readVendorCloseClass('s-elsewhere')).toBe('unreadable');
+    // A stored close that WAS read still answers.
+    m.getVendorCloseClass.mockResolvedValue('safety');
+    expect(await readVendorCloseClass('s-elsewhere')).toBe('safety');
+  });
+
+  it('the evidence read fails (or migration 152 is not applied): unreadable', async () => {
+    m.getVendorCloseClass.mockRejectedValue(Object.assign(new Error('no table'), { code: '42P01' }));
+    m.getSidebandCloseReason.mockResolvedValue('vendor_content_close');
+    expect(await readVendorCloseClass('s-elsewhere')).toBe('unreadable');
+  });
+
+  it('a read that never answers is unreadable after the bound', async () => {
+    vi.useFakeTimers();
+    m.getVendorCloseClass.mockReturnValue(new Promise(() => undefined));
+    let answer: unknown = 'pending';
+    void readVendorCloseClass('s-elsewhere').then((v) => (answer = v));
+    await vi.advanceTimersByTimeAsync(CUT_EVIDENCE_READ_TIMEOUT_MS - 20);
+    expect(answer).toBe('pending');
+    await vi.advanceTimersByTimeAsync(40);
+    expect(answer).toBe('unreadable');
+  });
+
+  it('remembering a close never throws, and the memory is bounded', () => {
+    for (let i = 0; i < 1100; i++) noteVendorCloseSeen(`s-${i}`, 'content');
+    expect(() => noteVendorCloseSeen('s-x', { not: 'a string' })).not.toThrow();
   });
 });

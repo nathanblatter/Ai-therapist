@@ -10,7 +10,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // cannot be shared between files).
 const debt = vi.hoisted(() => ({
   sidebandGapEnforcementOn: vi.fn(() => false),
-  readHandoffSteerDebt: vi.fn(async (_sessionIds: string[], _timeoutMs: number): Promise<unknown> => 'none'),
+  readHandoffSteerDebt: vi.fn(
+    async (_sessionIds: string[], _timeoutMs: number, _opts?: { anyGap?: boolean }): Promise<unknown> => 'none',
+  ),
 }));
 vi.mock('./harnessStateSwitches.js', () => ({ sidebandGapEnforcementOn: debt.sidebandGapEnforcementOn }));
 vi.mock('./owedSteers.service.js', () => ({ readHandoffSteerDebt: debt.readHandoffSteerDebt }));
@@ -206,6 +208,14 @@ describe('switch OFF: the hand-off is decided as before', () => {
     expect(owed).toEqual(plain);
   });
 
+  it('the read is the one it was: no wider gap reading with the switch off', async () => {
+    arrange({ peak: { severity: 'none', riskScore: null } });
+    await start();
+    await flush();
+    expect(debt.readHandoffSteerDebt).toHaveBeenCalledTimes(1);
+    expect(debt.readHandoffSteerDebt.mock.calls[0]).toHaveLength(2);
+  });
+
   it('the debt is still RECORDED on the call (staff-facing, off the hand-off path)', async () => {
     arrange({ peak: { severity: 'none', riskScore: null } });
     debt.readHandoffSteerDebt.mockResolvedValue(OWED);
@@ -281,6 +291,12 @@ describe('switch ON: "steer owed and never injected" is a fact in the decision',
     debt.readHandoffSteerDebt.mockResolvedValue(OWED);
     const result = await start();
     expect(result!.payload).toMatchObject({ kind: 'crisis', severity: 'high' });
+  });
+
+  it('asks for ANY gap longer than the replay (a reconnect gap, a re-attach of unknown length), not only a declared one', async () => {
+    arrange({ peak: { severity: 'none', riskScore: null } });
+    await start();
+    expect(debt.readHandoffSteerDebt.mock.calls[0][2]).toEqual({ anyGap: true });
   });
 
   it('the store is not there (migration 154 not applied): decided as with the switch off', async () => {

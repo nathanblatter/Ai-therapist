@@ -66,6 +66,7 @@ import {
 } from '../utils/safetySwitches.js';
 import { RISK_BANDS } from '../../shared/riskBands.js';
 import { isUnknownAssessment, type AssessmentStatus } from '../../shared/sessionIntegrity.js';
+import { sidebandGapEnforcementOn } from './harnessStateSwitches.js';
 
 const log = createLogger('unknownTurnFloor');
 
@@ -501,7 +502,18 @@ export async function hasUnresolvedUnknownTurn(
     return await boundedRead(
       (async () => {
         const { hasFlooredUnknownTurn } = await import('../db/unknownTurns.queries.js');
-        return hasFlooredUnknownTurn(sessionIds, userId, since);
+        // With sideband_gap_enforcement on (answered from memory), a
+        // monitoring gap longer than the vendor's replay is an unknown turn
+        // that can never be re-scored (audit 484 recount 3, row 18): what
+        // was said in it was not transcribed. Read alongside, inside the
+        // same bound; a failed read is unknown, as below.
+        if (!sidebandGapEnforcementOn()) return hasFlooredUnknownTurn(sessionIds, userId, since);
+        const { hasMonitoringGapOnRecord } = await import('../db/harnessState.queries.js');
+        const [floored, gap] = await Promise.all([
+          hasFlooredUnknownTurn(sessionIds, userId, since),
+          hasMonitoringGapOnRecord(sessionIds, userId, since),
+        ]);
+        return floored || gap;
       })(),
       UNKNOWN_TURN_READ_TIMEOUT_MS,
       'the unknown-turn read',
