@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
+  _recordCrisisResourceEmitsInTests,
   emitCrisisResources,
   hasEmittedHighRiskResources,
   hasEmittedRiskResources,
@@ -8,6 +9,11 @@ import {
   CRISIS_RESOURCE_DEDUPE_MS,
   CRISIS_RESOURCE_JOIN_REPLAY_MS,
 } from './crisisResources.js';
+
+import { _settleBackgroundForTests } from '../utils/backgroundWork.js';
+
+const insertCrisisResourceEmit = vi.hoisted(() => vi.fn());
+vi.mock('../db/sessionTrace.queries.js', () => ({ insertCrisisResourceEmit }));
 
 // The participant-facing crisis resource card event (ai-therapist-293).
 const emit = vi.fn();
@@ -196,5 +202,64 @@ describe('the medium card', () => {
     emitCrisisResources('chat_b', { reason: 'medium_risk', severity: 'medium', riskScore: 55 }, 1_100);
     expect(noteParticipantJoined('chat_b', send, 2_000)).toBe(true);
     expect(send).toHaveBeenLastCalledWith('session:crisis-emergency', expect.objectContaining({ severity: 'high' }));
+  });
+});
+
+// The card send is recorded for the session trace (harness S1, migration 149).
+describe('the record of the card sent (crisis_resource_emits)', () => {
+  beforeEach(() => {
+    insertCrisisResourceEmit.mockResolvedValue(true);
+    _recordCrisisResourceEmitsInTests(true);
+  });
+  afterEach(() => _recordCrisisResourceEmitsInTests(false));
+
+  it('a card that is sent is recorded after the emit, as it was sent', async () => {
+    emitCrisisResources('live_1', { reason: 'high_risk', severity: 'high', riskScore: 88.4 }, 1_000);
+    expect(emit).toHaveBeenCalledTimes(1);
+    await _settleBackgroundForTests();
+    expect(insertCrisisResourceEmit).toHaveBeenCalledTimes(1);
+    expect(insertCrisisResourceEmit).toHaveBeenCalledWith({
+      sessionId: 'live_1',
+      reason: 'high_risk',
+      severity: 'high',
+      riskScore: 88,
+      delivery: 'room_emit',
+    });
+  });
+
+  it('a repeat that is dropped is not recorded: only cards that went out are', async () => {
+    emitCrisisResources('live_1', { reason: 'vendor_moderation_stop' }, 1_000);
+    emitCrisisResources('live_1', { reason: 'vendor_cut' }, 1_500);
+    await _settleBackgroundForTests();
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(insertCrisisResourceEmit).toHaveBeenCalledTimes(1);
+    expect(insertCrisisResourceEmit).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: 'vendor_moderation_stop', severity: null, riskScore: null }),
+    );
+  });
+
+  it('a card replayed to a participant who joined late is recorded as a replay', async () => {
+    emitCrisisResources('live_1', { reason: 'high_risk', severity: 'high', riskScore: 90 }, 1_000);
+    const send = vi.fn();
+    expect(noteParticipantJoined('live_1', send, 2_000)).toBe(true);
+    await _settleBackgroundForTests();
+    expect(insertCrisisResourceEmit.mock.calls.map((c) => c[0].delivery)).toEqual(['room_emit', 'replayed_on_join']);
+  });
+
+  it('a record that fails does not undo or break the send', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    insertCrisisResourceEmit.mockRejectedValue(new Error('db down'));
+    expect(emitCrisisResources('live_1', { reason: 'high_risk', severity: 'high', riskScore: 88 }, 1_000)).toBe(true);
+    await _settleBackgroundForTests();
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveBeenCalled();
+    errors.mockRestore();
+  });
+
+  it('nothing is written from a test that did not ask for it', async () => {
+    _recordCrisisResourceEmitsInTests(false);
+    emitCrisisResources('live_1', { reason: 'high_risk', severity: 'high', riskScore: 88 }, 1_000);
+    await _settleBackgroundForTests();
+    expect(insertCrisisResourceEmit).not.toHaveBeenCalled();
   });
 });
