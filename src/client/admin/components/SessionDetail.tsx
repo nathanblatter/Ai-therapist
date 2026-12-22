@@ -29,6 +29,7 @@ import RiskTimeline from './RiskTimeline';
 import SessionIntegrityPanel from './SessionIntegrityPanel';
 import SessionTrace from './SessionTrace';
 import SessionCrisisEvents from './SessionCrisisEvents';
+import CrisisCardDelivery from './CrisisCardDelivery';
 import SessionHandoffLinks from './SessionHandoffLinks';
 import SessionConfigRecord from './SessionConfigRecord';
 import RiskCheckLadder from './RiskCheckLadder';
@@ -1049,6 +1050,8 @@ export default function SessionDetail({
 
           {/* Crisis events for this session with the WP2 adjudication widget */}
           {panelsReady && <SessionCrisisEvents sessionId={sessionId} />}
+          {/* Was the crisis card code sent actually on the participant's screen? */}
+          {panelsReady && <CrisisCardDelivery sessionId={sessionId} />}
 
           {/* Text hand-off links: voice call -> vendor cut -> typed chat (356) */}
           {panelsReady && <SessionHandoffLinks sessionId={sessionId} />}

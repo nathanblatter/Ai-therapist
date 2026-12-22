@@ -487,7 +487,8 @@ describe('story: a voice call at high risk, the page delivered', () => {
       [
         'participant turn 2 scored 80 (high) by the assessor (woken by the moderation screen)',
         'high flag raised by code',
-        'crisis card sent to the browser',
+        // A row from before migration 153: sent, and nothing says it was shown.
+        'crisis card sent to the browser: display not recorded',
         'on-call paged, page delivered',
         'safety steer delivered to the model',
         'ended: Handed to a person: the participant pressed End',
@@ -1238,10 +1239,11 @@ describe('story: no version record, and participant turns with no risk row', () 
     const cards = t.events.filter((e) => e.kind === 'crisis_card_sent');
     expect(cards.map((e) => e.summary)).toEqual([
       "Crisis card (988, text line, 911) sent to the participant's browser: a voice turn scored medium " +
-        '(the voice medium card; the call continues). Sent, not confirmed shown: the browser does not acknowledge it.',
+        '(the voice medium card; the call continues). Sent. Whether it was shown is not recorded for this row ' +
+        '(written before display confirmation, or as a legacy replay).',
       'Crisis card (988, text line, 911) sent again when the participant joined: a voice turn could not be ' +
         'risk-assessed and is handled as medium, not a score (the voice medium card; the call continues). ' +
-        'Sent, not confirmed shown: the browser does not acknowledge it.',
+        'Sent. Whether it was shown is not recorded for this row (written before display confirmation, or as a legacy replay).',
     ]);
     expect(cards.map((e) => e.detail.reason)).toEqual(['voice_medium_risk', 'voice_unknown_turn']);
     expectEverySourceNamed(t.events);
@@ -1725,5 +1727,134 @@ describe('ordering', () => {
       draft({ id: 'gap-of-gap', atMs: null, clock: 'none', anchor: 'gap', rank: 4 }),
     ];
     expect(order(drafts)).toEqual(['therapy_sessions:s1:start', 'no-config', 'turn', 'gap', 'gap-of-gap', 'next']);
+  });
+});
+
+// Harness PRD wave 3 (audit rows 1 and 2): "sent" is not "shown". The trace
+// says which of the three it knows: shown at a time, not confirmed shown, or
+// (before migration 153) that display is not recorded.
+describe('the crisis card: sent, shown at <time>, or not confirmed shown', () => {
+  const S = 'sess_card_delivery';
+  const KEY = '0b0f2a52-6f0e-4d2a-9d55-3f1f5a8f1c11';
+  const story = (over: Row) => {
+    const said = user(S, 10, 'I am going to kill myself tonight');
+    return assembleSessionTrace(
+      records([session(S, { messages: [said] })], {
+        riskRows: readOk([risk(said, 90)]),
+        crisisCards: readOk([
+          card(S, 9.5, 'high_risk', { display_recorded: true, emit_key: KEY, send_count: 1, ...over }),
+        ]),
+      }),
+    );
+  };
+  const cardOf = (t: ReturnType<typeof assembleSessionTrace>) => t.events.find((e) => e.kind === 'crisis_card_sent')!;
+  const chain = (t: ReturnType<typeof assembleSessionTrace>) =>
+    t.why.links.map((l) => l.label).find((label) => label.startsWith('crisis card'));
+
+  it('confirmed by the browser: "Shown at <time>", and how', () => {
+    const t = story({ shown_at: at(10), ack_source: 'socket:card' });
+    expect(cardOf(t).summary).toMatch(
+      /a turn scored high\. Shown at \d\d:\d\d:\d\d UTC: the crisis card was on screen; confirmed over the socket\.$/,
+    );
+    expect(cardOf(t).detail.shown).toBe('shown');
+    expect(chain(t)).toBe('crisis card sent to the browser: confirmed shown on the screen');
+  });
+
+  it('confirmed over HTTP after re-sends says so', () => {
+    const t = story({ shown_at: at(40), ack_source: 'http:card', send_count: 4, last_sent_via: 'poll' });
+    expect(cardOf(t).summary).toContain('confirmed over HTTP, the socket was down');
+    expect(cardOf(t).summary).toContain('Sent 4 times (last re-send: poll).');
+  });
+
+  it('sent and not confirmed is never worded as shown', () => {
+    const t = story({});
+    expect(cardOf(t).summary).toContain('Sent, not confirmed shown: the browser has not confirmed it.');
+    expect(cardOf(t).summary).not.toMatch(/Shown at/);
+    expect(cardOf(t).detail.shown).toBe('not_confirmed');
+    expect(chain(t)).toBe('crisis card sent to the browser: not confirmed shown');
+  });
+
+  it('a high card nobody confirmed in time: NOT CONFIRMED SHOWN, staff alerted', () => {
+    const t = story({
+      not_shown_at: at(30),
+      not_shown_reason: 'participant_unreachable',
+      not_shown_alert_at: at(31),
+      send_count: 3,
+      last_sent_via: 'join',
+    });
+    expect(cardOf(t).summary).toMatch(
+      /NOT CONFIRMED SHOWN: no participant browser was connected to receive the card\. Staff were alerted at \d\d:\d\d:\d\d UTC; the participant may not have seen the numbers\. Sent 3 times/,
+    );
+    expect(chain(t)).toBe('crisis card sent to the browser: NOT confirmed shown, staff were alerted');
+  });
+
+  it('a verdict whose staff alert is not recorded as sent never reads as "staff were alerted"', () => {
+    const t = story({ not_shown_at: at(30), not_shown_reason: 'participant_unreachable' });
+    expect(cardOf(t).summary).toContain('NOT CONFIRMED SHOWN');
+    expect(cardOf(t).summary).toContain('The staff alert is NOT recorded as sent');
+    expect(cardOf(t).summary).not.toMatch(/Staff were alerted/);
+    expect(cardOf(t).detail.shown).toBe('not_shown_alert_unsent');
+    expect(chain(t)).toBe(
+      'crisis card sent to the browser: NOT confirmed shown, the staff alert is not recorded as sent',
+    );
+  });
+
+  it('a card closed while it was not on screen stays "not confirmed", and says so', () => {
+    const t = story({ closed_unseen_at: at(4) });
+    expect(cardOf(t).summary).toMatch(/Sent, not confirmed shown: .*The participant closed the card at/);
+    expect(cardOf(t).detail.shown).toBe('not_confirmed');
+    expect(cardOf(t).detail.closed_unseen_at).toEqual(at(4));
+  });
+
+  it('confirmed after the alert keeps both facts', () => {
+    const t = story({
+      not_shown_at: at(30),
+      not_shown_reason: 'not_acknowledged',
+      not_shown_alert_at: at(31),
+      shown_at: at(95),
+      ack_source: 'socket:card',
+    });
+    expect(cardOf(t).summary).toMatch(
+      /Shown at .*Staff had been alerted at \d\d:\d\d:\d\d UTC that it was not confirmed\./,
+    );
+    expect(cardOf(t).detail.shown).toBe('shown');
+  });
+
+  it('a browser from before confirmation existed: sent, cannot be confirmed, and no alert is claimed', () => {
+    const t = story({ not_shown_at: at(30), not_shown_reason: 'legacy_client' });
+    expect(cardOf(t).summary).toContain('Sent, cannot be confirmed');
+    expect(cardOf(t).summary).not.toContain('Staff were alerted');
+    expect(chain(t)).toBe('crisis card sent to the browser: the browser could not confirm display');
+  });
+
+  it('a database without migration 153 says display is not recorded, not that it was not shown', () => {
+    const t = story({ display_recorded: false, emit_key: null });
+    expect(cardOf(t).summary).toContain(
+      'Whether it was shown is not recorded on this database (migration 153 is not applied).',
+    );
+    expect(chain(t)).toBe('crisis card sent to the browser: display not recorded');
+  });
+
+  it('a card_not_shown integrity event is worded for staff', () => {
+    const said = user(S, 10, 'I am going to kill myself tonight');
+    const t = assembleSessionTrace(
+      records([session(S, { messages: [said] })], {
+        riskRows: readOk([risk(said, 90)]),
+        integrityEvents: readOk([
+          {
+            event_id: id(),
+            session_id: S,
+            message_id: null,
+            kind: 'card_not_shown',
+            reason: 'not_acknowledged',
+            detail: { after_ms: 20000, card_reason: 'high_risk' },
+            occurred_at: at(30),
+          },
+        ]),
+      }),
+    );
+    const event = t.events.find((e) => e.kind === 'integrity_event' && e.detail.kind === 'card_not_shown');
+    expect(event?.summary).toContain("Crisis card not confirmed on the participant's screen");
+    expect(event?.summary).toContain("the participant's browser was connected and did not confirm the card");
   });
 });

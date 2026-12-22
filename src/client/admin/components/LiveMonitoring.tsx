@@ -5,6 +5,7 @@ import {
   Users,
   MessageSquare,
   AlertTriangle,
+  CheckCircle,
   X,
   Radio,
   Tool,
@@ -18,6 +19,8 @@ import { toast } from '../../shared/components/Toast';
 import { getJson, postJson, HttpError } from '../../shared/http';
 import { severityBadgeClass } from '../../shared/severity';
 import { AudioStreamPlayer } from '../lib/audioStreamPlayer';
+import { addCardNotice, dismissCardNotice, readCardNotice, type CardNotice } from '../utils/cardNotices';
+import { CARD_STAFF_EVENT } from '../../../shared/crisisCardDelivery';
 import {
   VOICE_NOTICE_TRANSIENT_MS,
   VOICE_SILENCE_EVENTS,
@@ -135,6 +138,10 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
   // later event folded into a page the on-call already has. Stays until
   // dismissed, because by design no text message accompanies it.
   const [pageNotice, setPageNotice] = useState<PageNotice | null>(null);
+  // Crisis cards not confirmed on a participant's screen (and confirmed after
+  // all): their own list, one per session, each dismissed on its own. Never
+  // the paging notice above, which the same high turn may also raise.
+  const [cardNotices, setCardNotices] = useState<CardNotice[]>([]);
   // A voice session that went quiet (utils/voiceSilenceNotice.ts). A notice
   // that the server is still acting on clears itself; one it has given up on
   // stays until dismissed.
@@ -253,6 +260,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
       if (notice) setOutputGuardNotices((prev) => addOutputGuardNotice(prev, notice));
     };
     socket.on(OUTPUT_GUARD_NOTICE_EVENT, handleOutputGuard);
+    socket.on(CARD_STAFF_EVENT, handleCardNotice);
     const voiceHandlers = VOICE_SILENCE_EVENTS.map((event) => {
       const handler = (data: unknown) =>
         setVoiceNotice((prev) => nextVoiceNotice(prev, voiceSilenceNotice(event, data)));
@@ -281,6 +289,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
       socket.off('session:crisis-unflagged', handleCrisisUnflagged);
       socket.off('session:page-decision', handlePageDecision);
       socket.off(OUTPUT_GUARD_NOTICE_EVENT, handleOutputGuard);
+      socket.off(CARD_STAFF_EVENT, handleCardNotice);
       for (const { event, handler } of voiceHandlers) socket.off(event, handler);
       socket.off('session:eligibility-violation', handleEligibilityViolation);
       socket.off('sideband:connected', handleSidebandConnected);
@@ -572,6 +581,11 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
   const handlePageDecision = (data: { sessionId?: string; outcome?: string; message?: string } | undefined) => {
     if (!data?.sessionId || !data.message) return;
     setPageNotice({ sessionId: data.sessionId, outcome: data.outcome ?? '', message: data.message });
+  };
+
+  const handleCardNotice = (data: unknown) => {
+    const notice = readCardNotice(data);
+    if (notice) setCardNotices((list) => addCardNotice(list, notice));
   };
 
   const handleCrisisDetected = (data: {
@@ -1021,6 +1035,52 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
             </button>
           </div>
         </div>
+      )}
+
+      {/* Crisis card display: one notice per session, beside the paging notice, never in its place */}
+      {cardNotices.length > 0 && (
+        <ul className="space-y-2" data-testid="crisis-card-notices">
+          {cardNotices.map((notice) => {
+            const alarming = notice.status === 'not_shown';
+            return (
+              <li
+                key={notice.sessionId}
+                className={`border-l-4 p-4 rounded flex items-center justify-between ${
+                  alarming ? 'bg-red-50 border-red-500 text-red-900' : 'bg-green-50 border-green-500 text-green-900'
+                }`}
+                role={alarming ? 'alert' : 'status'}
+              >
+                <div className="flex items-center gap-3">
+                  {alarming ? (
+                    <AlertTriangle size={24} aria-hidden="true" />
+                  ) : (
+                    <CheckCircle size={24} aria-hidden="true" />
+                  )}
+                  <div>
+                    <p className={alarming ? 'font-bold' : 'font-medium'}>{notice.message}</p>
+                    <p className="text-sm">Session: {notice.sessionId.substring(0, 12)}...</p>
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => onViewSession(notice.sessionId, false)}
+                    className="px-3 py-1 bg-white bg-opacity-50 rounded hover:bg-opacity-75 transition text-sm font-medium min-h-[44px]"
+                    aria-label={`View session ${notice.sessionId.substring(0, 12)}`}
+                  >
+                    View Session
+                  </button>
+                  <button
+                    onClick={() => setCardNotices((list) => dismissCardNotice(list, notice.sessionId))}
+                    className="p-1 hover:bg-white hover:bg-opacity-25 rounded transition min-h-[44px] min-w-[44px] flex items-center justify-center"
+                    aria-label={`Dismiss the crisis card notice for session ${notice.sessionId.substring(0, 12)}`}
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
       )}
 
       {/* Paging notice: vendor cuts and events folded into an earlier page */}

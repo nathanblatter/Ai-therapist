@@ -38,6 +38,8 @@ describe('emitCrisisResources', () => {
       severity: 'high',
       riskScore: 88,
       reason: 'high_risk',
+      // Every card carries the id the browser confirms it with (shared/crisisCardDelivery.ts).
+      emitId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
   });
 
@@ -48,6 +50,8 @@ describe('emitCrisisResources', () => {
       severity: null,
       riskScore: null,
       reason: 'vendor_moderation_stop',
+      // Every card carries the id the browser confirms it with (shared/crisisCardDelivery.ts).
+      emitId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
   });
 
@@ -132,6 +136,8 @@ describe('a high flag raised before the participant has joined the room', () => 
       severity: 'high',
       riskScore: 85,
       reason: 'high_risk',
+      // Every card carries the id the browser confirms it with (shared/crisisCardDelivery.ts).
+      emitId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
   });
 
@@ -185,6 +191,8 @@ describe('the medium card', () => {
       severity: 'medium',
       riskScore: 55,
       reason: 'medium_risk',
+      // Every card carries the id the browser confirms it with (shared/crisisCardDelivery.ts).
+      emitId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
     expect(hasEmittedRiskResources('chat_1')).toBe(true);
     // The high card is still owed if the session gets worse.
@@ -239,6 +247,8 @@ describe('the record of the card sent (crisis_resource_emits)', () => {
       severity: 'high',
       riskScore: 88,
       delivery: 'room_emit',
+      // The id the event carried: the row the browser's confirmation lands on.
+      emitKey: emit.mock.calls[0][1].emitId,
     });
   });
 

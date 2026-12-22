@@ -534,6 +534,27 @@ export default function crisisRoutes(): Router {
     },
   );
 
+  // GET /admin/api/sessions/:sessionId/crisis-cards - the crisis cards code
+  // sent to this session's participant and what is known about whether each
+  // was shown: "shown at <time>", "not confirmed shown", or sent to a browser
+  // that cannot confirm (harness PRD wave 3; shared/crisisCardDelivery.ts).
+  // Reasons, severities, scores and times only: no participant text, so every
+  // tier that can open the session gets the same answer.
+  router.get(
+    '/admin/api/sessions/:sessionId/crisis-cards',
+    requireRole('therapist', 'researcher', 'caseworker'),
+    requireSessionClientAccess(),
+    async (req, res) => {
+      try {
+        const { getSessionCardDelivery } = await import('../../services/crisisCardDelivery.service.js');
+        res.json(await getSessionCardDelivery(req.params.sessionId));
+      } catch (err) {
+        log.error({ err }, 'Failed to fetch crisis card delivery');
+        res.status(500).json({ error: 'Failed to fetch crisis card delivery' });
+      }
+    },
+  );
+
   // GET /admin/api/users/:userId/risk-checks - every ladder for a participant.
   router.get(
     '/admin/api/users/:userId/risk-checks',

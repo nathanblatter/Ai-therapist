@@ -25,9 +25,15 @@
 // unreliable, and session abandonment is now also handled server-side via
 // sessionLifecycle.service.ts independent of a clean disconnect. This socket
 // is used only for remote-termination notices and live crisis messages.
+//
+// The crisis card is the exception that had to stop depending on it: the join
+// says this page confirms cards it has shown (`cardAck`), the server re-sends
+// an unconfirmed card on every rejoin, and while this socket is down the page
+// asks for the card over HTTP (lib/crisisCardDelivery.ts).
 import { io, type Socket } from 'socket.io-client';
 import { reportClientEvent } from '../utils/telemetry';
 import { watchAccountSignedOut } from './accountSignedOut';
+import { CARD_ACK_CAPABILITY } from '../../../shared/crisisCardDelivery';
 
 export function createParticipantSocket(sessionId: string, label: string): Socket {
   const socket = io({
@@ -48,7 +54,7 @@ export function createParticipantSocket(sessionId: string, label: string): Socke
 
   socket.on('connect', () => {
     console.log(`[socket:${label}] connected (${socket.id}); joining session ${sessionId}`);
-    socket.emit('session:join', { sessionId });
+    socket.emit('session:join', { sessionId, cardAck: CARD_ACK_CAPABILITY });
   });
 
   socket.on('connect_error', (err) => {
@@ -66,7 +72,7 @@ export function createParticipantSocket(sessionId: string, label: string): Socke
 
   socket.io.on('reconnect', (attempt) => {
     console.log(`[socket:${label}] reconnected after ${attempt} attempt(s); rejoining session ${sessionId}`);
-    socket.emit('session:join', { sessionId });
+    socket.emit('session:join', { sessionId, cardAck: CARD_ACK_CAPABILITY });
   });
 
   socket.io.on('reconnect_error', (err) => {

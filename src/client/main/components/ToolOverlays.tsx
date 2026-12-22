@@ -5,6 +5,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { X, Phone, MessageSquare, CheckCircle, AlertCircle } from 'react-feather';
 import { CrisisListenPrompt } from './AgentVoiceMute';
+import { CRISIS_NUMBERS_ATTR } from '../../../shared/crisisCardDelivery';
 
 // ---------- shared ----------
 
@@ -56,6 +57,23 @@ interface ToolOverlaysProps {
   onUnmuteAgentVoice?: () => void;
 }
 
+// Where the crisis card is drawn when it is raised (harness PRD wave 3). Above
+// every participant overlay that does not carry the crisis numbers: the
+// ordinary dialogs and modals (z-50), the camera question (z-[55]) and the
+// blocking screens (z-[60]). Below the two screens that carry the numbers
+// themselves and must stay readable: the recovery screen after a vendor cut
+// (z-[70]) and the signed-out screen (z-[1000]).
+// components/overlayZOrder.test.ts holds every overlay to this.
+//
+// Only RaisedCrisisCard is drawn there: the card the SERVER sent, shown again
+// by the page above whatever else is open because the page could not get it
+// on screen (App.tsx ensureCrisisCardOnScreen, only with
+// system_config.crisis_card_redelivery on). The resource card in the ordinary
+// overlay slot, whoever opened it (a server card on its first arrival, or the
+// assistant's show_resource_card), is drawn where it always was.
+export const CRISIS_CARD_RAISED_Z = 'z-[65]';
+export const CRISIS_CARD_RAISED_BACKDROP_Z = 'z-[64]';
+
 // Exported for reuse by the between-sessions Home view (ai-therapist-121):
 // read-only worksheet and safety-plan modals share this dialog chrome.
 export function Shell({
@@ -63,11 +81,16 @@ export function Shell({
   onClose,
   children,
   wide = false,
+  raised = false,
 }: {
   title: string;
   onClose: () => void;
   children: React.ReactNode;
   wide?: boolean;
+  /** Draw this dialog above every participant overlay that does not carry
+   *  the crisis numbers (CRISIS_CARD_RAISED_Z). Only RaisedCrisisCard asks
+   *  for it. */
+  raised?: boolean;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -79,17 +102,25 @@ export function Shell({
       panelRef.current?.focus();
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape') return;
+      // A raised dialog is on top of whatever else is open: Escape closes it
+      // alone, not the overlay underneath as well.
+      if (raised) e.stopPropagation();
+      onClose();
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+    // Capture for a raised dialog, so it hears Escape before anything under it.
+    window.addEventListener('keydown', onKey, raised);
+    return () => window.removeEventListener('keydown', onKey, raised);
+  }, [onClose, raised]);
 
   return (
     <>
-      <div className="fixed inset-0 bg-black bg-opacity-50 z-40" aria-hidden="true" />
       <div
-        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4"
+        className={`fixed inset-0 bg-black bg-opacity-50 ${raised ? CRISIS_CARD_RAISED_BACKDROP_Z : 'z-40'}`}
+        aria-hidden="true"
+      />
+      <div
+        className={`fixed inset-0 ${raised ? CRISIS_CARD_RAISED_Z : 'z-50'} flex items-end sm:items-center justify-center sm:p-4`}
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -156,25 +187,61 @@ const RESOURCES = [
   },
 ];
 
+/** Does a resource card of this type list 988 (the crisis numbers)? A card
+ *  narrowed to another resource does not, and is not a crisis card. */
+export function resourceCardListsCrisisNumbers(resourceType: string): boolean {
+  const shown = resourceType === 'all' ? RESOURCES : RESOURCES.filter((r) => r.key === resourceType);
+  return (shown.length > 0 ? shown : RESOURCES).some((r) => r.key === 'suicide');
+}
+
+/**
+ * The crisis card the server sent, drawn above every overlay that does not
+ * carry the crisis numbers, without touching the overlay slot underneath (a
+ * safety plan or an exercise in progress keeps its state). Mounted by App.tsx
+ * only when system_config.crisis_card_redelivery is on and the card could not
+ * be shown any other way.
+ */
+export function RaisedCrisisCard({
+  onClose,
+  onUnmuteAgentVoice,
+}: {
+  onClose: () => void;
+  onUnmuteAgentVoice?: () => void;
+}) {
+  return <ResourceCard resourceType="all" onClose={onClose} onUnmuteAgentVoice={onUnmuteAgentVoice} raised />;
+}
+
 function ResourceCard({
   resourceType,
   onClose,
   onUnmuteAgentVoice,
+  raised = false,
 }: {
   resourceType: string;
   onClose: () => void;
+  /** Draw the card above the other overlays (see CRISIS_CARD_RAISED_Z). */
+  raised?: boolean;
   /** Given only while the assistant's voice is muted: pins the listen prompt. */
   onUnmuteAgentVoice?: () => void;
 }) {
   const shown = resourceType === 'all' ? RESOURCES : RESOURCES.filter((r) => r.key === resourceType);
   const list = shown.length > 0 ? shown : RESOURCES;
   return (
-    <Shell title="Support is available" onClose={onClose}>
+    <Shell title="Support is available" onClose={onClose} raised={raised}>
       <div className="px-6 py-5 space-y-3">
         {onUnmuteAgentVoice && <CrisisListenPrompt onUnmute={onUnmuteAgentVoice} />}
         <p className="text-sm text-gray-500">You can tap any of these, any time — now or later.</p>
         {list.map((r) => (
-          <div key={r.key} className="border border-gray-200 rounded-xl p-4">
+          // The 988 entry is marked as THE crisis numbers: the page confirms a
+          // crisis card to the server only while this element itself is on
+          // screen (lib/crisisCardDelivery.ts crisisNumbersOnScreen), so a
+          // card narrowed to another resource, or scrolled away from 988,
+          // confirms nothing. No visual effect.
+          <div
+            key={r.key}
+            className="border border-gray-200 rounded-xl p-4"
+            {...(r.key === 'suicide' ? { [CRISIS_NUMBERS_ATTR]: 'card' } : {})}
+          >
             <p className="font-medium text-gray-900">{r.name}</p>
             <p className="text-xs text-gray-500 mb-3">{r.note}</p>
             <div className="flex flex-col sm:flex-row gap-2">
@@ -415,7 +482,9 @@ export function SafetyPlanCard({
             </div>
           );
         })}
-        <div className="bg-red-50 rounded-xl p-4 space-y-1.5">
+        {/* Marked as carrying the crisis numbers: the lines themselves, so a
+            plan scrolled away from them does not confirm a crisis card. */}
+        <div className="bg-red-50 rounded-xl p-4 space-y-1.5" data-crisis-numbers="safety_plan">
           <p className="text-xs uppercase tracking-wide text-red-400">If things feel unsafe</p>
           <a href="tel:988" className="flex items-center min-h-[44px] text-sm text-red-900 font-medium underline">
             Call or text 988 — Suicide &amp; Crisis Lifeline

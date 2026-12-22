@@ -31,12 +31,21 @@
 // counters, which count it as a crisis signal for the study. A medium card
 // must open the card and do nothing else.
 //
+// DELIVERY (harness PRD wave 3, audit rows 1 and 2). This module decides when
+// a card is sent and makes the first emit. Every card carries an `emitId`;
+// services/crisisCardDelivery.service.ts keeps sending THAT card until the
+// participant's browser confirms it is on screen, and tells staff when a high
+// card is not confirmed. The dedup below is unchanged and still prevents a
+// second card for the same severity: a re-send is the same card, not a new
+// one, and never passes through emitCrisisResources.
+//
 // Nothing here throws: an emission problem must never break a crisis path.
 
 import { noteLiveOpeningCrisis } from './liveOpening.service.js';
 import { VOICE_MEDIUM_RESOURCES_EVENT } from '../../shared/crisisCardEvents.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
+import { newEmitKey, registerCardEmit } from './crisisCardDelivery.service.js';
 
 export type CrisisResourceReason =
   /** Our own pipeline scored the turn high. */
@@ -107,6 +116,9 @@ function noteCrisisResourceEmit(
   delivery: 'room_emit' | 'replayed_on_join',
   /** The reason to record, when it is not the event's own (the voice medium card). */
   recordedReason?: string,
+  /** Record the card's own id (the first emit). A legacy replay row has none:
+   *  it is a second row about the same card, not a card to confirm. */
+  withEmitKey = false,
 ): void {
   if (process.env.NODE_ENV === 'test' && !recordInTests) return;
   try {
@@ -119,6 +131,7 @@ function noteCrisisResourceEmit(
             severity: typeof event.severity === 'string' ? event.severity : null,
             riskScore: typeof event.riskScore === 'number' ? Math.round(event.riskScore) : null,
             delivery,
+            emitKey: withEmitKey && typeof event.emitId === 'string' ? event.emitId : null,
           }),
         )
         .catch((err: unknown) => console.error('[CrisisResources] could not record the card sent:', err)),
@@ -182,9 +195,13 @@ export function emitCrisisResources(sessionId: string, payload: CrisisResourcePa
       severity: payload.severity ?? null,
       riskScore: payload.riskScore ?? null,
       reason: payload.reason,
+      // What the browser sends back once the card is on screen.
+      emitId: newEmitKey(),
     };
     global.io.to(`session:${sessionId}`).emit('session:crisis-emergency', event);
-    noteCrisisResourceEmit(event, 'room_emit');
+    noteCrisisResourceEmit(event, 'room_emit', undefined, true);
+    // From here the card is re-sent until the browser confirms it (never throws).
+    registerCardEmit({ sessionId, emitKey: event.emitId, eventName: 'session:crisis-emergency', event, now });
     // A medium card raised before the join is held the same way, but never
     // replaces a high one already waiting (the browser reads its severity).
     const holdsHigh = kind === 'medium' && pendingForJoin.get(sessionId)?.event.severity === 'high';
@@ -247,9 +264,11 @@ export function emitVoiceMediumResources(
       severity: 'medium',
       riskScore: payload.riskScore ?? null,
       reason: payload.reason,
+      emitId: newEmitKey(),
     };
     global.io.to(`session:${sessionId}`).emit(VOICE_MEDIUM_RESOURCES_EVENT, event);
-    noteCrisisResourceEmit(event, 'room_emit', VOICE_MEDIUM_RECORD_REASON[payload.reason]);
+    noteCrisisResourceEmit(event, 'room_emit', VOICE_MEDIUM_RECORD_REASON[payload.reason], true);
+    registerCardEmit({ sessionId, emitKey: event.emitId, eventName: VOICE_MEDIUM_RESOURCES_EVENT, event, now });
     if (!participantJoined.has(sessionId)) {
       voiceMediumPendingForJoin.set(sessionId, { at: now, event });
       if (voiceMediumPendingForJoin.size > 500) {
@@ -282,6 +301,13 @@ export function hasEmittedRiskResources(sessionId: string): boolean {
  * was raised before anyone could receive the card (see pendingForJoin), send
  * it to that socket now. `send` emits to the joining socket only. Returns true
  * when the card was sent. Never throws.
+ *
+ * `confirms`: the socket is a browser that confirms cards
+ * (crisisCardDelivery.service onParticipantJoined sends it every unconfirmed
+ * card, on this and every later join). The join is noted and what was held
+ * for a first join is dropped, but nothing is sent or recorded from here, so
+ * that browser is not sent the same card twice. A browser from before
+ * confirmation existed takes the path below exactly as it always did.
  */
 export function noteParticipantJoined(
   sessionId: string,
@@ -290,6 +316,7 @@ export function noteParticipantJoined(
     data: Record<string, unknown>,
   ) => void,
   now = Date.now(),
+  confirms = false,
 ): boolean {
   try {
     participantJoined.add(sessionId);
@@ -298,6 +325,11 @@ export function noteParticipantJoined(
         if (participantJoined.size <= 2500) break;
         participantJoined.delete(id);
       }
+    }
+    if (confirms) {
+      pendingForJoin.delete(sessionId);
+      voiceMediumPendingForJoin.delete(sessionId);
+      return false;
     }
     const pending = pendingForJoin.get(sessionId);
     // The voice medium card raised before the join (harness PRD P5), unless
