@@ -160,6 +160,8 @@ export const NOT_SAFETY_SWITCHES: Readonly<Record<string, string>> = {
   alliance_markers: 'post-session alliance markers: analysis only',
   session_features: 'post-session structured features: analysis only',
   notification_email_recipients: 'care-team notification email gate: staff notification plumbing, not on-call paging',
+  researcher_redaction_gate:
+    'what researchers are served (verified redaction only, live content on declared duty): staff data access, not what a session does',
 };
 
 /**

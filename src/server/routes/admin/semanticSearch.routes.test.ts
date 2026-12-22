@@ -10,6 +10,8 @@ const dbMocks = vi.hoisted(() => ({
   logDataAccess: vi.fn(),
   searchRedactedMessages: vi.fn(),
   SEMANTIC_SEARCH_MAX_WINDOW: 200,
+  // The researcher redaction gate's switch (harness PRD R3): absent = off.
+  getSystemConfigByKey: vi.fn(async (): Promise<unknown> => null),
 }));
 vi.mock('../../db/index.js', () => dbMocks);
 
@@ -244,5 +246,27 @@ describe('parseSearchBody', () => {
     const res = await request(appAs('researcher')).post(URL).send({ query: 'hi' });
     expect(res.status).toBe(400);
     expect(embedMocks.embedText).not.toHaveBeenCalled();
+  });
+});
+
+// Researcher redaction gate (harness PRD R3). With the switch off the query
+// gets exactly the parameters asserted above ('passes filters through').
+describe('POST /admin/api/semantic-search: researcher redaction gate', () => {
+  it('switch off: no verifiedOnly key at all', async () => {
+    await request(appAs('researcher')).post(URL).send({ query: 'sleep problems' });
+    expect(dbMocks.searchRedactedMessages.mock.calls[0][0]).not.toHaveProperty('verifiedOnly');
+  });
+
+  it('switch on: only verified rows are searched', async () => {
+    dbMocks.getSystemConfigByKey.mockResolvedValueOnce({ config_value: { enabled: true } });
+    await request(appAs('researcher')).post(URL).send({ query: 'sleep problems' });
+    expect(dbMocks.searchRedactedMessages).toHaveBeenCalledWith(expect.objectContaining({ verifiedOnly: true }));
+  });
+
+  it('a switch that cannot be read is off, and the search still answers', async () => {
+    dbMocks.getSystemConfigByKey.mockRejectedValueOnce(new Error('db down'));
+    const res = await request(appAs('researcher')).post(URL).send({ query: 'sleep problems' });
+    expect(res.status).toBe(200);
+    expect(dbMocks.searchRedactedMessages.mock.calls[0][0]).not.toHaveProperty('verifiedOnly');
   });
 });

@@ -12,7 +12,7 @@ import {
   getRandomRedactedMessages,
   countLeakCheckBacklog,
   updateRedactedContent,
-  recordRedactionApproval,
+  approveRedaction,
 } from '../../db/index.js';
 
 import { createLogger } from '../../utils/logger.js';
@@ -105,10 +105,27 @@ export default function redactionRoutes(): Router {
     requireMessageClientAccess('id'),
     async (req, res) => {
       const { id } = req.params;
+      // The approval is of the text the reviewer was shown: the queue sends
+      // redacted_sha256 with each row and the approval sends it back.
+      const shown: unknown = (req.body as { redacted_sha256?: unknown } | undefined)?.redacted_sha256;
+      if (typeof shown !== 'string' || !/^[0-9a-f]{64}$/.test(shown)) {
+        return res.status(400).json({
+          error: 'redacted_sha256 (from the review queue row) is required: an approval is of the text that was shown',
+        });
+      }
       try {
-        const recorded = await recordRedactionApproval(id, req.session.userId ?? null);
-        if (!recorded) {
+        const outcome = await approveRedaction(id, req.session.userId ?? null, shown);
+        if (outcome === 'not_found') {
           return res.status(404).json({ error: 'Message not found' });
+        }
+        if (outcome === 'not_redacted') {
+          return res.status(409).json({ error: 'This message has no redacted text to approve', code: outcome });
+        }
+        if (outcome === 'text_changed') {
+          return res.status(409).json({
+            error: 'The redacted text changed after it was shown to you. Reload and review the current text.',
+            code: outcome,
+          });
         }
         res.json({ success: true });
         notifyAllianceRatingOfReview(id);

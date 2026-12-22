@@ -12,10 +12,12 @@ import {
   getSessionAccessInfo,
   getSidebandConnectionsByIds,
   insertMessagesBatch,
+  logDataAccess,
 } from '../db/index.js';
 import { canAdminAccessSessionLive } from '../middleware/caseload.js';
 import { orgIdFor } from '../middleware/org.js';
 import { joinStaffRooms, type StaffRoomState } from '../utils/staffSocketRooms.js';
+import { researcherViewOfSession } from '../services/researcherRedactionGate.service.js';
 import { noteParticipantJoined } from '../services/crisisResources.js';
 import { noteSessionActivity, scheduleAbandonCheck } from '../services/sessionLifecycle.service.js';
 import { createLogger } from '../utils/logger.js';
@@ -45,17 +47,25 @@ export interface AuthSocket extends Socket {
  * (deny) — a failed org lookup must never widen to an all-orgs pass.
  */
 export async function adminMayAccessSessionLive(socket: AuthSocket, sessionId: string): Promise<boolean> {
+  return (await adminLiveAccess(socket, sessionId)) !== null;
+}
+
+/** The same check, answering with the session's status when access is
+ *  allowed (null when it is not), so the caller does not look it up again. */
+async function adminLiveAccess(socket: AuthSocket, sessionId: string): Promise<{ status: string | null } | null> {
   const info = await getSessionAccessInfo(sessionId);
-  if (!info) return false;
+  if (!info) return null;
   const ownerId = info.user_id != null ? Number(info.user_id) : null;
   const callerOrgId = await orgIdFor(socket.request as unknown as Request);
-  return canAdminAccessSessionLive(
+  const allowed = await canAdminAccessSessionLive(
     socket.userRole,
     socket.userId,
     Number.isInteger(ownerId) ? ownerId : null,
     callerOrgId,
     info.owner_organization_id ?? null,
   );
+  if (!allowed) return null;
+  return { status: typeof info.status === 'string' ? info.status : null };
 }
 
 /**
@@ -141,8 +151,10 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
         // clients' sessions; caseworkers never (summaries tier —
         // canAdminAccessSessionLive returns false). Same 404-style silence as
         // the HTTP layer — deny without confirming existence.
+        let access: { status: string | null } | null;
         try {
-          if (!(await adminMayAccessSessionLive(socket, sessionId))) {
+          access = await adminLiveAccess(socket, sessionId);
+          if (!access) {
             socketLog.warn(
               `Denied ${socket.userRole} session:join for ${sessionId.substring(0, 12)}... (${socket.username}: not permitted)`,
             );
@@ -151,6 +163,35 @@ export function registerSocketHandlers(io: Server, sessionMiddleware: RequestHan
         } catch (err) {
           socketLog.error({ err }, 'caseload session:join check failed');
           return;
+        }
+        // Researcher redaction gate (harness PRD R3; off by default, and then
+        // this never denies and writes nothing). The room carries live
+        // unredacted transcripts, so with the gate on a researcher joins it
+        // only on one of the grounds the transcript route accepts
+        // (services/researcherRedactionGate.service.ts): the session is
+        // crisis-flagged or at recent high risk, or it is active and they are
+        // on declared safety-monitoring duty. Each such join is a row in the
+        // data-access audit, with its ground. Therapists are not subject to it.
+        if (socket.userRole === 'researcher') {
+          const view = await researcherViewOfSession({ role: socket.userRole, userId: socket.userId }, sessionId, {
+            status: access.status,
+          });
+          if (!view.legacy) {
+            socketLog.warn(
+              `Denied researcher session:join for ${sessionId.substring(0, 12)}... (${socket.username}: not on safety-monitoring duty)`,
+            );
+            socket.emit('session:join-denied', { sessionId, reason: 'monitoring_duty_required' });
+            return;
+          }
+          if (view.basis !== 'gate_off') {
+            void logDataAccess({
+              accessedBy: socket.userId ?? null,
+              role: socket.userRole,
+              action: 'live_monitor_join',
+              sessionId,
+              detail: { gate: view.basis },
+            });
+          }
         }
         socket.join(`session:${sessionId}`);
         return;

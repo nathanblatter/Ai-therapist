@@ -62,6 +62,8 @@ Trained Research Assistants (RAs) verify **random samples of redacted output** t
 - Manual edits update only the redacted field, preserving audit trails
 - Random sampling spans all conversation types, providing ongoing statistical assurance of redaction quality (it does not guarantee every individual message is human-reviewed)
 
+**Per-message gate (optional, off by default).** The statement above, that verification is not a per-message gate, describes the default. With `system_config.researcher_redaction_gate` on (harness PRD R3), researcher views and exports carry a message's redacted text only when redaction succeeded and the automated leak check ran on it and did not flag it, or an RA reviewed it here; every other row is served with no text and a stated reason. See `docs/data-access-boundary.md` section 8.
+
 ### Layer 3: Data Separation
 
 The database architecture maintains strict separation between original and redacted content:

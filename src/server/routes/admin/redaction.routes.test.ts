@@ -12,7 +12,7 @@ const dbMocks = vi.hoisted(() => ({
   getRandomRedactedMessages: vi.fn(),
   countLeakCheckBacklog: vi.fn(),
   updateRedactedContent: vi.fn(),
-  recordRedactionApproval: vi.fn(),
+  approveRedaction: vi.fn(),
   // Caseload middleware (requireMessageClientAccess) + org resolution.
   getMessageOwner: vi.fn(),
   isAssigned: vi.fn(),
@@ -48,7 +48,7 @@ beforeEach(() => {
   dbMocks.getRandomRedactedMessages.mockResolvedValue([{ message_id: 42 }]);
   dbMocks.countLeakCheckBacklog.mockResolvedValue({ flaggedUnreviewed: 1, erroredUnreviewed: 3 });
   dbMocks.updateRedactedContent.mockResolvedValue(true);
-  dbMocks.recordRedactionApproval.mockResolvedValue(true);
+  dbMocks.approveRedaction.mockResolvedValue('recorded');
   dbMocks.getMessageOwner.mockResolvedValue({ session_id: 's1', user_id: 9, owner_organization_id: IRB_ORG });
   dbMocks.getIrbStudyOrgId.mockResolvedValue(IRB_ORG);
 });
@@ -126,37 +126,83 @@ describe('PUT /redact/api/messages/:id', () => {
   });
 });
 
+const SHOWN = { redacted_sha256: 'c'.repeat(64) };
+
 describe('POST /redact/api/messages/:id/approve', () => {
   it('records a no-change approval stamped with the reviewer', async () => {
-    const res = await request(appAs('researcher', 9)).post('/redact/api/messages/42/approve');
+    const res = await request(appAs('researcher', 9)).post('/redact/api/messages/42/approve').send(SHOWN);
     expect(res.status).toBe(200);
-    expect(dbMocks.recordRedactionApproval).toHaveBeenCalledWith('42', 9);
+    expect(dbMocks.approveRedaction).toHaveBeenCalledWith('42', 9, SHOWN.redacted_sha256);
   });
 
   it('404s when the message does not exist', async () => {
     dbMocks.getMessageOwner.mockResolvedValue(null);
-    const res = await request(appAs('researcher')).post('/redact/api/messages/999/approve');
+    const res = await request(appAs('researcher')).post('/redact/api/messages/999/approve').send(SHOWN);
     expect(res.status).toBe(404);
-    expect(dbMocks.recordRedactionApproval).not.toHaveBeenCalled();
+    expect(dbMocks.approveRedaction).not.toHaveBeenCalled();
   });
 
   it('404s a researcher approving a message owned outside their org; anonymous is irb-study only', async () => {
     dbMocks.getMessageOwner.mockResolvedValue({ session_id: 's1', user_id: 9, owner_organization_id: PRACTICE_ORG });
-    expect((await request(appAs('researcher', 7, IRB_ORG)).post('/redact/api/messages/42/approve')).status).toBe(404);
-    expect((await request(appAs('researcher', 7, PRACTICE_ORG)).post('/redact/api/messages/42/approve')).status).toBe(
-      200,
-    );
+    expect(
+      (
+        await request(appAs('researcher', 7, IRB_ORG))
+          .post('/redact/api/messages/42/approve')
+          .send(SHOWN)
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await request(appAs('researcher', 7, PRACTICE_ORG))
+          .post('/redact/api/messages/42/approve')
+          .send(SHOWN)
+      ).status,
+    ).toBe(200);
     dbMocks.getMessageOwner.mockResolvedValue({ session_id: 's1', user_id: null, owner_organization_id: null });
-    expect((await request(appAs('researcher', 7, PRACTICE_ORG)).post('/redact/api/messages/42/approve')).status).toBe(
+    expect(
+      (
+        await request(appAs('researcher', 7, PRACTICE_ORG))
+          .post('/redact/api/messages/42/approve')
+          .send(SHOWN)
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await request(appAs('researcher', 7, IRB_ORG))
+          .post('/redact/api/messages/42/approve')
+          .send(SHOWN)
+      ).status,
+    ).toBe(200);
+    expect(dbMocks.approveRedaction).toHaveBeenCalledTimes(2);
+  });
+
+  // Harness PRD R3 review, A5: the approval is bound to the text shown.
+  it('needs the fingerprint of the text that was shown', async () => {
+    for (const body of [{}, { redacted_sha256: 'nope' }, { redacted_sha256: 12 }]) {
+      const res = await request(appAs('researcher', 9)).post('/redact/api/messages/42/approve').send(body);
+      expect(res.status).toBe(400);
+    }
+    expect(dbMocks.approveRedaction).not.toHaveBeenCalled();
+  });
+
+  it('409s when the text changed after it was shown, or there is no redacted text', async () => {
+    dbMocks.approveRedaction.mockResolvedValueOnce('text_changed');
+    const changed = await request(appAs('researcher', 9)).post('/redact/api/messages/42/approve').send(SHOWN);
+    expect(changed.status).toBe(409);
+    expect(changed.body.code).toBe('text_changed');
+    dbMocks.approveRedaction.mockResolvedValueOnce('not_redacted');
+    const empty = await request(appAs('researcher', 9)).post('/redact/api/messages/42/approve').send(SHOWN);
+    expect(empty.status).toBe(409);
+    expect(empty.body.code).toBe('not_redacted');
+    dbMocks.approveRedaction.mockResolvedValueOnce('not_found');
+    expect((await request(appAs('researcher', 9)).post('/redact/api/messages/42/approve').send(SHOWN)).status).toBe(
       404,
     );
-    expect((await request(appAs('researcher', 7, IRB_ORG)).post('/redact/api/messages/42/approve')).status).toBe(200);
-    expect(dbMocks.recordRedactionApproval).toHaveBeenCalledTimes(2);
   });
 
   it('is researcher-only', async () => {
-    const res = await request(appAs('caseworker')).post('/redact/api/messages/42/approve');
+    const res = await request(appAs('caseworker')).post('/redact/api/messages/42/approve').send(SHOWN);
     expect(res.status).toBe(403);
-    expect(dbMocks.recordRedactionApproval).not.toHaveBeenCalled();
+    expect(dbMocks.approveRedaction).not.toHaveBeenCalled();
   });
 });

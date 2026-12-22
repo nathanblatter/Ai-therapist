@@ -15,6 +15,7 @@ import {
   type ExportFilters,
 } from '../../db/index.js';
 import { buildDataset, streamDatasetZip } from '../../services/datasetExport.service.js';
+import { researcherRedactionGateEnabled } from '../../services/researcherRedactionGate.service.js';
 
 import { createLogger } from '../../utils/logger.js';
 
@@ -72,6 +73,12 @@ export default function exportRoutes(): Router {
 
       // Therapists may export raw content; everyone else gets redacted content.
       const contentColumn: ExportContentColumn = req.session.userRole === 'therapist' ? 'content' : 'content_redacted';
+      // Researcher redaction gate (harness PRD R3; off by default, and then
+      // nothing below changes). An export is research use, so with the gate
+      // on a researcher's export carries message text only where redaction
+      // succeeded and was checked, whatever the session's state: every other
+      // row has an empty message and says why in `redaction_hold`.
+      const verifiedOnly = contentColumn === 'content_redacted' && (await researcherRedactionGateEnabled());
       const filters: ExportFilters = {
         sessionId: sessionId ? String(sessionId) : null,
         startDate: startDate ? String(startDate) : null,
@@ -88,11 +95,15 @@ export default function exportRoutes(): Router {
       if (exportType === 'metadata') {
         rows = await getMetadataExport(filters, orgId);
       } else if (exportType === 'anonymized') {
-        rows = await getAnonymizedExport(filters, contentColumn, orgId);
+        rows = verifiedOnly
+          ? await getAnonymizedExport(filters, contentColumn, orgId, { verifiedOnly })
+          : await getAnonymizedExport(filters, contentColumn, orgId);
       } else if (exportType === 'aggregated') {
         rows = await getAggregatedExport(filters, String(aggregationPeriod), orgId);
       } else {
-        rows = await getFullExport(filters, contentColumn, orgId);
+        rows = verifiedOnly
+          ? await getFullExport(filters, contentColumn, orgId, { verifiedOnly })
+          : await getFullExport(filters, contentColumn, orgId);
       }
 
       // Access audit (091, fire-and-forget): who exported what, with which
@@ -110,6 +121,7 @@ export default function exportRoutes(): Router {
           endDate: filters.endDate,
           crisisOnly: filters.crisisOnly,
           rowCount: rows.length,
+          ...(verifiedOnly ? { gate: 'verified_only' } : {}),
         },
       });
 
@@ -120,6 +132,11 @@ export default function exportRoutes(): Router {
         const headers = sessionId
           ? ['id', 'session_id', 'role', 'message_type', 'message', 'extras', 'created_at']
           : ['id', 'session_id', 'session_name', 'username', 'role', 'message_type', 'message', 'extras', 'created_at'];
+        // Gated message exports carry the pending marker as its own column,
+        // after the text it stands in for.
+        if (verifiedOnly && exportType !== 'metadata' && exportType !== 'aggregated') {
+          headers.splice(headers.indexOf('message') + 1, 0, 'redaction_hold');
+        }
         const filename = sessionId ? `session-${sessionId}-export.csv` : `all-sessions-export-${dateStamp}.csv`;
 
         res.setHeader('Content-Type', 'text/csv');
@@ -150,14 +167,19 @@ export default function exportRoutes(): Router {
     const includeTranscripts = req.query.includeTranscripts === 'true';
 
     try {
-      const result = await buildDataset(asOf, { includeTranscripts });
+      // Researcher redaction gate (harness PRD R3): with it on, the opt-in
+      // transcript files carry text only where it was redacted and checked.
+      const gate = await researcherRedactionGateEnabled();
+      const result = gate
+        ? await buildDataset(asOf, { includeTranscripts, verifiedOnly: true })
+        : await buildDataset(asOf, { includeTranscripts });
 
       // Access audit (091, fire-and-forget): who pulled the research dataset.
       void logDataAccess({
         accessedBy: req.session.userId ?? null,
         role: req.session.userRole ?? null,
         action: 'dataset_export',
-        detail: { asOf, includeTranscripts },
+        detail: gate ? { asOf, includeTranscripts, gate: 'verified_only' } : { asOf, includeTranscripts },
       });
 
       const dateStamp = asOf.slice(0, 10);

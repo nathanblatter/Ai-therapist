@@ -25,6 +25,7 @@ import {
   serveRiskCheckSteps,
   serveRiskRows,
   serveTranscript,
+  loadTraceGate,
   type TraceViewer,
 } from './sessionTraceServing.js';
 import {
@@ -91,6 +92,12 @@ export async function getSessionTrace(
   const chain = await getTraceChain(sessionId);
   if (!chain || chain.length === 0) return null;
   const ids = chain.map((link) => link.session.session_id);
+  // Researcher redaction gate (default off: then this decides nothing). One
+  // decision per session of the story, shared by its transcript and records.
+  const gate = await loadTraceGate(
+    viewer,
+    chain.map((link) => link.session),
+  );
 
   const [sessions, riskRows, crisisEvents, actions, ladderSteps, integrityEvents, crisisCards, integrityFlags, usage] =
     await Promise.all([
@@ -98,7 +105,7 @@ export async function getSessionTrace(
         chain.map(async (link): Promise<TraceSessionInput> => {
           const sid = link.session.session_id;
           const [transcript, config, ending] = await Promise.all([
-            serveTranscript(viewer, link.session).catch((err: unknown) => {
+            serveTranscript(viewer, link.session, gate).catch((err: unknown) => {
               log.error({ err, sessionId: sid }, 'session trace: could not read the transcript');
               return null;
             }),
@@ -131,12 +138,14 @@ export async function getSessionTrace(
           };
         }),
       ),
-      read('risk scores', sessionId, async () => serveRiskRows(viewer, await getTraceRiskRows(ids))),
-      read('crisis events', sessionId, async () => serveCrisisEvents(viewer, await getTraceCrisisEvents(ids))),
+      read('risk scores', sessionId, async () => serveRiskRows(viewer, await getTraceRiskRows(ids), gate)),
+      read('crisis events', sessionId, async () => serveCrisisEvents(viewer, await getTraceCrisisEvents(ids), gate)),
       read('intervention actions', sessionId, async () =>
-        serveInterventionActions(viewer, await getTraceInterventionActions(ids)),
+        serveInterventionActions(viewer, await getTraceInterventionActions(ids), gate),
       ),
-      read('risk-check steps', sessionId, async () => serveRiskCheckSteps(viewer, await getTraceRiskCheckSteps(ids))),
+      read('risk-check steps', sessionId, async () =>
+        serveRiskCheckSteps(viewer, await getTraceRiskCheckSteps(ids), gate),
+      ),
       read('integrity events', sessionId, () => getTraceIntegrityEvents(ids)),
       read('crisis cards sent', sessionId, () => getTraceCrisisCards(ids)),
       getSessionIntegrityFlags(ids).catch((err: unknown) => {
@@ -177,6 +186,9 @@ export async function getSessionTrace(
         contentColumn: input.contentView === 'raw' ? 'content' : 'content_redacted',
         via: 'session_trace',
         requestedSessionId: sessionId,
+        // Present only while the researcher redaction gate applies to the
+        // viewer: the ground this session was served on.
+        ...(gate.applies ? { gate: gate.basisOf(input.session.session_id) ?? 'gated' } : {}),
       },
     });
   }

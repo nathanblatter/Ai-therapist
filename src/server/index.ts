@@ -31,6 +31,7 @@ import usersRoutes from './routes/public/users.routes.js';
 import healthRoutes from './routes/public/health.routes.js';
 import bugReportRoutes from './routes/public/bugReport.routes.js';
 import contentRetentionRoutes from './routes/admin/contentRetention.routes.js';
+import monitoringDutyRoutes from './routes/admin/monitoringDuty.routes.js';
 import userSessionsRoutes from './routes/admin/userSessions.routes.js';
 import crisisRoutes from './routes/admin/crisis.routes.js';
 import adverseEventsRoutes from './routes/admin/adverseEvents.routes.js';
@@ -494,6 +495,8 @@ app.use(adminConsentRoutes());
 
 // Content Retention / Data Wipe Endpoints -> routes/admin/contentRetention.routes.ts
 app.use(contentRetentionRoutes());
+// Safety-monitoring duty declarations (harness PRD R3) -> routes/admin/monitoringDuty.routes.ts
+app.use(monitoringDutyRoutes());
 
 // User session admin (list/force-logout) -> routes/admin/userSessions.routes.ts.
 app.use(userSessionsRoutes());

@@ -22,6 +22,7 @@ import {
   streamChartZip,
   type ChartViewerRole,
 } from '../../services/clientChart.service.js';
+import { researcherRedactionGateEnabled } from '../../services/researcherRedactionGate.service.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('clientChartRoutes');
@@ -76,7 +77,13 @@ export default function clientChartRoutes(): Router {
         const chart = await buildClientChart(
           { userid: resolved.userid, username: resolved.username },
           { userId: req.session.userId as number, username: String(req.session.username ?? ''), role },
-          { orgId: resolved.callerOrgId },
+          {
+            orgId: resolved.callerOrgId,
+            // Researcher redaction gate (off by default: then the bundle is
+            // what it was). An export is research use, so it is gated
+            // whatever the sessions' state.
+            redactionGated: role === 'researcher' && (await researcherRedactionGateEnabled()),
+          },
         );
 
         // Access audit (091): one row per export, naming the bundle contents.
@@ -88,6 +95,7 @@ export default function clientChartRoutes(): Router {
           detail: {
             kind: 'client_chart',
             scope: chart.scope,
+            ...(chart.redactionGated ? { gate: 'gated' } : {}),
             files: chart.manifest,
             rowCounts: chart.rowCounts,
           },

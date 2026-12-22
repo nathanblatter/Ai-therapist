@@ -11,6 +11,8 @@ import { useState, useEffect, useCallback } from 'react';
 import { ChevronDown, ChevronRight, RefreshCw, EyeOff, List } from 'react-feather';
 import { toast } from '../../shared/components/Toast';
 import { getJson, postJson, HttpError } from '../../shared/http';
+import { RawDerivedWithheldNote } from './RedactionWithheld';
+import type { RedactionWithheldMarker } from '../../../shared/researcherRedactionGate';
 // Canonical eval shapes live in the server data layer (type-only import,
 // erased at build time).
 import type { EvalDimension } from '../../../server/db/evals.queries';
@@ -38,6 +40,8 @@ interface SessionEval {
   judge_model: string;
   prompt_version: string;
   created_at: string;
+  /** Researcher redaction gate: rationales and comments exist and were not sent. */
+  redaction_withheld?: RedactionWithheldMarker | null;
 }
 
 interface QueueRow {
@@ -231,6 +235,7 @@ export default function SessionEvalPanel({ sessionId, sessionStatus }: SessionEv
                   {evalRow.overall_comments}
                 </div>
               )}
+              <RawDerivedWithheldNote marker={evalRow?.redaction_withheld} />
             </div>
           )}
 

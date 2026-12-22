@@ -22,7 +22,7 @@ and — for the care team — a per-participant row scope on top of it
 | --- | --- | --- | --- |
 | **Participant** | Own conversations only | n/a | Only their own account (ownership check) |
 | **Therapist** | Yes — raw transcripts, for clinical care | Yes | Only participants assigned to them |
-| **Researcher** | Yes, in two bounded cases: raw transcripts of *active* sessions during live safety monitoring (see §2), and session audio recordings for safety/transcription-fidelity review. Otherwise redacted only | Yes | Study/organization scope |
+| **Researcher** | Yes, in two bounded cases: raw transcripts of *active* sessions during live safety monitoring (see §2), and session audio recordings for safety/transcription-fidelity review. Otherwise redacted only. With the researcher redaction gate on (§8) the live case is narrowed to researchers on declared safety-monitoring duty or responding to a crisis flag, and "redacted" means redacted and verified | Yes | Study/organization scope |
 | **Caseworker** | No — never verbatim therapy content | Summary tier only | Only participants on their caseload |
 | **Demo** | Admin surfaces show synthetic fixtures only | n/a | Demo therapy sessions are real rows flagged `is_demo` and excluded from research export/paging |
 
@@ -46,6 +46,12 @@ column a viewer receives is chosen by role at query time
 researchers get `content_redacted`. A researcher doing live crisis monitoring
 sees raw content **only while a session is active**, reverting to the redacted
 column the moment it ends.
+
+That is the behaviour with the researcher redaction gate off, which is the
+default. With it on (§8), a researcher gets raw content of an active session
+only while on declared safety-monitoring duty or while the session carries a
+crisis flag, and the redacted column only for rows whose redaction was
+verified.
 
 Participants viewing their **own** history see their own unredacted words
 (ownership-checked, `src/server/routes/public/sessions.routes.ts`).
@@ -95,6 +101,12 @@ an opt-in `includeTranscripts=true` flag and even then only the redacted column;
 verbatim participant feedback comments leave only via a separate opt-in file the
 codebook labels "treat as identifiable data." Neither is in the default export.
 
+With the researcher redaction gate on (§8) both files change: `transcripts.csv`
+carries text only for rows whose redaction was verified and a `redaction_hold`
+column giving the reason for every other row, and `feedback_comments.csv`
+carries no comment text (a `comments_withheld` column says why). The codebook
+shipped inside the export documents whichever form was produced.
+
 ---
 
 ## 5. Retention and destruction
@@ -138,6 +150,11 @@ codebook labels "treat as identifiable data." Neither is in the default export.
   and dataset exports are recorded in the append-only `data_access_log`
   (who, what, when, at which identifiability level), alongside the existing
   grant/deletion logs.
+- **Safety-monitoring duty is declared and audited** (§8): each start and end
+  of a researcher's duty is a `data_access_log` row (`monitoring_duty_start`,
+  `monitoring_duty_end`), and a transcript view records on what basis raw
+  content was served (`detail.gate`: `on_duty`, `crisis_response` or `gated`)
+  when the gate is on.
 - **The audit trails are readable, not write-only** (ai-therapist-197,
   2026-10-22). Researchers review them in the admin **Data Access** view
   (`src/client/admin/components/DataAccessAudit.tsx`), one tab per table:
@@ -208,6 +225,289 @@ controls and what the account owner controls.
 **Transit:** browser to app over TLS (Caddy, Let's Encrypt); app to RDS over
 TLS (`sslmode=require`); app to S3 over HTTPS; crisis pages travel over a
 private Tailscale network to the on-call bridge.
+
+---
+
+## 8. The researcher redaction gate (harness PRD R3, ai-therapist-491)
+
+One switch, `system_config.researcher_redaction_gate`, seeded `{"enabled":
+false}` by migration 148. Only an explicit `{"enabled": true}` turns it on;
+an absent row or a malformed value is off. **With it off every researcher
+surface is exactly what sections 1 to 4 describe.** Turning it on is the study
+owner's decision, per environment; the change is audited and announced like
+every configuration change (§8.6).
+
+The switch is read through a 5-second in-memory cache in each server process
+(one read in flight at a time), so a change takes effect within 5 seconds.
+When a read fails or takes longer than 1 s, the process keeps the value it
+last read: **once it has read the switch as on, a failed read keeps it on**
+(a privacy gate must not fall open on a slow database), and a process that
+has never managed to read it treats it as off.
+Code: `src/server/services/researcherRedactionGate.service.ts` (the rule),
+`src/server/db/redactionVerifiedSql.ts` (what "verified" means),
+`src/server/utils/researcherGateScrub.ts` (the projections).
+
+The principle: nothing derived from raw conversation content reaches a
+researcher view unless redaction succeeded and was checked. Never-checked is
+unknown, not clean. Nothing is dropped silently: every withheld message and
+field says that it is withheld and why.
+
+### 8.1 Which view a caller gets
+
+Decided per request, in this order:
+
+1. Switch off: the view as before (§1 to §4).
+2. Caller is not a researcher: the view as before. Therapists keep raw
+   content of their assigned participants; caseworkers keep their stricter
+   summary projection. The gate never applies to them.
+3. The session carries a crisis flag (`therapy_sessions.crisis_flagged`),
+   active or ended: the view as before, so a researcher responding to a
+   crisis reads what they read today without declaring anything. Staff
+   removing the flag is the recorded acknowledgement (`docs/crisis.md`); the
+   exception ends with it. It has no time limit of its own: the Data
+   Retention page counts ended sessions still flagged.
+4. The session is active and a high-severity risk score
+   (`risk_score_history`) or crisis event (`crisis_events`) was recorded for
+   it in the last 30 minutes, newer than any staff unflag: the view as before
+   (`recent_high_risk`). A high alert is sent whether or not the flag row was
+   written (the flag write is retried in the background), so a researcher
+   following a page must not meet the gated view while the flag is on its
+   way. Thirty minutes covers that retry and the time a paged responder takes
+   to open the session; after it either the flag is there (rule 3, no time
+   limit) or the ordinary rules apply. It never opens an ended session.
+5. The session is active and the researcher is on declared safety-monitoring
+   duty: the view as before (raw live content).
+6. The session is known to be active and rules 3 and 4 could not be
+   evaluated (the read of its crisis state failed, and this process holds no
+   flagged reading of it): the view as before, audited as `state_unknown`.
+   Stated precisely: when it is known that a session is live but not known
+   whether it is in crisis, a researcher who is entitled to open it is served
+   as a responder. The alternative is a gate that blinds a crisis response
+   whenever a read fails.
+7. Otherwise the gated view. This includes an active session for a
+   researcher who is not on duty, an ended session whose state could not be
+   read, and a session not known to be active.
+
+When the session-state read fails, a session this process read as
+crisis-flagged in the last 10 minutes stays open (rule 3), and one it read as
+active counts as known to be active for rule 6. A remembered "not flagged" is
+never used to gate. A failed duty read is "not on duty" and affects none of
+rules 3, 4 and 6.
+
+Each researcher join of a session's live room while the switch is on is a
+`live_monitor_join` row in `data_access_log` for that session, with the rule
+it was admitted on (`on_duty`, `crisis_response`, `recent_high_risk`,
+`state_unknown`). The admin client shows a refused join on the session page
+("Live updates are off for this session", with the duty control), and reads
+the transcript and asks for the room again when a crisis flag lands on or
+leaves the open session.
+
+The session trace (`GET /admin/api/sessions/:sessionId/trace`) reads the
+transcript and the crisis records through
+`src/server/services/sessionTraceServing.ts`, and the same rule is applied
+there: each session of a story is decided on its own, so an ended, unflagged
+session stays gated beside a flagged continuation that is open for response.
+Its audit rows carry the ground each session was served on.
+
+Exports (`/admin/api/export`, the research dataset, the `exportDataset.ts`
+script) and semantic search are research use by definition: with the switch
+on they are always gated, whatever the session's state.
+
+**Safety-monitoring duty.** The consent wording says researchers on
+safety-monitoring duty may view any live conversation. No roster exists in
+the application (the on-call is a phone number, not an account), so duty is a
+researcher's own explicit declaration: the "safety monitoring" control in the
+admin header (shown only while the gate is on), `POST
+/admin/api/monitoring-duty` with `{"declared": true}`. It is deny-by-default,
+lapses after 8 hours, and each start and end is a row in `data_access_log`,
+which is also where the state is read from, so a declaration that could not
+be recorded is not duty. Ending duty removes the researcher's sockets from
+the live rooms of unflagged sessions. Crisis alerts do not depend on duty.
+
+### 8.2 What "verified" means for a message
+
+A row's redacted text is served under the gate when one of these holds:
+
+- redaction succeeded AND the leak check ran on the current text and did not
+  flag it; or
+- a researcher reviewed it in Redaction Review (a `redaction_review_log`
+  row); or
+- the text never held participant content: the scripted opening line and the
+  server's own steer-silence note, as stored by the server and not rewritten
+  since.
+
+A check or a review counts only if it is at least as new as the last change
+to the redacted text. The text changes in two ways and each leaves a time in
+the row's metadata: a staff edit (`edited_at`) and the redaction job writing
+it (`redacted_at`, written again whenever a row is re-redacted). Without the
+second, an old "not flagged" or an old approval would verify text the model
+wrote afterwards. `findInvalidRedactions.ts --re-redact` also removes the old
+verdict when it empties the row.
+
+An approval in Redaction Review is of the text the reviewer was shown: the
+queue sends a SHA-256 of each row's redacted text, the approval sends it back,
+and the server writes the approval only if the row still holds that text
+(`409` otherwise). A row with no redacted text cannot be approved.
+
+Every other row is served with no text and a reason:
+
+| Reason | Meaning |
+| --- | --- |
+| `redaction_failed` | redaction was attempted and failed, or its output was rejected |
+| `redaction_pending` | no redacted text yet and no error recorded |
+| `leak_check_pending` | redacted, but neither a check nor a review covers this text (never checked, or edited or re-redacted since) |
+| `leak_check_errored` | the leak check could not run |
+| `leak_flagged` | the check says an identifier may remain and nobody has reviewed it |
+| `legacy_unverified` | text stored in the redacted column without redaction or a check: notable-moment bookmarks written before ai-therapist-497 (re-queue with `src/database/scripts/requeueLegacyNotableMoments.ts`) and staff messages typed into a session |
+| `not_redacted` | a notable-moment bookmark written since ai-therapist-497: the model's sentence about the conversation is stored in the raw column only and no redacted copy is ever made (see below) |
+
+Stored data is never modified by the gate; it only decides what is served.
+
+**Notable moments are not redacted at all.** Since ai-therapist-497 a
+`flag_notable_moment` row keeps the model's sentence in `content` with a NULL
+redacted column, and it is outside the redaction scope
+(`src/server/db/redactionScope.ts`), so the end-of-session job never gives it
+a redacted copy. Under the gate such a row is withheld as `not_redacted` and
+is counted on the Data Retention page; with the gate off a researcher sees an
+empty row for an ended session, as before. Putting notable moments through
+redaction means widening the scope, and the scope predicate is pinned by the
+`session_integrity_flags` view of migration 141 (a test compares the view's
+SQL with the code), so that change needs its own migration that replaces the
+view. It is not part of this gate. Rows written before ai-therapist-497 hold
+the sentence in the redacted column as well and are `legacy_unverified`.
+
+### 8.3 Raw-derived records
+
+These were written from the raw conversation and have no redacted copy.
+Under the gated view a researcher gets their structured part and a
+`redaction_withheld: { fields, reason }` marker naming each field that was
+not sent (an allowlist: a column added later is withheld by default):
+
+| Record | Kept | Withheld |
+| --- | --- | --- |
+| Crisis event | type, severity, score, trigger, timestamps, adjudications | `risk_factors`, `notes`, `intervention_details` |
+| Intervention action | type, who, when | `action_details`, `notes` |
+| Risk-score history row | score, severity, assessment status, coded factors (method, context code, trend) | the assessor's reasoning, matched phrases, error text |
+| Risk-check ladder step | rung, band, order | the participant's verbatim `answer` |
+| Session eval (LLM judge) | scores, judge model, prompt version, spread | each `rationale`, `overall_comments` |
+| Session feedback | ratings | `comments` |
+| Session row beside the transcript | ids, status, type, times, crisis fields, recording fields, check-in mood and time, the check-in screen's codes | `session_name` (a model's title), `session_goal`, `checkin.topic`, `checkin.goal`, `sideband_error` |
+| Crisis-event adjudication | who, verdict, when; the caller's own note | other reviewers' `note` |
+| Client chart `crisis_history.csv` (researcher) | every other column | `risk_factors` (a `risk_factors_withheld` column marks the events that have it) |
+
+Working-alliance ratings and session features are numbers and codebook
+values produced from the redacted transcript; they are not gated.
+
+### 8.4 Before and after
+
+"Verified" and "unverified" are per message (§8.2). R = researcher.
+
+| Surface | Caller and session | Switch off (today) | Switch on |
+| --- | --- | --- | --- |
+| Transcript view | R, active, on duty | raw | raw (audited as `on_duty`) |
+| Transcript view | R, active, not on duty | raw | verified redacted text; other rows withheld with reason |
+| Transcript view | R, active, not flagged, high risk score or crisis event in the last 30 min | raw | raw (audited as `recent_high_risk`) |
+| Transcript view | R, active, crisis state unreadable | raw | raw (audited as `state_unknown`) |
+| Transcript view | R, ended, crisis state unreadable and not remembered as flagged | redacted column as stored | gated |
+| Session row beside the transcript | R, gated view | whole row | free text withheld with marker (§8.3) |
+| Session trace | R, per session of the story | as the transcript and crisis routes: raw if active, stored redacted column if ended; records whole | per session, the same ground as the transcript view: gated sessions get verified text, held rows with their reason, and records as structured part plus marker; flagged, recent-high-risk and on-duty sessions as with the switch off |
+| Transcript view | R, active or ended, crisis-flagged | raw if active, redacted column if ended | same as off (audited as `crisis_response`) |
+| Transcript view | R, ended, not flagged | redacted column as stored, including failed, flagged and never-checked rows | verified redacted text; other rows withheld with reason |
+| Live session room (socket) | R, active, not on duty, not flagged, no recent high risk | joins | join refused (`session:join-denied`), shown on the session page |
+| Live session room (socket) | R, admitted on duty, flag, recent high risk or unknown state | joins, no audit row | joins; `live_monitor_join` audit row with the ground |
+| Crisis events, risk history, ladder, interventions | R, flagged session, or active and on duty | full | full |
+| Crisis events, risk history, ladder, interventions | R, any other session | full | structured part plus marker (§8.3) |
+| Session eval | R, flagged session, or active and on duty | full | full |
+| Session eval | R, any other session | full | scores plus marker |
+| Feedback comment on the session page | R, gated view | verbatim | withheld with marker |
+| Crisis-event adjudication notes | R, event of a gated session | every note | own note; others withheld with marker |
+| Client chart zip `crisis_history.csv` | R, any | `risk_factors` exported | `risk_factors` withheld; marker column |
+| `/admin/api/export` full and anonymized | R, any | redacted column as stored | verified text; `redaction_hold` column on every row |
+| Dataset `transcripts.csv` | R, any | redacted column as stored | verified text; `redaction_hold` column |
+| Dataset `feedback_comments.csv` | R, any | verbatim | text withheld; `comments_withheld` column |
+| Semantic search | R, any | complete and not flagged (never-checked rows included) | verified rows only |
+| Every surface above | therapist, caseworker | per §1 | unchanged |
+| Data Retention count of unverified sessions | R | shown | shown (does not depend on the switch) |
+
+### 8.5 Not covered by the gate
+
+Disclosed so the switch is not read as more than it is:
+
+- The organization-wide admin broadcast (`sideband:transcript`,
+  `sideband:tool-call`, `session:notable-moment`, `session:tool-event`) still
+  carries live content to every researcher in the organization, on duty or
+  not. Only the transcript route and the per-session room are gated.
+- Session audio recordings, thread-origin crisis events and flagged text
+  threads (no session), risk-calibration and adverse-event excerpts, the
+  participant profile, the admin assistant and the work queue.
+- `session_name` and `username` in the non-anonymized researcher export, and
+  `session_name` in session lists, search results and crisis rows. The title
+  is a 3 to 5 word theme a model writes from the transcript (the redacted one
+  when it exists). It is withheld on the gated session page (§8.3) but still
+  appears wherever sessions are listed; gating the lists is a separate
+  decision because every list, search and filter uses it.
+- The rest of the client chart zip for a researcher: `session_summaries.csv`
+  (the model's summary headline, topics, follow-up and safety note),
+  `assignments.csv` and `escalations.csv` carry model- or staff-written text
+  with no redacted copy. Only `risk_factors` is gated there.
+- The worksheet review detail (`GET /admin/api/worksheets/review/:id`) shows a
+  participant's worksheet answers to a researcher. Like Redaction Review it
+  cannot do its job without them: the reviewer strips the answers out of a
+  template, and the promote step compares the template against the answers
+  to refuse one that still contains them. Each read is already a
+  `worksheet_review` audit row. Not gated.
+- Redaction Review itself, which exists to show unverified redacted text to
+  the reviewer.
+- A duty declaration that lapses does not eject a socket already in a live
+  room; ending duty explicitly does.
+- Nothing leak-checks a never-checked row automatically (the check runs once,
+  when a session's redaction completes). Such rows stay withheld until a
+  reviewer approves them in Redaction Review or an operator runs
+  `src/database/scripts/recheckErroredLeakChecks.ts --include-unchecked
+  --requeue` (paid model calls). Run its listing before turning the gate on:
+  on a database with history, most ended sessions hold never-checked rows.
+
+### 8.6 Changes that apply with the switch off
+
+Found in review of the gate and fixed unconditionally:
+
+- **`GET /api/sessions/:sessionId` is owner only.** It was commented "owner
+  only" but admitted any same-organisation researcher or caseload therapist
+  and returned raw content, the redacted column and unprojected metadata, for
+  active or ended sessions, with no audit row. Its only caller is the
+  participant's own session history. Staff read a session through
+  `/admin/api/sessions/:sessionId`, which applies tiering, redaction and the
+  access audit.
+- **Every `system_config` change is audited.** `PUT /admin/api/config/:key`
+  writes a `config_flag_change` row to `data_access_log` (who, key, old
+  value, new value, when), emits `system:config-changed` (key and who, never the value) to
+  signed-in researchers, and the System Config page lists who last changed
+  each key. A save that alters nothing writes no row: the page saves every
+  section at once. No new role restriction was added: any researcher can
+  still change any key, because no finer role exists; the change is now
+  attributable.
+- **The audit row is not a second copy of contact details or secrets.** The
+  old and new value are stored masked (`src/server/utils/configAuditMask.ts`):
+  booleans, numbers and ordinary strings (a model id, a mode, a prompt) are
+  kept whole; a leaf is replaced by `{ masked: 'changed' | 'unchanged', fp }`
+  when it sits under a key matching
+  `/phone|number|email|contact|recipient|token|secret|key|password/i` (the
+  config key itself counts, so all of `crisis_contact` and
+  `notification_email_recipients` is masked) or when it is a string that
+  looks like a phone number, an email address, a URL carrying credentials or
+  a token. So a change to the on-call number in `crisis_alert` is recorded as
+  "phone: changed", never as the number. `fp` is the first 12 hex characters
+  of an HMAC-SHA-256 of the leaf keyed with `SESSION_SECRET` (a bare SHA-256
+  of a phone number can be reversed by trying every number); it lets two
+  rows be compared, and stops matching if that secret is rotated. Masking
+  errs towards hiding: a number under a key such as `max_number_of_turns`
+  is masked too, and the row still says it changed. A side still over 100 kB
+  after masking is recorded as its size and fingerprint. The value itself is
+  only ever in `system_config`.
+- **Redaction approvals** are refused for a row with no redacted text and
+  are bound to the text shown (§8.2).
+- **`findInvalidRedactions.ts --re-redact`** clears the leak-check verdict
+  with the text it was about.
 
 ---
 

@@ -12,6 +12,7 @@ import {
 } from 'react-feather';
 import { formatDateTime } from '../../shared/format';
 import { getJson, postJson } from '../../shared/http';
+import RedactionVerificationPanel, { type RedactionVerification } from './RedactionVerificationPanel';
 
 interface RetentionSettings {
   enabled: boolean;
@@ -81,6 +82,7 @@ export default function DataRetention() {
   const [recentWipes, setRecentWipes] = useState<WipeRecord[]>([]);
   const [scheduler, setScheduler] = useState<SchedulerInfo | null>(null);
   const [redactionHealth, setRedactionHealth] = useState<RedactionHealth | null>(null);
+  const [verification, setVerification] = useState<RedactionVerification | null>(null);
 
   // Editable settings
   const [settings, setSettings] = useState<RetentionSettings>({
@@ -107,12 +109,14 @@ export default function DataRetention() {
         recent_wipes?: WipeRecord[];
         scheduler: SchedulerInfo;
         redaction_health?: RedactionHealth;
+        redaction_verification?: RedactionVerification;
       }>('/admin/api/content-retention', { fallback: 'Failed to fetch retention data' });
       setSettings(data.settings);
       setStats(data.stats);
       setRecentWipes(data.recent_wipes || []);
       setScheduler(data.scheduler);
       setRedactionHealth(data.redaction_health ?? null);
+      setVerification(data.redaction_verification ?? null);
       setHasChanges(false);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -283,6 +287,10 @@ export default function DataRetention() {
             </div>
           </div>
         )}
+
+      {/* Redaction verified before research use (harness PRD R3): the
+          unverified-session count, by reason. */}
+      {verification && <RedactionVerificationPanel verification={verification} formatDate={formatDate} />}
 
       {/* Status Overview */}
       <div className="mb-6 grid grid-cols-1 md:grid-cols-4 gap-4">

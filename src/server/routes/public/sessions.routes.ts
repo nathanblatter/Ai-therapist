@@ -19,7 +19,7 @@ import {
   getSessionAccessInfo,
 } from '../../db/index.js';
 import { generateSessionNameAsync } from '../../services/sessionName.service.js';
-import { mayAccessSession } from '../../utils/sessionOwnership.js';
+import { isSessionOwner, mayAccessSession } from '../../utils/sessionOwnership.js';
 import { getSystemConfig } from '../../utils/sessionHelpers.js';
 import { dropIfWithdrawn, refuseIfWithdrawn } from '../../middleware/studyStatus.js';
 import { broadcastAdminEventForSession } from '../../utils/adminBroadcast.js';
@@ -554,7 +554,15 @@ export default function sessionsRoutes(): Router {
     }
   });
 
-  // GET /api/sessions/:sessionId - full session detail (owner only)
+  // GET /api/sessions/:sessionId - full session detail, for the session's own
+  // participant ONLY (their history in Profile > UserSessionDetail, the one
+  // caller). It returns the raw transcript and unprojected metadata, so it
+  // uses isSessionOwner, never mayAccessSession: until harness PRD R3 a
+  // researcher in the owner's organization or a therapist with the owner on
+  // their caseload also passed, and got raw content of an active or ended
+  // session with no audit row. Staff read a session through
+  // GET /admin/api/sessions/:sessionId, which applies the role's content
+  // tier, redaction and the data-access audit.
   router.get('/api/sessions/:sessionId', async (req, res) => {
     try {
       const { sessionId } = req.params;
@@ -562,7 +570,7 @@ export default function sessionsRoutes(): Router {
       if (!session) {
         return res.status(404).json({ error: 'Session not found' });
       }
-      if (!(await mayAccessSession(req, session, sessionId))) {
+      if (!isSessionOwner(req, session, sessionId)) {
         return res.status(403).json({ error: 'Access denied' });
       }
 

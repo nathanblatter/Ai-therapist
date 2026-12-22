@@ -21,6 +21,7 @@ import {
   semanticSearchCandidates,
   SEMANTIC_SEARCH_MAX_WINDOW,
 } from './semanticSearch.queries.js';
+import { redactionVerifiedSql } from './redactionVerifiedSql.js';
 
 const BASE = { embedding: [0.5, -0.25], orgId: 1, minSimilarity: 0.3, limit: 2, offset: 0 };
 
@@ -242,5 +243,33 @@ describe('searchRedactedMessages', () => {
     await expect(searchRedactedMessages(BASE)).rejects.toThrow('boom');
     expect(clientQueryMock.mock.calls.map(([s]) => String(s))).toContain('ROLLBACK');
     expect(releaseMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Researcher redaction gate (harness PRD R3).
+describe('verifiedOnly (researcher redaction gate)', () => {
+  it.each(['index', 'exact'] as const)('%s: omitted or false, the statement is byte-for-byte what it was', (mode) => {
+    expect(semanticSearchSql(mode, false)).toBe(semanticSearchSql(mode));
+    expect(semanticSearchSql(mode)).not.toContain('redaction_review_log');
+  });
+
+  it.each(['index', 'exact'] as const)('%s: on, the verified rule is ANDed onto the existing filters', (mode) => {
+    const off = semanticSearchSql(mode);
+    const on = semanticSearchSql(mode, true);
+    expect(on).toContain(`AND ${redactionVerifiedSql('m')}`);
+    // Nothing else changes: removing the added clause gives the old statement.
+    expect(on.replace(`\n     AND ${redactionVerifiedSql('m')}`, '')).toBe(off);
+    // The older rule (redaction complete, not flagged) still applies as well.
+    expect(on).toContain(redactionCompleteSql('m'));
+  });
+
+  it('searchRedactedMessages passes it through, and only when asked', async () => {
+    await searchRedactedMessages(BASE);
+    expect(searchCall()[0]).toBe(semanticSearchSql('index'));
+    clientQueryMock.mockClear();
+    await searchRedactedMessages({ ...BASE, verifiedOnly: true });
+    expect(searchCall()[0]).toBe(semanticSearchSql('index', true));
+    // Same bind parameters either way.
+    expect(searchCall()[1]).toHaveLength(9);
   });
 });

@@ -83,7 +83,15 @@ async function main() {
   console.log(`[export] as_of=${asOf}`);
   console.log(`[export] writing to ${outDir}`);
 
-  const result = await buildDataset(asOf, { includeTranscripts });
+  // The researcher redaction gate (harness PRD R3) applies to this script's
+  // output too: the files it writes are the researchers'. Off unless
+  // system_config.researcher_redaction_gate is on.
+  const { researcherRedactionGateEnabled } = await import('../../server/services/researcherRedactionGate.service.js');
+  const verifiedOnly = await researcherRedactionGateEnabled();
+  if (verifiedOnly) console.log('[export] researcher redaction gate is ON: transcript text only where verified');
+  const result = verifiedOnly
+    ? await buildDataset(asOf, { includeTranscripts, verifiedOnly })
+    : await buildDataset(asOf, { includeTranscripts });
 
   // Loose CSVs + codebook.
   for (const f of result.main) {

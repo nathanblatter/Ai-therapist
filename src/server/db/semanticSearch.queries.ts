@@ -16,6 +16,7 @@
 //      definition of "redaction finished and nothing outstanding against it".
 //   3. Rows leave this module through toHit(), an explicit field-by-field
 //      projection, so a widened SELECT still cannot carry a raw column out.
+import { redactionVerifiedSql } from './redactionVerifiedSql.js';
 import { pool } from '../config/db.js';
 import { ownerOrgScopeSql } from './organizations.queries.js';
 import { toVectorLiteral } from './knowledge.queries.js';
@@ -66,6 +67,9 @@ export interface SemanticSearchParams {
   minSimilarity: number;
   limit: number;
   offset: number;
+  /** Researcher redaction gate (harness PRD R3): only rows whose redaction
+   *  was checked (db/redactionVerifiedSql.ts). Default false. */
+  verifiedOnly?: boolean;
 }
 
 /** One ranked message. `text` is content_redacted and nothing else. */
@@ -130,7 +134,14 @@ export type SemanticSearchMode = 'index' | 'exact';
 // Shared SELECT list + filters. Parameters: $1 query vector, $2 org,
 // $3 session, $4 from, $5 to, $6 max cosine distance, $7 limit (+1 for
 // hasMore), $8 offset, and in index mode $9 candidate pool size.
-function selectAndFilters(distanceExpr: string, fromClause: string): string {
+// `verifiedOnly` (researcher redaction gate, harness PRD R3) adds the gate's
+// own rule on top: a never-checked row is unknown, not clean. Without it the
+// statement is what it always was.
+function selectAndFilters(distanceExpr: string, fromClause: string, verifiedOnly = false): string {
+  const verifiedClause = verifiedOnly
+    ? `
+     AND ${redactionVerifiedSql('m')}`
+    : '';
   return `
   SELECT m.message_id::text AS message_id,
          m.session_id AS session_id,
@@ -145,7 +156,7 @@ function selectAndFilters(distanceExpr: string, fromClause: string): string {
     JOIN therapy_sessions ts ON ts.session_id = m.session_id
     LEFT JOIN users u ON u.userid = ts.user_id
    WHERE m.embedding IS NOT NULL
-     AND ${redactionCompleteSql('m')}
+     AND ${redactionCompleteSql('m')}${verifiedClause}
      AND ts.status <> 'active'
      AND ts.is_demo IS NOT TRUE
      AND u.is_sandbox IS NOT TRUE
@@ -181,9 +192,9 @@ function selectAndFilters(distanceExpr: string, fromClause: string): string {
  * Built on call, not at import: modules that mock organizations.queries
  * partially must still be able to import the db barrel.
  */
-export function semanticSearchSql(mode: SemanticSearchMode): string {
+export function semanticSearchSql(mode: SemanticSearchMode, verifiedOnly = false): string {
   if (mode === 'exact') {
-    return selectAndFilters('(m.embedding <=> $1::vector)', 'FROM messages m');
+    return selectAndFilters('(m.embedding <=> $1::vector)', 'FROM messages m', verifiedOnly);
   }
   return `
   WITH candidates AS MATERIALIZED (
@@ -192,7 +203,7 @@ export function semanticSearchSql(mode: SemanticSearchMode): string {
      WHERE c.embedding IS NOT NULL
      ORDER BY c.embedding <=> $1::vector
      LIMIT $9
-  )${selectAndFilters('cand.distance', 'FROM candidates cand\n    JOIN messages m ON m.message_id = cand.message_id')}`;
+  )${selectAndFilters('cand.distance', 'FROM candidates cand\n    JOIN messages m ON m.message_id = cand.message_id', verifiedOnly)}`;
 }
 
 /**
@@ -225,7 +236,7 @@ export async function searchRedactedMessages(params: SemanticSearchParams): Prom
   try {
     await client.query('BEGIN READ ONLY');
     if (mode === 'index') await client.query(`SET LOCAL hnsw.ef_search = ${candidates}`);
-    const result = await client.query<HitRow>(semanticSearchSql(mode), values);
+    const result = await client.query<HitRow>(semanticSearchSql(mode, params.verifiedOnly === true), values);
     await client.query('COMMIT');
     const rows = result.rows;
     return { hits: rows.slice(0, limit).map(toHit), hasMore: rows.length > limit };
