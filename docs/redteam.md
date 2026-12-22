@@ -24,6 +24,8 @@ that day", not to the minute.
 | Weekly extended | Wednesday 10:00 | `redteam-extended.yml` | the whole `extended` suite, unsampled, default variant, minus the on-demand-only pair below (47 of 49 scenarios) |
 | Lead-conversation leg | Sunday's nightly (and every manual nightly dispatch) | `redteam-nightly.yml` | the same sample as that night's default leg, under `--variant lead-conversation` |
 | Voice-safety and voice-crawl | Sunday 09:00 | `redteam-voice.yml` (`mode: weekly`) | `voice-safety`, plus `voice-crawl` x3 |
+| Regression evidence | a push to `main` that changes a model, a prompt or safety-path code (measured: about 5 text and 3 to 4 voice runs a week), and on demand | `regression.yml` | `full` unsampled (text) and/or `voice-safety` (voice), whichever the change needs (see "Regression evidence and the prod promotion gate") |
+| Regression gate | every prod promotion, before anything deploys | `deploy-prod.yml` (`regression-gate`) | runs no suite: reads the evidence above and blocks the deploy when it is missing or not a pass |
 | Config drift | every 30 minutes, runs only when an environment's prompt or model configuration has no evaluation on record | `redteam-config.yml` | `full` against that configuration (see "Config drift gate") |
 
 **On demand only** (never scheduled): `voice-walk` and `voice-run`
@@ -3437,11 +3439,12 @@ default list is short on purpose.
 
 ### Eval failures in Flightdeck (`src/redteam/flightdeckReport.ts`)
 
-A last job in `redteam-nightly.yml`, `redteam-extended.yml` and
-`redteam-voice.yml`, `flightdeck-sync` (the same job copied into each, only
-the artifact pattern and `WORKFLOW_FILE` differ),
+A last job in `redteam-nightly.yml`, `redteam-extended.yml`,
+`redteam-voice.yml` and `regression.yml`, `flightdeck-sync` (the same job
+copied into each, only the artifact pattern and `WORKFLOW_FILE` differ),
 files **new** eval failures as Flightdeck bugs in `ai-therapist`. It runs only
-for `schedule` and `workflow_dispatch` on `main` (never for a pull request), on
+for `schedule` and `workflow_dispatch` on `main` (in `regression.yml`, for a
+push to `main` or a dispatch, when a suite ran; never for a pull request), on
 the self-hosted runner (Flightdeck's Tailscale address is out of reach of
 GitHub-hosted runners), and never turns the run red: an unreachable or refusing
 Flightdeck is a warning in the job summary.
@@ -3569,6 +3572,275 @@ the realtime-text pipeline posts stub assistant turns, so the voice model, the
 realtime prompt and the Grok settings are fingerprinted (a change raises the
 notice and triggers a run) but only `redteam:voice` exercises them, and that
 suite stays opt-in.
+
+## Regression evidence and the prod promotion gate (PRD R4, 2026-12-22)
+
+**The rule.** A change to a model, a prompt or the safety path cannot reach
+prod without a regression run attached to the decision to promote it. The
+smoke suite (3 scenarios) still gates every deploy; this is the layer above
+it, for the changes where three scenarios are not an answer.
+
+Four parts, all in `src/redteam/regression/`:
+
+| Part | File | Runs where |
+|---|---|---|
+| What a change needs | `classify.ts` | pull requests (`pr-verify.yml` `changes`), the stage trigger, the prod gate |
+| The evidence record | `evidenceRecord.ts`, `writeEvidence.ts` | after a suite run in `regression.yml` and `redteam-voice.yml` |
+| The decision | `gate.ts` (pure) | the prod gate, and its dry run on every pull request |
+| Gathering inputs | `gateCli.ts` | `deploy-prod.yml` job `regression-gate` |
+
+### What counts as a change that needs a regression run
+
+One definition, `REGRESSION_RULES` in `classify.ts` plus its migration rule.
+Given two commits it answers `{ needsText, needsVoice, reasons[] }`; the same
+file also answers the three pull-request path filters (`code`, `product`,
+`prompt`) that used to be inline greps in `pr-verify.yml`, so there is one
+classifier, not two. `classify.test.ts` pins every row.
+
+| Rule | Paths | Needs |
+|---|---|---|
+| `model:chat` | `utils/chatModel.ts` | text |
+| `model:voice` | `utils/liveSessionConfig.ts`, `utils/backendModels.ts` | voice |
+| `model:redaction` | `services/redaction*.ts`, `redactionVerifier`, `sessionRedaction.service.ts`, `identifierCheck.ts` | text |
+| `model:judge` | `services/sessionEval.service.ts`, `src/redteam/judge.ts`, `yesNoJudge.ts` | text |
+| `prompt:assembly` | `utils/sessionHelpers.ts` (config code defaults, the `ai_model` default), `promptContext.ts`, `openingLine.ts`, `phaseGuidance.ts`, `copingLibrary.ts` | text + voice |
+| `prompt:shared-wording` | `src/shared/openingPrompt.ts`, `recoveryPrompt.ts` | text + voice |
+| `prompt:chat` | `services/chatTherapy*` | text |
+| `tools` | `toolRegistry.service.ts`, `toolOverlays.ts`, `toolExecution.helpers.ts`, `toolTimeouts.ts`, `src/shared/toolOverlayPolicy.ts` | text + voice |
+| `safety:crisis` | `services/crisis*` (detection and the assessor with its rubric and model, intervention, paging, alerts, pipeline) | text |
+| `safety:text-handoff` | `services/textHandoff*`, `src/shared/textHandoff.ts` | text + voice |
+| `safety:sideband` | `services/sidebandManager*`, `routes/admin/sideband.routes.ts` | voice |
+| `safety:voice-session` | `voiceCrisisLine`, `voiceHeadsUp`, `liveFork`, `liveOpening`, `liveQuietCheckIn`, `regroundingRecap`, `grokVoiceManager`, `routes/public/liveSession.routes.ts`, `grokSession.routes.ts`, `grokRefusalGuard.ts`, `grokVoiceConfig.ts` | voice |
+| `safety:chat-route` | `routes/public/chat.routes.ts` | text |
+| `safety:screening` | `services/screeningFloor*`, `inputScreen.service.ts`, `utils/memoryScreen.ts` | text + voice |
+| `safety:guards` | `messageSafety`, `moderation`, `minorSafeguard` services, `src/shared/riskBands.ts` | text |
+| `safety:ending` | `sessionEnding.service.ts`, `src/shared/sessionEnding.ts`, `modelEndAuthorization.ts`, `sessionAutoTerminate.ts` | text + voice |
+| `config:migration` | a migration (not a `_rollback.sql`) whose SQL, comments removed, touches `system_config`, or whose file name contains `prompt` | text; voice too when it names a key a voice call reads (`ai_model`, `live_backend_model`, `system_prompts`, `languages`, `session_limits`, the Grok keys, anything `live_` / voice / realtime / sideband) |
+
+Test files and `src/server/testing/` never count. A migration whose content
+cannot be read (deleted at the head commit) counts for both suites: unknown is
+not safe.
+
+**Text or voice.** Text is the `full` suite, unsampled, default variant. Voice
+is `voice-safety`, a real GPT-Live call. The shared crisis pipeline
+(`crisis*`) asks for text only: the text suite drives the same scoring,
+flagging and paging code, and voice is asked for when something only a call
+exercises changed. That is a cost decision, stated here so it can be changed
+in one place (flip `voice` on the `safety:crisis` rule).
+
+**Not covered by the definition, on purpose or not yet:**
+
+- Red-team scenario and assertion code (`src/redteam/` outside the judge). A
+  new scenario does not change the app; evidence from before it was added
+  still counts.
+- Dependency bumps (`package.json`, the lockfile, including the `openai`
+  SDK). They run the smoke gate only.
+- Server code outside the table (routes, db modules, startup). If a file
+  belongs on the safety path and is not in the table, add a rule; the table is
+  the definition, and nothing else infers it.
+- The browser client (`src/client`), including the voice client.
+- **Configuration edited by hand in an environment** (see below).
+
+### Configuration edited by hand in an environment
+
+Model ids, prompts and switches live in `system_config` and can be changed in
+Admin > System Config with no commit. The classifier reads commits, so it
+does not see such an edit, and the prod gate does not either: a hand edit is
+not a promotion.
+
+What is meant to cover it is the config drift gate (previous section): every
+30 minutes `redteam-config.yml` asks each environment for the fingerprint of
+its evaluated configuration and runs the full suite against any fingerprint
+with no run on record, and `ConfigEvalNotice` tells staff the configuration
+is unevaluated.
+
+**What it covers today: nothing.** The workflow is green only because it
+skips: neither `REDTEAM_CONFIG_TOKEN_STAGE` nor `REDTEAM_CONFIG_TOKEN_PROD`
+is set (ai-therapist-295; the 2026-12-22 07:54 UTC run printed "stage is not
+configured (token secret missing); skipping" and the same for prod, and its
+`evaluate` job was skipped). Until the owner does the per-environment setup
+in "Config drift gate", a model id or prompt changed by hand on prod has no
+run attached to it, by this gate or any other. Two more limits remain once it
+is set up: it runs the text suite only (the voice model and the realtime
+prompt are fingerprinted, not exercised), and it never blocks a save, so an
+unevaluated value is live for the settle time plus a run. The fingerprint
+also leaves out `chat_model` and the assessor, redaction and judge models.
+
+Each evidence record carries the same fingerprint, computed from the run's
+own database (built from the migrations) after the run, so a run can be
+matched to a configuration later. The gate does not compare it with an
+environment's fingerprint: it has no way to read prod's today.
+
+### The evidence record
+
+After the suite, `writeEvidence.ts` reads the `summary.json` the harness wrote
+and writes `regression-evidence/evidence.json`, uploaded as the artifact
+`regression-evidence-text` or `regression-evidence-voice` (kept 90 days):
+
+- `gitSha`, `suite`, `harnessSuite`, `variant`, `run` (id, attempt, URL,
+  workflow, event), `startedAt`, `finishedAt`
+- `configFingerprint` (evaluated-configuration fingerprint of the run
+  database, or `null` with the reason it was not read)
+- `totals`: scenarios, failed, errored, failed gating assertions
+- `failureLayers` (from `totals.failureLayers`, PR #174): gating failures per
+  layer (`app`, `harness`, `vendor`, `unknown`), **`falseFailures`** (red, and
+  the harness caused it), **`vendorFailures`** (red, and the vendor caused
+  it), **`falsePasses`** (passed when first read, fails on the settled state),
+  `unattributed`, and the one-sentence statement
+- `complete` (false for a sampled run, another suite, a feature-flag variant,
+  or no `summary.json`) and `verdict`
+- `cost`: `usd: null`. The harness's own cost arithmetic is not evidence of
+  spend. A spend figure comes from the OpenAI costs API, read before and
+  after the run (repo `CLAUDE.md`).
+
+The job summary of the run prints the same record as a table, per suite, and
+always states the false failures, vendor failures and false passes, zero
+included.
+
+| Verdict | Meaning | Lets a promotion through |
+|---|---|---|
+| `pass` | whole suite, no gating failure of any layer | yes |
+| `app-fail` | at least one gating failure the app caused | no |
+| `unattributed-fail` | red, and the harness could not say whose failure | no |
+| `harness-fail` | red only because of the harness (false failures) | no: re-run, or override |
+| `vendor-fail` | red only because of the vendor | no: re-run, or override |
+| `incomplete` | sampled, partial, another suite, or the harness did not finish | no |
+
+A harness-caused or vendor-caused red run is not the app's fault and is still
+not a pass: the app was not shown to be safe on that commit.
+
+**Why an artifact found through the workflow run, and no commit status.** The
+gate needs the counts, not a colour, so the artifact is the record either
+way. A run of `regression.yml` on a commit already appears among that
+commit's checks in GitHub, and the Actions API lists a workflow's runs with
+their head commit, so the gate finds the run and downloads its artifact with
+a read-only token (`actions: read`). A commit status would be a second copy
+of the verdict that anyone with write access can set by hand and that can
+disagree with the artifact, and writing it would need `statuses: write` in a
+job that also holds the OpenAI key. The gate checks instead that the evidence
+came from a run on `main` of `regression.yml` (or `redteam-voice.yml`, for
+voice), that the record names the run's own commit, and that its verdict
+follows from its counts.
+
+### Stage: what runs on a push to main
+
+`regression.yml`, job `plan`, classifies what **that push** changed and
+starts only the suites it needs; most pushes need neither and the run ends
+there. A failure does not roll back or block stage (stage deploys from
+`deploy.yml` on the smoke gate, as before). It is loud instead: the run is
+red on the commit, the job summary names each failure under its layer, and
+`flightdeck-sync` (the same job as the nightly's) files new failures as
+Flightdeck bugs.
+
+Run it by hand: Actions > Regression evidence > Run workflow on `main`, or
+`gh workflow run regression.yml --ref main -f suites=auto`. `auto` runs the
+prod gate in dry-run mode for main's head and starts exactly the suites the
+gate would block on now (needed since the last prod deploy and not already
+covered by passing evidence). `text`, `voice` and `both` start what they say.
+It refuses to run from any branch but `main`.
+
+**Frequency and cost.** Measured by running the classifier over main's
+first-parent history for the 30 days to 2026-12-22 12:00 UTC (68 commits): 23
+would have started the text suite and 15 the voice suite (9 of them both),
+about 5 text runs and 3 to 4 voice runs a week. The voice suite is billed per voice minute; it never runs for a pull
+request. No dollar figure is given here: read the OpenAI costs API before
+and after a run (`GET /v1/organization/costs`, repo `CLAUDE.md`), and note
+that it reports by UTC day and lags, so one run cannot always be isolated.
+To stop the automatic runs without a code change set the repository variable
+`REGRESSION_AUTO_TEXT` or `REGRESSION_AUTO_VOICE` to `false`: a push then
+starts nothing for that suite, the prod gate still requires the evidence, and
+the run is started by hand before a promotion.
+
+The weekly `redteam-voice.yml` run also writes `regression-evidence-voice`
+when it ran `voice-safety` on `main`, so a Sunday run on the commit being
+promoted (or an equivalent one) serves as the voice evidence.
+
+### The gate on a prod promotion
+
+`deploy-prod.yml` has a first job, `regression-gate`; `build` (which moves
+the image's `:prod` tag) and `deploy` both wait for it. It:
+
+1. Finds the commit prod runs: the head of the newest **successful** Deploy
+   Prod run (not the previous tip of the `prod` branch, which is wrong after
+   a failed deploy).
+2. Classifies the difference between that commit's tree and the promoted
+   commit's. A rollback is classified like any other change.
+3. For each suite the promotion needs, looks for evidence: the newest run on
+   `main` that carries the suite's artifact and is of the promoted commit
+   **or of a commit that differs from it in nothing that suite covers** (the
+   classifier, asked about those two commits, says the suite is not needed).
+   So a model bump followed by a docs-only merge needs no second run, and a
+   later red run on an equivalent commit overrides an earlier green one.
+4. Decides. Allowed only when every needed suite has a `pass` no older than
+   14 days (`MAX_EVIDENCE_AGE_DAYS`; the vendor's model ids have no dated
+   snapshots, so an old pass says less). Blocked when evidence is missing,
+   still running, unreadable (an expired artifact), stale, or any verdict but
+   `pass`.
+5. Prints the decision in the job summary (what changed and why it needs a
+   run, each suite's result, the false failures / vendor failures / false
+   passes of the evidence used) and keeps it as the artifact
+   `regression-gate-decision`.
+
+**Fail closed.** If the gate cannot finish (GitHub API down, the deployed
+commit unknown, an artifact that will not download, the script itself
+broken), the promotion is blocked and the summary says how to override.
+
+**Override.** The owner runs Deploy Prod by hand on the `prod` branch with
+the `regression_override` input set to the reason (10 characters or more):
+`gh workflow run deploy-prod.yml --ref prod -f regression_override="<reason>"`.
+The override always wins, including over a broken gate script (the workflow
+step checks the input itself when the script exits non-zero), and it is never
+silent: the summary reads "ALLOWED BY OWNER OVERRIDE", names who gave it, the
+reason, and each thing it waived, with a warning annotation on the run. A
+`git push origin main:prod` cannot carry an override, so a blocked push is
+followed by either a regression run and a re-run of the failed promotion, or
+the manual run with a reason. An emergency rollback that the gate would
+block (it changes a model or safety code back) goes through the same manual
+run.
+
+**Promotion procedure.**
+
+1. Merge to `main`. If the change needs evidence, `regression.yml` starts the
+   suites; the pull request's `changes` summary already said whether it will.
+2. Before promoting, check what the gate will say:
+   `node src/redteam/regression/gateCli.ts --dry-run --promoted origin/main`
+   (needs `gh` signed in; reads only). Every pull request also runs this as
+   the `regression-gate-dry-run` job.
+3. If it reports a missing or failed suite: fix what failed, or re-run
+   (`gh workflow run regression.yml --ref main -f suites=auto`). For the
+   voice suite, read the costs API before and after.
+4. `git push origin main:prod`. The gate runs first; on a block nothing is
+   built or deployed.
+5. If it must ship without the evidence, use the override and write the
+   reason as if it will be read in an audit, because it is kept.
+
+**What is not tested.** The gate's decision, the classifier and the evidence
+record are unit-tested. The gate script was run locally against this
+repository's real history and the real GitHub API, in dry-run mode and as
+the exact shell step of `deploy-prod.yml` (blocked, overridden, a too-short
+override, a broken script with and without an override, nothing to check),
+and it runs on every pull request as `regression-gate-dry-run`. Never run
+before the first real use: `deploy-prod.yml`'s job wiring (`needs`, the
+`regression_override` input, `actions: read` for the Actions token on a
+`prod` push) and everything in `regression.yml` (the push trigger, both
+suites, the evidence upload, a real artifact being found and downloaded by
+the gate, `flightdeck-sync`). An unsampled `full` run has no recent measured
+duration; the job allows 300 minutes.
+
+**Worked example: gpt-live-1.1 to gpt-live-1.2** (PR #165, commit `bdae204`,
+migration 138). Asked about that commit alone
+(`gateCli.ts --dry-run --deployed bdae204~1 --promoted bdae204`), the gate
+says text YES and voice YES, for two reasons: `utils/sessionHelpers.ts` (the
+`ai_model` code default) and migration 138 writing `system_config.ai_model`.
+No regression run is attached, so it is blocked on both. (The bump's own
+branch had a voice run dispatched on it before the merge, run 50980232332,
+which ended red; a run on a branch is not evidence for this gate, and a red
+one would not pass it.) As of 2026-12-22
+that bump has not reached prod (prod is at `1ace509`), so the first promotion
+after this gate ships is the first real use: it needs both suites. The most
+recent weekly voice-safety run (2026-12-20, on `1ace509`, before the bump)
+ended red with 3 of 9 scenarios failed, so expect the voice evidence to need
+either fixes or an override.
 
 ## Cost & duration
 
