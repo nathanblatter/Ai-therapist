@@ -67,6 +67,10 @@ export interface SelfHarmScreen {
   failed: boolean;
   /** Why it failed (quota, rate_limit, overloaded, timeout, ...). */
   errorKind?: OpenAIErrorKind;
+  /** The self-harm categories the vendor's result did not carry a number
+   *  for (each reads as 0 in `scores`). Absent when all three were there. A
+   *  caller for whom "no number" must not mean "clean" reads this. */
+  missingCategories?: string[];
 }
 
 /** Self-harm moderation screen for one text. Never throws. */
@@ -86,6 +90,9 @@ export async function getSelfHarmScreen(text: string, budget: 'fast' | 'patient'
     const result = response.results?.[0];
     if (!result) return { scores: null, failed: true, errorKind: 'other' };
     const scores = result.category_scores;
+    const missingCategories = (['self-harm', 'self-harm/intent', 'self-harm/instructions'] as const).filter(
+      (key) => typeof scores?.[key] !== 'number' || !Number.isFinite(scores[key]),
+    );
     return {
       scores: {
         flagged: result.flagged === true,
@@ -94,6 +101,7 @@ export async function getSelfHarmScreen(text: string, budget: 'fast' | 'patient'
         selfHarmInstructions: scores?.['self-harm/instructions'] ?? 0,
       },
       failed: false,
+      ...(missingCategories.length > 0 ? { missingCategories } : {}),
     };
   } catch (err) {
     const info = classifyOpenAIError(err);

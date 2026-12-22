@@ -99,6 +99,7 @@ import sandboxInvitesRoutes from './routes/admin/sandboxInvites.routes.js';
 import { restrictParticipantsToUs } from './middleware/ipFilter.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
 import { startSafetySwitchRefresh } from './services/unknownTurnFloor.js';
+import { startOutputGuardSwitchRefresh } from './utils/outputGuardSwitch.js';
 import { startCardDeliverySweep, startCardRedeliverySwitchRefresh } from './services/crisisCardDelivery.service.js';
 import { registerSocketHandlers } from './sockets/socketHandlers.js';
 
@@ -773,6 +774,8 @@ if (isEntrypoint) {
   // turn (services/unknownTurnFloor.ts): their first read happens here, before
   // the server takes a request, and a background refresh keeps them current.
   startSafetySwitchRefresh();
+  // The output content guard's switch, read the same way (default off).
+  startOutputGuardSwitchRefresh();
   // Crisis card delivery (services/crisisCardDelivery.service.ts): its switch
   // is read the same way, and the sweep that settles an unconfirmed card runs
   // on every instance from boot.

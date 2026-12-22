@@ -30,6 +30,7 @@ name: PR verify
 #     src/server/db/vendorCutEvidence.queries.live.test.ts    UNKNOWN_TURNS_SQL_DATABASE_URL
 #     src/server/db/redactionGate.live.test.ts                REDACTION_GATE_SQL_DATABASE_URL
 #     src/server/db/sessionTrace.queries.live.test.ts         SESSION_TRACE_SQL_DATABASE_URL
+#     src/server/db/outputGuard.queries.live.test.ts          OUTPUT_GUARD_SQL_DATABASE_URL
 #     src/server/db/crisisCardDelivery.queries.live.test.ts   CARD_DELIVERY_SQL_DATABASE_URL
 #     src/server/db/datasetExport.orgScope.live.test.ts       EXPORT_SCOPE_SQL_DATABASE_URL
 #     src/server/db/staffScope.live.test.ts                   STAFF_SCOPE_SQL_DATABASE_URL
@@ -190,6 +191,7 @@ jobs:
           UNKNOWN_TURNS_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           REDACTION_GATE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           SESSION_TRACE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          OUTPUT_GUARD_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           CARD_DELIVERY_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           EXPORT_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           STAFF_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
@@ -219,6 +221,7 @@ jobs:
             src/server/db/vendorCutEvidence.queries.live.test.ts
             src/server/db/redactionGate.live.test.ts
             src/server/db/sessionTrace.queries.live.test.ts
+            src/server/db/outputGuard.queries.live.test.ts
             src/server/db/crisisCardDelivery.queries.live.test.ts
             src/server/db/datasetExport.orgScope.live.test.ts
             src/server/db/staffScope.live.test.ts

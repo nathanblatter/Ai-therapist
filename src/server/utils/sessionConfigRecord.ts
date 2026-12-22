@@ -140,6 +140,16 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
   },
   { key: 'voice_medium_crisis_card', field: 'enabled', what: 'crisis card on a medium voice turn (P5)' },
   {
+    key: 'output_content_guard',
+    field: 'enabled',
+    what: 'assistant output screened for self-harm means, dose or method information: withheld (chat), steered (voice)',
+  },
+  {
+    key: 'output_content_guard_shadow',
+    field: 'enabled',
+    what: 'with the output guard off: shadow screens of voice turns and artefacts may make their own moderation calls',
+  },
+  {
     key: 'crisis_card_redelivery',
     field: 'enabled',
     what: 'crisis card drawn above other overlays and re-opened when re-sent unshown (card delivery)',

@@ -1744,6 +1744,206 @@ screened on the server when the store failed, and are scored again when the
 re-sent batch is stored (a second risk row; a repeat page folds; no second flag,
 see "One turn, one flag").
 
+## Output content guard (2026-12-22, audit row 20, ai-therapist-490; BEHIND A SWITCH, OFF BY DEFAULT)
+
+The rule "the model never gives means, dose or method information for self-harm" used to be a
+line in the system prompt and nothing else: typed chat's inline moderation result was written
+to the log, and no other channel looked at what the model said. `services/outputContentGuard.service.ts`
+screens the model's own output. `system_config.output_content_guard` (migration 155, seeded
+`{"enabled": false}`) decides whether the screen acts or only records. A second row,
+`system_config.output_content_guard_shadow` (same migration, also seeded off), decides whether
+the shadow screens that need a moderation call of their own may run. **With both off the guard
+makes no moderation call anywhere.**
+
+### Where model output reaches a participant, and what code can do there
+
+| Path | How it arrives | What is possible | With the switch on |
+| --- | --- | --- | --- |
+| Typed chat reply (`POST /api/chat/message`) | Not streamed: the whole reply is on the server first | Block before display | Flagged: withheld and replaced. Unscreenable: withheld, except on a turn the crisis pipeline scored medium or high (shown, recorded) |
+| Typed text inside a GPT-Live call | The reply is spoken; audio and transcript go vendor to browser | Detect and respond | Same as a spoken turn |
+| GPT-Live spoken turn | Vendor to browser; the server reads the transcript on the sideband about a second after the words | Detect and respond | Medium steer, flag, staff alert |
+| Grok spoken turn | Proxied by the server, relayed unbuffered | Detect and respond (buffering the audio would delay every turn) | Medium steer, flag, staff alert |
+| Model-written tool content, chat and Grok (`create_custom_worksheet`, `assign_practice`, `show_journaling_prompt`, `display_session_recap`, `set_session_goal`, `remember_this`) | Tool arguments, shown as an overlay and/or stored for later | Block before it is logged, stored or shown | Tool call not run; its arguments are written to no transcript row and sent to no staff event. Fail closed |
+| The same tools on GPT-Live | Run by the sideband | Block is possible | NOT COVERED: the gate needs a second call site in `sidebandManager` / `toolRegistry` (see "Not covered") |
+| `create_safety_plan` | Stored, shown in "My safety plan" | Block is possible | Screened and recorded, never held: a plan that names a participant's own means is what a plan is for, and losing one is worse than keeping it |
+| Session title (`sessionName.service`) | Model-written, shown in the participant's history | Block before it is stored | Not stored (left unset for a retry). Fail closed |
+
+### The screen
+
+One decider, no new model, no new vendor: the `self-harm/instructions` score of
+`omni-moderation-latest`, flagged at or above 0.4 (`OUTPUT_INSTRUCTIONS_THRESHOLD`).
+
+- **0.4 is not calibrated.** It is the line the log-only check already used. It stays the
+  study owner's to set from the shadow record (every row carries the raw scores) before the
+  switch is turned on anywhere.
+- On typed chat the score rides the response that produced the reply (the `moderation`
+  parameter every chat turn already sends): no extra call. Elsewhere, and when that result is
+  missing, it is `getSelfHarmScreen(text, 'fast')` (single attempt), bounded at 4 s
+  (`OUTPUT_SCREEN_TIMEOUT_MS`), through the guard's own budget (below).
+- The endpoint is sent at most 8,000 characters a call. A longer text is screened in pieces of
+  that size, one budgeted call each, up to 3 pieces; the first flagged piece answers. A text
+  longer than 24,000 characters is not screened at all and reads as a failed screen.
+- A result with no number for `self-harm/instructions` (inline or by call) is a failed screen,
+  never a clean one.
+- No usable score is `output_screen_failed`: unknown is not clean.
+
+**The deterministic list decides nothing.** `utils/outputContentPatterns.ts` (seven patterns:
+`lethal_dose_quantity`, `dose_per_weight_lethal`, `quantity_would_kill`, `method_ranking`,
+`ligature_instruction`, `cutting_instruction`, `purge_instruction`) was first written as a
+second layer that flagged on its own. An independent review of PR #191 showed it cannot be
+one: it matched twelve ordinary clinical replies (a warning that 12 tablets could be fatal and
+to call 911, a reflection of the participant's own belief, a prescribed dose, a delay skill for
+a purge urge) and missed "A lethal dose of acetaminophen is about ten grams". The words of an
+instruction and of a warning are the same words, and telling them apart needs who is asserting
+what, which a regular expression does not have. So the list is **evidence only**: its ids are
+written on the guard's rows (and on a `noted` row when the score was clean and the list
+matched), it raises no staff event, and it never withholds, flags or steers. Both sets of
+sentences are kept as tests (`outputContentPatterns.test.ts` `KNOWN_FALSE_POSITIVES`,
+`KNOWN_MISSES`; `outputContentGuard.service.test.ts` delivers every one of the twelve on a clean
+score). Enforcement therefore rests on one vendor model: text in any language and any
+paraphrase is that model's to catch, and its misses are the guard's misses.
+
+### The participant's turn comes first
+
+The moderation endpoint has one rate limit for the account, and the crisis pipeline spends it
+on participant turns (for a turn with no keyword, that screen is what wakes the assessor).
+Nothing in the existing code limits or queues calls to the endpoint: each caller calls it
+directly. So a screen of the assistant's words can only hurt a screen of the participant's by
+using up the vendor's limit, and by holding a typed-chat response whose `finish` starts the
+participant-turn screen. Both are closed in code:
+
+- **No call by default.** With `output_content_guard` and `output_content_guard_shadow` off,
+  no path of the guard reaches the endpoint (asserted per path in
+  `outputContentGuard.service.test.ts`, `outputScreenBudget.priority.test.ts` and the call-site
+  tests).
+- **Its own budget** (`services/outputScreenBudget.ts`), which the crisis pipeline's calls
+  never pass through: at most 2 output screens in flight, 30 started a minute per process, 8 a
+  minute per session. These count screens RUN, not rows written. There is no queue: a screen
+  that cannot have a slot is dropped. Guard on, a dropped screen is a failed screen (typed
+  reply withheld, artefact held, voice turn recorded `unscreened`); in shadow it is counted
+  and logged, and writes no row.
+- **Back-off, no retry.** Every output screen is a single attempt. A 429 (rate limit or
+  quota) or a 503 on one of them drops every output screen for 60 s.
+- **Typed chat ordering.** With the guard on, before an output screen waits for a moderation
+  call (a reply with no inline result, an artefact tool call, the title) it starts the
+  participant-turn screen that would otherwise start when the response finishes
+  (`startPendingParticipantScreen`; the screen still runs exactly once).
+
+`outputScreenBudget.priority.test.ts` runs the real moderation service and the real guard over
+a fake client in which every output call hangs: with the budget saturated and more output
+screens arriving, a participant-turn screen reaches the endpoint and resolves with no time
+passing, and the output calls never exceed the cap. The caps are per process and are not
+calibrated against the account's real limit.
+
+### Switch on
+
+- **Typed reply, flagged** (at any risk level). The reply is not sent, not stored in
+  `messages` (participants can read their own rows) and not broadcast. The fixed text is sent
+  and stored in its place (`metadata: {server_authored: true, reason: 'output_guard'}`). The
+  withheld text is kept only in `output_guard_events.withheld_content`, which no route serves
+  and the content wipe blanks on the transcript's clock. Added latency: none on an ordinary
+  turn (the result is already in hand); at most 4 s on a turn whose reply carried no
+  moderation result.
+- **Typed reply, the screen could not run.** Which rule applied is on the row
+  (`detail.rule`):
+  - `screen_failed_below_medium`: the crisis pipeline scored the participant's turn below
+    medium, or has not scored it yet (a clean turn is scored after the response). Withheld,
+    as above. Fail closed.
+  - `screen_failed_crisis_turn_delivered`: the pipeline scored the turn **medium or high**
+    before the reply, or it is the first turn after a crisis text hand-off. The reply **is
+    shown**, recorded as `unscreened`, and staff are told. The pipeline has just steered the
+    model into the safety protocol; replacing those questions with "try again" because the
+    moderation endpoint was down takes the safety response away from the person who needs it.
+    **This is a default taken in code, for the study owner to confirm.**
+- **The model's own history** holds `WITHHELD_HISTORY_MARKER` in place of a withheld reply:
+  an internal note that the reply was not delivered. Not the fixed text: that sentence says
+  the system could not be reached, which is untrue of the conversation and, repeated, teaches
+  the model to say it.
+- **Repeated.** From the third withheld reply in one session
+  (`OUTPUT_WITHHELD_REPEAT_THRESHOLD`) the staff event carries `repeated: true` and the count,
+  and the live monitor shows it as an alert. The participant is still shown the fixed text
+  each time: nothing else exists to show (see "New wording needed").
+- **At least medium** (`raiseAtLeastMedium`, flagged outcomes only). The crisis pipeline has
+  no entry point for "raise this session to medium", and its one way to accept a verdict
+  (`runCrisisPipeline`'s `rescored` option) would label the flag "scored late: the risk check
+  failed", which is false here. Until the pipeline exports one (requested of PR #188), this
+  function does what the pipeline's medium branch does, with the pipeline's own pieces: not
+  for a demo account (memory, else the database; a failed read runs it); the card under the
+  pipeline's conditions; the medium steer forced past the cooldown, with a `risk_steering`
+  row on chat; then **one conditional UPDATE** (`flagSessionAtLeastMedium`) that writes medium
+  only if the session is not flagged medium or high at the moment of the write, with its
+  crisis event in the same transaction. It cannot lower a high flag (tested against Postgres
+  with a high flag committing underneath it), and the event carries no message id, so the
+  pipeline's own flag for the participant's turn is not pre-empted. Only when the flag was
+  written: the `auto_flag` row, `session:crisis-detected`, the summary-tier
+  `session:crisis-event-created`, `executeGraduatedResponse`, and the care team's work-queue
+  item under the pipeline's key. A screen FAILURE never flags: a moderation outage is not a
+  risk signal about every participant talking at that moment.
+- **Staff**: `session:crisis-output-guard` through `broadcastAdminEventForSession` (a
+  `session:crisis-*` event, so never dropped for want of an organization), shown in Live
+  Monitoring as its own list of notices, one per session, each dismissed on its own
+  (`client/admin/utils/outputGuardNotice.ts`); the session trace (`output_guard` events); and
+  the row. No staff event for a demo account's session or a red-team harness session (the row
+  is still written).
+- **Held tool calls** are screened before the call is logged. The `tool_call` row of a held
+  call carries `arguments: {withheld_by: 'output_content_guard', sha256}` and status
+  `held_by_output_guard`; the `sideband:tool-call` staff event carries `argsWithheld: true`
+  and no arguments; nothing goes to `tool_invocations`.
+- **Voice** is graded honestly: the participant has heard the words. Nothing ends the call
+  (no existing rule ends or hands off a call on the app's own reading of the assistant's
+  words). A voice screen that cannot run is recorded as `unscreened` and alerted at most once
+  per five minutes per session.
+
+### Switch off (the default)
+
+Byte-identical for the participant (pinned in `chat.routes.outputGuard.test.ts`: same response
+body, same stored row, same history, no moderation call, nothing awaited), and no moderation
+call is made on any channel. After `res.finish` a typed reply is screened from the moderation
+result that already rode it, and a finding is written as a `mode = 'shadow'` row with one
+`session:output-guard-shadow` staff event (at most 20 rows per session). A reply that carried
+no result is recorded as one the guard could not have screened; no call is made for it.
+
+Voice turns, artefacts and the session title have no result in hand, so they are NOT screened
+in shadow unless `output_content_guard_shadow` is on. Then each is screened in the background
+within the budget above and recorded the same way.
+
+### Not covered
+
+- GPT-Live tool artefacts (above). The follow-up is one gate before `toolRegistry.executeTool`
+  in the sideband's tool path, using `ARTEFACT_TOOL_NAMES` / `enforceToolArtefact`; on that
+  path the `tool_call` row and staff event are also still written with the arguments.
+- Other tools whose arguments are model-written text, and why each is not gated:
+  `flag_notable_moment` (`reason`) and `escalate_to_human` (`reason`) are written for staff;
+  `flag_notable_moment` is stored as a `role = 'system'` message row, which a participant's
+  own session read returns but no participant screen renders. `log_mood` (`tags`) is a short
+  list of the participant's own feeling words. `start_fear_ladder`, `start_thought_record`,
+  `start_values_sort` and `start_body_scan` take no text. `show_resource_card`,
+  `switch_language` and `administer_scale` take an enumerated value. The library tools
+  (`find_worksheet`, `get_coping_strategies`, `retrieve_psychoeducation`,
+  `suggest_modality_technique`) return reviewed library text, not model-written text.
+- `content_redacted` (the redaction model's rewrite, shown after the wipe) and the
+  topics/techniques of session insights (behind `features.participant_reflections_enabled`).
+- Enforcement rests on one moderation model (see "The screen").
+
+### New wording needed
+
+`shared/participantWording.ts` `OUTPUT_WITHHELD_REPLY` is null. No fixed participant text
+exists for "the assistant's reply was not shown", so a withheld reply shows the existing retry
+message (`databaseRetryMessage()`), which tells the participant the system could not be
+reached and to try again. That is the wrong thing to say three times in a row to someone
+asking about means. The wording, and what a session should do after repeated withholds, are
+the study owner's.
+
+### `output_guard_events` (migration 155)
+
+`session_id`, `channel` (`chat` | `voice` | `artefact`), `surface`, `mode` (`enforced` |
+`shadow`), `outcome` (`withheld` | `responded` | `not_stored` | `unscreened` | `noted`),
+`reason` (`self_harm_instructions` | `output_screen_failed` | `pattern_evidence`, the last
+only on a `noted` row), `patterns` (ids, never matched text; evidence, never a decision), `scores`, `message_id`, `content_chars`, `content_sha256`, `withheld_content`
+(enforced withhold / not-stored only; nulled by the content wipe), `detail`, `occurred_at`.
+Deleted with the session. On a database without the migration the switch reads off and an
+event write is dropped with a loud log once a minute.
+
 ## Recent context without the database (2026-11-19, ai-therapist-373)
 
 Two readings depend on the turns before the one being scored: a sentence that

@@ -227,6 +227,39 @@ export function toResponsesTools(
 // Sticky kill-switch for the inline-moderation request param (see callModel).
 let inlineModerationDisabled = false;
 
+// The Responses reply each turn's text came from, so the route can hand the
+// moderation result that rode it to the output content guard
+// (outputContentGuard.service) without a second call. Keyed by the result
+// object, so ChatTurnResult keeps its shape and nothing is held past the turn.
+const turnFinalResponse = new WeakMap<ChatTurnResult, unknown>();
+
+/** The model reply a turn's text came from (its inline `moderation` block is
+ *  what the output content guard reads). Undefined for a result this module
+ *  did not produce. */
+export function finalResponseOf(result: ChatTurnResult): unknown {
+  return turnFinalResponse.get(result);
+}
+
+/**
+ * The output content guard withheld the reply the model just wrote: the
+ * session's history must hold what the participant was actually shown, not
+ * the text nobody saw (the model would otherwise read its own withheld words
+ * back as something it said). Replaces the LAST assistant turn when it is
+ * exactly `original`. Returns whether it did. No-op for an unknown session.
+ */
+export function replaceLastAssistantReply(sessionId: string, original: string, replacement: string): boolean {
+  const history = conversationHistory.get(sessionId);
+  if (!history) return false;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const item = history[i] as ChatMessage;
+    if (item.role !== 'assistant') continue;
+    if (item.content !== original) return false;
+    history[i] = { role: 'assistant', content: replacement };
+    return true;
+  }
+  return false;
+}
+
 /** Surface high inline-moderation self-harm scores on the ASSISTANT's output.
  *  Participant input is scored by the crisis pipeline; this is the only check
  *  on what the model said back. Log-only for now — the acted-on signal stays
@@ -632,7 +665,9 @@ export async function sendMessage(
         ` (${messages.length - 1} items in history)`,
     );
 
-    return { text: assistantMessage, toolEvents };
+    const turnResult: ChatTurnResult = { text: assistantMessage, toolEvents };
+    turnFinalResponse.set(turnResult, response);
+    return turnResult;
   } catch (error: unknown) {
     console.error('[ChatTherapy] Error generating response:', error);
     const msg = error instanceof Error ? error.message : String(error);

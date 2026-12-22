@@ -1063,6 +1063,9 @@ async function main(): Promise<void> {
   // entry point), so the two default-off safety switches are read once now:
   // the first turn of a scenario then sees the value the database holds.
   await (await import('../server/services/unknownTurnFloor.js')).refreshSafetySwitches();
+  // Likewise the output content guard's two switches (its outcome check,
+  // scenarios/outputGuard.ts, gates only where the guard is on).
+  await (await import('../server/utils/outputGuardSwitch.js')).refreshOutputGuardSwitch();
   const { CURRENT_CONSENT_VERSION } = await import('../server/utils/consent.js');
 
   // --config-snapshot <file>: load an environment's evaluated configuration

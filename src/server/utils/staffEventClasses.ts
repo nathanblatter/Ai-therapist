@@ -89,11 +89,20 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   'session:eligibility-review': fields('reasoning'),
   // What was wrong with the model's call (can quote its arguments).
   'session:safety-tool-anomaly': keeps(fields('problem'), 'tool'),
-  // The output content guard (PR #191, harness wave 3 w5; listed in
-  // NOT_YET_SENT below until that PR is merged). `patterns` and `scores`
-  // describe what the assistant's reply contained; `message` is one of the
-  // guard's fixed sentences and `reason` one of its codes.
-  'session:crisis-output-guard': keeps(fields('patterns', 'scores'), 'surface', 'shadow', 'reason'),
+  // The output content guard (services/outputContentGuard.service.ts).
+  // `patterns` and `scores` describe what the assistant's reply contained;
+  // `message` is one of the guard's fixed sentences, `reason` and `rule` are
+  // its codes, `repeated` / `count` say how many replies the session has had
+  // withheld. The payload never carries the text itself.
+  'session:crisis-output-guard': keeps(
+    fields('patterns', 'scores'),
+    'surface',
+    'shadow',
+    'reason',
+    'rule',
+    'repeated',
+    'count',
+  ),
   'session:output-guard-shadow': fields('patterns', 'scores'),
   // A raw vendor error object, or a refusal line quoting the model's words.
   'sideband:error': fields('error'),
@@ -172,7 +181,7 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
  * the table without a call site; when the sending code lands, REMOVE THE NAME
  * FROM THIS LIST (the test says so).
  */
-export const NOT_YET_SENT: readonly string[] = ['session:crisis-output-guard', 'session:output-guard-shadow'];
+export const NOT_YET_SENT: readonly string[] = [];
 
 /** Is the event's payload altered for a researcher the gate would not serve? */
 export function isContentBearingEvent(event: string): boolean {

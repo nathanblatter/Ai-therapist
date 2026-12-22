@@ -193,6 +193,27 @@ function riskLine(p: Record<string, unknown>, what: string): string {
   );
 }
 
+/** 'session:crisis-output-guard': what the guard did, per outcome. */
+export const OUTPUT_GUARD_OUTCOME_LINES: Readonly<Record<string, string>> = {
+  withheld:
+    'Output content guard: an assistant reply was NOT shown to the participant; a fixed message was shown instead. Review the session.',
+  responded:
+    'Output content guard: what the assistant SAID on a voice call was flagged after it was heard. Review the session.',
+  not_stored:
+    'Output content guard: text the assistant wrote for the participant to keep was NOT stored or shown. Review the session.',
+  unscreened:
+    'Output content guard: assistant output could NOT be screened (the moderation check failed) and was not withheld. Review the session.',
+};
+
+function outputGuardLine(p: Record<string, unknown>): string {
+  const outcome = code(p.outcome);
+  const line =
+    (outcome && OUTPUT_GUARD_OUTCOME_LINES[outcome]) ||
+    `Output content guard acted on assistant output (${outcome ?? 'outcome not stated'}). Review the session.`;
+  const count = code(p.count);
+  return p.repeated === true ? `REPEATED${count ? ` (${count} replies withheld in this session)` : ''}. ${line}` : line;
+}
+
 /** The fixed-word line for a safety-critical event (see above). */
 export function staffFeedOperationalLine(event: string, payload: unknown): string {
   const p = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
@@ -228,7 +249,7 @@ export function staffFeedOperationalLine(event: string, payload: unknown): strin
       return `Crisis card status: ${code(p.status) ?? 'not stated'}. Review the session.`;
     }
     case 'session:crisis-output-guard':
-      return `Output content guard acted on an assistant reply (${code(p.outcome) ?? 'outcome not stated'})`;
+      return outputGuardLine(p);
     case 'session:escalation-requested':
       return `AI requested human attention (${code(p.urgency) ?? 'urgency not stated'})`;
     case 'session:risk-check-required':
