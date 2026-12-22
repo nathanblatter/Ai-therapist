@@ -55,7 +55,7 @@ vi.mock('../../utils/sessionLimitRefusal.js', () => ({
 vi.mock('../../utils/promptContext.js', () => ({
   sanitizeCheckin: () => null,
   buildCheckinBlock: () => '',
-  screenCheckinForPrompt: (checkin: unknown) => ({ checkin, dropped: [] }),
+  applyCheckinScreen: (checkin: unknown) => ({ forPrompt: checkin, dropped: [], shadow: true }),
   withPromptScreenRecord: (checkin: unknown) => checkin,
   assembleContextAndCheckin: (context: string) => context,
   buildParticipantContextBlock: async () => '',
@@ -65,6 +65,7 @@ vi.mock('../../utils/promptContext.js', () => ({
 // The check-in framing switch (a system_config read) and the staff event.
 vi.mock('../../services/inputScreen.service.js', () => ({
   checkinBlockFramingEnabled: async () => false,
+  checkinPromptScreenEnabled: async () => false,
   reportInputScreened: vi.fn(),
 }));
 const pass = (_req: unknown, _res: unknown, next: () => void) => next();

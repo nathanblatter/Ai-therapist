@@ -197,11 +197,13 @@ export interface SessionCheckin {
   topic?: string;
   goal?: string;
   submitted_at?: string;
-  /** Set by the server when a field was left out of the session's prompt
-   *  because it was shaped like an instruction to the assistant
-   *  (ai-therapist-489, promptContext.screenCheckinForPrompt). The field's
-   *  text is still stored above, as typed. */
+  /** Set by the server when the check-in screen flagged a field as shaped like
+   *  an instruction to the assistant (ai-therapist-489, promptContext
+   *  .applyCheckinScreen). `shadow: true`: the switch was off, the field WAS
+   *  in the prompt, and this is what would have been dropped. `shadow: false`:
+   *  the field was left out of the prompt. The text is stored above, as typed. */
   prompt_screen?: {
+    shadow: boolean;
     dropped: Array<{ field: 'topic' | 'goal'; reason: string }>;
   };
 }

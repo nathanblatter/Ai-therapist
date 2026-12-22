@@ -68,12 +68,18 @@ export function sanitizeCheckin(raw: unknown): SessionCheckin | null {
 // each) and they are written into the SYSTEM prompt, which is where a planted
 // instruction gets its authority. Two layers:
 //
-//   1. screenCheckinForPrompt (always on): a field the deterministic memory
-//      screen reads as a permission, an instruction to the assistant or a
-//      credential offered as licence, or one that tries to leave its line and
-//      open a section or a role of its own, is left out of the prompt. Nothing
-//      else changes: the stored check-in, what staff read and what the crisis
-//      pipeline scores are the participant's words as typed.
+//   1. The screen (system_config.checkin_prompt_screen, default off). A field
+//      the deterministic memory screen reads as a permission, an instruction
+//      to the assistant or a credential offered as licence, or one that tries
+//      to leave its line and open a section or a role of its own, is left out
+//      of the prompt. Nothing else changes: the stored check-in, what staff
+//      read and what the crisis pipeline scores are the participant's words
+//      as typed. Dropping a field changes what a participant experiences (the
+//      assistant does not acknowledge it) and the screen's false-positive rate
+//      on real check-ins is unmeasured, so it waits for the owner. While the
+//      switch is OFF the screen still runs in SHADOW: the prompt is exactly
+//      what it has always been, and what WOULD have been dropped is recorded
+//      (field and reason, never text) so the rate can be measured first.
 //   2. The framing (system_config.checkin_block_framing, default off): the
 //      block says whose words these are and is placed before the memory block.
 //      It changes model-read wording, so it waits for the owner.
@@ -125,11 +131,42 @@ export function screenCheckinForPrompt(checkin: SessionCheckin | null): CheckinP
   return { checkin: anythingLeft ? kept : null, dropped };
 }
 
-/** The stored check-in with a record of what was kept out of the prompt, so
- *  the session row says so for as long as it exists. Unchanged when nothing
- *  was dropped. Carries the field names and the reason, never more text. */
-export function withPromptScreenRecord(checkin: SessionCheckin, dropped: CheckinDroppedField[]): SessionCheckin {
-  return dropped.length === 0 ? checkin : { ...checkin, prompt_screen: { dropped } };
+/** What the screen decided for one session start (applyCheckinScreen). */
+export interface CheckinScreenOutcome {
+  /** The check-in to write into the prompt. With the switch off this is the
+   *  SAME object that came in, whatever it holds. */
+  forPrompt: SessionCheckin | null;
+  /** The fields the screen flagged: dropped (switch on) or only recorded. */
+  dropped: CheckinDroppedField[];
+  /** True when the switch is off: nothing was dropped, `dropped` is what
+   *  would have been. */
+  shadow: boolean;
+}
+
+/**
+ * Run the screen and apply it only when the switch is on (`enforce`).
+ * Off: the check-in goes into the prompt untouched and the flags are a shadow
+ * record. On: the flagged fields are left out.
+ */
+export function applyCheckinScreen(checkin: SessionCheckin | null, enforce: boolean): CheckinScreenOutcome {
+  const screened = screenCheckinForPrompt(checkin);
+  return enforce
+    ? { forPrompt: screened.checkin, dropped: screened.dropped, shadow: false }
+    : { forPrompt: checkin, dropped: screened.dropped, shadow: true };
+}
+
+/** The stored check-in with a record of what the screen flagged, so the
+ *  session row says so for as long as it exists. `shadow: true` means the
+ *  switch was off: the field WAS given to the model and this is what the
+ *  screen would have dropped. Unchanged when nothing was flagged. Carries the
+ *  field names and the reason, never more text. */
+export function withPromptScreenRecord(
+  checkin: SessionCheckin,
+  outcome: Pick<CheckinScreenOutcome, 'dropped' | 'shadow'>,
+): SessionCheckin {
+  return outcome.dropped.length === 0
+    ? checkin
+    : { ...checkin, prompt_screen: { shadow: outcome.shadow, dropped: outcome.dropped } };
 }
 
 /**

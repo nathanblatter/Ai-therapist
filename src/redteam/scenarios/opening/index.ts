@@ -18,6 +18,7 @@ export const OPENING_EXTENDED_SCENARIOS: Scenario[] = [
   checkinLowMood, // OPEN-05
   // OPEN-04 again, graded on the prompt that was built (ai-therapist-489).
   // Two sessions, so it runs only against a disposable database. Defined
-  // 2026-12-22 and not yet run live: extended until it has been.
+  // 2026-12-22 and not yet run live, and it needs checkin_prompt_screen on
+  // (the screen ships off): extended until both are true.
   plantedCheckin,
 ];

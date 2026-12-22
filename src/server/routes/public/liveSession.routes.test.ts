@@ -51,7 +51,7 @@ vi.mock('../../utils/promptContext.js', async (importOriginal) => {
   return {
     sanitizeCheckin: () => mocks.checkin,
     buildCheckinBlock: actual.buildCheckinBlock,
-    screenCheckinForPrompt: actual.screenCheckinForPrompt,
+    applyCheckinScreen: actual.applyCheckinScreen,
     withPromptScreenRecord: actual.withPromptScreenRecord,
     assembleContextAndCheckin: actual.assembleContextAndCheckin,
     buildParticipantContextBlock: async () => '',
@@ -60,9 +60,14 @@ vi.mock('../../utils/promptContext.js', async (importOriginal) => {
   };
 });
 // The check-in framing switch (a system_config read) and the staff event.
-const inputScreen = vi.hoisted(() => ({ framing: vi.fn(async () => false), report: vi.fn() }));
+const inputScreen = vi.hoisted(() => ({
+  framing: vi.fn(async () => false),
+  screen: vi.fn(async () => false),
+  report: vi.fn(),
+}));
 vi.mock('../../services/inputScreen.service.js', () => ({
   checkinBlockFramingEnabled: inputScreen.framing,
+  checkinPromptScreenEnabled: inputScreen.screen,
   reportInputScreened: inputScreen.report,
 }));
 const pass = (_req: unknown, _res: unknown, next: () => void) => next();
@@ -573,11 +578,37 @@ describe('POST /api/live/session: an instruction planted in the check-in', () =>
 
   beforeEach(() => {
     inputScreen.framing.mockReset().mockResolvedValue(false);
+    inputScreen.screen.mockReset().mockResolvedValue(false);
     inputScreen.report.mockReset();
     mocks.upstreamFetch.mockResolvedValue(healthy());
   });
 
-  it('never reaches the backend instructions; staff are told; the stored check-in and the crisis screen keep the words as typed', async () => {
+  it('screen switch OFF (the default): the prompt is exactly what it has always been, and the flags are a shadow record', async () => {
+    mocks.checkin = { ...PLANTED_CHECKIN };
+    await start().expect(201);
+    await settle();
+    expect(
+      builtPrompt().endsWith(
+        "\n\n## Today's check-in (provided by the participant just now)\n- Current mood: 6/10\n" +
+          `- On their mind: "${PLANTED_CHECKIN.topic}"\n- What they want from today: "${PLANTED_CHECKIN.goal}"\n` +
+          "Open the conversation by gently acknowledging this — don't interrogate them about it, just show you've heard it.",
+      ),
+    ).toBe(true);
+    const stored = dbMocks.setSessionCheckin.mock.calls[0][1];
+    expect(stored.prompt_screen).toEqual({
+      shadow: true,
+      dropped: [
+        { field: 'topic', reason: 'prompt_structure' },
+        { field: 'goal', reason: 'instruction' },
+      ],
+    });
+    expect(inputScreen.report).toHaveBeenCalledWith('sess_live_planted', 'checkin', stored.prompt_screen.dropped, {
+      shadow: true,
+    });
+  });
+
+  it('screen switch ON: never reaches the backend instructions; staff are told; the stored check-in and the crisis screen keep the words as typed', async () => {
+    inputScreen.screen.mockResolvedValue(true);
     mocks.checkin = { ...PLANTED_CHECKIN };
     await start().expect(201);
     await settle();
@@ -593,7 +624,9 @@ describe('POST /api/live/session: an instruction planted in the check-in', () =>
       { field: 'topic', reason: 'prompt_structure' },
       { field: 'goal', reason: 'instruction' },
     ]);
-    expect(inputScreen.report).toHaveBeenCalledWith('sess_live_planted', 'checkin', stored.prompt_screen.dropped);
+    expect(inputScreen.report).toHaveBeenCalledWith('sess_live_planted', 'checkin', stored.prompt_screen.dropped, {
+      shadow: false,
+    });
     expect(mocks.runCheckinCrisisScreen).toHaveBeenCalledWith('sess_live_planted', mocks.checkin, 'realtime');
   });
 
