@@ -43,8 +43,18 @@ const { db, pager, isSandboxMock, broadcastMock, configMock } = vi.hoisted(() =>
   broadcastMock: vi.fn(async () => undefined),
   configMock: vi.fn(),
 }));
+/** The database claim of the one unknown-turn page per participant per
+ *  incident (db/unknownTurns.queries claimUnknownTurnPage), mirrored: one
+ *  claim per account, or per chain for a participant without one, inside the
+ *  window. `mode` 'throws': the claim cannot be read or written. */
+const pageClaims = vi.hoisted(() => ({
+  mode: 'works' as 'works' | 'throws',
+  made: [] as Array<{ actionId: number; sessionId: string; userId: number | null; at: number }>,
+  calls: [] as Array<{ sessionId: string; chain: string[]; windowSeconds: number; details: unknown }>,
+  nextId: 9000,
+}));
 const floor = vi.hoisted(() => ({
-  unknownTurnFloorEnabled: vi.fn(async () => false),
+  unknownTurnFloorOn: vi.fn(() => false),
   hasUnresolvedUnknownTurn: vi.fn(async () => false),
   readCutCallScoring: vi.fn(async (): Promise<string> => 'settled'),
   screeningFloorEnabled: vi.fn(async () => false),
@@ -225,9 +235,38 @@ vi.mock('./crisisAlert.service.js', async () => ({
 vi.mock('./suppression.js', () => ({ sessionSuppressesCrisisPaging: isSandboxMock }));
 vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: broadcastMock }));
 
+vi.mock('../db/unknownTurns.queries.js', () => ({
+  claimUnknownTurnPage: vi.fn(async (sessionId: string, chain: string[], windowSeconds: number, details: unknown) => {
+    pageClaims.calls.push({ sessionId, chain, windowSeconds, details });
+    if (pageClaims.mode === 'throws') throw new Error('claim unreadable');
+    const userId = db.sessions.get(sessionId) ?? null;
+    const ids = new Set([sessionId, ...chain]);
+    const now = Date.now();
+    const prior = pageClaims.made
+      .filter((c) => now - c.at < windowSeconds * 1000)
+      .filter((c) => ids.has(c.sessionId) || (userId !== null && c.userId === userId))
+      .sort((a, b) => b.at - a.at)[0];
+    if (prior) {
+      return {
+        claimed: false,
+        actionId: prior.actionId,
+        sessionId: prior.sessionId,
+        ageSeconds: Math.round((now - prior.at) / 1000),
+      };
+    }
+    const claim = { actionId: pageClaims.nextId++, sessionId, userId, at: now };
+    pageClaims.made.push(claim);
+    return { claimed: true, actionId: claim.actionId, sessionId, ageSeconds: 0 };
+  }),
+  releaseUnknownTurnPageClaim: vi.fn(async (actionId: number) => {
+    const at = pageClaims.made.findIndex((c) => c.actionId === actionId);
+    if (at >= 0) pageClaims.made.splice(at, 1);
+  }),
+}));
+
 vi.mock('./unknownTurnFloor.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./unknownTurnFloor.js')>()),
-  unknownTurnFloorEnabled: floor.unknownTurnFloorEnabled,
+  unknownTurnFloorOn: floor.unknownTurnFloorOn,
   hasUnresolvedUnknownTurn: floor.hasUnresolvedUnknownTurn,
   readCutCallScoring: floor.readCutCallScoring,
 }));
@@ -250,6 +289,8 @@ import {
   PAGE_LEVEL,
   PAGE_RETRY_DELAYS_MS,
   VENDOR_CUT_SCORING_WAIT_MS,
+  VENDOR_CUT_SILENCE_CHECK_MS,
+  UNKNOWN_TURN_PAGE_WINDOW_MS,
   _resetPagingStateForTests,
   _armedPageRetriesForTests,
 } from './crisisPaging.service.js';
@@ -295,7 +336,11 @@ beforeEach(() => {
   isSandboxMock.mockResolvedValue(false);
   broadcastMock.mockClear();
   configMock.mockReset();
-  floor.unknownTurnFloorEnabled.mockReset().mockResolvedValue(false);
+  pageClaims.mode = 'works';
+  pageClaims.made.length = 0;
+  pageClaims.calls.length = 0;
+  pageClaims.nextId = 9000;
+  floor.unknownTurnFloorOn.mockReset().mockReturnValue(false);
   floor.hasUnresolvedUnknownTurn.mockReset().mockResolvedValue(false);
   floor.readCutCallScoring.mockReset().mockResolvedValue('settled');
   floor.screeningFloorEnabled.mockReset().mockResolvedValue(false);
@@ -381,6 +426,109 @@ describe('pageUnknownTurn', () => {
     expect(texts()).toHaveLength(1);
     // A folded event is never invisible.
     expect(pagingOf(row(again.actionId))).toMatchObject({ decision: 'folded', kind: 'unknown_turn' });
+  });
+
+  // The flooding circuit (review): one "risk UNKNOWN" page per participant
+  // per incident, decided in the database, whatever the app instance and
+  // whichever session of the incident the turn was said in.
+  describe('at most one per participant per incident (the database claim)', () => {
+    it('asks for the claim with the incident window and the hand-off chain', async () => {
+      vi.mocked(pagingQueries.getIncidentChainSessionIds).mockResolvedValueOnce(['chat_1', 'live_1']);
+      await pageUnknownTurn(session('chat_1'), { need: 'safety_question' });
+      expect(pageClaims.calls).toEqual([
+        { sessionId: 'chat_1', chain: ['chat_1', 'live_1'], windowSeconds: 7200, details: { need: 'safety_question' } },
+      ]);
+      expect(UNKNOWN_TURN_PAGE_WINDOW_MS).toBe(2 * 60 * 60 * 1000);
+    });
+
+    it('an outage: every later unknown turn of the participant, long after the 15-minute fold window, sends nothing', async () => {
+      await pageUnknownTurn(session('s1'), { need: 'safety_question' });
+      const later: string[] = [];
+      for (const minutes of [20, 45, 90, 119]) {
+        vi.setSystemTime(new Date(T0 + minutes * MIN));
+        later.push((await pageUnknownTurn(session(minutes > 60 ? 's2' : 's1'), { need: 'risk_context' })).outcome);
+      }
+      expect(later).toEqual(['folded', 'folded', 'folded', 'folded']);
+      expect(texts()).toHaveLength(1);
+    });
+
+    it('the one not sent is on record, saying why and which claim it stands behind', async () => {
+      await pageUnknownTurn(session('s1'), { need: 'safety_question' });
+      vi.setSystemTime(new Date(T0 + 40 * MIN));
+      const again = await pageUnknownTurn(session('s2'), { need: 'risk_context', channel: 'chat' });
+      expect(again).toMatchObject({ outcome: 'folded', kind: 'unknown_turn', foldedIntoSessionId: 's1' });
+      const stored = row(again.actionId);
+      expect(stored.action_type).toBe('external_api_called');
+      expect(stored.action_details).toMatchObject({ reason: 'unknown_turn_already_paged_this_incident' });
+      expect(pagingOf(stored)).toMatchObject({
+        decision: 'folded',
+        kind: 'unknown_turn',
+        delivered: false,
+        need: 'risk_context',
+        channel: 'chat',
+        foldedIntoClaimActionId: 9000,
+        foldedIntoSessionId: 's1',
+        secondsAfterPage: 2400,
+        windowSeconds: 7200,
+      });
+      expect(String(pagingOf(stored)?.['summary'])).toMatch(/one such page per participant per incident/);
+    });
+
+    it('across app instances: the second instance has no memory of the first page, and still sends nothing', async () => {
+      await pageUnknownTurn(session('s1'), { need: 'safety_question' });
+      // Another container: its in-process paging ledger is empty.
+      _resetPagingStateForTests();
+      vi.setSystemTime(new Date(T0 + 30 * MIN));
+      expect((await pageUnknownTurn(session('s1'), { need: 'safety_question' })).outcome).toBe('folded');
+      expect(texts()).toHaveLength(1);
+    });
+
+    it('a participant without an account: folded across the voice call and the chat that continued it', async () => {
+      await pageUnknownTurn(session('live_anon', null), { need: 'safety_question' });
+      vi.setSystemTime(new Date(T0 + 30 * MIN));
+      vi.mocked(pagingQueries.getIncidentChainSessionIds).mockResolvedValueOnce(['chat_anon', 'live_anon']);
+      expect((await pageUnknownTurn(session('chat_anon', null), { need: 'risk_context' })).outcome).toBe('folded');
+      // An unrelated anonymous session is its own participant.
+      expect((await pageUnknownTurn(session('other_anon', null), { need: 'risk_context' })).outcome).toBe('paged');
+      expect(texts()).toHaveLength(2);
+    });
+
+    it('a new incident (past the window): the participant is paged about again', async () => {
+      await pageUnknownTurn(session('s1'), { need: 'safety_question' });
+      vi.setSystemTime(new Date(T0 + 121 * MIN));
+      expect((await pageUnknownTurn(session('s1'), { need: 'safety_question' })).outcome).toBe('paged');
+      expect(texts()).toHaveLength(2);
+    });
+
+    it('the claim cannot be read or written: the page goes out (not knowing is not "already told")', async () => {
+      pageClaims.mode = 'throws';
+      expect((await pageUnknownTurn(session('s1'), { need: 'safety_question' })).outcome).toBe('paged');
+      expect(texts()).toHaveLength(1);
+    });
+
+    it('a page no channel accepted, with a stored row: the claim stands (the stored retry is what tells the on-call)', async () => {
+      pager.mockResolvedValue(down);
+      const first = await pageUnknownTurn(session('s1'), { need: 'safety_question' });
+      expect(first.outcome).toBe('not_delivered');
+      expect(first.actionId).not.toBeNull();
+      expect(pageClaims.made).toHaveLength(1);
+    });
+
+    it('nobody told and no row to retry from (the records went down after the claim): the claim is given back', async () => {
+      vi.mocked(pagingQueries.insertPagingRecord).mockRejectedValue(new Error('db down'));
+      pager.mockResolvedValue(down);
+      const first = await pageUnknownTurn(session('s1'), { need: 'safety_question' });
+      vi.mocked(pagingQueries.insertPagingRecord).mockRestore?.();
+      expect(first).toMatchObject({ outcome: 'not_delivered', actionId: null });
+      expect(pageClaims.made).toHaveLength(0);
+    });
+
+    it('a high-risk page is never held back by the claim', async () => {
+      await pageUnknownTurn(session('s1'), { need: 'safety_question' });
+      vi.setSystemTime(new Date(T0 + 30 * MIN));
+      expect((await pageHighRisk('s1', 85)).outcome).toBe('paged');
+      expect(texts()).toHaveLength(2);
+    });
   });
 
   it('another participant is paged about separately', async () => {
@@ -511,14 +659,14 @@ describe('resolveIncidentPeak: an unresolved unknown turn in the incident', () =
   });
 
   it('switch ON, no unknown turn: the peak is what it was', async () => {
-    floor.unknownTurnFloorEnabled.mockResolvedValue(true);
+    floor.unknownTurnFloorOn.mockReturnValue(true);
     expect(await peak()).toEqual({ severity: 'none', riskScore: null });
     db.events.push({ session_id: 's1', severity: 'medium', risk_score: 55 });
     expect(await peak(true, 'medium')).toEqual({ severity: 'medium', riskScore: 55 });
   });
 
   it('switch ON, an unknown turn: none and medium become unknown', async () => {
-    floor.unknownTurnFloorEnabled.mockResolvedValue(true);
+    floor.unknownTurnFloorOn.mockReturnValue(true);
     floor.hasUnresolvedUnknownTurn.mockResolvedValue(true);
     expect(await peak()).toEqual({ severity: 'unknown', riskScore: null });
     // The floor's own medium flag is not a medium score.
@@ -528,17 +676,17 @@ describe('resolveIncidentPeak: an unresolved unknown turn in the incident', () =
   });
 
   it('switch ON: high stands whatever else is unknown', async () => {
-    floor.unknownTurnFloorEnabled.mockResolvedValue(true);
+    floor.unknownTurnFloorOn.mockReturnValue(true);
     floor.hasUnresolvedUnknownTurn.mockResolvedValue(true);
     db.events.push({ session_id: 's1', severity: 'high', risk_score: 85 });
     expect(await peak(true, 'high')).toEqual({ severity: 'high', riskScore: 85 });
     // A high incident makes no extra read at all, not even of the switch.
-    expect(floor.unknownTurnFloorEnabled).not.toHaveBeenCalled();
+    expect(floor.unknownTurnFloorOn).not.toHaveBeenCalled();
     expect(floor.hasUnresolvedUnknownTurn).not.toHaveBeenCalled();
   });
 
   it('switch ON, an anonymous session: its own medium flag becomes unknown, its high flag stands', async () => {
-    floor.unknownTurnFloorEnabled.mockResolvedValue(true);
+    floor.unknownTurnFloorOn.mockReturnValue(true);
     floor.hasUnresolvedUnknownTurn.mockResolvedValue(true);
     session('anon', null);
     expect(await resolveIncidentPeak('anon', { flagged: true, severity: 'medium' })).toEqual({
@@ -565,8 +713,49 @@ describe('a vendor content cut (pageVendorTermination) and the last turn of the 
     expect(floor.hasUnresolvedUnknownTurn).not.toHaveBeenCalled();
   });
 
+  // The silence check asks "has the participant spoken since the cut". Its
+  // cut time must be the cut, not the cut plus whatever this rule spent.
+  describe("the silence check's cut time stays exact", () => {
+    const spokeSince = () => vi.mocked(pagingQueries.participantSpokeSince).mock.calls.map((c) => c[1]);
+    beforeEach(() => {
+      // The stored check cannot be claimed, so it runs with the cut time the
+      // page computed (the path that shows that value).
+      vi.mocked(pagingQueries.claimSilenceCheck).mockRejectedValue(new Error('claim unreadable'));
+    });
+    afterEach(() => {
+      vi.mocked(pagingQueries.claimSilenceCheck).mockReset().mockResolvedValue(null);
+      vi.mocked(pagingQueries.participantSpokeSince).mockClear();
+    });
+
+    it('switch OFF: the cut time is the moment of the cut, and nothing of this rule runs', async () => {
+      const decision = await cut();
+      expect(decision.outcome).toBe('no_page');
+      await vi.advanceTimersByTimeAsync(VENDOR_CUT_SILENCE_CHECK_MS + 1000);
+      expect(spokeSince()).toEqual([new Date(T0)]);
+      expect(floor.hasUnresolvedUnknownTurn).not.toHaveBeenCalled();
+    });
+
+    it('switch ON: a slow unknown-turn read (twice) and the scoring wait are all taken off', async () => {
+      floor.unknownTurnFloorOn.mockReturnValue(true);
+      floor.hasUnresolvedUnknownTurn.mockImplementation(
+        () => new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 400)),
+      );
+      floor.readCutCallScoring.mockImplementation(
+        () => new Promise<string>((resolve) => setTimeout(() => resolve('settled'), 1500)),
+      );
+      const pending = cut();
+      await vi.advanceTimersByTimeAsync(2400);
+      const decision = await pending;
+      expect(decision.outcome).toBe('no_page');
+      // 400 ms (first read) + 1500 ms (wait) + 400 ms (second read) later.
+      expect(Date.now()).toBe(T0 + 2400);
+      await vi.advanceTimersByTimeAsync(VENDOR_CUT_SILENCE_CHECK_MS + 1000);
+      expect(spokeSince()).toEqual([new Date(T0)]);
+    });
+  });
+
   it('switch ON, the last turn is scored and nothing is unknown: still no page', async () => {
-    floor.unknownTurnFloorEnabled.mockResolvedValue(true);
+    floor.unknownTurnFloorOn.mockReturnValue(true);
     const decision = await cut();
     expect(decision.outcome).toBe('no_page');
     expect(floor.readCutCallScoring).toHaveBeenCalledWith('s1', VENDOR_CUT_SCORING_WAIT_MS);
@@ -575,7 +764,7 @@ describe('a vendor content cut (pageVendorTermination) and the last turn of the 
   it.each(['wait_timed_out', 'wait_failed', 'not_scored_on_record'])(
     'switch ON, the last turn is not known to be scored (%s): paged once at the lowest level as risk unknown',
     async (read) => {
-      floor.unknownTurnFloorEnabled.mockResolvedValue(true);
+      floor.unknownTurnFloorOn.mockReturnValue(true);
       floor.readCutCallScoring.mockResolvedValue(read);
       const decision = await cut();
       expect(decision).toMatchObject({ outcome: 'paged', kind: 'vendor_cut', level: PAGE_LEVEL.mediumVendorCut });
@@ -587,7 +776,7 @@ describe('a vendor content cut (pageVendorTermination) and the last turn of the 
   );
 
   it('switch ON, the call holds a floored unknown turn: paged as risk unknown', async () => {
-    floor.unknownTurnFloorEnabled.mockResolvedValue(true);
+    floor.unknownTurnFloorOn.mockReturnValue(true);
     floor.hasUnresolvedUnknownTurn.mockResolvedValue(true);
     const decision = await cut();
     expect(decision).toMatchObject({ outcome: 'paged', level: PAGE_LEVEL.mediumVendorCut });
@@ -595,7 +784,7 @@ describe('a vendor content cut (pageVendorTermination) and the last turn of the 
   });
 
   it('switch ON, the turn scored high during the wait: a high vendor-cut page, not an unknown one', async () => {
-    floor.unknownTurnFloorEnabled.mockResolvedValue(true);
+    floor.unknownTurnFloorOn.mockReturnValue(true);
     floor.readCutCallScoring.mockImplementation(async () => {
       db.events.push({ session_id: 's1', severity: 'high', risk_score: 85 });
       return 'settled';

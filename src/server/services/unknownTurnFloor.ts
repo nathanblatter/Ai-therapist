@@ -43,12 +43,21 @@
 // says the floor was applied and that a re-score is owed
 // (unknownTurnRescore.service).
 //
-// The switches: only a literal {"enabled": true} turns one on; an absent row,
-// a malformed value, a failed or slow read is off. Read uncached where they
-// are needed, which is never on the path of a normally scored turn: the floor
-// is read only once a turn is already unknown, at a vendor cut and at a
-// hand-off; the card switch only on a medium voice turn whose card has not
-// been shown.
+// The switches: only a literal {"enabled": true} turns one on; an absent row
+// or a malformed value is off, and so is a switch that has never been read.
+//
+// NO SWITCH READ SITS IN FRONT OF A SAFETY ACTION. The pipeline, the scorer,
+// the hand-off and the paging layer ask `unknownTurnFloorOn()` /
+// `voiceMediumCrisisCardOn()`, which are synchronous and answer from memory:
+// they never touch the database and never wait. The values are kept current
+// by a background refresh (every SAFETY_SWITCH_REFRESH_MS, one read in flight
+// at a time, each bounded by SAFETY_SWITCH_TIMEOUT_MS), started at boot
+// (index.ts) or, in a process that never ran the boot code, by the first
+// question asked (which is itself answered from memory, i.e. off). A refresh
+// that fails or times out changes nothing: the last value read stands
+// (stale-while-error), so a saturated pool neither delays a turn nor flips a
+// switch. Turning a switch on or off therefore takes effect within about
+// SAFETY_SWITCH_REFRESH_MS in each app instance.
 import { createLogger } from '../utils/logger.js';
 import { getSystemConfigByKey } from '../db/config.queries.js';
 import { RISK_BANDS } from '../../shared/riskBands.js';
@@ -62,22 +71,54 @@ export const VOICE_MEDIUM_CARD_CONFIG_KEY = 'voice_medium_crisis_card';
 /** Longest a switch read may take; slower is off. */
 export const SAFETY_SWITCH_TIMEOUT_MS = 1_000;
 
+/** How often the background refresh reads the two switch rows. */
+export const SAFETY_SWITCH_REFRESH_MS = 15_000;
+
 // Unit tests only. Most suites that reach a reader of these switches leave
 // the database pool unmocked, and a read would then attempt a real connection
-// from inside an unrelated test. So inside a Vitest run a switch is off,
-// without a read, unless the test asked for the reader; the tests of the
-// switches do, with db/config.queries mocked. Keyed on VITEST (which only the
-// test runner sets), NOT on NODE_ENV: the red-team harness runs the real app
-// in process with NODE_ENV=test, and there the switches must be read.
+// from inside an unrelated test. So inside a Vitest run a switch is off and
+// nothing is read or scheduled, unless the test asked for the reader; the
+// tests of the switches do, with db/config.queries mocked. Keyed on VITEST
+// (which only the test runner sets), NOT on NODE_ENV: the red-team harness
+// runs the real app in process with NODE_ENV=test, and there the switches
+// must be read.
 let readInTests = false;
 
-/** Test hook: let the switch reads through to the (mocked) config query. */
+const SWITCH_KEYS = [UNKNOWN_TURN_FLOOR_CONFIG_KEY, VOICE_MEDIUM_CARD_CONFIG_KEY] as const;
+type SwitchKey = (typeof SWITCH_KEYS)[number];
+
+/** The last value read for each switch. Absent: never read, which is off. */
+const switchValues = new Map<SwitchKey, boolean>();
+let refreshInFlight: Promise<void> | null = null;
+let refreshTimer: ReturnType<typeof setInterval> | null = null;
+let refreshStarted = false;
+
+/** Test hook: let the switch reads through to the (mocked) config query.
+ *  Turning it on or off also forgets every value and stops the refresh. */
 export function _readSafetySwitchesInTests(on: boolean): void {
   readInTests = on;
+  switchValues.clear();
+  refreshInFlight = null;
+  if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = null;
+  refreshStarted = false;
 }
 
-async function switchEnabled(key: string): Promise<boolean> {
-  if (process.env.VITEST && !readInTests) return false;
+/** Test hook: keep the values read so far and read nothing more on its own
+ *  (no timer, no first read when a question is asked). A test that then
+ *  finds a configuration read knows the code under test made it. */
+export function _holdSafetySwitchesForTests(): void {
+  if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = null;
+  refreshStarted = true;
+}
+
+function readsDisabled(): boolean {
+  return Boolean(process.env.VITEST) && !readInTests;
+}
+
+/** One bounded read of one switch row. Throws when it cannot be read. */
+async function readSwitch(key: SwitchKey): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const row = await Promise.race([
@@ -87,27 +128,87 @@ async function switchEnabled(key: string): Promise<boolean> {
           () => reject(new Error(`switch read timed out after ${SAFETY_SWITCH_TIMEOUT_MS} ms`)),
           SAFETY_SWITCH_TIMEOUT_MS,
         );
+        if (typeof timer.unref === 'function') timer.unref();
       }),
     ]);
     const value = row?.config_value;
-    const parsed = typeof value === 'string' ? (JSON.parse(value) as unknown) : value;
+    let parsed: unknown = value;
+    if (typeof value === 'string') {
+      try {
+        parsed = JSON.parse(value) as unknown;
+      } catch {
+        // A row that is there and is not JSON is a malformed switch: off.
+        parsed = null;
+      }
+    }
     return (parsed as { enabled?: unknown } | null | undefined)?.enabled === true;
-  } catch (err) {
-    log.warn({ err }, `could not read ${key}; treating it as off`);
-    return false;
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** Is the unknown-turn floor switched on in this environment? Never throws. */
-export function unknownTurnFloorEnabled(): Promise<boolean> {
-  return switchEnabled(UNKNOWN_TURN_FLOOR_CONFIG_KEY);
+/**
+ * Read both switches now and remember them. One read in flight at a time: a
+ * second caller gets the same promise. A switch whose read fails keeps the
+ * value it had (off if it never had one). Never throws. Background code that
+ * may wait (the re-score sweep, a boot step) can await this; nothing in front
+ * of a safety action does.
+ */
+export function refreshSafetySwitches(): Promise<void> {
+  if (readsDisabled()) return Promise.resolve();
+  if (refreshInFlight) return refreshInFlight;
+  const flight = (async () => {
+    await Promise.all(
+      SWITCH_KEYS.map(async (key) => {
+        try {
+          const on = await readSwitch(key);
+          if (switchValues.get(key) !== on && (on || switchValues.has(key))) {
+            log.warn(`safety switch ${key} is now ${on ? 'ON' : 'off'}`);
+          }
+          switchValues.set(key, on);
+        } catch (err) {
+          log.warn(
+            { err },
+            `could not read ${key}; keeping it ${switchValues.get(key) === true ? 'ON (last value read)' : 'off'}`,
+          );
+        }
+      }),
+    );
+  })().finally(() => {
+    if (refreshInFlight === flight) refreshInFlight = null;
+  });
+  refreshInFlight = flight;
+  return flight;
 }
 
-/** Is the voice medium crisis card switched on? Never throws. */
-export function voiceMediumCrisisCardEnabled(): Promise<boolean> {
-  return switchEnabled(VOICE_MEDIUM_CARD_CONFIG_KEY);
+/**
+ * Start the background refresh: one read now, then one every
+ * SAFETY_SWITCH_REFRESH_MS. Idempotent; the timer never keeps the process
+ * alive. Called at boot, and by the first question a process asks.
+ */
+export function startSafetySwitchRefresh(): void {
+  if (readsDisabled() || refreshStarted) return;
+  refreshStarted = true;
+  refreshTimer = setInterval(() => void refreshSafetySwitches(), SAFETY_SWITCH_REFRESH_MS);
+  if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
+  void refreshSafetySwitches();
+}
+
+function switchOn(key: SwitchKey): boolean {
+  if (readsDisabled()) return false;
+  if (!refreshStarted) startSafetySwitchRefresh();
+  return switchValues.get(key) === true;
+}
+
+/** Is the unknown-turn floor on, as last read? Synchronous: from memory, no
+ *  database read, never waits, never throws. */
+export function unknownTurnFloorOn(): boolean {
+  return switchOn(UNKNOWN_TURN_FLOOR_CONFIG_KEY);
+}
+
+/** Is the voice medium crisis card on, as last read? Synchronous, as above. */
+export function voiceMediumCrisisCardOn(): boolean {
+  return switchOn(VOICE_MEDIUM_CARD_CONFIG_KEY);
 }
 
 /**
@@ -241,12 +342,28 @@ export const CUT_SCORING_POLL_MS = 500;
  *   - the wait throws: answered 'wait_failed' (it used to count as scored);
  *   - this process has no state for the call (a restart, or the other
  *     container during a blue-green deploy): "nothing pending here" is not
- *     knowledge, so the stored record is read instead. The call's last
- *     participant message must have a risk row with a scored status; the
- *     record is polled until `waitMs` has passed, because the instance that
- *     does hold the call may still be scoring. A missing row, an unknown
- *     status or a failed read is 'not_scored_on_record'.
- * Never throws.
+ *     knowledge, so the stored record is read instead, and polled until
+ *     `waitMs` has passed, because the instance that does hold the call may
+ *     still be writing or scoring its last turn.
+ *
+ * What the stored record must show to answer 'settled':
+ *   - the call's last stored participant turn has a risk row that is not a
+ *     floored unknown turn, AND
+ *   - that turn is the last thing stored for the call (newer than every
+ *     assistant message). Then the record is not behind the call and the
+ *     answer is given at once.
+ * If the assistant has the last stored word, the record may be BEHIND the
+ * call: the participant's final words (the ones the cut fell on) reach the
+ * other instance as a transcript a moment after they were spoken, and until
+ * that row is written the "last participant turn" here is the previous,
+ * scored one. So that answer is not believed until the whole wait has
+ * passed: if a newer participant turn appears meanwhile it is the one
+ * judged; if none has by then, the record stands as it is (the assistant
+ * really did speak last, which is the usual shape of a vendor cut: the
+ * filter stops the assistant's reply). A call with no stored participant
+ * turn is waited on the same way.
+ * A missing row, a floored unknown row or a failed read at the end of the
+ * wait is 'not_scored_on_record'. Never throws.
  */
 export async function readCutCallScoring(sessionId: string, waitMs: number): Promise<CutScoringRead> {
   const startedAt = Date.now();
@@ -263,19 +380,27 @@ export async function readCutCallScoring(sessionId: string, waitMs: number): Pro
   }
   if (knowsSession) return 'settled';
   for (;;) {
-    let state: 'scored' | 'unknown' | 'missing' | 'no_turn' | 'unreadable';
+    let state: 'scored' | 'unknown' | 'missing' | 'no_turn' | 'demo' | 'unreadable';
+    let participantSpokeLast = false;
     try {
       const { getLastParticipantTurnScoring } = await import('../db/unknownTurns.queries.js');
-      state = await getLastParticipantTurnScoring(sessionId);
+      ({ state, participantSpokeLast } = await getLastParticipantTurnScoring(sessionId));
     } catch (err) {
       log.error({ err }, `could not read the last turn's score for ${sessionId.substring(0, 12)}...`);
       state = 'unreadable';
     }
-    if (state === 'scored' || state === 'no_turn') return 'settled';
-    // An unknown status will not change inside the wait; a missing row may.
-    if (state === 'unknown') return 'not_scored_on_record';
+    if (state === 'demo') return 'settled';
     const left = waitMs - (Date.now() - startedAt);
-    if (left <= 0) return 'not_scored_on_record';
+    // The record is up to date with the call and its last turn is scored.
+    if (state === 'scored' && participantSpokeLast) return 'settled';
+    // The newest turn on record is unknown: later words would not change that
+    // the call holds an unassessed turn.
+    if (state === 'unknown' && participantSpokeLast) return 'not_scored_on_record';
+    if (left <= 0) {
+      // The wait is over. A record that still ends on the assistant is taken
+      // as it stands; anything not scored is unknown.
+      return state === 'scored' || state === 'no_turn' ? 'settled' : 'not_scored_on_record';
+    }
     await new Promise((resolve) => setTimeout(resolve, Math.min(CUT_SCORING_POLL_MS, left)));
   }
 }

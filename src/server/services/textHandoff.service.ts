@@ -83,7 +83,7 @@ import {
   screeningFloorApplies,
   type ScreeningEvidenceKind,
 } from './screeningFloor.js';
-import { hasUnresolvedUnknownTurn, readCutCallScoring, unknownTurnFloorEnabled } from './unknownTurnFloor.js';
+import { hasUnresolvedUnknownTurn, readCutCallScoring, unknownTurnFloorOn } from './unknownTurnFloor.js';
 
 const log = createLogger('textHandoff');
 
@@ -406,9 +406,9 @@ export async function prepareTextHandoff(input: PrepareHandoffInput): Promise<Pr
   const seededFrom = chain.map((row) => row.session_id);
 
   // The unknown-turn floor (services/unknownTurnFloor.ts, harness PRD S5),
-  // off unless switched on. Read once, here; with it off everything below is
-  // decided exactly as before.
-  const unknownFloorOn = await unknownTurnFloorEnabled();
+  // off unless switched on. Answered from memory (no database read, nothing
+  // awaited); with it off everything below is decided exactly as before.
+  const unknownFloorOn = unknownTurnFloorOn();
 
   // The cut call's last words may still be with the risk assessor.
   let scored = true;
@@ -763,7 +763,7 @@ export async function resolveVoiceReturn(chatSessionId: string): Promise<boolean
       // not score (and that has not been re-scored) counts as a medium signal,
       // so the new voice call waits for the assistant's risk check to clear
       // instead of being offered as if nothing in the chat carried risk.
-      unknownTurnFloorEnabled().then((on) => (on ? hasUnresolvedUnknownTurn([chatSessionId]) : false)),
+      unknownTurnFloorOn() ? hasUnresolvedUnknownTurn([chatSessionId]) : false,
     ]);
     const chatPeakSeverity = assessedPeak === 'none' && unknownInChat ? 'medium' : assessedPeak;
     return voiceReturnAllowed({ handoffSeverity: severity, participantSeverity, chatPeakSeverity, riskCheckSteps });

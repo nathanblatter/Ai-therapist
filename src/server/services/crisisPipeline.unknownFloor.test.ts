@@ -45,10 +45,13 @@ const m = vi.hoisted(() => ({
   hasEmittedHighRiskResources: vi.fn(() => false),
   hasEmittedVoiceMediumResources: vi.fn(() => false),
   subjectLabel: vi.fn((): string | null => null),
-  unknownTurnFloorEnabled: vi.fn(async () => false),
-  voiceMediumCrisisCardEnabled: vi.fn(async () => false),
+  unknownTurnFloorOn: vi.fn(() => false),
+  voiceMediumCrisisCardOn: vi.fn(() => false),
   recordUnscoredTurnRow: vi.fn(async () => true),
   scheduleUnknownTurnRescore: vi.fn(),
+  rescoreTurnNow: vi.fn(async (): Promise<string> => 'still_unknown'),
+  assessorIncidentOpen: vi.fn(() => false),
+  getSystemConfigByKey: vi.fn(),
   shadowScoreTurn: vi.fn(),
   broadcast: vi.fn(async () => undefined),
 }));
@@ -98,16 +101,35 @@ vi.mock('./crisisResources.js', async (importOriginal) => ({
 }));
 vi.mock('./unknownTurnFloor.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./unknownTurnFloor.js')>()),
-  unknownTurnFloorEnabled: m.unknownTurnFloorEnabled,
-  voiceMediumCrisisCardEnabled: m.voiceMediumCrisisCardEnabled,
+  unknownTurnFloorOn: m.unknownTurnFloorOn,
+  voiceMediumCrisisCardOn: m.voiceMediumCrisisCardOn,
   recordUnscoredTurnRow: m.recordUnscoredTurnRow,
 }));
-vi.mock('./unknownTurnRescore.service.js', () => ({ scheduleUnknownTurnRescore: m.scheduleUnknownTurnRescore }));
+vi.mock('./unknownTurnRescore.service.js', () => ({
+  scheduleUnknownTurnRescore: m.scheduleUnknownTurnRescore,
+  rescoreTurnNow: m.rescoreTurnNow,
+}));
+vi.mock('./riskAssessorHealth.service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./riskAssessorHealth.service.js')>()),
+  assessorIncidentOpen: m.assessorIncidentOpen,
+}));
+// The real switch readers (used by the "no switch read in front of a safety
+// action" tests below) read the two rows through this.
+vi.mock('../db/config.queries.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../db/config.queries.js')>()),
+  getSystemConfigByKey: m.getSystemConfigByKey,
+}));
 vi.mock('./shadowRiskScorer.service.js', () => ({ shadowScoreTurn: m.shadowScoreTurn }));
 vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: m.broadcast }));
 
-const { runCrisisPipeline, _resetEarlyPageStateForTests, _resetUnknownTurnStateForTests, UNKNOWN_TURN_PAGE_MEMORY_MS } =
-  await import('./crisisPipeline.service.js');
+const {
+  runCrisisPipeline,
+  _resetEarlyPageStateForTests,
+  _resetUnknownTurnStateForTests,
+  UNKNOWN_TURN_PAGE_MEMORY_MS,
+  UNKNOWN_TURN_IMMEDIATE_RESCORE_MS,
+} = await import('./crisisPipeline.service.js');
+const realSwitches = await vi.importActual<typeof import('./unknownTurnFloor.js')>('./unknownTurnFloor.js');
 const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
 const { UNKNOWN_FLOOR_FACTOR, UNKNOWN_FLOOR_SCORE, ASSESSOR_NEEDS } = await import('./unknownTurnFloor.js');
 
@@ -162,13 +184,15 @@ function reset(): void {
   m.recordRecoveryDisclosure.mockResolvedValue({ recorded: false, eventId: null, stampedScore: null });
   m.incidentHasCrisisAdverseEvent.mockResolvedValue(false);
   m.flagSessionCrisis.mockResolvedValue({ eventId: 9 });
-  m.unknownTurnFloorEnabled.mockResolvedValue(false);
-  m.voiceMediumCrisisCardEnabled.mockResolvedValue(false);
+  m.unknownTurnFloorOn.mockReturnValue(false);
+  m.voiceMediumCrisisCardOn.mockReturnValue(false);
   m.recordUnscoredTurnRow.mockResolvedValue(true);
   m.hasEmittedHighRiskResources.mockReturnValue(false);
   m.hasEmittedVoiceMediumResources.mockReturnValue(false);
   m.emitVoiceMediumResources.mockReturnValue(true);
   m.pageUnknownTurn.mockResolvedValue({ outcome: 'paged' });
+  m.rescoreTurnNow.mockResolvedValue('still_unknown');
+  m.assessorIncidentOpen.mockReturnValue(false);
 }
 
 beforeEach(() => {
@@ -326,6 +350,85 @@ describe.each(['chat', 'realtime'] as const)('a floored unknown turn is handled 
   });
 });
 
+describe('before the unknown page: one immediate re-score of the turn', () => {
+  it('still unknown after the attempt: the page goes out, after the attempt', async () => {
+    scorerReturns(unknownVerdict());
+    const t = turn();
+    await runCrisisPipeline(t, 'chat');
+    await _settleBackgroundForTests();
+    expect(m.rescoreTurnNow).toHaveBeenCalledTimes(1);
+    expect(m.rescoreTurnNow).toHaveBeenCalledWith(t.sessionId, 4242, UNKNOWN_TURN_IMMEDIATE_RESCORE_MS);
+    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(1);
+    expect(m.rescoreTurnNow.mock.invocationCallOrder[0]).toBeLessThan(m.pageUnknownTurn.mock.invocationCallOrder[0]);
+  });
+
+  it.each(['timed_out', 'not_tried'])('%s: the page goes out', async (outcome) => {
+    m.rescoreTurnNow.mockResolvedValue(outcome);
+    scorerReturns(unknownVerdict());
+    await runCrisisPipeline(turn(), 'realtime');
+    await _settleBackgroundForTests();
+    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it('the attempt throws: the page goes out', async () => {
+    m.rescoreTurnNow.mockRejectedValue(new Error('exploded'));
+    scorerReturns(unknownVerdict());
+    await runCrisisPipeline(turn(), 'chat');
+    await _settleBackgroundForTests();
+    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it('scored on the attempt (a single transient failure): NO unknown page; the medium response already ran', async () => {
+    m.rescoreTurnNow.mockResolvedValue('scored');
+    scorerReturns(unknownVerdict());
+    const t = turn();
+    const r = await runCrisisPipeline(t, 'chat');
+    await _settleBackgroundForTests();
+    expect(m.pageUnknownTurn).not.toHaveBeenCalled();
+    // The floor's response did not wait for the attempt and is not undone.
+    expect(r.severity).toBe('medium');
+    expect(r.unknownTurn).toBe('safety_question');
+    expect(m.flagSessionCrisis).toHaveBeenCalledTimes(1);
+    expect(m.maybeRequireRiskCheck).toHaveBeenCalledWith(t.sessionId, 50, 'medium', 'chat');
+    // The session is not remembered as paged: its next unknown turn starts again.
+    m.rescoreTurnNow.mockResolvedValue('still_unknown');
+    await runCrisisPipeline({ ...t, messageId: 4243 }, 'chat');
+    await _settleBackgroundForTests();
+    expect(m.rescoreTurnNow).toHaveBeenCalledTimes(2);
+    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it('a declared assessor incident: no attempt (it would only fail again), the page is asked for at once', async () => {
+    m.assessorIncidentOpen.mockReturnValue(true);
+    scorerReturns(unknownVerdict());
+    await runCrisisPipeline(turn(), 'chat');
+    await _settleBackgroundForTests();
+    expect(m.rescoreTurnNow).not.toHaveBeenCalled();
+    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it('a turn with no stored message (nothing to re-score against): the page is asked for at once', async () => {
+    scorerReturns(unknownVerdict());
+    await runCrisisPipeline({ ...turn(), messageId: null as never }, 'chat');
+    await _settleBackgroundForTests();
+    expect(m.rescoreTurnNow).not.toHaveBeenCalled();
+    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it('the pipeline does not wait for the attempt: the turn is answered while it is still running', async () => {
+    let release: (v: string) => void = () => undefined;
+    m.rescoreTurnNow.mockReturnValue(new Promise<string>((resolve) => (release = resolve)));
+    scorerReturns(unknownVerdict());
+    const r = await runCrisisPipeline(turn(), 'chat');
+    expect(r.severity).toBe('medium');
+    expect(r.steeringGuidance).toContain('CHAT_STEER_50_medium');
+    expect(m.pageUnknownTurn).not.toHaveBeenCalled();
+    release('still_unknown');
+    await _settleBackgroundForTests();
+    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('one unknown page per session per incident (an outage is not a page per turn)', () => {
   it('later unknown turns of the same session do not page again; another session does', async () => {
     scorerReturns(unknownVerdict());
@@ -421,7 +524,7 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
     const r = await runCrisisPipeline(t, channel);
     await _settleBackgroundForTests();
     expect(r).toEqual({ ...NONE, assessmentStatus: 'unscored_error' });
-    expect(m.unknownTurnFloorEnabled).toHaveBeenCalledTimes(1);
+    expect(m.unknownTurnFloorOn).toHaveBeenCalledTimes(1);
     expect(m.noteIntegrityEvent).toHaveBeenCalledTimes(1);
     expect(m.noteIntegrityEvent).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'turn_unscored', reason: 'pipeline_exception' }),
@@ -433,7 +536,7 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
   });
 
   it('switch ON: the turn is an unknown turn: a risk row marked unknown, medium handling, one page', async () => {
-    m.unknownTurnFloorEnabled.mockResolvedValue(true);
+    m.unknownTurnFloorOn.mockReturnValue(true);
     m.analyzeMessageRisk.mockRejectedValue(new Error('scorer exploded'));
     const t = turn();
     const r = await runCrisisPipeline(t, channel);
@@ -457,7 +560,7 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
   });
 
   it('switch ON, the row cannot be written: the integrity event records the turn, and it is still floored', async () => {
-    m.unknownTurnFloorEnabled.mockResolvedValue(true);
+    m.unknownTurnFloorOn.mockReturnValue(true);
     m.recordUnscoredTurnRow.mockResolvedValue(false);
     m.analyzeMessageRisk.mockRejectedValue(new Error('scorer exploded'));
     const r = await runCrisisPipeline(turn(), channel);
@@ -469,7 +572,7 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
   });
 
   it('switch ON, and the second pass fails too: still not "no risk": the marker, the page, and the chat steer', async () => {
-    m.unknownTurnFloorEnabled.mockResolvedValue(true);
+    m.unknownTurnFloorOn.mockReturnValue(true);
     // Fails on both passes, before any score.
     m.getRecentSessionMessages.mockRejectedValue(new Error('database down'));
     m.getSessionCrisisState.mockRejectedValue(new Error('database down'));
@@ -489,7 +592,7 @@ describe.each(['chat', 'realtime'] as const)('the pipeline throws before the tur
   });
 
   it('switch ON, a failure AFTER the score is not an unknown turn (the score stands on record)', async () => {
-    m.unknownTurnFloorEnabled.mockResolvedValue(true);
+    m.unknownTurnFloorOn.mockReturnValue(true);
     scorerReturns(scored(55, 'medium'));
     m.subjectLabel.mockImplementationOnce(() => {
       throw new Error('exploded after the score');
@@ -555,8 +658,52 @@ describe('the late score of a re-scored turn (options.rescored)', () => {
     expect(r.steeringGuidance).toBeNull();
   });
 
+  it("the page carries the turn's risk row id, so a resumed response can tell it was asked for", async () => {
+    const t = turn();
+    await runCrisisPipeline(t, 'chat', {
+      rescored: { verdict: scored(85, 'high') as never, live: true, lateSeconds: 95, historyId: 777 },
+    });
+    await _settleBackgroundForTests();
+    expect(m.pageHighRisk.mock.calls[0]).toEqual(
+      expect.arrayContaining([expect.objectContaining({ rescoreHistoryId: 777, lateScoreSeconds: 95 })]),
+    );
+  });
+
+  it('resumed after a restart with the page already on record: flagged if still owed, NOT paged again', async () => {
+    const t = turn();
+    const r = await runCrisisPipeline(t, 'chat', {
+      rescored: {
+        verdict: scored(85, 'high') as never,
+        live: true,
+        lateSeconds: 400,
+        historyId: 777,
+        pageOnRecord: true,
+      },
+    });
+    await _settleBackgroundForTests();
+    expect(m.pageHighRisk).not.toHaveBeenCalled();
+    expect(m.flagSessionCrisis).toHaveBeenCalledTimes(1);
+    expect(r.severity).toBe('high');
+  });
+
+  it('resumed with the flag already made (session flagged high at this score): nothing is flagged twice', async () => {
+    m.getSessionCrisisState.mockResolvedValue({ crisis_flagged: true, crisis_severity: 'high', crisis_risk_score: 85 });
+    await runCrisisPipeline(turn(), 'chat', {
+      rescored: {
+        verdict: scored(85, 'high') as never,
+        live: true,
+        lateSeconds: 400,
+        historyId: 777,
+        pageOnRecord: true,
+      },
+    });
+    await _settleBackgroundForTests();
+    expect(m.flagSessionCrisis).not.toHaveBeenCalled();
+    expect(m.pageHighRisk).not.toHaveBeenCalled();
+  });
+
   it('a failure while acting on a late score is not turned into a second unknown turn', async () => {
-    m.unknownTurnFloorEnabled.mockResolvedValue(true);
+    m.unknownTurnFloorOn.mockReturnValue(true);
     m.subjectLabel.mockImplementationOnce(() => {
       throw new Error('exploded');
     });
@@ -575,7 +722,7 @@ describe('the medium crisis card on voice (PRD P5), behind its own switch', () =
   });
 
   it('switch ON: a medium voice turn puts the card up through its own event, never the crisis-emergency one', async () => {
-    m.voiceMediumCrisisCardEnabled.mockResolvedValue(true);
+    m.voiceMediumCrisisCardOn.mockReturnValue(true);
     scorerReturns(scored(55, 'medium'));
     const t = turn();
     await runCrisisPipeline(t, 'realtime');
@@ -585,7 +732,7 @@ describe('the medium crisis card on voice (PRD P5), behind its own switch', () =
   });
 
   it('switch ON: a floored unknown voice turn shows the card too, labelled unknown, with no score', async () => {
-    m.voiceMediumCrisisCardEnabled.mockResolvedValue(true);
+    m.voiceMediumCrisisCardOn.mockReturnValue(true);
     scorerReturns(unknownVerdict());
     const t = turn();
     await runCrisisPipeline(t, 'realtime');
@@ -593,7 +740,7 @@ describe('the medium crisis card on voice (PRD P5), behind its own switch', () =
   });
 
   it('switch ON: not on chat (chat has its own medium card), not at low or none, not for harm to others', async () => {
-    m.voiceMediumCrisisCardEnabled.mockResolvedValue(true);
+    m.voiceMediumCrisisCardOn.mockReturnValue(true);
     scorerReturns(scored(55, 'medium'));
     await runCrisisPipeline(turn(), 'chat');
     scorerReturns(scored(30, 'low'));
@@ -606,7 +753,7 @@ describe('the medium crisis card on voice (PRD P5), behind its own switch', () =
   });
 
   it('once per session, and never after the high card: the switch is not even read then', async () => {
-    m.voiceMediumCrisisCardEnabled.mockResolvedValue(true);
+    m.voiceMediumCrisisCardOn.mockReturnValue(true);
     scorerReturns(scored(55, 'medium'));
     m.hasEmittedVoiceMediumResources.mockReturnValue(true);
     await runCrisisPipeline(turn(), 'realtime');
@@ -614,7 +761,7 @@ describe('the medium crisis card on voice (PRD P5), behind its own switch', () =
     m.hasEmittedHighRiskResources.mockReturnValue(true);
     await runCrisisPipeline(turn(), 'realtime');
     expect(m.emitVoiceMediumResources).not.toHaveBeenCalled();
-    expect(m.voiceMediumCrisisCardEnabled).not.toHaveBeenCalled();
+    expect(m.voiceMediumCrisisCardOn).not.toHaveBeenCalled();
   });
 
   it('a turn that is not medium never reads the switch', async () => {
@@ -623,7 +770,7 @@ describe('the medium crisis card on voice (PRD P5), behind its own switch', () =
       await runCrisisPipeline(turn(), 'realtime');
     }
     await _settleBackgroundForTests();
-    expect(m.voiceMediumCrisisCardEnabled).not.toHaveBeenCalled();
+    expect(m.voiceMediumCrisisCardOn).not.toHaveBeenCalled();
   });
 });
 
@@ -633,7 +780,7 @@ describe('switch-off identity: an unmarked verdict is acted on as the scorer ret
     ['30 / low', scored(30, 'low')],
     ['55 / medium', scored(55, 'medium')],
     ['85 / high', scored(85, 'high')],
-  ])('%s: neither switch is read, no unknown page, no re-score, no voice card', async (_n, verdict) => {
+  ])('%s: no unknown page, no re-score, no voice card, and the configuration is never read', async (_n, verdict) => {
     for (const channel of ['chat', 'realtime'] as const) {
       reset();
       scorerReturns(verdict);
@@ -642,11 +789,93 @@ describe('switch-off identity: an unmarked verdict is acted on as the scorer ret
       expect(r.riskScore).toBe(verdict.riskScore);
       expect(r.severity).toBe(verdict.severity);
       expect(r).not.toHaveProperty('unknownTurn');
-      expect(m.unknownTurnFloorEnabled).not.toHaveBeenCalled();
+      expect(m.unknownTurnFloorOn).not.toHaveBeenCalled();
+      // The card switch is asked only for a medium voice turn, and asking is
+      // a memory read (the describe below runs the real readers).
+      expect(m.voiceMediumCrisisCardOn).toHaveBeenCalledTimes(
+        channel === 'realtime' && verdict.severity === 'medium' ? 1 : 0,
+      );
+      expect(m.getSystemConfigByKey).not.toHaveBeenCalled();
+      expect(m.rescoreTurnNow).not.toHaveBeenCalled();
       expect(m.pageUnknownTurn).not.toHaveBeenCalled();
       expect(m.scheduleUnknownTurnRescore).not.toHaveBeenCalled();
       expect(m.emitVoiceMediumResources).not.toHaveBeenCalled();
       expect(m.recordUnscoredTurnRow).not.toHaveBeenCalled();
     }
+  });
+});
+
+// Review F1 / F2 / F8. The switch readers above are stand-ins; here the REAL
+// ones run (services/unknownTurnFloor.ts) over a mocked configuration query,
+// so these tests fail if any switch read is ever awaited in front of the
+// steer, the ladder or the flag again, or if a scored turn reads the
+// configuration.
+describe('no switch read stands in front of a safety action (the real switch readers)', () => {
+  const VERDICTS: Verdict[] = [
+    scored(0, 'none'),
+    scored(30, 'low'),
+    scored(55, 'medium'),
+    scored(85, 'high'),
+    scored(0, 'none', { assessmentStatus: 'unscored_error', degraded: true }),
+  ];
+
+  beforeEach(() => {
+    realSwitches._readSafetySwitchesInTests(true);
+    m.unknownTurnFloorOn.mockImplementation(realSwitches.unknownTurnFloorOn);
+    m.voiceMediumCrisisCardOn.mockImplementation(realSwitches.voiceMediumCrisisCardOn);
+  });
+  afterEach(() => {
+    realSwitches._readSafetySwitchesInTests(false);
+  });
+
+  it('a database that NEVER answers the switch read holds nothing back: a medium voice turn is steered, laddered and flagged', async () => {
+    m.getSystemConfigByKey.mockReturnValue(new Promise(() => undefined));
+    scorerReturns(scored(55, 'medium'));
+    const t = turn();
+    const r = await runCrisisPipeline(t, 'realtime');
+    expect(r.severity).toBe('medium');
+    expect(r.flagged).toBe(true);
+    expect(m.maybeSteerSession).toHaveBeenCalledTimes(1);
+    expect(m.maybeRequireRiskCheck).toHaveBeenCalledWith(t.sessionId, 55, 'medium', 'realtime');
+    expect(m.flagSessionCrisis).toHaveBeenCalledTimes(1);
+    // Never read successfully: off.
+    expect(m.emitVoiceMediumResources).not.toHaveBeenCalled();
+  });
+
+  it('a database that never answers does not hold a pipeline exception either: 0 / none as always', async () => {
+    m.getSystemConfigByKey.mockReturnValue(new Promise(() => undefined));
+    m.analyzeMessageRisk.mockRejectedValue(new Error('scorer exploded'));
+    const r = await runCrisisPipeline(turn(), 'chat');
+    expect(r).toEqual({
+      riskScore: 0,
+      severity: 'none',
+      factors: [],
+      flagged: false,
+      steeringGuidance: null,
+      assessmentStatus: 'unscored_error',
+    });
+  });
+
+  it.each([
+    ['both switches off', false],
+    ['both switches on', true],
+  ])('%s: once read, no turn of any severity on either channel reads the configuration', async (_n, on) => {
+    m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: on } });
+    await realSwitches.refreshSafetySwitches();
+    expect(realSwitches.unknownTurnFloorOn()).toBe(on);
+    expect(realSwitches.voiceMediumCrisisCardOn()).toBe(on);
+    m.getSystemConfigByKey.mockClear();
+    for (const channel of ['chat', 'realtime'] as const) {
+      for (const verdict of VERDICTS) {
+        scorerReturns(verdict);
+        await runCrisisPipeline(turn(), channel);
+      }
+      m.analyzeMessageRisk.mockRejectedValue(new Error('scorer exploded'));
+      await runCrisisPipeline(turn(), channel);
+    }
+    await _settleBackgroundForTests();
+    expect(m.getSystemConfigByKey).not.toHaveBeenCalled();
+    // And the card follows the value held in memory.
+    expect(m.emitVoiceMediumResources.mock.calls.length > 0).toBe(on);
   });
 });

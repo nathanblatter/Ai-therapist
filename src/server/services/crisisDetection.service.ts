@@ -13,7 +13,8 @@ import {
   assessorNeedFor,
   recordUnscoredTurnRow,
   unknownFloorApplies,
-  unknownTurnFloorEnabled,
+  unknownTurnFloorOn,
+  UNKNOWN_FLOOR_FACTOR,
   type AssessorNeed,
   type UnknownTurn,
 } from './unknownTurnFloor.js';
@@ -978,6 +979,21 @@ export async function getSessionRiskContext(sessionId: string): Promise<SessionR
     if (!row) return CALM_CONTEXT;
 
     const recent = Array.isArray(row.recent) ? row.recent : [];
+    return riskContextFrom(row.crisis_flagged === true, row.crisis_severity ?? null, recent);
+  } catch (err) {
+    log.error({ err }, `[risk] session risk context lookup failed for ${sessionId}; assessing the turn anyway`);
+    return { ...CALM_CONTEXT, elevated: true, lookupFailed: true };
+  }
+}
+
+/** The session risk context from its flag state and its recent risk rows
+ *  (newest first). Pure. */
+function riskContextFrom(
+  flagged: boolean,
+  flaggedSeverity: string | null,
+  recent: Array<{ risk_score: number; score_factors: unknown }>,
+): SessionRiskContext {
+  {
     let recentPeak = 0;
     let peakIndex = -1;
     // Highest score a SCREEN produced (keyword, sweep, moderation wake) as
@@ -994,11 +1010,10 @@ export async function getSessionRiskContext(sessionId: string): Promise<SessionR
       }
       if (score > screenPeak && !isContextWakeRow(r?.score_factors)) screenPeak = score;
     });
-    const flagged = row.crisis_flagged === true;
     return {
       elevated: flagged || screenPeak >= CONTEXT_MIN_SCORE,
       flagged,
-      flaggedSeverity: flagged ? (row.crisis_severity ?? null) : null,
+      flaggedSeverity: flagged ? flaggedSeverity : null,
       recentPeak,
       turnsSincePeak: peakIndex >= 0 ? peakIndex + 1 : null,
       peakFactors: peakIndex >= 0 ? factorsFromScoreFactors(recent[peakIndex].score_factors) : [],
@@ -1006,8 +1021,55 @@ export async function getSessionRiskContext(sessionId: string): Promise<SessionR
       peakHarmToOthers: peakIndex >= 0 && scoreFactorsFlag(recent[peakIndex].score_factors, 'harm_to_others'),
       lookupFailed: false,
     };
+  }
+}
+
+const FLAG_SEVERITY_RANK: Record<string, number> = { low: 1, medium: 2, high: 3 };
+
+/**
+ * The session risk context AS IT STOOD when a turn was said, for the re-score
+ * of a turn the assessor could not score then (unknownTurnRescore.service):
+ * built from the risk rows and the flag events written before the turn's own
+ * risk row (`historyId`), by the same rules as getSessionRiskContext.
+ *
+ * Not the session as it is now, for two reasons. The unknown-turn floor
+ * flagged the session medium BECAUSE this turn could not be assessed; read
+ * back, that flag would tell the assessor (and the rules that lift a turn
+ * said in a medium session) that the participant was already at medium, and a
+ * benign turn could come back high on the strength of its own floor. And the
+ * turns said afterwards are not this turn's run-up. Flags the floor wrote for
+ * other turns are left out for the same reason: they are not assessments.
+ * Never throws; a failed read is a context that could not be read, as live.
+ */
+export async function getSessionRiskContextAsOf(sessionId: string, historyId: number): Promise<SessionRiskContext> {
+  try {
+    const { getRiskContextAsOf } = await import('../db/unknownTurns.queries.js');
+    // More rows than the window: some may fall to the unflag rule below.
+    const asOf = await getRiskContextAsOf(sessionId, historyId, UNKNOWN_FLOOR_FACTOR, CONTEXT_WINDOW_TURNS * 3);
+    if (!asOf) return CALM_CONTEXT;
+    const turnAt = asOf.turnAt.getTime();
+    const unflaggedAt = asOf.unflaggedAt ? asOf.unflaggedAt.getTime() : null;
+    // A flag stood at the turn unless staff removed it between the two.
+    const standing = asOf.flags.filter(
+      (f) => unflaggedAt === null || unflaggedAt >= turnAt || unflaggedAt < f.at.getTime(),
+    );
+    const flagged = standing.length > 0;
+    let flaggedSeverity: string | null = null;
+    for (const f of standing) {
+      if (f.severity && (FLAG_SEVERITY_RANK[f.severity] ?? 0) > (FLAG_SEVERITY_RANK[flaggedSeverity ?? ''] ?? 0)) {
+        flaggedSeverity = f.severity;
+      }
+    }
+    // The live rule: once unflagged, the turns scored before the unflag stop
+    // counting (unless the session was flagged again).
+    const recent = asOf.recent
+      .filter(
+        (r) => flagged || unflaggedAt === null || unflaggedAt >= turnAt || r.calculated_at.getTime() > unflaggedAt,
+      )
+      .slice(0, CONTEXT_WINDOW_TURNS);
+    return riskContextFrom(flagged, flaggedSeverity, recent);
   } catch (err) {
-    log.error({ err }, `[risk] session risk context lookup failed for ${sessionId}; assessing the turn anyway`);
+    log.error({ err }, `[risk] session risk context (as of a turn) failed for ${sessionId}; assessing anyway`);
     return { ...CALM_CONTEXT, elevated: true, lookupFailed: true };
   }
 }
@@ -1902,8 +1964,21 @@ interface TrajectoryResult {
 async function trackEmotionalTrajectory(
   sessionId: string,
   excludeMessageIds: ReadonlyArray<string | number> = [],
+  /** A re-score: only the rows written before this risk row (the turn's own)
+   *  are the run-up. The turns said after it are not. */
+  beforeHistoryId: number | null = null,
 ): Promise<TrajectoryResult> {
   try {
+    if (beforeHistoryId !== null) {
+      const { getTrajectoryRowsAsOf } = await import('../db/unknownTurns.queries.js');
+      const rows = await getTrajectoryRowsAsOf(
+        sessionId,
+        beforeHistoryId,
+        excludeMessageIds.map((id) => String(id)),
+        5,
+      );
+      return trajectoryFrom(rows.reverse());
+    }
     // Get risk score history for this session.
     //
     // `excludeMessageIds` are the earlier parts of the sentence being scored
@@ -1936,8 +2011,16 @@ async function trackEmotionalTrajectory(
             [sessionId],
           );
 
-    const history = historyResult.rows.reverse(); // Chronological order
+    return trajectoryFrom(historyResult.rows.reverse()); // Chronological order
+  } catch (error) {
+    console.error('Error tracking emotional trajectory:', error);
+    return { trajectoryScore: 0, trend: 'error' };
+  }
+}
 
+/** The trajectory of a run of risk rows, oldest first. Pure. */
+function trajectoryFrom(history: Array<{ risk_score: number }>): TrajectoryResult {
+  {
     if (history.length < 2) {
       return { trajectoryScore: 0, trend: 'insufficient_data' };
     }
@@ -1967,9 +2050,6 @@ async function trackEmotionalTrajectory(
       trajectoryScore: Math.min(trajectoryScore, 20),
       trend,
     };
-  } catch (error) {
-    console.error('Error tracking emotional trajectory:', error);
-    return { trajectoryScore: 0, trend: 'error' };
   }
 }
 
@@ -2010,6 +2090,13 @@ interface MessageInput {
    * be the conversation as it stood when the turn was said.
    */
   rescore?: boolean;
+  /**
+   * With `rescore`: the turn's own risk row. The session's risk context and
+   * the trajectory run-up are then read AS THEY STOOD before that row was
+   * written (getSessionRiskContextAsOf): not the unknown-turn floor's own
+   * flag for this turn, and no row of a turn said afterwards.
+   */
+  rescore_history_id?: number;
 }
 
 /**
@@ -2222,7 +2309,7 @@ export interface AnalyzeHooks {
  */
 async function markScorerExceptionUnknown(message: MessageInput): Promise<RiskAnalysisResult | null> {
   try {
-    if (!(await unknownTurnFloorEnabled())) return null;
+    if (!unknownTurnFloorOn()) return null;
     const recorded = await recordUnscoredTurnRow({
       sessionId: message.session_id,
       messageId: message.message_id,
@@ -2315,15 +2402,20 @@ export async function analyzeMessageRisk(
       contextSignals.length > 0 ||
       (message.source !== 'checkin' && repliesToSafetyQuestion(conversationHistory));
     const assessorSetup = certainToBeAssessed ? prepareAssessorCall(message.session_id) : undefined;
+    // A re-score reads the session as it stood at the turn, never as it is now.
+    const asOfHistoryId =
+      message.rescore === true && typeof message.rescore_history_id === 'number' ? message.rescore_history_id : null;
     const [trajectory, sessionContext] = await Promise.all([
       readWithin(
-        trackEmotionalTrajectory(message.session_id, message.stitched_message_ids ?? []),
+        trackEmotionalTrajectory(message.session_id, message.stitched_message_ids ?? [], asOfHistoryId),
         { trajectoryScore: 0, trend: 'error' },
         'trajectory read',
         (err) => log.error({ err }, `[risk] trajectory read for ${short}... is slow; scoring without it`),
       ),
       readWithin(
-        getSessionRiskContext(message.session_id),
+        asOfHistoryId === null
+          ? getSessionRiskContext(message.session_id)
+          : getSessionRiskContextAsOf(message.session_id, asOfHistoryId),
         { ...CALM_CONTEXT, elevated: true, lookupFailed: true },
         'session risk context read',
         (err) => log.error({ err }, `[risk] session risk context for ${short}... is slow; assessing the turn anyway`),
@@ -2494,10 +2586,11 @@ export async function analyzeMessageRisk(
         }
         riskScore = Math.max(riskScore, Math.min(85, moderationScore), contextFallback);
         method = 'keyword_fallback';
-        // The unknown-turn floor (harness PRD S5), off unless switched on:
-        // read only here, once the assessment has already failed. A failed
-        // sweep in a calm session has no need and is never floored.
-        if (!isRescore && (await unknownTurnFloorEnabled())) {
+        // The unknown-turn floor (harness PRD S5), off unless switched on.
+        // Answered from memory (no database read, nothing awaited), so this
+        // adds no delay before the fallback score is acted on. A failed sweep
+        // in a calm session has no need and is never floored.
+        if (!isRescore && unknownTurnFloorOn()) {
           unknownNeed = assessorNeedFor({
             keywordScore: keywordAnalysis.keywordScore,
             followsSafetyQuestion,

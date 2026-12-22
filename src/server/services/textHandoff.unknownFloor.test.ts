@@ -9,7 +9,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // The harness is textHandoff.service.test.ts's (copied: a vi.mock factory
 // cannot be shared between files).
 const floor = vi.hoisted(() => ({
-  unknownTurnFloorEnabled: vi.fn(async () => false),
+  unknownTurnFloorOn: vi.fn(() => false),
   readCutCallScoring: vi.fn(async (): Promise<string> => 'settled'),
   hasUnresolvedUnknownTurn: vi.fn(async () => false),
 }));
@@ -152,7 +152,7 @@ beforeEach(() => {
 });
 
 beforeEach(() => {
-  floor.unknownTurnFloorEnabled.mockResolvedValue(false);
+  floor.unknownTurnFloorOn.mockReturnValue(false);
   floor.readCutCallScoring.mockResolvedValue('settled');
   floor.hasUnresolvedUnknownTurn.mockResolvedValue(false);
 });
@@ -195,7 +195,7 @@ describe('switch OFF: the hand-off is decided as before', () => {
 });
 
 describe('switch ON: the "still scoring" wait fails closed (ai-therapist-493)', () => {
-  beforeEach(() => floor.unknownTurnFloorEnabled.mockResolvedValue(true));
+  beforeEach(() => floor.unknownTurnFloorOn.mockReturnValue(true));
 
   it('everything scored, nothing unknown: the same calm hand-off as with the switch off', async () => {
     arrange({ peak: { severity: 'none', riskScore: null } });
@@ -248,7 +248,7 @@ describe('switch ON: the "still scoring" wait fails closed (ai-therapist-493)', 
 });
 
 describe('switch ON: a call that holds an unknown turn (ai-therapist-486 part b)', () => {
-  beforeEach(() => floor.unknownTurnFloorEnabled.mockResolvedValue(true));
+  beforeEach(() => floor.unknownTurnFloorOn.mockReturnValue(true));
 
   it('reads as risk unknown instead of none: the crisis wording path', async () => {
     arrange({ peak: { severity: 'none', riskScore: null } });
@@ -296,7 +296,7 @@ describe('switch ON: a call that holds an unknown turn (ai-therapist-486 part b)
 });
 
 describe('switch ON: the return to voice from the hand-off chat', () => {
-  beforeEach(() => floor.unknownTurnFloorEnabled.mockResolvedValue(true));
+  beforeEach(() => floor.unknownTurnFloorOn.mockReturnValue(true));
 
   it('an unknown turn in this chat is a medium signal: withheld until the risk check clears', async () => {
     arrange({ peak: { severity: 'none', riskScore: null } });

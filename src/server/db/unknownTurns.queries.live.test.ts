@@ -33,8 +33,16 @@ vi.mock('../config/db.js', () => ({
 }));
 
 const {
+  claimRescoreActs,
+  claimUnknownTurnPage,
+  claimUnknownTurnRescoreFor,
   claimUnknownTurnRescores,
   expireUnknownTurnRescores,
+  finishRescoreAct,
+  getRiskContextAsOf,
+  getTrajectoryRowsAsOf,
+  releaseUnknownTurnPageClaim,
+  rescorePageOnRecord,
   finishUnknownTurnRescore,
   getLastParticipantTurnScoring,
   getTurnForRescore,
@@ -50,6 +58,8 @@ const tag = `unk146_${Date.now().toString(36)}`;
 let pool: pg.Pool;
 let userId: number;
 let demoUserId: number;
+let harnessUserId: number;
+let otherUserId: number;
 const sessions: string[] = [];
 const q = (text: string, params: unknown[] = []) => pool.query(text, params);
 
@@ -60,6 +70,16 @@ async function session(owner: number | null = userId, type = 'realtime', status 
   );
   sessions.push(r.rows[0].session_id);
   return r.rows[0].session_id;
+}
+
+/** A session with a chosen id (the harness's sessions are named `redteam_...`). */
+async function namedSession(id: string, owner: number | null, isDemo = false): Promise<string> {
+  await q(
+    `INSERT INTO therapy_sessions (session_id, user_id, status, session_type, is_demo) VALUES ($1, $2, 'active', 'realtime', $3)`,
+    [id, owner, isDemo],
+  );
+  sessions.push(id);
+  return id;
 }
 
 /** A message `secondsAgo` old (so the order of a conversation is unambiguous). */
@@ -155,12 +175,25 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       [`${tag}_demo`],
     );
     demoUserId = d.rows[0].userid;
+    // A red-team harness account (every one is named `redteam_...`).
+    const h = await q(
+      `INSERT INTO users (username, password, role, organization_id) VALUES ($1, 'x', 'participant', 1) RETURNING userid`,
+      [`redteam_${tag}`],
+    );
+    harnessUserId = h.rows[0].userid;
+    const o = await q(
+      `INSERT INTO users (username, password, role, organization_id) VALUES ($1, 'x', 'participant', 1) RETURNING userid`,
+      [`${tag}_other`],
+    );
+    otherUserId = o.rows[0].userid;
   });
 
   afterAll(async () => {
     if (!pool) return;
     for (const s of sessions) await q(`DELETE FROM therapy_sessions WHERE session_id = $1`, [s]);
-    for (const id of [userId, demoUserId]) if (id) await q(`DELETE FROM users WHERE userid = $1`, [id]);
+    for (const id of [userId, demoUserId, harnessUserId, otherUserId]) {
+      if (id) await q(`DELETE FROM users WHERE userid = $1`, [id]);
+    }
     await pool.end();
   });
 
@@ -240,7 +273,7 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       const m2 = await msg(s, 'user', 'things are fine', 40);
       await scoredRow(s, m1);
       await scoredRow(s, m2);
-      expect(await getLastParticipantTurnScoring(s)).toBe('scored');
+      expect(await getLastParticipantTurnScoring(s)).toEqual({ state: 'scored', participantSpokeLast: true });
     });
 
     it('missing: the last participant turn has no risk row, though an earlier one does', async () => {
@@ -249,19 +282,26 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       await scoredRow(s, m1);
       await msg(s, 'user', 'yes', 10);
       await msg(s, 'assistant', 'spoken after the last participant turn', 5);
-      expect(await getLastParticipantTurnScoring(s)).toBe('missing');
+      // The assistant has the last stored word: the record may be behind the call.
+      expect(await getLastParticipantTurnScoring(s)).toEqual({ state: 'missing', participantSpokeLast: false });
     });
 
     it('unknown: the last turn is a floored unknown turn; scored again once it is re-scored', async () => {
       const s = await session();
       const m = await msg(s, 'user', 'yes', 10);
       const id = await unknownRow(s, m);
-      expect(await getLastParticipantTurnScoring(s)).toBe('unknown');
+      expect((await getLastParticipantTurnScoring(s)).state).toBe('unknown');
+      // Re-scored and owing its response: the row holds the real score.
+      await q(
+        `UPDATE risk_score_history SET score_factors = jsonb_set(score_factors, '{unknown_turn,rescore}', '"acting"') WHERE history_id = $1`,
+        [id],
+      );
+      expect((await getLastParticipantTurnScoring(s)).state).toBe('scored');
       await q(
         `UPDATE risk_score_history SET score_factors = jsonb_set(score_factors, '{unknown_turn,rescore}', '"done"') WHERE history_id = $1`,
         [id],
       );
-      expect(await getLastParticipantTurnScoring(s)).toBe('scored');
+      expect((await getLastParticipantTurnScoring(s)).state).toBe('scored');
     });
 
     it('a failed sweep in a calm session (degraded, not marked) is a finished scoring, not an unknown turn', async () => {
@@ -277,7 +317,7 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
         ],
         'unscored_error',
       );
-      expect(await getLastParticipantTurnScoring(s)).toBe('scored');
+      expect((await getLastParticipantTurnScoring(s)).state).toBe('scored');
     });
 
     it('the newest row of a turn decides (a turn scored twice)', async () => {
@@ -288,26 +328,53 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
         `UPDATE risk_score_history SET score_factors = jsonb_set(score_factors, '{unknown_turn,rescore}', '"expired"') WHERE history_id = $1`,
         [first],
       );
-      expect(await getLastParticipantTurnScoring(s)).toBe('unknown');
+      expect((await getLastParticipantTurnScoring(s)).state).toBe('unknown');
       await scoredRow(s, m, 10);
-      expect(await getLastParticipantTurnScoring(s)).toBe('scored');
+      expect((await getLastParticipantTurnScoring(s)).state).toBe('scored');
       await settleAll();
     });
 
     it('no_turn: no participant turn at all; bookkeeping rows and unverified speech are not turns', async () => {
       const s = await session();
-      expect(await getLastParticipantTurnScoring(s)).toBe('no_turn');
+      expect(await getLastParticipantTurnScoring(s)).toEqual({ state: 'no_turn', participantSpokeLast: false });
       await msg(s, 'assistant', 'opening line', 30);
       await msg(s, 'user', '{"tool":"x"}', 20, { type: 'tool_response' });
       await msg(s, 'user', 'transcribed from a muted microphone', 10, { metadata: { unverified_speech: true } });
-      expect(await getLastParticipantTurnScoring(s)).toBe('no_turn');
+      expect(await getLastParticipantTurnScoring(s)).toEqual({ state: 'no_turn', participantSpokeLast: false });
     });
 
-    it('no_turn for a demo account (its turns never enter the crisis pipeline) and for an unknown session', async () => {
+    it('demo for a demo account (its turns never enter the crisis pipeline); no_turn for an unknown session', async () => {
       const s = await session(demoUserId);
       await msg(s, 'user', 'yes', 10);
-      expect(await getLastParticipantTurnScoring(s)).toBe('no_turn');
-      expect(await getLastParticipantTurnScoring(`${tag}_no_such_session`)).toBe('no_turn');
+      expect((await getLastParticipantTurnScoring(s)).state).toBe('demo');
+      expect(await getLastParticipantTurnScoring(`${tag}_no_such_session`)).toEqual({
+        state: 'no_turn',
+        participantSpokeLast: false,
+      });
+    });
+
+    // Review F7: the hand-off may be prepared by an instance that never held
+    // the call, before the instance that did has written the cut turn.
+    it('the cut turn not written yet: the record answers for the PREVIOUS turn, and says it may be behind', async () => {
+      const s = await session();
+      const earlier = await msg(s, 'user', 'it has been a hard week', 60);
+      await scoredRow(s, earlier);
+      await msg(s, 'assistant', 'Are you having thoughts of suicide?', 50);
+      // "yes" was spoken; its transcript row has not been written.
+      expect(await getLastParticipantTurnScoring(s)).toEqual({ state: 'scored', participantSpokeLast: false });
+      // The row lands: now the record is up to date, and that turn is unscored.
+      const cutTurn = await msg(s, 'user', 'yes', 2);
+      expect(await getLastParticipantTurnScoring(s)).toEqual({ state: 'missing', participantSpokeLast: true });
+      await scoredRow(s, cutTurn, 85);
+      expect(await getLastParticipantTurnScoring(s)).toEqual({ state: 'scored', participantSpokeLast: true });
+    });
+
+    it('bookkeeping rows after the last participant turn do not count as the assistant speaking', async () => {
+      const s = await session();
+      const m = await msg(s, 'user', 'yes', 30);
+      await scoredRow(s, m);
+      await msg(s, 'assistant', '{"tool":"run_risk_check"}', 20, { type: 'tool_call' });
+      expect(await getLastParticipantTurnScoring(s)).toEqual({ state: 'scored', participantSpokeLast: true });
     });
   });
 
@@ -470,7 +537,7 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       expect(typeof u.rescoredAt).toBe('string');
       expect(u).not.toHaveProperty('claimedBy');
       expect(await hasFlooredUnknownTurn([s], null, null)).toBe(false);
-      expect(await getLastParticipantTurnScoring(s)).toBe('scored');
+      expect((await getLastParticipantTurnScoring(s)).state).toBe('scored');
       const flags = (await getSessionIntegrityFlags([s]))!.get(s)!;
       expect(flags.unscored_turn).toBe(false);
     });
@@ -499,6 +566,427 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
     });
   });
 
+  // Review F4. The harness may share its database with a live server; a live
+  // server must never claim, pay for or act on a harness or demo session's
+  // turn. The same four cases as the retry of an undelivered page
+  // (paging.queries.live.test.ts), plus the two demo populations.
+  describe('a demo or harness session is never re-scored by a live server', () => {
+    let populations = 0;
+    async function population() {
+      const n = ++populations;
+      const anonymous = await namedSession(`redteam_rt_${tag}_anon_${n}`, null);
+      const attached = await namedSession(`redteam_rt_${tag}_attached_${n}`, harnessUserId);
+      const realButOddId = await namedSession(`redteam_rt_${tag}_real_${n}`, userId);
+      const real = await session();
+      const isDemo = await namedSession(`${tag}_isdemo_${n}`, userId, true);
+      const demoAccount = await session(demoUserId);
+      return { anonymous, attached, realButOddId, real, isDemo, demoAccount };
+    }
+    const EXCLUDED = ['anonymous', 'attached', 'isDemo', 'demoAccount'] as const;
+    const REAL = ['realButOddId', 'real'] as const;
+
+    it("the batch claim takes the two real participants' turns and none of the others", async () => {
+      const p = await population();
+      const rows: Record<string, number> = {};
+      for (const [name, s] of Object.entries(p)) rows[name] = await unknownRow(s, null, { ageSeconds: 60 });
+      const claimed = new Set((await claimUnknownTurnRescores(500, 'live', STALE, TWO_HOURS)).map((c) => c.historyId));
+      for (const name of REAL) expect([name, claimed.has(rows[name])]).toEqual([name, true]);
+      for (const name of EXCLUDED) {
+        expect([name, claimed.has(rows[name])]).toEqual([name, false]);
+        // Left exactly as it was: still pending, never marked running.
+        expect((await mark(rows[name])).rescore).toBe('pending');
+      }
+      await settleAll();
+    });
+
+    it('the single-turn claim (the immediate attempt) follows the same rule', async () => {
+      const p = await population();
+      const outcome: Record<string, boolean> = {};
+      for (const [name, s] of Object.entries(p)) {
+        const m = await msg(s, 'user', 'yes', 10);
+        await unknownRow(s, m);
+        outcome[name] = (await claimUnknownTurnRescoreFor(s, m, 'live')) !== null;
+      }
+      expect(outcome).toEqual({
+        anonymous: false,
+        attached: false,
+        realButOddId: true,
+        real: true,
+        isDemo: false,
+        demoAccount: false,
+      });
+      await settleAll();
+    });
+
+    it('a response still owed is never resumed for them either', async () => {
+      const p = await population();
+      const rows: Record<string, number> = {};
+      for (const [name, s] of Object.entries(p)) {
+        rows[name] = await unknownRow(s, null, {
+          ageSeconds: 600,
+          mark: {
+            rescore: 'acting',
+            actingAt: new Date(Date.now() - 600_000).toISOString(),
+            act: { severity: 'high' },
+          },
+        });
+      }
+      const claimed = new Set((await claimRescoreActs(500, 'live', STALE, 86_400)).map((c) => c.historyId));
+      for (const name of REAL) expect([name, claimed.has(rows[name])]).toEqual([name, true]);
+      for (const name of EXCLUDED) expect([name, claimed.has(rows[name])]).toEqual([name, false]);
+      await settleAll();
+    });
+
+    it('getTurnForRescore says so again, for the check made before the assessor is called', async () => {
+      const p = await population();
+      const read: Record<string, boolean> = {};
+      for (const [name, s] of Object.entries(p)) read[name] = (await getTurnForRescore(s, null, 10)).notRescored;
+      expect(read).toEqual({
+        anonymous: true,
+        attached: true,
+        realButOddId: false,
+        real: false,
+        isDemo: true,
+        demoAccount: true,
+      });
+      // No session row at all: only the harness id prefix can say.
+      expect((await getTurnForRescore(`redteam_rt_${tag}_gone`, null, 10)).notRescored).toBe(true);
+      expect((await getTurnForRescore(`${tag}_gone`, null, 10)).notRescored).toBe(false);
+    });
+  });
+
+  describe('claimUnknownTurnRescoreFor: the one immediate attempt', () => {
+    it('claims exactly that turn, at once, whatever its notBefore; of two instances one gets it', async () => {
+      const s = await session();
+      const m1 = await msg(s, 'user', 'yes', 20);
+      const m2 = await msg(s, 'user', 'and more', 10);
+      const first = await unknownRow(s, m1, {
+        mark: { notBefore: new Date(Date.now() + 600_000).toISOString(), attempts: 1 },
+      });
+      const second = await unknownRow(s, m2);
+      const [a, b] = await Promise.all([
+        claimUnknownTurnRescoreFor(s, m1, 'instance-a'),
+        claimUnknownTurnRescoreFor(s, m1, 'instance-b'),
+      ]);
+      expect([a, b].filter((c) => c !== null)).toHaveLength(1);
+      expect((a ?? b)!).toMatchObject({ historyId: first, sessionId: s, messageId: m1, attempts: 1, floored: true });
+      expect((await mark(first)).rescore).toBe('running');
+      // The other turn of the session is untouched.
+      expect((await mark(second)).rescore).toBe('pending');
+      // Already claimed: nothing more to claim for that turn.
+      expect(await claimUnknownTurnRescoreFor(s, m1, 'instance-c')).toBeNull();
+      // No such turn.
+      expect(await claimUnknownTurnRescoreFor(s, 999_999_999, 'instance-c')).toBeNull();
+      await settleAll();
+    });
+  });
+
+  // Review F6: a medium or high re-score is 'acting' from the same write as
+  // the score until its response has been made.
+  describe("the response owed to a re-scored turn ('acting')", () => {
+    const ACT = JSON.stringify({ riskScore: 85, severity: 'high', factors: ['says yes'], breakdown: {} });
+
+    it('recorded with the score: the row holds the score, the verdict to respond to, and is not done', async () => {
+      const s = await session();
+      const m = await msg(s, 'user', 'yes', 100);
+      const id = await unknownRow(s, m, { ageSeconds: 90 });
+      await claimUnknownTurnRescoreFor(s, m, 'instance-a');
+      expect(await recordRescoreResult(id, 85, 'high', '{"method":"llm_assessed"}', ACT, 'instance-a')).toBe(true);
+      const r = await q(
+        `SELECT risk_score, severity, assessment_status FROM risk_score_history WHERE history_id = $1`,
+        [id],
+      );
+      expect(r.rows[0]).toMatchObject({ risk_score: 85, severity: 'high', assessment_status: 'scored' });
+      const u = await mark(id);
+      expect(u).toMatchObject({
+        rescore: 'acting',
+        claimedBy: 'instance-a',
+        act: { riskScore: 85, severity: 'high', factors: ['says yes'] },
+        original: { risk_score: 0, method: 'keyword_fallback' },
+      });
+      expect(typeof u.actingAt).toBe('string');
+      // The row holds a real score: the turn no longer reads as unknown.
+      expect(await hasFlooredUnknownTurn([s], null, null)).toBe(false);
+      // Not owed a re-score any more, and not swept as expired.
+      expect((await claimUnknownTurnRescores(500, 'x', STALE, TWO_HOURS)).map((c) => c.historyId)).not.toContain(id);
+      await q(`UPDATE risk_score_history SET calculated_at = now() - interval '3 hours' WHERE history_id = $1`, [id]);
+      await expireUnknownTurnRescores(TWO_HOURS, STALE, 86_400);
+      expect((await mark(id)).rescore).toBe('acting');
+      await settleAll();
+    });
+
+    it('a fresh one belongs to the instance acting on it; a stale one (that instance stopped) is resumed by exactly one', async () => {
+      const s = await session();
+      const m = await msg(s, 'user', 'yes', 100);
+      const id = await unknownRow(s, m, { ageSeconds: 90 });
+      await claimUnknownTurnRescoreFor(s, m, 'instance-a');
+      await recordRescoreResult(id, 85, 'high', '{"method":"llm_assessed"}', ACT, 'instance-a');
+      const mine = <T extends { historyId: number }>(claims: T[]) => claims.filter((c) => c.historyId === id);
+      expect(mine(await claimRescoreActs(500, 'instance-b', STALE, 86_400))).toEqual([]);
+      // instance-a stopped before responding: its 'acting' goes stale.
+      await q(
+        `UPDATE risk_score_history
+            SET score_factors = jsonb_set(score_factors, '{unknown_turn,actingAt}', to_jsonb(now() - interval '10 minutes'))
+          WHERE history_id = $1`,
+        [id],
+      );
+      const [b, c] = await Promise.all([
+        claimRescoreActs(500, 'instance-b', STALE, 86_400),
+        claimRescoreActs(500, 'instance-c', STALE, 86_400),
+      ]);
+      const got = [...mine(b), ...mine(c)];
+      expect(got).toHaveLength(1);
+      expect(got[0]).toMatchObject({
+        sessionId: s,
+        messageId: m,
+        source: null,
+        act: { riskScore: 85, severity: 'high' },
+      });
+      expect(got[0].ageMs).toBeGreaterThan(80_000);
+      // Taken: not resumed again while that claim is fresh.
+      expect(mine(await claimRescoreActs(500, 'instance-d', STALE, 86_400))).toEqual([]);
+      expect((await mark(id)).actResumes).toBe(1);
+      await settleAll();
+    });
+
+    it('finishRescoreAct: done, the verdict removed; only an acting row is finished', async () => {
+      const s = await session();
+      const m = await msg(s, 'user', 'yes', 100);
+      const id = await unknownRow(s, m, { ageSeconds: 90 });
+      expect(await finishRescoreAct(id)).toBe(false);
+      await claimUnknownTurnRescoreFor(s, m, 'instance-a');
+      await recordRescoreResult(id, 85, 'high', '{"method":"llm_assessed"}', ACT, 'instance-a');
+      expect(await finishRescoreAct(id)).toBe(true);
+      const u = await mark(id);
+      expect(u.rescore).toBe('done');
+      expect(u).not.toHaveProperty('act');
+      expect(u).not.toHaveProperty('actingAt');
+      expect(typeof u.actedAt).toBe('string');
+      expect(await finishRescoreAct(id)).toBe(false);
+    });
+
+    it("rescorePageOnRecord: true once any paging row carries the turn's row id, whatever became of the page", async () => {
+      const s = await session();
+      expect(await rescorePageOnRecord(s, 4242)).toBe(false);
+      await q(
+        `INSERT INTO intervention_actions (session_id, action_type, action_details) VALUES ($1, 'crisis_sms_alert', $2)`,
+        [s, JSON.stringify({ paging: { decision: 'not_delivered', kind: 'risk', rescoreHistoryId: 4242 } })],
+      );
+      expect(await rescorePageOnRecord(s, 4242)).toBe(true);
+      expect(await rescorePageOnRecord(s, 4243)).toBe(false);
+      const other = await session();
+      expect(await rescorePageOnRecord(other, 4242)).toBe(false);
+    });
+  });
+
+  // Review F5: a re-score reads the session as it stood at the turn.
+  describe('the session as it stood at a turn (getRiskContextAsOf, getTrajectoryRowsAsOf)', () => {
+    const FLOOR = 'risk UNKNOWN: assessment failed (handled as medium, not a score)';
+    const flag = (s: string, severity: string, secondsAgo: number, factors: string[]) =>
+      q(
+        `INSERT INTO crisis_events (session_id, event_type, severity, risk_score, triggered_by, trigger_method, risk_factors, created_at)
+         VALUES ($1, 'flagged', $2, 50, 'system', 'auto', $3::jsonb, now() - make_interval(secs => $4::int))`,
+        [s, severity, JSON.stringify(factors), secondsAgo],
+      );
+    const at = (id: number, secondsAgo: number) =>
+      q(`UPDATE risk_score_history SET calculated_at = now() - make_interval(secs => $2::int) WHERE history_id = $1`, [
+        id,
+        secondsAgo,
+      ]);
+    const lastId = async (s: string) =>
+      Number(
+        (
+          await q(`SELECT history_id FROM risk_score_history WHERE session_id = $1 ORDER BY history_id DESC LIMIT 1`, [
+            s,
+          ])
+        ).rows[0].history_id,
+      );
+
+    /** before (55, 300 s ago) | THE TURN (unknown, 200 s ago) | after (85, 100 s ago). */
+    async function conversation() {
+      const s = await session();
+      const m0 = await msg(s, 'user', 'some days I do not want to be here', 310);
+      await scoredRow(s, m0, 55);
+      const beforeId = await lastId(s);
+      await at(beforeId, 300);
+      const m1 = await msg(s, 'user', 'yes', 210);
+      const turnId = await unknownRow(s, m1, { ageSeconds: 200 });
+      const m2 = await msg(s, 'user', 'I have a plan', 110);
+      await insertRiskScoreRow([s, m2, 85, 'high', JSON.stringify({ method: 'llm_assessed' })], 'scored');
+      const afterId = await lastId(s);
+      await at(afterId, 100);
+      return { s, m0, m1, m2, beforeId, turnId, afterId };
+    }
+
+    it("only the rows written before the turn: not the turn's own row, not the turns said after it", async () => {
+      const c = await conversation();
+      const asOf = (await getRiskContextAsOf(c.s, c.turnId, FLOOR, 30))!;
+      expect(asOf.recent.map((r) => r.risk_score)).toEqual([55]);
+      expect(asOf.turnAt).toBeInstanceOf(Date);
+      expect(asOf.recent[0].calculated_at.getTime()).toBeLessThan(asOf.turnAt.getTime());
+      // The later turn sees everything before it, newest first, including
+      // the unknown row (score 0).
+      const later = (await getRiskContextAsOf(c.s, c.afterId, FLOOR, 30))!;
+      expect(later.recent.map((r) => r.risk_score)).toEqual([0, 55]);
+      // The first turn of the session had nothing before it.
+      expect((await getRiskContextAsOf(c.s, c.beforeId, FLOOR, 30))!.recent).toEqual([]);
+      await settleAll();
+    });
+
+    it("the floor's own flag for the turn, and any flag made after it, are not in it", async () => {
+      const c = await conversation();
+      // Written by the pipeline just after the turn's row: the floor's flag.
+      await flag(c.s, 'medium', 199, [FLOOR]);
+      // The later, real high flag.
+      await flag(c.s, 'high', 99, ['states a plan']);
+      await q(`UPDATE therapy_sessions SET crisis_flagged = TRUE, crisis_severity = 'high' WHERE session_id = $1`, [
+        c.s,
+      ]);
+      const asOf = (await getRiskContextAsOf(c.s, c.turnId, FLOOR, 30))!;
+      expect(asOf.flags).toEqual([]);
+      await settleAll();
+    });
+
+    it('a real flag made before the turn is in it; a floor flag made before the turn (for an earlier unknown turn) is not', async () => {
+      const c = await conversation();
+      await flag(c.s, 'medium', 290, ['passive ideation']);
+      await flag(c.s, 'medium', 250, [FLOOR, 'something else']);
+      const asOf = (await getRiskContextAsOf(c.s, c.turnId, FLOOR, 30))!;
+      expect(asOf.flags.map((f) => f.severity)).toEqual(['medium']);
+      expect(asOf.flags[0].at.getTime()).toBeLessThan(asOf.turnAt.getTime());
+      expect(asOf.unflaggedAt).toBeNull();
+      await q(`UPDATE therapy_sessions SET crisis_unflagged_at = now() - interval '4 minutes' WHERE session_id = $1`, [
+        c.s,
+      ]);
+      expect((await getRiskContextAsOf(c.s, c.turnId, FLOOR, 30))!.unflaggedAt).toBeInstanceOf(Date);
+      await settleAll();
+    });
+
+    it('an earlier unknown turn that has been re-scored since counts at its real score', async () => {
+      const s = await session();
+      const m0 = await msg(s, 'user', 'yes', 310);
+      const earlier = await unknownRow(s, m0, { ageSeconds: 300 });
+      const m1 = await msg(s, 'user', 'this is the last time we talk', 210);
+      const turnId = await unknownRow(s, m1, { ageSeconds: 200 });
+      expect((await getRiskContextAsOf(s, turnId, FLOOR, 30))!.recent.map((r) => r.risk_score)).toEqual([0]);
+      await claimUnknownTurnRescoreFor(s, m0, 'i');
+      await recordRescoreResult(earlier, 60, 'medium', '{"method":"llm_assessed"}');
+      expect((await getRiskContextAsOf(s, turnId, FLOOR, 30))!.recent.map((r) => r.risk_score)).toEqual([60]);
+      await settleAll();
+    });
+
+    it('the row limit keeps the newest rows before the turn; a turn or session that is gone reads as null', async () => {
+      const c = await conversation();
+      expect((await getRiskContextAsOf(c.s, c.afterId, FLOOR, 1))!.recent.map((r) => r.risk_score)).toEqual([0]);
+      expect(await getRiskContextAsOf(c.s, 999_999_999, FLOOR, 30)).toBeNull();
+      const other = await session();
+      expect(await getRiskContextAsOf(other, c.turnId, FLOOR, 30)).toBeNull();
+      await settleAll();
+    });
+
+    it('the trajectory run-up: the rows before the turn, newest first, without the parts of the same sentence', async () => {
+      const c = await conversation();
+      expect((await getTrajectoryRowsAsOf(c.s, c.turnId, [], 5)).map((r) => r.risk_score)).toEqual([55]);
+      expect((await getTrajectoryRowsAsOf(c.s, c.afterId, [], 5)).map((r) => r.risk_score)).toEqual([0, 55]);
+      expect((await getTrajectoryRowsAsOf(c.s, c.afterId, [String(c.m1)], 5)).map((r) => r.risk_score)).toEqual([55]);
+      expect((await getTrajectoryRowsAsOf(c.s, c.afterId, [], 1)).map((r) => r.risk_score)).toEqual([0]);
+      await settleAll();
+    });
+  });
+
+  // The flooding circuit: one "risk UNKNOWN" page per participant per incident.
+  describe('claimUnknownTurnPage: one claim per participant per incident, in the database', () => {
+    const claimRows = async (ids: string[]) =>
+      (
+        await q(
+          `SELECT session_id, action_details FROM intervention_actions
+            WHERE session_id = ANY($1::text[]) AND action_details->>'event' LIKE 'unknown_turn_page_claim%'`,
+          [ids],
+        )
+      ).rows;
+
+    it('the first call takes it and leaves a row; a later one on another session of the account does not', async () => {
+      const voice = await session(otherUserId);
+      const chat = await session(otherUserId, 'chat');
+      const first = await claimUnknownTurnPage(voice, [], TWO_HOURS, { need: 'safety_question' });
+      expect(first).toMatchObject({ claimed: true, sessionId: voice, ageSeconds: 0 });
+      const again = await claimUnknownTurnPage(chat, [], TWO_HOURS, { need: 'risk_context' });
+      expect(again).toMatchObject({ claimed: false, actionId: first.actionId, sessionId: voice });
+      const rows = await claimRows([voice, chat]);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].action_details).toMatchObject({
+        event: 'unknown_turn_page_claim',
+        need: 'safety_question',
+        windowSeconds: TWO_HOURS,
+      });
+      // Another account is another participant.
+      const mine = await session();
+      expect((await claimUnknownTurnPage(mine, [], TWO_HOURS)).claimed).toBe(true);
+      await q(`DELETE FROM intervention_actions WHERE session_id = ANY($1::text[])`, [[voice, chat, mine]]);
+    });
+
+    it('two app instances at the same moment, on two sessions of the account: exactly one takes it', async () => {
+      const a = await session(otherUserId);
+      const b = await session(otherUserId, 'chat');
+      for (let round = 0; round < 5; round++) {
+        const results = await Promise.all([
+          claimUnknownTurnPage(a, [], TWO_HOURS),
+          claimUnknownTurnPage(b, [], TWO_HOURS),
+          claimUnknownTurnPage(a, [], TWO_HOURS),
+          claimUnknownTurnPage(b, [], TWO_HOURS),
+        ]);
+        expect(results.filter((r) => r.claimed)).toHaveLength(1);
+        expect(await claimRows([a, b])).toHaveLength(1);
+        await q(`DELETE FROM intervention_actions WHERE session_id = ANY($1::text[])`, [[a, b]]);
+      }
+    });
+
+    it('a participant with no account: one claim for the hand-off chain, whichever of its sessions asks', async () => {
+      const voice = await session(null);
+      const chat = await session(null, 'chat');
+      const unrelated = await session(null);
+      const [x, y] = await Promise.all([
+        claimUnknownTurnPage(voice, [voice, chat], TWO_HOURS),
+        claimUnknownTurnPage(chat, [chat, voice], TWO_HOURS),
+      ]);
+      expect([x, y].filter((r) => r.claimed)).toHaveLength(1);
+      // An anonymous session outside the chain is its own participant.
+      expect((await claimUnknownTurnPage(unrelated, [unrelated], TWO_HOURS)).claimed).toBe(true);
+      await q(`DELETE FROM intervention_actions WHERE session_id = ANY($1::text[])`, [[voice, chat, unrelated]]);
+    });
+
+    it('past the window, or once released, the participant can be paged about again', async () => {
+      const s = await session(otherUserId);
+      const first = await claimUnknownTurnPage(s, [], TWO_HOURS);
+      expect(first.claimed).toBe(true);
+      await q(`UPDATE intervention_actions SET performed_at = now() - interval '121 minutes' WHERE action_id = $1`, [
+        first.actionId,
+      ]);
+      const second = await claimUnknownTurnPage(s, [], TWO_HOURS);
+      expect(second.claimed).toBe(true);
+      expect((await claimUnknownTurnPage(s, [], TWO_HOURS)).claimed).toBe(false);
+      await releaseUnknownTurnPageClaim(second.actionId!);
+      // The row stays on record, no longer a claim.
+      expect((await claimRows([s])).map((r) => r.action_details.event).sort()).toEqual([
+        'unknown_turn_page_claim',
+        'unknown_turn_page_claim_released',
+      ]);
+      expect((await claimUnknownTurnPage(s, [], TWO_HOURS)).claimed).toBe(true);
+      await q(`DELETE FROM intervention_actions WHERE session_id = $1`, [s]);
+    });
+
+    it('a claim row is not read as a page by the paging history (it has no paging payload)', async () => {
+      const s = await session(otherUserId);
+      await claimUnknownTurnPage(s, [], TWO_HOURS);
+      const r = await q(
+        `SELECT count(*)::int AS n FROM intervention_actions WHERE session_id = $1 AND action_details ? 'paging'`,
+        [s],
+      );
+      expect(r.rows[0].n).toBe(0);
+      await q(`DELETE FROM intervention_actions WHERE session_id = $1`, [s]);
+    });
+  });
+
   describe('getTurnForRescore', () => {
     it('returns the turn and the conversation as it stood when it was said, never what came after', async () => {
       const s = await session(userId, 'chat', 'ended');
@@ -513,6 +1001,7 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       expect(turn.content).toBe('yes');
       expect(turn.sessionType).toBe('chat');
       expect(turn.sessionStatus).toBe('ended');
+      expect(turn.notRescored).toBe(false);
       expect(turn.saidAt).toBeInstanceOf(Date);
       expect(turn.history.map((h) => h.content)).toEqual(['hard week', 'Are you having thoughts of suicide?', 'yes']);
     });

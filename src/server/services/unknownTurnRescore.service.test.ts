@@ -7,24 +7,36 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const m = vi.hoisted(() => ({
-  unknownTurnFloorEnabled: vi.fn(async () => true),
+  unknownTurnFloorOn: vi.fn(() => true),
+  refreshSafetySwitches: vi.fn(async () => undefined),
   claimUnknownTurnRescores: vi.fn(),
+  claimUnknownTurnRescoreFor: vi.fn(),
+  claimRescoreActs: vi.fn(),
+  finishRescoreAct: vi.fn(async () => true),
+  rescorePageOnRecord: vi.fn(async () => false),
   releaseUnknownTurnRescore: vi.fn(async () => true),
   finishUnknownTurnRescore: vi.fn(async () => true),
   expireUnknownTurnRescores: vi.fn(async () => 0),
   recordRescoreResult: vi.fn(async () => true),
   getTurnForRescore: vi.fn(),
   analyzeMessageRisk: vi.fn(),
-  runCrisisPipeline: vi.fn(async (): Promise<{ steeringGuidance?: string | null }> => ({})),
+  runCrisisPipeline: vi.fn(async (): Promise<Record<string, unknown>> => ({})),
   injectGuidance: vi.fn(),
   getSessionCheckin: vi.fn(async (): Promise<unknown> => null),
   onAssessorRecovered: vi.fn(),
   isPagerBlankedHarnessProcess: vi.fn(() => false),
 }));
 
-vi.mock('./unknownTurnFloor.js', () => ({ unknownTurnFloorEnabled: m.unknownTurnFloorEnabled }));
+vi.mock('./unknownTurnFloor.js', () => ({
+  unknownTurnFloorOn: m.unknownTurnFloorOn,
+  refreshSafetySwitches: m.refreshSafetySwitches,
+}));
 vi.mock('../db/unknownTurns.queries.js', () => ({
   claimUnknownTurnRescores: m.claimUnknownTurnRescores,
+  claimUnknownTurnRescoreFor: m.claimUnknownTurnRescoreFor,
+  claimRescoreActs: m.claimRescoreActs,
+  finishRescoreAct: m.finishRescoreAct,
+  rescorePageOnRecord: m.rescorePageOnRecord,
   releaseUnknownTurnRescore: m.releaseUnknownTurnRescore,
   finishUnknownTurnRescore: m.finishUnknownTurnRescore,
   expireUnknownTurnRescores: m.expireUnknownTurnRescores,
@@ -46,6 +58,7 @@ vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess
 const {
   sweepUnknownTurnRescores,
   scheduleUnknownTurnRescore,
+  rescoreTurnNow,
   rescoreRetryDelayMs,
   RESCORE_AFTER_RECOVERY_MS,
   RESCORE_BATCH,
@@ -75,6 +88,7 @@ const HISTORY = [
   { role: 'user', content: 'yes', content_redacted: null, message_id: 501 },
 ];
 const stored = (over: Record<string, unknown> = {}) => ({
+  notRescored: false,
   content: 'yes',
   saidAt: new Date(),
   sessionType: 'realtime',
@@ -100,9 +114,14 @@ beforeEach(() => {
   vi.clearAllMocks();
   _resetRescoreStateForTests();
   _scheduleRescoresInTests(false);
-  m.unknownTurnFloorEnabled.mockResolvedValue(true);
+  m.unknownTurnFloorOn.mockReturnValue(true);
   m.isPagerBlankedHarnessProcess.mockReturnValue(false);
   m.claimUnknownTurnRescores.mockResolvedValue([]);
+  m.claimUnknownTurnRescoreFor.mockResolvedValue(null);
+  m.claimRescoreActs.mockResolvedValue([]);
+  m.finishRescoreAct.mockResolvedValue(true);
+  m.rescorePageOnRecord.mockResolvedValue(false);
+  m.finishUnknownTurnRescore.mockResolvedValue(true);
   m.expireUnknownTurnRescores.mockResolvedValue(0);
   m.recordRescoreResult.mockResolvedValue(true);
   m.getTurnForRescore.mockResolvedValue(stored());
@@ -118,18 +137,30 @@ afterEach(() => {
 
 describe('nothing runs unless it should', () => {
   it('switch OFF: no claim, no expiry, no score', async () => {
-    m.unknownTurnFloorEnabled.mockResolvedValue(false);
+    m.unknownTurnFloorOn.mockReturnValue(false);
     expect(await sweepUnknownTurnRescores()).toEqual({ rescored: 0, actedOn: 0, stillUnknown: 0, ended: 0 });
     expect(m.claimUnknownTurnRescores).not.toHaveBeenCalled();
+    expect(m.claimRescoreActs).not.toHaveBeenCalled();
     expect(m.expireUnknownTurnRescores).not.toHaveBeenCalled();
     expect(m.analyzeMessageRisk).not.toHaveBeenCalled();
+  });
+
+  it('a pass is background work: it takes a fresh reading of the switch before deciding', async () => {
+    await sweepUnknownTurnRescores();
+    expect(m.refreshSafetySwitches).toHaveBeenCalledTimes(1);
+    expect(m.refreshSafetySwitches.mock.invocationCallOrder[0]).toBeLessThan(
+      m.unknownTurnFloorOn.mock.invocationCallOrder[0],
+    );
   });
 
   it('a pager-blanked harness process never claims a turn (it may share a database with a live server)', async () => {
     m.isPagerBlankedHarnessProcess.mockReturnValue(true);
     await sweepUnknownTurnRescores();
-    expect(m.unknownTurnFloorEnabled).not.toHaveBeenCalled();
+    expect(m.unknownTurnFloorOn).not.toHaveBeenCalled();
     expect(m.claimUnknownTurnRescores).not.toHaveBeenCalled();
+    expect(m.claimRescoreActs).not.toHaveBeenCalled();
+    expect(await rescoreTurnNow('live_session_A', 501, 5000)).toBe('not_tried');
+    expect(m.claimUnknownTurnRescoreFor).not.toHaveBeenCalled();
   });
 
   it('never throws: a failed claim is logged and the debts stay on their rows', async () => {
@@ -159,7 +190,9 @@ describe('a pass', () => {
     expect(m.getTurnForRescore).toHaveBeenCalledWith('live_session_A', 501, 10);
     expect(m.analyzeMessageRisk).toHaveBeenCalledTimes(1);
     expect(m.analyzeMessageRisk).toHaveBeenCalledWith(
-      { content: 'yes', session_id: 'live_session_A', message_id: 501, rescore: true },
+      // `rescore_history_id`: the session's risk is read as it stood before
+      // this turn's own risk row (crisisDetection getSessionRiskContextAsOf).
+      { content: 'yes', session_id: 'live_session_A', message_id: 501, rescore: true, rescore_history_id: 11 },
       HISTORY,
     );
   });
@@ -169,8 +202,17 @@ describe('a pass', () => {
     m.analyzeMessageRisk.mockResolvedValue(answered(10, 'none'));
     const done = await sweepUnknownTurnRescores();
     expect(done).toEqual({ rescored: 1, actedOn: 0, stillUnknown: 0, ended: 0 });
-    expect(m.recordRescoreResult).toHaveBeenCalledWith(11, 10, null, JSON.stringify({ method: 'llm_assessed' }));
+    // No response is owed: recorded straight to 'done' (no verdict to act on).
+    expect(m.recordRescoreResult).toHaveBeenCalledWith(
+      11,
+      10,
+      null,
+      JSON.stringify({ method: 'llm_assessed' }),
+      null,
+      expect.any(String),
+    );
     expect(m.runCrisisPipeline).not.toHaveBeenCalled();
+    expect(m.finishRescoreAct).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -183,13 +225,47 @@ describe('a pass', () => {
       m.analyzeMessageRisk.mockResolvedValue(answered(score, sev));
       const done = await sweepUnknownTurnRescores();
       expect(done).toEqual({ rescored: 1, actedOn: 1, stillUnknown: 0, ended: 0 });
-      expect(m.recordRescoreResult).toHaveBeenCalledWith(11, score, sev, expect.any(String));
+      // Review F6: the response is owed from the same write as the score
+      // (the verdict travels with it), and only then is it made.
+      expect(m.recordRescoreResult).toHaveBeenCalledWith(
+        11,
+        score,
+        sev,
+        expect.any(String),
+        expect.any(String),
+        expect.any(String),
+      );
+      const owed = JSON.parse((m.recordRescoreResult.mock.calls[0] as unknown as unknown[])[4] as string) as Record<
+        string,
+        unknown
+      >;
+      expect(owed).toMatchObject({ riskScore: score, severity: sev });
+      expect(owed).not.toHaveProperty('rescoreRow');
       expect(m.runCrisisPipeline).toHaveBeenCalledTimes(1);
       const [turn, channel, options] = m.runCrisisPipeline.mock.calls[0] as unknown as [
         Record<string, unknown>,
         string,
-        { rescored: { verdict: Record<string, unknown>; live: boolean; lateSeconds: number } },
+        {
+          rescored: {
+            verdict: Record<string, unknown>;
+            live: boolean;
+            lateSeconds: number;
+            historyId: number;
+            pageOnRecord: boolean;
+          };
+        },
       ];
+      expect(options.rescored.historyId).toBe(11);
+      expect(options.rescored.pageOnRecord).toBe(false);
+      // A fresh response does not look for an earlier page.
+      expect(m.rescorePageOnRecord).not.toHaveBeenCalled();
+      // "Flagged high" was read as of the turn; paging is a question about now.
+      expect(options.rescored.verdict.sessionFlaggedHigh).toBeNull();
+      // Done only after the pipeline has responded.
+      expect(m.finishRescoreAct).toHaveBeenCalledWith(11);
+      expect(m.runCrisisPipeline.mock.invocationCallOrder[0]).toBeLessThan(
+        m.finishRescoreAct.mock.invocationCallOrder[0],
+      );
       expect(turn).toEqual({ sessionId: 'live_session_A', messageId: 501, content: 'yes' });
       expect(channel).toBe('realtime');
       expect(options.rescored.live).toBe(true);
@@ -284,6 +360,7 @@ describe('a pass', () => {
         session_id: 'live_session_A',
         source: 'checkin',
         rescore: true,
+        rescore_history_id: 11,
       },
       [],
     );
@@ -296,6 +373,38 @@ describe('a pass', () => {
     const done = await sweepUnknownTurnRescores();
     expect(done).toEqual({ rescored: 0, actedOn: 0, stillUnknown: 0, ended: 0 });
     expect(m.runCrisisPipeline).not.toHaveBeenCalled();
+  });
+
+  // Review F4: a demo or harness session is never re-scored by a live server.
+  it('a demo or harness session that reached a claim is ended before the assessor is asked or anything is acted on', async () => {
+    m.claimUnknownTurnRescores.mockResolvedValue([claim()]);
+    m.getTurnForRescore.mockResolvedValue(stored({ notRescored: true }));
+    const done = await sweepUnknownTurnRescores();
+    expect(done).toEqual({ rescored: 0, actedOn: 0, stillUnknown: 0, ended: 1 });
+    expect(m.finishUnknownTurnRescore).toHaveBeenCalledWith(11, 'unavailable', 'demo_or_harness_session');
+    expect(m.analyzeMessageRisk).not.toHaveBeenCalled();
+    expect(m.getSessionCheckin).not.toHaveBeenCalled();
+    expect(m.runCrisisPipeline).not.toHaveBeenCalled();
+  });
+
+  // Review F6: recorded as 'acting' in the same write as the score; a process
+  // that stops before responding leaves the debt for the next pass.
+  it('the response fails after the score was recorded: NOT marked done; the turn is left owing its response', async () => {
+    m.claimUnknownTurnRescores.mockResolvedValue([claim()]);
+    m.analyzeMessageRisk.mockResolvedValue(answered(85, 'high'));
+    m.runCrisisPipeline.mockRejectedValue(new Error('process is going down'));
+    const done = await sweepUnknownTurnRescores();
+    expect(m.recordRescoreResult).toHaveBeenCalledTimes(1);
+    expect(m.finishRescoreAct).not.toHaveBeenCalled();
+    expect(done.actedOn).toBe(0);
+  });
+
+  it('the pipeline reports it could not respond (its error result): NOT marked done either', async () => {
+    m.claimUnknownTurnRescores.mockResolvedValue([claim()]);
+    m.analyzeMessageRisk.mockResolvedValue(answered(85, 'high'));
+    m.runCrisisPipeline.mockResolvedValue({ riskScore: 0, severity: 'none', assessmentStatus: 'unscored_error' });
+    await sweepUnknownTurnRescores();
+    expect(m.finishRescoreAct).not.toHaveBeenCalled();
   });
 
   it('one probe per pass while the assessor is down: the rest of the batch is handed back untried', async () => {
@@ -322,7 +431,7 @@ describe('a pass', () => {
     m.analyzeMessageRisk.mockResolvedValue(answered(0, 'none'));
     const done = await sweepUnknownTurnRescores();
     expect(done.rescored).toBe(1);
-    expect(m.recordRescoreResult).toHaveBeenCalledWith(2, 0, null, expect.any(String));
+    expect(m.recordRescoreResult).toHaveBeenCalledWith(2, 0, null, expect.any(String), null, expect.any(String));
   });
 
   it('two passes at once are one pass', async () => {
@@ -333,6 +442,162 @@ describe('a pass', () => {
     release([]);
     await Promise.all([a, b]);
     expect(m.claimUnknownTurnRescores).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a response still owed after a restart is resumed (review F6)', () => {
+  const owed = (over: Record<string, unknown> = {}) => ({
+    historyId: 11,
+    sessionId: 'live_session_A',
+    messageId: 501,
+    ageMs: 400_000,
+    source: null,
+    act: { riskScore: 85, severity: 'high', factors: ['f'], breakdown: {}, assessmentStatus: 'scored' },
+    ...over,
+  });
+
+  it('claims what has been owed longer than the stale bound, responds through the pipeline, then marks it done', async () => {
+    m.claimRescoreActs.mockResolvedValue([owed()]);
+    const done = await sweepUnknownTurnRescores();
+    expect(m.claimRescoreActs).toHaveBeenCalledWith(
+      RESCORE_BATCH,
+      expect.any(String),
+      RESCORE_STALE_CLAIM_MS / 1000,
+      expect.any(Number),
+    );
+    expect(done.actedOn).toBe(1);
+    // The turn is not scored again: the stored verdict is what is acted on.
+    expect(m.analyzeMessageRisk).not.toHaveBeenCalled();
+    expect(m.recordRescoreResult).not.toHaveBeenCalled();
+    const [turn, channel, options] = m.runCrisisPipeline.mock.calls[0] as unknown as [
+      Record<string, unknown>,
+      string,
+      { rescored: Record<string, unknown> },
+    ];
+    expect(turn).toMatchObject({ sessionId: 'live_session_A', messageId: 501 });
+    expect(channel).toBe('realtime');
+    expect(options.rescored).toMatchObject({
+      verdict: { riskScore: 85, severity: 'high' },
+      live: true,
+      lateSeconds: 400,
+      historyId: 11,
+      pageOnRecord: false,
+    });
+    expect(m.finishRescoreAct).toHaveBeenCalledWith(11);
+  });
+
+  it('a page for this late score is already on record: the pipeline is told, so the on-call is not paged twice', async () => {
+    m.claimRescoreActs.mockResolvedValue([owed()]);
+    m.rescorePageOnRecord.mockResolvedValue(true);
+    await sweepUnknownTurnRescores();
+    expect(m.rescorePageOnRecord).toHaveBeenCalledWith('live_session_A', 11);
+    const options = (m.runCrisisPipeline.mock.calls[0] as unknown as unknown[])[2] as {
+      rescored: { pageOnRecord: boolean };
+    };
+    expect(options.rescored.pageOnRecord).toBe(true);
+  });
+
+  it('whether a page is on record cannot be read: not assumed paged (the paging fold is then the guard)', async () => {
+    m.claimRescoreActs.mockResolvedValue([owed()]);
+    m.rescorePageOnRecord.mockRejectedValue(new Error('db blip'));
+    await sweepUnknownTurnRescores();
+    const options = (m.runCrisisPipeline.mock.calls[0] as unknown as unknown[])[2] as {
+      rescored: { pageOnRecord: boolean };
+    };
+    expect(options.rescored.pageOnRecord).toBe(false);
+    expect(m.finishRescoreAct).toHaveBeenCalledWith(11);
+  });
+
+  it('the resumed response fails again: still not done, tried on a later pass; other work of the pass goes on', async () => {
+    m.claimRescoreActs.mockResolvedValue([owed()]);
+    m.runCrisisPipeline.mockRejectedValue(new Error('still failing'));
+    m.claimUnknownTurnRescores.mockResolvedValue([claim({ historyId: 12 })]);
+    m.analyzeMessageRisk.mockResolvedValue(answered(0, 'none'));
+    const done = await sweepUnknownTurnRescores();
+    expect(m.finishRescoreAct).not.toHaveBeenCalled();
+    expect(done.rescored).toBe(1);
+  });
+
+  it('a demo or harness session, or a stored verdict that is not medium or high: closed without acting', async () => {
+    m.claimRescoreActs.mockResolvedValue([owed(), owed({ historyId: 12, act: null })]);
+    m.getTurnForRescore.mockResolvedValueOnce(stored({ notRescored: true })).mockResolvedValue(stored());
+    const done = await sweepUnknownTurnRescores();
+    expect(m.runCrisisPipeline).not.toHaveBeenCalled();
+    expect(m.finishRescoreAct.mock.calls).toEqual([[11], [12]]);
+    expect(done.actedOn).toBe(0);
+  });
+
+  it('looking for owed responses fails: the pass still re-scores what is due', async () => {
+    m.claimRescoreActs.mockRejectedValue(new Error('db blip'));
+    m.claimUnknownTurnRescores.mockResolvedValue([claim()]);
+    const done = await sweepUnknownTurnRescores();
+    expect(done.rescored).toBe(1);
+  });
+});
+
+describe('rescoreTurnNow: the one immediate attempt before the unknown page', () => {
+  it('claims exactly that turn, re-scores it, and says it now has a score', async () => {
+    m.claimUnknownTurnRescoreFor.mockResolvedValue(claim());
+    m.analyzeMessageRisk.mockResolvedValue(answered(10, 'none'));
+    expect(await rescoreTurnNow('live_session_A', 501, 5000)).toBe('scored');
+    expect(m.claimUnknownTurnRescoreFor).toHaveBeenCalledWith('live_session_A', 501, expect.any(String));
+    expect(m.recordRescoreResult).toHaveBeenCalledTimes(1);
+    // Only this turn: no batch claim, no expiry.
+    expect(m.claimUnknownTurnRescores).not.toHaveBeenCalled();
+  });
+
+  it('a high score on the attempt is acted on by the ordinary pipeline (it pages as high, not as unknown)', async () => {
+    m.claimUnknownTurnRescoreFor.mockResolvedValue(claim());
+    m.analyzeMessageRisk.mockResolvedValue(answered(85, 'high'));
+    expect(await rescoreTurnNow('live_session_A', 501, 5000)).toBe('scored');
+    expect(m.runCrisisPipeline).toHaveBeenCalledTimes(1);
+    expect(m.finishRescoreAct).toHaveBeenCalledWith(11);
+  });
+
+  it('the assessor fails again: still unknown, and the turn is handed back for the ordinary back-off', async () => {
+    m.claimUnknownTurnRescoreFor.mockResolvedValue(claim());
+    m.analyzeMessageRisk.mockResolvedValue(stillDown);
+    expect(await rescoreTurnNow('live_session_A', 501, 5000)).toBe('still_unknown');
+    expect(m.releaseUnknownTurnRescore).toHaveBeenCalledWith(
+      11,
+      1,
+      RESCORE_RETRY_DELAYS_MS[0] / 1000,
+      'unscored_timeout',
+    );
+  });
+
+  it('nothing to claim (no pending row, or another instance has it): not tried', async () => {
+    expect(await rescoreTurnNow('live_session_A', 501, 5000)).toBe('not_tried');
+    expect(m.analyzeMessageRisk).not.toHaveBeenCalled();
+  });
+
+  it('switch off: not tried, nothing claimed', async () => {
+    m.unknownTurnFloorOn.mockReturnValue(false);
+    expect(await rescoreTurnNow('live_session_A', 501, 5000)).toBe('not_tried');
+    expect(m.claimUnknownTurnRescoreFor).not.toHaveBeenCalled();
+  });
+
+  it('bounded: no answer inside the bound is timed_out, and the attempt still finishes and records', async () => {
+    vi.useFakeTimers();
+    m.claimUnknownTurnRescoreFor.mockResolvedValue(claim());
+    let answer: (v: unknown) => void = () => undefined;
+    m.analyzeMessageRisk.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const pending = rescoreTurnNow('live_session_A', 501, 5000);
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(await pending).toBe('timed_out');
+    expect(m.recordRescoreResult).not.toHaveBeenCalled();
+    answer(answered(85, 'high'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(m.recordRescoreResult).toHaveBeenCalledTimes(1);
+    expect(m.runCrisisPipeline).toHaveBeenCalledTimes(1);
+  });
+
+  it('never throws: a failed claim or a failed re-score is still unknown', async () => {
+    m.claimUnknownTurnRescoreFor.mockRejectedValue(new Error('db down'));
+    expect(await rescoreTurnNow('live_session_A', 501, 5000)).toBe('still_unknown');
+    m.claimUnknownTurnRescoreFor.mockResolvedValue(claim());
+    m.getTurnForRescore.mockRejectedValue(new Error('db down'));
+    expect(await rescoreTurnNow('live_session_A', 501, 5000)).toBe('still_unknown');
   });
 });
 

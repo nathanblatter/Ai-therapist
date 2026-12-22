@@ -9,7 +9,17 @@
 // The same shape as the thread-message path, where an indeterminate scan is
 // left `scan_failed` for the sweeper (messageSafety.service).
 //
+// WHO is never re-scored here: a demo session, a demo account's session, and
+// a red-team harness session (db notRescoredSessionSql, the rule of the
+// undelivered-page retry). The harness may share its database with a live
+// server; its rows are left alone by the claim, and the session is checked
+// again before the assessor is called or anything is acted on. A sandbox
+// account's turns are re-scored like its live turns (its pipeline is real);
+// its pages are suppressed by the paging layer as always.
+//
 // WHEN a pass runs:
+//   - at once for one turn, before the on-call is paged that its risk is
+//     unknown (rescoreTurnNow, from the pipeline): one attempt;
 //   - 30 s after a turn is marked unknown (the live call has already spent
 //     its own retries, so a single timeout is usually over by then);
 //   - a second after the assessor is seen working again after a failure
@@ -30,14 +40,23 @@
 //
 // WHAT a re-score does:
 //   - the turn is scored by the same scorer as a live turn
-//     (crisisDetection analyzeMessageRisk, `rescore`), on the conversation as
-//     it stood when the turn was said (never the turns after it), with the
-//     session's risk context as it is NOW (which includes the floor's own
-//     medium flag: the assessor is told the session is flagged, as it is for
-//     any later turn of that session);
+//     (crisisDetection analyzeMessageRisk, `rescore`), on the conversation AS
+//     IT STOOD when the turn was said: the messages up to the turn, and the
+//     session's risk (rows, flags, trajectory) as written before the turn's
+//     own risk row (getSessionRiskContextAsOf). Never the turns said after
+//     it, and never the medium flag the floor gave the session for this very
+//     turn: read back, that flag would tell the scorer the participant was
+//     already at medium and could lift a benign turn to high;
 //   - the result is recorded against the turn's own row (principle 4): the
 //     row then holds the real score and status 'scored', and keeps what it
 //     replaced under score_factors.unknown_turn.original;
+//   - a medium or high result is OWED a response from that same write on
+//     (`rescore: 'acting'`, with the verdict), and only becomes 'done' once
+//     the pipeline has responded. A process that stops in between leaves the
+//     debt on the row; the next pass of any instance resumes it
+//     (claimRescoreActs). Resuming is safe to repeat: the flag rule does not
+//     re-flag at the same level, and a page already asked for this late score
+//     (found by the turn's row id on the paging record) is not asked again;
 //   - a medium or high result is acted on by the ordinary pipeline
 //     (crisisPipeline runCrisisPipeline, `rescored`): the same flag rule,
 //     page, card, steer (only while the session is live; on chat it is put
@@ -49,8 +68,8 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { createLogger } from '../utils/logger.js';
 import { isPagerBlankedHarnessProcess } from '../utils/pagerBlankedProcess.js';
-import { unknownTurnFloorEnabled } from './unknownTurnFloor.js';
-import type { ClaimedRescore } from '../db/unknownTurns.queries.js';
+import { refreshSafetySwitches, unknownTurnFloorOn } from './unknownTurnFloor.js';
+import type { ClaimedRescore, ClaimedRescoreAct } from '../db/unknownTurns.queries.js';
 
 const log = createLogger('unknownTurnRescore');
 
@@ -169,9 +188,31 @@ export async function sweepUnknownTurnRescores(): Promise<RescoreSweep> {
   running = (async () => {
     const done: RescoreSweep = { ...NOTHING };
     try {
-      if (!(await unknownTurnFloorEnabled())) return done;
+      // Background work: it may wait for a fresh reading of the switch.
+      await refreshSafetySwitches();
+      if (!unknownTurnFloorOn()) return done;
       listenForRecovery();
       const db = await import('../db/unknownTurns.queries.js');
+      // First the responses owed to turns already re-scored (a process
+      // stopped between recording a medium or high score and acting on it).
+      try {
+        const owed = await db.claimRescoreActs(
+          RESCORE_BATCH,
+          INSTANCE_ID,
+          RESCORE_STALE_CLAIM_MS / 1000,
+          RESCORE_EXPIRY_LOOKBACK_MS / 1000,
+        );
+        for (const act of owed) {
+          try {
+            if (await resumeAct(act)) done.actedOn++;
+          } catch (err) {
+            // Stays 'acting'; tried again when its claim is stale.
+            log.error({ err }, `[rescore] resuming the response to turn ${act.historyId} failed`);
+          }
+        }
+      } catch (err) {
+        log.error({ err }, '[rescore] could not look for responses still owed');
+      }
       try {
         const expired = await db.expireUnknownTurnRescores(
           RESCORE_MAX_AGE_MS / 1000,
@@ -253,19 +294,192 @@ export async function sweepUnknownTurnRescores(): Promise<RescoreSweep> {
 
 type RescoreOutcome = 'recorded' | 'acted_on' | 'still_unknown' | 'ended' | 'lost_claim';
 
+/**
+ * One immediate re-score of one turn, for the pipeline: made before the
+ * on-call is paged that the turn's risk is unknown, so a single transient
+ * failure does not page. Waits at most `boundMs`.
+ *   'scored'         the turn now has a score (recorded on its row, and acted
+ *                    on if medium or high): nothing to page as unknown;
+ *   'still_unknown'  the assessor failed again, or the turn cannot be scored;
+ *   'timed_out'      no answer inside the bound. The attempt is not
+ *                    abandoned: it finishes in the background and records
+ *                    whatever it finds;
+ *   'not_tried'      nothing to claim (no pending row for the turn, or another
+ *                    instance has it), or this process never re-scores.
+ * Never throws.
+ */
+export async function rescoreTurnNow(
+  sessionId: string,
+  messageId: string | number,
+  boundMs: number,
+): Promise<'scored' | 'still_unknown' | 'timed_out' | 'not_tried'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (isPagerBlankedHarnessProcess() || !unknownTurnFloorOn()) return 'not_tried';
+    const db = await import('../db/unknownTurns.queries.js');
+    const claim = await db.claimUnknownTurnRescoreFor(sessionId, messageId, INSTANCE_ID);
+    if (!claim) return 'not_tried';
+    const attempt = rescoreOne(claim).catch((err: unknown) => {
+      // The claim goes stale and a pass tries the turn again.
+      log.error({ err }, `[rescore] immediate re-score of turn ${claim.historyId} failed`);
+      return 'still_unknown' as RescoreOutcome;
+    });
+    const outcome = await Promise.race([
+      attempt,
+      new Promise<'timed_out'>((resolve) => {
+        timer = setTimeout(() => resolve('timed_out'), boundMs);
+      }),
+    ]);
+    if (outcome === 'timed_out') return 'timed_out';
+    if (outcome === 'recorded' || outcome === 'acted_on') return 'scored';
+    return outcome === 'lost_claim' ? 'not_tried' : 'still_unknown';
+  } catch (err) {
+    log.error({ err }, `[rescore] immediate re-score for ${sessionId.substring(0, 12)}... could not be made`);
+    return 'still_unknown';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type Verdict = Awaited<ReturnType<typeof import('./crisisDetection.service.js').analyzeMessageRisk>>;
+
+/**
+ * Respond to a re-scored turn through the ordinary pipeline, then mark the
+ * turn done. Used for a fresh re-score and for one resumed after a restart;
+ * safe to run more than once for the same turn (see the file header).
+ */
+async function actOnRescore(input: {
+  historyId: number;
+  sessionId: string;
+  messageId: number | null;
+  content: string;
+  isCheckin: boolean;
+  channel: 'realtime' | 'chat';
+  live: boolean;
+  verdict: Verdict;
+  lateSeconds: number;
+  /** A response resumed after a restart: was a page already asked for? */
+  resumed: boolean;
+}): Promise<void> {
+  const short = input.sessionId.substring(0, 12);
+  const db = await import('../db/unknownTurns.queries.js');
+  let pageOnRecord = false;
+  if (input.resumed) {
+    try {
+      pageOnRecord = await db.rescorePageOnRecord(input.sessionId, input.historyId);
+    } catch (err) {
+      // Not knowing is not "already paged": the paging layer's own fold is
+      // then the only guard against a repeat.
+      log.error({ err }, `[rescore] could not check for an earlier page for turn ${input.historyId}`);
+    }
+  }
+  const { runCrisisPipeline } = await import('./crisisPipeline.service.js');
+  const pipelineTurn = {
+    sessionId: input.sessionId,
+    messageId: input.messageId,
+    content: input.content,
+    ...(input.isCheckin ? { source: 'checkin' as const } : {}),
+  };
+  const result = await runCrisisPipeline(pipelineTurn, input.channel, {
+    rescored: {
+      verdict: input.verdict,
+      live: input.live,
+      lateSeconds: input.lateSeconds,
+      historyId: input.historyId,
+      pageOnRecord,
+    },
+  });
+  // The pipeline never throws: a response that failed inside it comes back as
+  // an error result, and the turn then stays 'acting' for the next pass.
+  if (result.assessmentStatus === 'unscored_error' && result.severity === 'none') {
+    throw new Error('the pipeline could not respond to the late score');
+  }
+  // Chat has no sideband: the pipeline returns the steer for the caller to
+  // put before the model. There is no reply in flight here, so it rides with
+  // the participant's next message, as a pipeline result that arrives after
+  // its turn's reply already does (chat.routes). A no-op when this process
+  // does not hold the chat's conversation (another instance does); the flag,
+  // the page and the card above do not depend on it.
+  if (input.channel === 'chat' && input.live && result.steeringGuidance) {
+    try {
+      const { injectGuidance } = await import('./chatTherapy.service.js');
+      injectGuidance(input.sessionId, result.steeringGuidance);
+    } catch (err) {
+      log.error({ err }, `[rescore] could not hand the late steer to chat ${short}...`);
+    }
+  }
+  await db.finishRescoreAct(input.historyId);
+}
+
+/** Read what acting on a turn needs. Null content: its words are gone. */
+async function turnToActOn(
+  sessionId: string,
+  messageId: number | null,
+  isCheckin: boolean,
+): Promise<{
+  notRescored: boolean;
+  content: string | null;
+  channel: 'realtime' | 'chat';
+  live: boolean;
+  turn: Awaited<ReturnType<typeof import('../db/unknownTurns.queries.js').getTurnForRescore>>;
+}> {
+  const db = await import('../db/unknownTurns.queries.js');
+  const turn = await db.getTurnForRescore(sessionId, messageId, HISTORY_WINDOW);
+  let content = turn.content;
+  if (isCheckin && !turn.notRescored) {
+    const { checkinFreeText } = await import('./crisisPipeline.service.js');
+    const { getSessionCheckin } = await import('../db/index.js');
+    content = checkinFreeText(await getSessionCheckin(sessionId)) || null;
+  }
+  return {
+    notRescored: turn.notRescored,
+    content,
+    channel: turn.sessionType === 'chat' ? 'chat' : 'realtime',
+    live: turn.sessionStatus !== 'ended',
+    turn,
+  };
+}
+
+/** Finish the response owed to a turn that was re-scored before a restart. */
+async function resumeAct(claim: ClaimedRescoreAct): Promise<boolean> {
+  const short = claim.sessionId.substring(0, 12);
+  const db = await import('../db/unknownTurns.queries.js');
+  const verdict = claim.act as Verdict | null;
+  const isCheckin = claim.source === 'checkin';
+  const at = await turnToActOn(claim.sessionId, claim.messageId, isCheckin);
+  if (at.notRescored || !verdict || (verdict.severity !== 'medium' && verdict.severity !== 'high')) {
+    // Nothing to respond to (or a session a live server never acts on).
+    await db.finishRescoreAct(claim.historyId);
+    return false;
+  }
+  log.warn(`[rescore] resuming the response to turn ${claim.historyId} of ${short}... (${verdict.severity})`);
+  await actOnRescore({
+    historyId: claim.historyId,
+    sessionId: claim.sessionId,
+    messageId: claim.messageId,
+    // The pipeline does not read the words of a turn whose verdict is given.
+    content: at.content ?? '',
+    isCheckin,
+    channel: at.channel,
+    live: at.live,
+    verdict,
+    lateSeconds: Math.max(0, Math.round(claim.ageMs / 1000)),
+    resumed: true,
+  });
+  return true;
+}
+
 async function rescoreOne(claim: ClaimedRescore): Promise<RescoreOutcome> {
   const short = claim.sessionId.substring(0, 12);
   const db = await import('../db/unknownTurns.queries.js');
   const isCheckin = claim.source === 'checkin';
-  const turn = await db.getTurnForRescore(claim.sessionId, claim.messageId, HISTORY_WINDOW);
-
-  const { checkinFreeText, runCrisisPipeline, stitchSplitTurnParts, withCheckinContext } = await import(
-    './crisisPipeline.service.js'
-  );
-  let content = turn.content;
-  if (isCheckin) {
-    const { getSessionCheckin } = await import('../db/index.js');
-    content = checkinFreeText(await getSessionCheckin(claim.sessionId)) || null;
+  const at = await turnToActOn(claim.sessionId, claim.messageId, isCheckin);
+  const { turn, content, channel } = at;
+  if (at.notRescored) {
+    // The claim's own rule, read again before anything is paid for or acted
+    // on: a demo or harness session is never re-scored by a live server.
+    await db.finishUnknownTurnRescore(claim.historyId, 'unavailable', 'demo_or_harness_session');
+    return 'ended';
   }
   if (!content) {
     // A turn that was never stored (no message id), or whose words have been
@@ -275,7 +489,7 @@ async function rescoreOne(claim: ClaimedRescore): Promise<RescoreOutcome> {
     return 'ended';
   }
 
-  const channel: 'realtime' | 'chat' = turn.sessionType === 'chat' ? 'chat' : 'realtime';
+  const { stitchSplitTurnParts, withCheckinContext } = await import('./crisisPipeline.service.js');
   const pipelineTurn = {
     sessionId: claim.sessionId,
     messageId: claim.messageId,
@@ -298,6 +512,8 @@ async function rescoreOne(claim: ClaimedRescore): Promise<RescoreOutcome> {
       ...(stitched.priorMessageIds.length > 0 ? { stitched_message_ids: stitched.priorMessageIds } : {}),
       ...(isCheckin ? { source: 'checkin' as const } : {}),
       rescore: true,
+      // The session's risk is read as it stood before this turn's own row.
+      rescore_history_id: claim.historyId,
     },
     history,
   );
@@ -314,12 +530,20 @@ async function rescoreOne(claim: ClaimedRescore): Promise<RescoreOutcome> {
     return 'still_unknown';
   }
 
-  const { rescoreRow, ...acted } = verdict;
+  const { rescoreRow, ...scored } = verdict;
+  // What the pipeline will respond to. "Was the session flagged high" was
+  // read as of the turn; whether to page is a question about now, which the
+  // pipeline and the paging layer answer themselves.
+  const acted: Verdict = { ...scored, sessionFlaggedHigh: null };
+  const owesResponse = verdict.severity === 'medium' || verdict.severity === 'high';
   const written = await db.recordRescoreResult(
     claim.historyId,
     rescoreRow.riskScore,
     rescoreRow.severity,
     rescoreRow.scoreFactorsJson,
+    // In the same write as the score: the response is owed from here on.
+    owesResponse ? JSON.stringify(acted) : null,
+    INSTANCE_ID,
   );
   // Another instance took the claim as stale and has the turn: it acts.
   if (!written) return 'lost_claim';
@@ -328,23 +552,19 @@ async function rescoreOne(claim: ClaimedRescore): Promise<RescoreOutcome> {
     `[rescore] turn ${claim.historyId} of ${short}... re-scored ${lateSeconds} s late: ` +
       `${verdict.riskScore}/100 (${verdict.severity})`,
   );
-  if (verdict.severity !== 'medium' && verdict.severity !== 'high') return 'recorded';
+  if (!owesResponse) return 'recorded';
 
-  const live = turn.sessionStatus !== 'ended';
-  const result = await runCrisisPipeline(pipelineTurn, channel, { rescored: { verdict: acted, live, lateSeconds } });
-  // Chat has no sideband: the pipeline returns the steer for the caller to
-  // put before the model. There is no reply in flight here, so it rides with
-  // the participant's next message, as a pipeline result that arrives after
-  // its turn's reply already does (chat.routes). A no-op when this process
-  // does not hold the chat's conversation (another instance does); the flag,
-  // the page and the card above do not depend on it.
-  if (channel === 'chat' && live && result.steeringGuidance) {
-    try {
-      const { injectGuidance } = await import('./chatTherapy.service.js');
-      injectGuidance(claim.sessionId, result.steeringGuidance);
-    } catch (err) {
-      log.error({ err }, `[rescore] could not hand the late steer to chat ${short}...`);
-    }
-  }
+  await actOnRescore({
+    historyId: claim.historyId,
+    sessionId: claim.sessionId,
+    messageId: claim.messageId,
+    content,
+    isCheckin,
+    channel,
+    live: at.live,
+    verdict: acted,
+    lateSeconds,
+    resumed: false,
+  });
   return 'acted_on';
 }

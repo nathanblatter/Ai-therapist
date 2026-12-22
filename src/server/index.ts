@@ -94,6 +94,7 @@ import publicMessagingRoutes from './routes/public/messaging.routes.js';
 import sandboxInvitesRoutes from './routes/admin/sandboxInvites.routes.js';
 import { restrictParticipantsToUs } from './middleware/ipFilter.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
+import { startSafetySwitchRefresh } from './services/unknownTurnFloor.js';
 import { registerSocketHandlers } from './sockets/socketHandlers.js';
 
 import { createLogger } from './utils/logger.js';
@@ -753,6 +754,10 @@ const isEntrypoint = isRunAsEntrypoint();
 
 if (isEntrypoint) {
   initializeServer();
+  // The two default-off safety switches are answered from memory on every
+  // turn (services/unknownTurnFloor.ts): their first read happens here, before
+  // the server takes a request, and a background refresh keeps them current.
+  startSafetySwitchRefresh();
 
   httpServer.listen(port, async () => {
     log.info(`Express server running on http://localhost:${port}`);

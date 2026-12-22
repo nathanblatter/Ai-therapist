@@ -506,7 +506,7 @@ const PAGE_RETRY_ROW_SQL = `ia.action_type = 'crisis_sms_alert'
  * anonymous and not is_demo, and is only attached to the harness account
  * later. A session a real account owns never matches, whatever its id.
  */
-const harnessSessionSql = (ts: string): string =>
+export const harnessSessionSql = (ts: string): string =>
   `(EXISTS (SELECT 1 FROM users hu WHERE hu.userid = ${ts}.user_id AND hu.username LIKE 'redteam\\_%')
           OR (${ts}.user_id IS NULL AND ${ts}.session_id LIKE 'redteam\\_%'))`;
 

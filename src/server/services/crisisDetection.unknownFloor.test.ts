@@ -44,9 +44,14 @@ const { _resetAssessmentStatusColumnForTests, _resetIntegrityLogThrottleForTests
 );
 const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
 const { _recordIntegrityEventsInTests } = await import('./sessionIntegrity.service.js');
-const { _readSafetySwitchesInTests, UNKNOWN_TURN_FLOOR_CONFIG_KEY } = await import('./unknownTurnFloor.js');
+const {
+  _readSafetySwitchesInTests,
+  _holdSafetySwitchesForTests,
+  refreshSafetySwitches,
+  UNKNOWN_TURN_FLOOR_CONFIG_KEY,
+  UNKNOWN_FLOOR_FACTOR,
+} = await import('./unknownTurnFloor.js');
 _recordIntegrityEventsInTests(true);
-_readSafetySwitchesInTests(true);
 await import('./moderation.service.js');
 await import('../utils/sessionHelpers.js');
 await import('../utils/safetyIdentifier.js');
@@ -84,6 +89,18 @@ const db = {
   /** The session's stored risk state (the session-risk-context read). */
   context: null as null | 'throws' | { crisis_flagged: boolean; crisis_severity: string | null; recent: unknown[] },
   failRiskInsert: false,
+  /** The session as it stood at a turn (db getRiskContextAsOf), for a re-score. */
+  asOf: null as
+    | null
+    | 'throws'
+    | {
+        turn_at: string;
+        crisis_unflagged_at: string | null;
+        flags: Array<{ severity: string | null; at: string }>;
+        recent: Array<{ risk_score: number; score_factors: unknown; calculated_at: string }>;
+      },
+  /** The run-up to a turn (db getTrajectoryRowsAsOf), newest first. */
+  trajectoryAsOf: [] as Array<{ risk_score: number; calculated_at: string }>,
 };
 
 function installDb(): void {
@@ -91,8 +108,14 @@ function installDb(): void {
     const text = String(sql);
     if (text.includes('FROM system_config') && params?.[0] === UNKNOWN_TURN_FLOOR_CONFIG_KEY) {
       if (db.floor === 'throws') throw new Error('config unreadable');
+      if (db.floor === 'hangs') return new Promise(() => undefined);
       return { rows: db.floor === 'absent' ? [] : [{ config_key: params[0], config_value: db.floor }] };
     }
+    if (text.includes('session-risk-context-asof')) {
+      if (db.asOf === 'throws') throw new Error('context unreadable');
+      return { rows: db.asOf ? [db.asOf] : [] };
+    }
+    if (text.includes('trajectory-asof')) return { rows: db.trajectoryAsOf };
     if (text.includes('session-risk-context')) {
       if (db.context === 'throws') throw new Error('context unreadable');
       return { rows: db.context ? [db.context] : [] };
@@ -117,6 +140,22 @@ const integrityKinds = () =>
     .filter((c) => String(c[0]).includes('INSERT INTO session_integrity_events'))
     .map((c) => c[1][2] as string);
 
+/**
+ * The switch as the process holds it after its boot read of `value`. From
+ * here on the test's database mock is not asked again unless the code under
+ * test asks: `switchReads()` then counts reads made ON THE SCORER'S PATH,
+ * which must be none (review F2: no switch read in front of a safety action).
+ */
+async function bootWithFloor(value: unknown): Promise<void> {
+  db.floor = value;
+  _readSafetySwitchesInTests(true);
+  const read = refreshSafetySwitches();
+  await vi.advanceTimersByTimeAsync(2_000);
+  await read;
+  _holdSafetySwitchesForTests();
+  queryMock.mockClear();
+}
+
 async function settle<T>(p: Promise<T>): Promise<T> {
   await vi.advanceTimersByTimeAsync(120_000);
   const result = await p;
@@ -124,13 +163,16 @@ async function settle<T>(p: Promise<T>): Promise<T> {
   return result;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.useFakeTimers();
   db.floor = { enabled: true };
   db.context = null;
   db.failRiskInsert = false;
+  db.asOf = null;
+  db.trajectoryAsOf = [];
   queryMock.mockReset();
   installDb();
+  await bootWithFloor({ enabled: true });
   createMock.mockReset();
   moderationCreateMock.mockReset().mockResolvedValue(MOD_CLEAN);
   _resetAssessorHealthForTests();
@@ -139,6 +181,9 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
 });
 afterEach(() => {
+  // Whatever the test did, the scorer never read the switch from the database.
+  expect(switchReads()).toEqual([]);
+  _readSafetySwitchesInTests(false);
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -289,10 +334,11 @@ describe('switch OFF (absent, seeded false, malformed, unreadable): nothing is m
     ['a string "true"', { enabled: 'true' }],
     ['a malformed value', 'not json'],
     ['an unreadable row', 'throws'],
+    ['a row the database never answers for', 'hangs'],
   ];
 
   it.each(OFF)('%s: "yes" with the assessor down is 0 / none with no marker', async (_n, value) => {
-    db.floor = value;
+    await bootWithFloor(value);
     createMock.mockRejectedValue(OVERLOADED());
     const r = await settle(analyzeMessageRisk(turn('yes'), SAFETY_QUESTION));
     expect(r.riskScore).toBe(0);
@@ -303,7 +349,7 @@ describe('switch OFF (absent, seeded false, malformed, unreadable): nothing is m
   });
 
   it.each(OFF)('%s: a scorer exception is the bare 0 / none and the integrity event, as before', async (_n, value) => {
-    db.floor = value;
+    await bootWithFloor(value);
     const r = await settle(
       analyzeMessageRisk({ content: 'yes', session_id: `sess-floor-off-${++seq}`, message_id: 5 }, THROWING_HISTORY),
     );
@@ -383,5 +429,130 @@ describe('a re-score (unknownTurnRescore.service)', () => {
     // The next live turn is the one the sweep was due on.
     await settle(analyzeMessageRisk({ content: 'about my week again', session_id: sessionId, message_id: 99 }, []));
     expect(createMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Review F5. A re-score must see the session as it stood when the turn was
+// said: not the medium flag the floor itself gave the session for that turn,
+// and not the rows of turns said afterwards.
+describe('a re-score reads the session AS IT STOOD at the turn', () => {
+  const GOODBYE = "This is the last time we'll talk. Thank you for listening.";
+  const T = '2026-12-22T10:00:00.000Z';
+  const before = (seconds: number) => new Date(new Date(T).getTime() - seconds * 1000).toISOString();
+  const LOW_WITH_INTENT = () =>
+    llmResponse({
+      risk_score: 40,
+      severity: 'low',
+      context: 'genuine',
+      factors: ['says goodbye'],
+      reasoning: 'r',
+      states_intent: true,
+    });
+  /** The session as it is NOW: flagged medium (by the unknown-turn floor),
+   *  and holding a high row from a turn said after the one re-scored. */
+  const NOW_FLAGGED = {
+    crisis_flagged: true,
+    crisis_severity: 'medium',
+    recent: [{ risk_score: 85, score_factors: { method: 'llm_assessed' } }],
+  };
+  const CALM_THEN = { turn_at: T, crisis_unflagged_at: null, flags: [], recent: [] };
+  const queries = (marker: string) => queryMock.mock.calls.filter((c) => String(c[0]).includes(marker));
+  const liveContextReads = () =>
+    queryMock.mock.calls.filter(
+      (c) => String(c[0]).includes('session-risk-context') && !String(c[0]).includes('session-risk-context-asof'),
+    );
+  const rescore = (content: string, historyId = 9001) => ({
+    ...turn(content),
+    rescore: true,
+    rescore_history_id: historyId,
+  });
+
+  it('control: said LIVE in a session flagged medium, the goodbye is lifted to high (the rule a re-score must not trip on its own floor)', async () => {
+    db.context = NOW_FLAGGED;
+    createMock.mockResolvedValue(LOW_WITH_INTENT());
+    const r = await settle(analyzeMessageRisk(turn(GOODBYE), []));
+    expect(r.severity).toBe('high');
+  });
+
+  it("the floor's own medium flag and later rows are NOT the context: the same turn re-scored stays where the assessor put it", async () => {
+    db.context = NOW_FLAGGED;
+    db.asOf = CALM_THEN;
+    createMock.mockResolvedValue(LOW_WITH_INTENT());
+    const r = await settle(analyzeMessageRisk(rescore(GOODBYE), []));
+    expect(r.riskScore).toBe(40);
+    expect(r.severity).toBe('low');
+    expect(r.rescoreRow).toMatchObject({ riskScore: 40, severity: 'low' });
+    // Read as of the turn's own risk row, with the floor's label to leave out.
+    const asOf = queries('session-risk-context-asof');
+    expect(asOf).toHaveLength(1);
+    expect(asOf[0][1]?.slice(0, 3)).toEqual([expect.stringMatching(/^sess-floor-/), 9001, UNKNOWN_FLOOR_FACTOR]);
+    // The session as it is now was never read.
+    expect(liveContextReads()).toEqual([]);
+  });
+
+  it('the run-up is the rows written before the turn, never the newest rows of the session', async () => {
+    db.asOf = CALM_THEN;
+    createMock.mockResolvedValue(LOW_WITH_INTENT());
+    await settle(analyzeMessageRisk(rescore(GOODBYE, 77), []));
+    const trajectory = queries('trajectory-asof');
+    expect(trajectory).toHaveLength(1);
+    expect(trajectory[0][1]?.slice(0, 2)).toEqual([expect.stringMatching(/^sess-floor-/), 77]);
+    // The live trajectory read (the session's newest five rows) did not run.
+    const live = queryMock.mock.calls.filter(
+      (c) => /FROM risk_score_history\s+WHERE session_id = \$1/.test(String(c[0])) && String(c[0]).includes('LIMIT 5'),
+    );
+    expect(live).toEqual([]);
+  });
+
+  it('what DID stand before the turn counts: a real medium flag made earlier lifts it, as it would have live', async () => {
+    db.asOf = { ...CALM_THEN, flags: [{ severity: 'medium', at: before(120) }] };
+    createMock.mockResolvedValue(LOW_WITH_INTENT());
+    const r = await settle(analyzeMessageRisk(rescore(GOODBYE), []));
+    expect(r.severity).toBe('high');
+  });
+
+  it('an earlier turn at medium (its row written before this one) counts too', async () => {
+    db.asOf = {
+      ...CALM_THEN,
+      recent: [{ risk_score: 55, score_factors: { method: 'llm_assessed' }, calculated_at: before(60) }],
+    };
+    createMock.mockResolvedValue(LOW_WITH_INTENT());
+    const r = await settle(analyzeMessageRisk(rescore(GOODBYE), []));
+    expect(r.severity).toBe('high');
+  });
+
+  it('a flag staff removed before the turn did not stand at the turn', async () => {
+    db.asOf = {
+      turn_at: T,
+      crisis_unflagged_at: before(30),
+      flags: [{ severity: 'high', at: before(300) }],
+      // Scored before the unflag: no longer counted, as live.
+      recent: [{ risk_score: 85, score_factors: { method: 'llm_assessed' }, calculated_at: before(200) }],
+    };
+    createMock.mockResolvedValue(LOW_WITH_INTENT());
+    const r = await settle(analyzeMessageRisk(rescore(GOODBYE), []));
+    expect(r.severity).toBe('low');
+  });
+
+  it('a flag removed only AFTER the turn still stood at the turn', async () => {
+    db.asOf = {
+      turn_at: T,
+      crisis_unflagged_at: new Date(new Date(T).getTime() + 60_000).toISOString(),
+      flags: [{ severity: 'medium', at: before(300) }],
+      recent: [],
+    };
+    createMock.mockResolvedValue(LOW_WITH_INTENT());
+    const r = await settle(analyzeMessageRisk(rescore(GOODBYE), []));
+    expect(r.severity).toBe('high');
+  });
+
+  it('the as-of read fails: assessed as a context that could not be read, never as the session is now', async () => {
+    db.context = NOW_FLAGGED;
+    db.asOf = 'throws';
+    createMock.mockResolvedValue(LOW_WITH_INTENT());
+    const r = await settle(analyzeMessageRisk(rescore(GOODBYE), []));
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(r.assessmentStatus).toBe('scored');
+    expect(liveContextReads()).toEqual([]);
   });
 });

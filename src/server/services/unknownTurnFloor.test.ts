@@ -31,11 +31,14 @@ import {
   readCutCallScoring,
   recordUnscoredTurnRow,
   unknownFloorApplies,
-  unknownTurnFloorEnabled,
-  voiceMediumCrisisCardEnabled,
+  refreshSafetySwitches,
+  startSafetySwitchRefresh,
+  unknownTurnFloorOn,
+  voiceMediumCrisisCardOn,
   ASSESSOR_NEEDS,
   ASSESSOR_NEED_WORDS,
   CUT_SCORING_POLL_MS,
+  SAFETY_SWITCH_REFRESH_MS,
   SAFETY_SWITCH_TIMEOUT_MS,
   UNKNOWN_FLOOR_FACTOR,
   UNKNOWN_FLOOR_SCORE,
@@ -53,7 +56,7 @@ beforeEach(() => {
   m.getSystemConfigByKey.mockResolvedValue(null);
   m.waitForUserTurnsScored.mockResolvedValue(true);
   m.sawSession.mockReturnValue(true);
-  m.getLastParticipantTurnScoring.mockResolvedValue('scored');
+  m.getLastParticipantTurnScoring.mockResolvedValue(last('scored'));
   m.hasFlooredUnknownTurn.mockResolvedValue(false);
   m.insertUnscoredTurnRow.mockResolvedValue(undefined);
 });
@@ -62,13 +65,16 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** What the stored record says about the call's last participant turn. */
+const last = (state: string, participantSpokeLast = true) => ({ state, participantSpokeLast });
+
 describe.each([
-  ['unknown_turn_floor', UNKNOWN_TURN_FLOOR_CONFIG_KEY, unknownTurnFloorEnabled],
-  ['voice_medium_crisis_card', VOICE_MEDIUM_CARD_CONFIG_KEY, voiceMediumCrisisCardEnabled],
-] as const)('the switch system_config.%s', (name, key, enabled) => {
+  ['unknown_turn_floor', UNKNOWN_TURN_FLOOR_CONFIG_KEY, unknownTurnFloorOn],
+  ['voice_medium_crisis_card', VOICE_MEDIUM_CARD_CONFIG_KEY, voiceMediumCrisisCardOn],
+] as const)('the switch system_config.%s', (name, key, on) => {
   it('reads its own key', async () => {
     expect(key).toBe(name);
-    await enabled();
+    await refreshSafetySwitches();
     expect(m.getSystemConfigByKey).toHaveBeenCalledWith(name);
   });
 
@@ -84,27 +90,126 @@ describe.each([
     ['enabled true', { config_value: { enabled: true } }, true],
   ])('%s', async (_label, row, expected) => {
     m.getSystemConfigByKey.mockResolvedValue(row);
-    expect(await enabled()).toBe(expected);
+    await refreshSafetySwitches();
+    expect(on()).toBe(expected);
   });
 
-  it('an unreadable row is off', async () => {
+  it('never read: off', () => {
+    m.getSystemConfigByKey.mockReturnValue(new Promise(() => undefined));
+    expect(on()).toBe(false);
+  });
+
+  it('a row that cannot be read on the first read is off', async () => {
     m.getSystemConfigByKey.mockRejectedValue(new Error('db down'));
-    expect(await enabled()).toBe(false);
+    await refreshSafetySwitches();
+    expect(on()).toBe(false);
   });
 
-  it('a slow read is off at the bound', async () => {
+  it('a first read slower than the bound is off', async () => {
     vi.useFakeTimers();
     m.getSystemConfigByKey.mockReturnValue(new Promise(() => undefined));
-    const pending = enabled();
+    const pending = refreshSafetySwitches();
     await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_TIMEOUT_MS + 1);
-    expect(await pending).toBe(false);
+    await pending;
+    expect(on()).toBe(false);
   });
 
   it('in a unit test that did not ask for the reader, it is off without a read', async () => {
-    _readSafetySwitchesInTests(false);
     m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: true } });
-    expect(await enabled()).toBe(false);
+    await refreshSafetySwitches();
+    expect(on()).toBe(true);
+    _readSafetySwitchesInTests(false);
+    m.getSystemConfigByKey.mockClear();
+    expect(on()).toBe(false);
+    await refreshSafetySwitches();
+    startSafetySwitchRefresh();
+    expect(on()).toBe(false);
     expect(m.getSystemConfigByKey).not.toHaveBeenCalled();
+  });
+
+  it('answers from memory: synchronous, and asking never reads the configuration', async () => {
+    m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: true } });
+    // As at boot: the refresh is started and its first read has finished.
+    startSafetySwitchRefresh();
+    await refreshSafetySwitches();
+    m.getSystemConfigByKey.mockClear();
+    for (let i = 0; i < 1000; i++) {
+      const answer: boolean = on();
+      expect(answer).toBe(true);
+    }
+    await Promise.resolve();
+    expect(m.getSystemConfigByKey).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['fails', () => Promise.reject(new Error('pool exhausted'))],
+    ['never answers', () => new Promise<never>(() => undefined)],
+  ])('stale-while-error: a refresh that %s keeps the last value read, ON or off', async (_n, broken) => {
+    vi.useFakeTimers();
+    for (const value of [true, false]) {
+      m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: value } });
+      await refreshSafetySwitches();
+      expect(on()).toBe(value);
+      m.getSystemConfigByKey.mockImplementation(broken);
+      const pending = refreshSafetySwitches();
+      // Still answered at once, from memory, while the refresh is in flight.
+      expect(on()).toBe(value);
+      await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_TIMEOUT_MS + 1);
+      await pending;
+      expect(on()).toBe(value);
+    }
+  });
+});
+
+describe('the background refresh of the switches', () => {
+  it('single flight: callers during a read share it; one read per switch', async () => {
+    let release: (row: unknown) => void = () => undefined;
+    m.getSystemConfigByKey.mockReturnValue(new Promise((resolve) => (release = resolve)));
+    const a = refreshSafetySwitches();
+    const b = refreshSafetySwitches();
+    expect(b).toBe(a);
+    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(2);
+    release({ config_value: { enabled: true } });
+    await a;
+  });
+
+  it('the first question a process asks starts it (answered from memory: off), and it then keeps the value current', async () => {
+    vi.useFakeTimers();
+    m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: true } });
+    expect(unknownTurnFloorOn()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(unknownTurnFloorOn()).toBe(true);
+    expect(voiceMediumCrisisCardOn()).toBe(true);
+    // Switched off in the database: off here within one refresh interval,
+    // with no question asked in between.
+    m.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: false } });
+    m.getSystemConfigByKey.mockClear();
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS + 1);
+    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(2);
+    expect(unknownTurnFloorOn()).toBe(false);
+    expect(voiceMediumCrisisCardOn()).toBe(false);
+  });
+
+  it('startSafetySwitchRefresh is idempotent: one timer, one first read', async () => {
+    vi.useFakeTimers();
+    m.getSystemConfigByKey.mockResolvedValue(null);
+    startSafetySwitchRefresh();
+    startSafetySwitchRefresh();
+    unknownTurnFloorOn();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS);
+    expect(m.getSystemConfigByKey).toHaveBeenCalledTimes(4);
+  });
+
+  it('one switch unreadable does not hold the other', async () => {
+    m.getSystemConfigByKey.mockImplementation(async (key: string) => {
+      if (key === UNKNOWN_TURN_FLOOR_CONFIG_KEY) throw new Error('db down');
+      return { config_value: { enabled: true } };
+    });
+    await refreshSafetySwitches();
+    expect(unknownTurnFloorOn()).toBe(false);
+    expect(voiceMediumCrisisCardOn()).toBe(true);
   });
 });
 
@@ -236,25 +341,26 @@ describe("readCutCallScoring: is the cut call's last participant turn scored? (a
   describe('edge 2, this process never held the call: the stored record decides', () => {
     beforeEach(() => m.sawSession.mockReturnValue(false));
 
-    it('the last participant turn has a scored row: settled', async () => {
+    it('the participant has the last stored word and that turn has a scored row: settled, at once', async () => {
       expect(await readCutCallScoring('live_A', 3000)).toBe('settled');
       expect(m.getLastParticipantTurnScoring).toHaveBeenCalledWith('live_A');
+      expect(m.getLastParticipantTurnScoring).toHaveBeenCalledTimes(1);
     });
 
-    it('the call has no participant turn to score: settled', async () => {
-      m.getLastParticipantTurnScoring.mockResolvedValue('no_turn');
+    it('a demo account (never in the pipeline): settled, at once', async () => {
+      m.getLastParticipantTurnScoring.mockResolvedValue(last('demo'));
       expect(await readCutCallScoring('live_A', 3000)).toBe('settled');
     });
 
-    it('the last turn is a floored unknown turn: not scored, at once', async () => {
-      m.getLastParticipantTurnScoring.mockResolvedValue('unknown');
+    it('the last stored turn is a floored unknown turn: not scored, at once', async () => {
+      m.getLastParticipantTurnScoring.mockResolvedValue(last('unknown'));
       expect(await readCutCallScoring('live_A', 3000)).toBe('not_scored_on_record');
       expect(m.getLastParticipantTurnScoring).toHaveBeenCalledTimes(1);
     });
 
     it('the row is missing for the whole wait: not scored (missing is unknown)', async () => {
       vi.useFakeTimers();
-      m.getLastParticipantTurnScoring.mockResolvedValue('missing');
+      m.getLastParticipantTurnScoring.mockResolvedValue(last('missing'));
       const pending = readCutCallScoring('live_A', 3000);
       await vi.advanceTimersByTimeAsync(3000 + CUT_SCORING_POLL_MS);
       expect(await pending).toBe('not_scored_on_record');
@@ -265,9 +371,9 @@ describe("readCutCallScoring: is the cut call's last participant turn scored? (a
     it('the row lands during the wait (the other instance finished scoring): settled', async () => {
       vi.useFakeTimers();
       m.getLastParticipantTurnScoring
-        .mockResolvedValueOnce('missing')
-        .mockResolvedValueOnce('missing')
-        .mockResolvedValue('scored');
+        .mockResolvedValueOnce(last('missing'))
+        .mockResolvedValueOnce(last('missing'))
+        .mockResolvedValue(last('scored'));
       const pending = readCutCallScoring('live_A', 3000);
       await vi.advanceTimersByTimeAsync(3 * CUT_SCORING_POLL_MS);
       expect(await pending).toBe('settled');
@@ -279,6 +385,80 @@ describe("readCutCallScoring: is the cut call's last participant turn scored? (a
       const pending = readCutCallScoring('live_A', 1000);
       await vi.advanceTimersByTimeAsync(1000 + CUT_SCORING_POLL_MS);
       expect(await pending).toBe('not_scored_on_record');
+    });
+
+    // Review F7: the cut turn's transcript row may not be written yet by the
+    // instance that holds the call; the "last participant turn" on record is
+    // then the PREVIOUS one, which is scored.
+    describe('the record may be behind the call (the assistant has the last stored word)', () => {
+      it('an earlier scored turn is NOT believed at once: the read keeps polling', async () => {
+        vi.useFakeTimers();
+        m.getLastParticipantTurnScoring.mockResolvedValue(last('scored', false));
+        let answered = false;
+        const pending = readCutCallScoring('live_A', 3000).then((r) => {
+          answered = true;
+          return r;
+        });
+        await vi.advanceTimersByTimeAsync(3000 - CUT_SCORING_POLL_MS);
+        expect(answered).toBe(false);
+        expect(m.getLastParticipantTurnScoring.mock.calls.length).toBeGreaterThan(2);
+        await vi.advanceTimersByTimeAsync(2 * CUT_SCORING_POLL_MS);
+        // Nothing newer appeared in the whole wait: the assistant did speak last.
+        expect(await pending).toBe('settled');
+      });
+
+      it('the cut turn is written during the wait with no risk row yet, and none comes: NOT scored', async () => {
+        vi.useFakeTimers();
+        m.getLastParticipantTurnScoring
+          .mockResolvedValueOnce(last('scored', false))
+          .mockResolvedValueOnce(last('scored', false))
+          .mockResolvedValue(last('missing'));
+        const pending = readCutCallScoring('live_A', 3000);
+        await vi.advanceTimersByTimeAsync(3000 + CUT_SCORING_POLL_MS);
+        expect(await pending).toBe('not_scored_on_record');
+      });
+
+      it('the cut turn is written and scored during the wait: settled, as soon as it is', async () => {
+        vi.useFakeTimers();
+        m.getLastParticipantTurnScoring
+          .mockResolvedValueOnce(last('scored', false))
+          .mockResolvedValueOnce(last('missing'))
+          .mockResolvedValue(last('scored'));
+        const pending = readCutCallScoring('live_A', 3000);
+        await vi.advanceTimersByTimeAsync(3 * CUT_SCORING_POLL_MS);
+        expect(await pending).toBe('settled');
+        expect(m.getLastParticipantTurnScoring).toHaveBeenCalledTimes(3);
+      });
+
+      it('the cut turn is written during the wait as a floored unknown turn: not scored', async () => {
+        vi.useFakeTimers();
+        m.getLastParticipantTurnScoring.mockResolvedValueOnce(last('scored', false)).mockResolvedValue(last('unknown'));
+        const pending = readCutCallScoring('live_A', 3000);
+        await vi.advanceTimersByTimeAsync(2 * CUT_SCORING_POLL_MS);
+        expect(await pending).toBe('not_scored_on_record');
+      });
+
+      it('an earlier UNKNOWN turn with the assistant after it: still unknown at the end of the wait', async () => {
+        vi.useFakeTimers();
+        m.getLastParticipantTurnScoring.mockResolvedValue(last('unknown', false));
+        const pending = readCutCallScoring('live_A', 3000);
+        await vi.advanceTimersByTimeAsync(3000 + CUT_SCORING_POLL_MS);
+        expect(await pending).toBe('not_scored_on_record');
+      });
+
+      it('no stored participant turn at all: waited on for the whole wait, then settled', async () => {
+        vi.useFakeTimers();
+        m.getLastParticipantTurnScoring.mockResolvedValue(last('no_turn', false));
+        let answered = false;
+        const pending = readCutCallScoring('live_A', 3000).then((r) => {
+          answered = true;
+          return r;
+        });
+        await vi.advanceTimersByTimeAsync(3000 - CUT_SCORING_POLL_MS);
+        expect(answered).toBe(false);
+        await vi.advanceTimersByTimeAsync(2 * CUT_SCORING_POLL_MS);
+        expect(await pending).toBe('settled');
+      });
     });
   });
 
