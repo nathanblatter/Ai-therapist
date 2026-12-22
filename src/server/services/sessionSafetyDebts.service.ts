@@ -28,6 +28,7 @@ import { getSteerDebt, insertIntegrityEventOnce } from '../db/harnessState.queri
 import { closeOwedSteersAtEnd } from './owedSteers.service.js';
 import { ladderOwed, readLadderState } from './riskLadderState.service.js';
 import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
+import { clearLadderOwed } from '../utils/ladderRequirementMemory.js';
 
 const log = createLogger('sessionSafetyDebts');
 
@@ -53,7 +54,7 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
     log.warn({ err, sessionId }, 'could not read the risk ladder of an ending session; recorded as unknown');
     return { ladder: 'unknown' };
   }
-  if (!state.required) return {};
+  if (!state.requested) return {};
   const { judgement } = state;
   const facts: EndingDebtDetail = {
     ladder: judgement.status,
@@ -62,6 +63,11 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
     ...(judgement.basis ? { ladder_basis: judgement.basis } : {}),
     ...(state.requirementDelivered ? {} : { ladder_requirement_delivered: false }),
   };
+  // Flagged only when a requirement that REACHED the model was left
+  // incomplete. One that never reached it is on this record as such
+  // (ladder_requirement_delivered: false) and was flagged when it failed
+  // (risk_check_undelivered): it is a delivery failure, not a ladder the
+  // model skipped.
   if (!ladderOwed(state)) return facts;
 
   const first = await insertIntegrityEventOnce({
@@ -72,7 +78,7 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
       ladder: judgement.status,
       next: judgement.next,
       steps_logged: judgement.stepsLogged,
-      requirement_delivered: state.requirementDelivered,
+      requirement_delivered: true,
       enforced: ladderCompletionEnforcedOn(),
     },
   });
@@ -95,8 +101,7 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
             message:
               `Not paged: this session ended with the structured risk check it required ` +
               `${judgement.status === 'not_started' ? 'not started' : 'incomplete'}` +
-              `${judgement.next ? ` (next question owed: ${judgement.next})` : ''}` +
-              `${state.requirementDelivered ? '' : '; the requirement never reached the model'}. Review the session.`,
+              `${judgement.next ? ` (next question owed: ${judgement.next})` : ''}. Review the session.`,
             at: new Date(),
           },
           sessionId,
@@ -156,5 +161,8 @@ export async function closeOutSafetyDebts(sessionId: string): Promise<EndingDebt
     ]);
   } finally {
     clearTimeout(timer);
+    // The session is over: nothing in this process needs to remember that
+    // it owed a ladder (utils/ladderRequirementMemory).
+    clearLadderOwed(sessionId);
   }
 }

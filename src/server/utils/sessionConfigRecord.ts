@@ -147,7 +147,7 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
   {
     key: 'ladder_completion_enforced',
     field: 'enabled',
-    what: 'the risk ladder must be on record in order: requirement repeats, end_session refused while incomplete (row 19)',
+    what: 'the risk ladder must be complete on record: requirement repeats (at most 3), end_session refused while incomplete (row 19)',
   },
   {
     key: 'video_input_prototype',

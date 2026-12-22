@@ -20,6 +20,11 @@ interface FakeRow {
 const db = vi.hoisted(() => ({
   rows: [] as unknown[],
   ended: new Set<string>(),
+  /** Sessions with no live voice call to deliver to (a typed chat, a call
+   *  the server saw finish, a red-team session): the store keeps nothing. */
+  notOwed: new Set<string>(),
+  /** How long the store takes to write, in ms. */
+  writeDelayMs: 0,
   missing: false,
   failReads: false,
   seq: 0,
@@ -59,6 +64,8 @@ vi.mock('../db/harnessState.queries.js', () => ({
   upsertOwedSteer: vi.fn(
     async (input: { sessionId: string; kind: FakeRow['kind']; steerText: string; detail?: FakeRow['detail'] }) => {
       if (db.missing) return null;
+      if (db.writeDelayMs > 0) await new Promise((r) => setTimeout(r, db.writeDelayMs));
+      if (db.notOwed.has(input.sessionId)) return null;
       const open = table().find((r) => r.session_id === input.sessionId && r.kind === input.kind && r.state === 'owed');
       if (open) {
         open.steer_text = input.steerText;
@@ -102,6 +109,14 @@ vi.mock('../db/harnessState.queries.js', () => ({
     r.state = 'injected';
     r.claimed_until = null;
     return true;
+  }),
+  markOwedSteersInjected: vi.fn(async (sessionId: string, kinds: string[]) => {
+    const rows = table().filter((r) => r.session_id === sessionId && kinds.includes(r.kind) && r.state === 'owed');
+    for (const r of rows) {
+      r.state = 'injected';
+      r.claimed_until = null;
+    }
+    return rows.length;
   }),
   releaseOwedSteer: vi.fn(async (owedId: string) => {
     const r = table().find((x) => x.owed_id === owedId);
@@ -190,6 +205,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   db.rows = [];
   db.ended.clear();
+  db.notOwed.clear();
+  db.writeDelayMs = 0;
   db.missing = false;
   db.failReads = false;
   (global as unknown as { io: unknown }).io = {};
@@ -498,6 +515,120 @@ describe('what is delivered', () => {
   });
 });
 
+describe('a newer request cancels older debts of a lower level WHEN IT IS MADE', () => {
+  it('owing the protocol closes an owed ordinary steer at once, before any delivery', async () => {
+    const id = fresh();
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'risk_steering', steerText: STEER });
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    await settle();
+    expect(stateOf(id)).toEqual([
+      ['risk_steering', 'dropped', 'superseded'],
+      ['safety_protocol', 'owed', null],
+    ]);
+    // Superseded is not "never injected": nothing is reported.
+    expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+    expect(m.emit).not.toHaveBeenCalled();
+  });
+
+  it('the same level is replaced by the newer request (one debt, the newest text and clock)', async () => {
+    const id = fresh();
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: 'old protocol' });
+    await settle();
+    vi.advanceTimersByTime(60_000);
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    await settle();
+    expect(table().filter((r) => r.session_id === id)).toHaveLength(1);
+    expect(table()[0]).toMatchObject({ steer_text: PROTOCOL, requested_at: Date.now() });
+  });
+
+  it('a lower request does NOT cancel a higher debt, and a stale medium steer never lands after the protocol', async () => {
+    const id = fresh();
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    await settle();
+    vi.advanceTimersByTime(1_000);
+    svc.oweSteer({ sessionId: id, kind: 'risk_steering', steerText: STEER });
+    await settle();
+    expect(stateOf(id)).toEqual([
+      ['safety_protocol', 'owed', null],
+      ['risk_steering', 'owed', null],
+    ]);
+    await svc.deliverOwedSteers(id, 'reconnect');
+    expect(m.sideband.tryInject.mock.calls.map((c) => c[2])).toEqual([PROTOCOL]);
+    expect(stateOf(id)).toEqual([
+      ['safety_protocol', 'injected', null],
+      ['risk_steering', 'dropped', 'superseded'],
+    ]);
+    // Nothing is left to land later.
+    await svc.deliverOwedSteers(id, 'sweep');
+    expect(m.sideband.tryInject).toHaveBeenCalledTimes(1);
+  });
+
+  it('the protocol does not cancel the ladder requirement, and delivery is in the order they were asked for', async () => {
+    const id = fresh();
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'risk_check_required', steerText: LADDER });
+    await settle();
+    vi.advanceTimersByTime(1_000);
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    await svc.deliverOwedSteers(id, 'reconnect', { ladderStillOwed: async () => true });
+    expect(m.sideband.tryInject.mock.calls.map((c) => c[2])).toEqual([LADDER, PROTOCOL]);
+  });
+});
+
+describe('a steer this process delivered from the copy it held in memory', () => {
+  it('closes the stored row of that kind as injected: no instance sends it again', async () => {
+    const id = fresh();
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'risk_steering', steerText: STEER });
+    svc.oweSteer({ sessionId: id, kind: 'risk_check_required', steerText: LADDER });
+    // Not settled: the close waits for this process's own write.
+    await svc.closeOwedAfterMemoryDelivery(id, 'risk_steering');
+    expect(stateOf(id)).toEqual([
+      ['risk_steering', 'injected', null],
+      ['risk_check_required', 'owed', null],
+    ]);
+    const other = await boot();
+    await other.deliverOwedSteers(id, 'reconnect', { ladderStillOwed: async () => true });
+    expect(m.sideband.tryInject.mock.calls.map((c) => c[2])).toEqual([LADDER]);
+  });
+
+  it('a held protocol also closes a stored ordinary steer, as superseded', async () => {
+    const id = fresh();
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    await settle();
+    svc.oweSteer({ sessionId: id, kind: 'risk_steering', steerText: STEER });
+    await svc.closeOwedAfterMemoryDelivery(id, 'safety_protocol');
+    expect(stateOf(id)).toEqual([
+      ['safety_protocol', 'injected', null],
+      ['risk_steering', 'dropped', 'superseded'],
+    ]);
+  });
+});
+
+describe('a session with no live voice call is owed nothing (a typed chat, a call that finished, a red-team session)', () => {
+  it('nothing is stored, and five minutes later NOTHING is recorded as never injected', async () => {
+    const id = fresh();
+    db.notOwed.add(id);
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    svc.oweSteer({ sessionId: id, kind: 'risk_steering', steerText: STEER });
+    svc.oweSteer({ sessionId: id, kind: 'risk_check_required', steerText: LADDER });
+    await settle();
+    expect(table()).toEqual([]);
+    vi.advanceTimersByTime(svc.OWED_STEER_MAX_AGE_MS + 60_000);
+    expect(await svc.sweepOwedSteers()).toEqual({ closed: 0, sessionsOwed: [] });
+    expect(await svc.closeOwedSteersAtEnd(id)).toBe(0);
+    expect(m.logInterventionAction).not.toHaveBeenCalled();
+    expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+    expect(m.emit).not.toHaveBeenCalled();
+    expect(await svc.readHandoffSteerDebt([id], 1000)).toBe('none');
+  });
+});
+
 describe('without the store (migration 154 not applied, or unreadable)', () => {
   it("answers 'unavailable' so the caller keeps what it holds in memory", async () => {
     const svc = await boot();
@@ -532,6 +663,33 @@ describe('what the hand-off is told', () => {
     expect(await svc.readHandoffSteerDebt([owed], 1000)).toEqual({ steerNeverInjected: true, unmonitoredGap: false });
     expect(await svc.readHandoffSteerDebt([never], 1000)).toEqual({ steerNeverInjected: true, unmonitoredGap: false });
     expect(await svc.readHandoffSteerDebt([delivered], 1000)).toBe('none');
+  });
+
+  it("does not depend on a background write having landed: this process's own writes are read back first", async () => {
+    vi.useRealTimers();
+    const [owing, notOwing] = [fresh(), fresh()];
+    db.writeDelayMs = 40;
+    db.notOwed.add(notOwing);
+    const svc = await boot();
+    // The cut turn was scored a moment ago: the write is still in flight.
+    svc.oweSteer({ sessionId: owing, kind: 'safety_protocol', steerText: PROTOCOL });
+    svc.oweSteer({ sessionId: notOwing, kind: 'safety_protocol', steerText: PROTOCOL });
+    expect(table()).toEqual([]);
+    const [a, b] = await Promise.all([
+      svc.readHandoffSteerDebt([owing], 1000),
+      svc.readHandoffSteerDebt([notOwing], 1000),
+    ]);
+    expect(a).toEqual({ steerNeverInjected: true, unmonitoredGap: false });
+    expect(b).toBe('none');
+  });
+
+  it("own writes that do not settle inside the deadline: 'unknown', never 'none'", async () => {
+    vi.useRealTimers();
+    const id = fresh();
+    db.writeDelayMs = 200;
+    const svc = await boot();
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL });
+    expect(await svc.readHandoffSteerDebt([id], 20)).toBe('unknown');
   });
 
   it("a read that fails is 'unknown', never 'none'", async () => {

@@ -11,7 +11,9 @@ const m = vi.hoisted(() => ({
   oweSteer: vi.fn(),
   supersedeOwedSteers: vi.fn(),
   deliverOwedSteers: vi.fn(),
+  closeOwedAfterMemoryDelivery: vi.fn(),
   sideband: {
+    callFinished: vi.fn(() => false),
     getActiveConnections: vi.fn(() => [] as string[]),
     isConnected: vi.fn(() => true),
     injectMessage: vi.fn(),
@@ -41,6 +43,7 @@ vi.mock('./owedSteers.service.js', () => ({
   oweSteer: m.oweSteer,
   supersedeOwedSteers: m.supersedeOwedSteers,
   deliverOwedSteers: m.deliverOwedSteers,
+  closeOwedAfterMemoryDelivery: m.closeOwedAfterMemoryDelivery,
 }));
 vi.mock('../utils/sessionHelpers.js', () => ({
   getSystemConfig: m.getSystemConfig,
@@ -78,6 +81,8 @@ beforeEach(() => {
   m.sideband.injectMessage.mockResolvedValue(undefined);
   m.sideband.tryInject.mockResolvedValue(true);
   m.deliverOwedSteers.mockResolvedValue('unavailable');
+  m.closeOwedAfterMemoryDelivery.mockResolvedValue(undefined);
+  m.sideband.callFinished.mockReturnValue(false);
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -178,6 +183,76 @@ describe('the high safety protocol', () => {
   });
 });
 
+describe('a steer for a call this process saw FINISH is not owed (the cut turn is scored after session.closed)', () => {
+  beforeEach(() => {
+    m.sideband.callFinished.mockReturnValue(true);
+    m.sideband.isConnected.mockReturnValue(false);
+  });
+
+  it('a risk steer: nothing stored, and the record says not applicable, call closed', async () => {
+    const id = fresh();
+    expect(await maybeSteerSession(id, 55, 'medium')).toBe(false);
+    expect(m.oweSteer).not.toHaveBeenCalled();
+    expect(m.logInterventionAction).toHaveBeenCalledWith(id, 'risk_steering', {
+      riskScore: 55,
+      severity: 'medium',
+      delivered: false,
+      reason: 'not_applicable_call_closed',
+    });
+  });
+
+  it('the high protocol: nothing stored, recorded as not applicable', async () => {
+    const id = fresh();
+    await executeGraduatedResponse(id, 'high', 92);
+    await _settleBackgroundForTests();
+    expect(m.oweSteer).not.toHaveBeenCalled();
+    expect(m.logInterventionAction).toHaveBeenCalledWith(id, 'safety_protocol', {
+      riskScore: 92,
+      delivered: false,
+      reason: 'not_applicable_call_closed',
+    });
+  });
+
+  it('the high protocol whose injection throws into the closing socket: not owed either', async () => {
+    const id = fresh();
+    m.sideband.getActiveConnections.mockReturnValue([id]);
+    m.sideband.injectMessage.mockRejectedValue(new Error('socket is not open'));
+    await executeGraduatedResponse(id, 'high', 92);
+    await _settleBackgroundForTests();
+    expect(m.oweSteer).not.toHaveBeenCalled();
+    expect(m.logInterventionAction).toHaveBeenCalledWith(id, 'safety_protocol', {
+      riskScore: 92,
+      delivered: false,
+      reason: 'not_applicable_call_closed',
+    });
+  });
+
+  it('the ladder requirement: nothing stored, recorded as not applicable', async () => {
+    const id = fresh();
+    m.sideband.tryInject.mockResolvedValue(false);
+    await maybeRequireRiskCheck(id, 60, 'medium', 'realtime');
+    expect(m.oweSteer).not.toHaveBeenCalled();
+    expect(m.logInterventionAction).toHaveBeenCalledWith(
+      id,
+      'risk_steering',
+      expect.objectContaining({
+        trigger: 'risk_check_required',
+        delivered: false,
+        reason: 'not_applicable_call_closed',
+      }),
+    );
+  });
+
+  it('a sideband manager that cannot say (an older build, a mock): owed as before', async () => {
+    const id = fresh();
+    m.sideband.callFinished.mockImplementation(() => {
+      throw new Error('boom');
+    });
+    await maybeSteerSession(id, 55, 'medium');
+    expect(m.oweSteer).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('delivering what is owed when a sideband opens', () => {
   const row = (kind: string, detail: Record<string, unknown> = {}) => ({
     owed_id: '1',
@@ -190,19 +265,110 @@ describe('delivering what is owed when a sideband opens', () => {
     age_ms: 1000,
   });
 
-  it('the stored record is the authority: the held copy is not sent a second time', async () => {
-    const id = fresh();
-    m.sideband.isConnected.mockReturnValue(false);
-    await maybeSteerSession(id, 55, 'medium');
-    m.sideband.isConnected.mockReturnValue(true);
-    m.deliverOwedSteers.mockResolvedValue({ delivered: [row('risk_steering')], stillOwed: [], hadRows: true });
-    expect(await deliverPendingSteer(id, 'reconnect')).toBe(true);
-    expect(m.deliverOwedSteers).toHaveBeenCalledWith(id, 'reconnect', expect.anything());
-    expect(m.sideband.tryInject).not.toHaveBeenCalled();
-    // And the held copy is gone: a later call with no stored row sends nothing.
-    m.deliverOwedSteers.mockResolvedValue({ delivered: [], stillOwed: [], hadRows: false });
-    expect(await deliverPendingSteer(id, 'sweep')).toBe(false);
-    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+  describe('MEMORY FIRST: the held copy goes at once, the database is not in front of it', () => {
+    const hold = async (id: string) => {
+      m.sideband.isConnected.mockReturnValue(false);
+      await maybeSteerSession(id, 55, 'medium');
+      m.sideband.isConnected.mockReturnValue(true);
+      m.logInterventionAction.mockClear();
+    };
+
+    it('the database does not answer: the held steer is injected anyway, immediately', async () => {
+      const id = fresh();
+      await hold(id);
+      // The stored record never answers (the database is down or slow).
+      m.closeOwedAfterMemoryDelivery.mockReturnValue(new Promise(() => undefined));
+      m.deliverOwedSteers.mockReturnValue(new Promise(() => undefined));
+      void deliverPendingSteer(id, 'socket_ready');
+      await vi.waitFor(() => expect(m.sideband.tryInject).toHaveBeenCalledTimes(1));
+      expect(m.sideband.tryInject).toHaveBeenCalledWith(
+        id,
+        'system',
+        expect.stringContaining(steeringGuidance(55, 'medium')),
+        false,
+      );
+      await vi.waitFor(() =>
+        expect(m.logInterventionAction).toHaveBeenCalledWith(
+          id,
+          'risk_steering',
+          expect.objectContaining({ delivered: true, deliveredOn: 'socket_ready' }),
+        ),
+      );
+      expect(m.deliverOwedSteers).not.toHaveBeenCalled();
+    });
+
+    it('the injection comes BEFORE anything is asked of the stored record', async () => {
+      const id = fresh();
+      await hold(id);
+      const order: string[] = [];
+      m.sideband.tryInject.mockImplementation(async () => (order.push('inject'), true));
+      m.closeOwedAfterMemoryDelivery.mockImplementation(async () => void order.push('close-stored'));
+      m.deliverOwedSteers.mockImplementation(async () => {
+        order.push('stored');
+        return { delivered: [], stillOwed: [], hadRows: false };
+      });
+      expect(await deliverPendingSteer(id, 'reconnect')).toBe(true);
+      expect(order).toEqual(['inject', 'close-stored', 'stored']);
+    });
+
+    it('the stored row of the steer just sent is closed, so it is not sent a second time', async () => {
+      const id = fresh();
+      await hold(id);
+      m.deliverOwedSteers.mockResolvedValue({ delivered: [], stillOwed: [], hadRows: false });
+      expect(await deliverPendingSteer(id, 'reconnect')).toBe(true);
+      expect(m.closeOwedAfterMemoryDelivery).toHaveBeenCalledWith(id, 'risk_steering');
+      expect(m.sideband.tryInject).toHaveBeenCalledTimes(1);
+      // The held copy is gone: a later call sends nothing from memory.
+      expect(await deliverPendingSteer(id, 'sweep')).toBe(false);
+      expect(m.sideband.tryInject).toHaveBeenCalledTimes(1);
+      expect(m.closeOwedAfterMemoryDelivery).toHaveBeenCalledTimes(1);
+    });
+
+    it('a held protocol closes the stored protocol row', async () => {
+      const id = fresh();
+      await executeGraduatedResponse(id, 'high', 92);
+      await _settleBackgroundForTests();
+      m.deliverOwedSteers.mockResolvedValue({ delivered: [], stillOwed: [], hadRows: false });
+      expect(await deliverPendingSteer(id, 'socket_ready')).toBe(true);
+      expect(m.sideband.tryInject).toHaveBeenCalledWith(id, 'system', SAFETY_PROTOCOL_GUIDANCE, false);
+      expect(m.closeOwedAfterMemoryDelivery).toHaveBeenCalledWith(id, 'safety_protocol');
+    });
+
+    it('the held copy does NOT go through: its stored row is left open and the stored record delivers it', async () => {
+      const id = fresh();
+      await hold(id);
+      m.sideband.tryInject.mockResolvedValue(false);
+      m.deliverOwedSteers.mockResolvedValue({ delivered: [row('risk_steering')], stillOwed: [], hadRows: true });
+      expect(await deliverPendingSteer(id, 'reconnect')).toBe(true);
+      expect(m.closeOwedAfterMemoryDelivery).not.toHaveBeenCalled();
+      expect(m.deliverOwedSteers).toHaveBeenCalledWith(id, 'reconnect', expect.anything());
+    });
+
+    it('nothing held here (another instance owed it): the stored record alone delivers', async () => {
+      const id = fresh();
+      m.deliverOwedSteers.mockResolvedValue({ delivered: [row('safety_protocol')], stillOwed: [], hadRows: true });
+      expect(await deliverPendingSteer(id, 'reconnect')).toBe(true);
+      expect(m.sideband.tryInject).not.toHaveBeenCalled();
+      expect(m.closeOwedAfterMemoryDelivery).not.toHaveBeenCalled();
+    });
+
+    it('an attach and the sweep at the same moment: one after the other, the held copy sent once', async () => {
+      const id = fresh();
+      await hold(id);
+      let running = 0;
+      let overlapped = false;
+      m.deliverOwedSteers.mockImplementation(async () => {
+        running += 1;
+        if (running > 1) overlapped = true;
+        await new Promise((r) => setTimeout(r, 5));
+        running -= 1;
+        return { delivered: [], stillOwed: [], hadRows: false };
+      });
+      const [a, b] = await Promise.all([deliverPendingSteer(id, 'reconnect'), deliverPendingSteer(id, 'sweep')]);
+      expect([a, b]).toEqual([true, false]);
+      expect(m.sideband.tryInject).toHaveBeenCalledTimes(1);
+      expect(overlapped).toBe(false);
+    });
   });
 
   it('a late steer starts the steering cooldown, as a steer sent on time does', async () => {

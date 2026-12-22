@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const m = vi.hoisted(() => ({
   beatSidebandWatch: vi.fn(),
   claimUnmonitored: vi.fn(),
+  markSidebandWatchClosed: vi.fn(),
   getGapCandidates: vi.fn(),
   getUnmonitoredNow: vi.fn(),
   sweepOwedSteers: vi.fn(),
@@ -25,6 +26,7 @@ const m = vi.hoisted(() => ({
 vi.mock('../db/harnessState.queries.js', () => ({
   beatSidebandWatch: m.beatSidebandWatch,
   claimUnmonitored: m.claimUnmonitored,
+  markSidebandWatchClosed: m.markSidebandWatchClosed,
   getGapCandidates: m.getGapCandidates,
   getUnmonitoredNow: m.getUnmonitoredNow,
 }));
@@ -43,6 +45,10 @@ vi.mock('../utils/adminBroadcast.js', () => ({
 import {
   runSidebandGapWatch,
   declareUnmonitored,
+  noteSidebandAttached,
+  noteSidebandCallOver,
+  startSidebandGapWatch,
+  stopSidebandGapWatch,
   SIDEBAND_UNMONITORED_AFTER_MS,
   SIDEBAND_BEAT_MS,
 } from './sidebandGapWatch.service.js';
@@ -57,7 +63,6 @@ const candidate = (over: Partial<GapCandidate> = {}): GapCandidate => ({
   gap_ms: 41_000,
   risk_on_record: true,
   steer_owed: false,
-  not_a_participant: false,
   ...over,
 });
 const enforce = (on: boolean) => _forceHarnessStateSwitchForTests(SIDEBAND_GAP_ENFORCEMENT_CONFIG_KEY, on);
@@ -69,6 +74,7 @@ beforeEach(() => {
   (global as unknown as { io: unknown }).io = {};
   m.beatSidebandWatch.mockResolvedValue([]);
   m.claimUnmonitored.mockResolvedValue({ gapMs: 41_000 });
+  m.markSidebandWatchClosed.mockResolvedValue(true);
   m.getGapCandidates.mockResolvedValue([]);
   m.getUnmonitoredNow.mockResolvedValue({ sessions: 0, longestGapMs: 0, since: null });
   m.sweepOwedSteers.mockResolvedValue({ closed: 0, sessionsOwed: [] });
@@ -134,13 +140,6 @@ describe('switch ON: the session is treated as unmonitored', () => {
       'sess_gap_1',
       'no monitoring connection for 41 s on a session with risk on record',
     );
-  });
-
-  it('a demo, sandbox or red-team harness session is recorded and NEVER ended or paged', async () => {
-    expect(await declareUnmonitored(candidate({ not_a_participant: true }), sideband)).toBe(true);
-    expect(m.claimUnmonitored).toHaveBeenCalledWith(expect.objectContaining({ enforced: false }));
-    expect(m.noteIntegrityEvent).toHaveBeenCalledTimes(1);
-    expect(m.sideband.endUnmonitoredSession).not.toHaveBeenCalled();
   });
 });
 
@@ -219,6 +218,42 @@ describe('one pass', () => {
     m.getGapCandidates.mockResolvedValue(null);
     m.getUnmonitoredNow.mockResolvedValue(null);
     await expect(runSidebandGapWatch({ judge: true })).resolves.toMatchObject({ declared: 0 });
+  });
+});
+
+describe('what the sideband manager tells the watch', () => {
+  afterEach(() => stopSidebandGapWatch());
+
+  it('an attach beats at once, as an ATTACH (it re-opens a row closed by an earlier call)', async () => {
+    startSidebandGapWatch();
+    noteSidebandAttached('s-attach');
+    expect(m.beatSidebandWatch).toHaveBeenCalledWith(['s-attach'], expect.any(String), { attach: true });
+  });
+
+  it('a finished call is marked closed, with why', async () => {
+    startSidebandGapWatch();
+    noteSidebandCallOver('s-over', 'vendor_closed');
+    expect(m.markSidebandWatchClosed).toHaveBeenCalledWith('s-over', 'vendor_closed');
+  });
+
+  it('the periodic beat is NOT an attach: it cannot bring a finished call back', async () => {
+    m.sideband.getActiveConnections.mockReturnValue(['a']);
+    await runSidebandGapWatch({ judge: false });
+    expect(m.beatSidebandWatch.mock.calls[0]).toHaveLength(2);
+  });
+
+  it('a process that does not run the watch (the red-team harness child, a unit test) writes nothing', async () => {
+    noteSidebandAttached('s-harness');
+    noteSidebandCallOver('s-harness', 'socket_closed');
+    expect(m.beatSidebandWatch).not.toHaveBeenCalled();
+    expect(m.markSidebandWatchClosed).not.toHaveBeenCalled();
+  });
+
+  it('a close that cannot be written throws nothing', async () => {
+    startSidebandGapWatch();
+    m.markSidebandWatchClosed.mockRejectedValue(new Error('db down'));
+    expect(() => noteSidebandCallOver('s-over-2', 'socket_closed')).not.toThrow();
+    await Promise.resolve();
   });
 });
 

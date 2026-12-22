@@ -21,6 +21,16 @@
 //      attached is failed closed where it always was, sidebandManager
 //      failClosedUnmonitored). Only GPT-Live sidebands beat: a Grok voice
 //      call runs through this server, so it cannot go on without it;
+//   1b. the server has NOT seen its vendor call finish. A call that ended
+//      (the participant closed the tab or pressed End, the vendor closed or
+//      cut it, the server ended it) is marked closed by the sideband manager
+//      (noteSidebandCallOver, sideband_watch.closed_at) and is never judged,
+//      however long its therapy session row stays active. What is judged is
+//      a sideband that was LOST (an abnormal close with no session.closed)
+//      or whose state nobody saw (the process holding it died): a call the
+//      vendor may still consider live;
+//   1c. it is a participant's session: a demo, sandbox or red-team session
+//      is never given a heartbeat and never judged;
 //   2. no instance has held its sideband open for SIDEBAND_UNMONITORED_AFTER_MS
 //      (30 seconds; longer than the manager's own reconnect attempts take);
 //   3. it has medium or high risk on record (the flag, or a scored turn), or
@@ -74,6 +84,7 @@ import { sweepOwedSteers } from './owedSteers.service.js';
 import {
   beatSidebandWatch,
   claimUnmonitored,
+  markSidebandWatchClosed,
   getGapCandidates,
   getUnmonitoredNow,
   type GapCandidate,
@@ -131,9 +142,10 @@ export async function declareUnmonitored(candidate: GapCandidate, sideband: Side
     // This instance holds it open: its beat is late, the session is not unmonitored.
     if (sideband.isConnected(sessionId)) return false;
     const basis = candidate.risk_on_record ? 'risk_on_record' : 'steer_owed';
-    // Answered from memory. Never for a demo, sandbox or harness session:
-    // those must not reach the real pager (the guard of getOpenPageRetries).
-    const enforce = sidebandGapEnforcementOn() && !candidate.not_a_participant;
+    // Answered from memory. A demo, sandbox or red-team session is never a
+    // candidate (getGapCandidates leaves them out, the guard of
+    // getOpenPageRetries), so none reaches the pager or a staff alert here.
+    const enforce = sidebandGapEnforcementOn();
     const claimed = await claimUnmonitored({
       sessionId,
       afterSeconds: SIDEBAND_UNMONITORED_AFTER_MS / 1000,
@@ -256,8 +268,11 @@ export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promi
  * background; never throws.
  */
 export function noteSidebandAttached(sessionId: string): void {
-  if (process.env.VITEST && timer === null) return;
-  void beatSidebandWatch([sessionId], INSTANCE)
+  // Only a process that runs the watch beats. The red-team harness's child
+  // server and a unit test do not start it, so they never write a heartbeat
+  // another server on the same database would then judge.
+  if (timer === null) return;
+  void beatSidebandWatch([sessionId], INSTANCE, { attach: true })
     .then((recovered) => {
       for (const r of recovered ?? []) {
         log.warn(
@@ -266,6 +281,21 @@ export function noteSidebandAttached(sessionId: string): void {
       }
     })
     .catch((err: unknown) => log.error({ err }, '[gap-watch] beat on attach failed'));
+}
+
+/**
+ * This instance saw the session's vendor call FINISH (the vendor closed it,
+ * the socket closed normally, or the server ended the call): the watch row
+ * is closed, so no instance judges it as a gap while the therapy session row
+ * is still active (a participant who closed the tab), an open declaration on
+ * it is resolved, and no steer is owed to it from now on. In the background;
+ * never throws.
+ */
+export function noteSidebandCallOver(sessionId: string, reason: string): void {
+  if (timer === null) return;
+  void markSidebandWatchClosed(sessionId, reason).catch((err: unknown) =>
+    log.error({ err }, '[gap-watch] could not mark the call as finished'),
+  );
 }
 
 /** Start the watch: one pass every SIDEBAND_BEAT_MS. Idempotent; the timer

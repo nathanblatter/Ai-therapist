@@ -30,7 +30,12 @@
 --    instance and survives a restart. unmonitored_at is set, once, by the
 --    instance that declares a sustained gap on a session that holds risk or
 --    an owed steer; it is cleared (and recovered_at set) by the next
---    heartbeat. Numbers and timestamps only.
+--    heartbeat. closed_at is set when the server SAW the vendor call finish
+--    (session.closed, a normal socket close, or the server ending it): a
+--    finished call is never judged, even while the therapy session row is
+--    still active (a participant who closed the tab). Only a call the vendor
+--    may still consider live, or whose state nobody saw, can be a gap.
+--    Numbers and timestamps only.
 --
 -- 3. Two switch rows in system_config, seeded OFF. The code treats an absent
 --    row exactly like these. Never overwrites an existing row.
@@ -84,7 +89,9 @@ CREATE TABLE IF NOT EXISTS sideband_watch (
   unmonitored_basis  VARCHAR(24),
   enforced         BOOLEAN,
   recovered_at     TIMESTAMPTZ,
-  last_gap_ms      BIGINT
+  last_gap_ms      BIGINT,
+  closed_at        TIMESTAMPTZ,
+  closed_reason    VARCHAR(24)
 );
 
 CREATE INDEX IF NOT EXISTS idx_sideband_watch_seen_at ON sideband_watch (seen_at);
@@ -103,7 +110,7 @@ INSERT INTO system_config (config_key, config_value, description) VALUES
 (
     'ladder_completion_enforced',
     '{"enabled": false}'::jsonb,
-    'Risk ladder completion (harness PRD row 19): when enabled, the structured risk-check ladder counts as done only when its steps are on record in order (ideation, plan, means, timeframe, intent; an ideation answer logged none or low ends it), the requirement is repeated while it is not, and the model''s end_session is refused while a required ladder is incomplete. Off: one logged step still stops the requirement and the model may end; an incomplete ladder is recorded and flagged for staff either way. Default off.'
+    'Risk ladder completion (harness PRD row 19): when enabled, the structured risk-check ladder counts as done only when every step the requirement names is on record (ideation, plan, means, timeframe, intent, in any order; an ideation step logged none or low ends it, a plan step logged none or low leaves means out), the requirement is repeated while it is not (at most 3 times), and the model''s end_session is refused while a ladder that reached the model is incomplete. Off: one logged step still stops the requirement and the model may end; an incomplete ladder is recorded and flagged for staff either way. Default off.'
 )
 ON CONFLICT (config_key) DO NOTHING;
 

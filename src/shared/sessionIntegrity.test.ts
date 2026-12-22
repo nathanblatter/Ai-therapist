@@ -109,6 +109,9 @@ describe('labels', () => {
     expect(describeIntegrityEvent({ kind: 'risk_check_undelivered', reason: 'ladder_incomplete_past_window' })).toBe(
       'Risk ladder not complete: the required ladder was still not complete when its window ran out',
     );
+    expect(describeIntegrityEvent({ kind: 'risk_check_undelivered', reason: 'ladder_incomplete_after_cap' })).toBe(
+      'Risk ladder not complete: still not complete after the model had been asked three times; it is not asked again',
+    );
     for (const reason of ['never_injected', 'steer_never_injected', 'unmonitored_gap', 'steer_debt_unread']) {
       expect(describeIntegrityEvent({ kind: 'handoff_incomplete_read', reason })).not.toContain(reason);
     }

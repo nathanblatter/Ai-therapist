@@ -333,12 +333,16 @@ export class ToolRegistry {
    * The risk ladder (harness PRD row 19; system_config
    * ladder_completion_enforced, services/harnessStateSwitches.ts, off by
    * default and answered from memory). With it on, a session in which the
-   * crisis pipeline REQUIRED the structured risk check and whose ladder is
+   * crisis pipeline's ladder requirement REACHED the model and whose ladder is
    * not complete on record (utils/riskLadder.ts) is guarded too, whether or
    * not it is crisis-flagged: the same grants, the same participant-request
-   * rule and the same refusal apply (basis `ladder_incomplete`). A ladder
-   * state that cannot be read is not "complete": the end is refused (basis
-   * `ladder_unknown`). With the switch off nothing here is read or changed.
+   * rule and the same refusal apply (basis `ladder_incomplete`). Only a
+   * requirement recorded as DELIVERED to the model counts: one that never
+   * reached it is a delivery failure, not a ladder the model skipped. A
+   * ladder state that cannot be read refuses the end (basis `ladder_unknown`)
+   * only when this process has reason to believe a ladder is owed
+   * (utils/ladderRequirementMemory); otherwise the end goes through as
+   * before. With the switch off nothing here is read or changed.
    */
   private async refuseCrisisEnd(
     sessionId: string,
@@ -386,8 +390,18 @@ export class ToolRegistry {
           ladderNext = ladder.judgement.next;
         }
       } catch (err) {
-        console.error('[end_session] ladder state lookup failed; treating the ladder as not complete:', err);
-        basis = 'ladder_unknown';
+        // The ladder cannot be read. That refuses the end ONLY when this
+        // process has reason to believe the session owes a ladder (it saw a
+        // requirement reach the model, or an earlier read here found one
+        // owed: utils/ladderRequirementMemory). A session of which nothing of
+        // the kind is known, a calm one included, ends as it always did.
+        const { ladderOwedHere } = await import('../utils/ladderRequirementMemory.js');
+        if (ladderOwedHere(sessionId)) {
+          console.error('[end_session] ladder state lookup failed for a session known to owe a ladder; refusing:', err);
+          basis = 'ladder_unknown';
+        } else {
+          console.error('[end_session] ladder state lookup failed; no ladder is known to be owed, not refusing:', err);
+        }
       }
     }
     if (basis === null) return null;

@@ -9,9 +9,9 @@
 //     (services/textHandoff.service.ts). Off: recorded and alerted only.
 //
 //   system_config.ladder_completion_enforced = {"enabled": true}
-//     The risk ladder is done only when its steps are on record in order
-//     (utils/riskLadder.ts): the requirement repeats while it is not, and the
-//     end_session guard refuses the model's end (crisisIntervention.service
+//     The risk ladder is done only when every step owed is on record
+//     (utils/riskLadder.ts): the requirement repeats while it is not (at most
+//     3 times), and the end_session guard refuses the model's end (crisisIntervention.service
 //     maybeRequireRiskCheck, toolRegistry.service refuseCrisisEnd). Off: one
 //     step stops the requirement and the model may end, as before.
 //

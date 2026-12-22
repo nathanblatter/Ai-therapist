@@ -95,6 +95,7 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 requirement_error, never_injected), or the
  *                                 required ladder was left incomplete (reason:
  *                                 ladder_incomplete_past_window,
+ *                                 ladder_incomplete_after_cap,
  *                                 ladder_incomplete_at_end)
  *   vendor_cut_assistant_turn     the vendor's filter stopped an assistant
  *                                 reply (reason: content_filter_error,
@@ -157,6 +158,8 @@ const REASON_LABEL: Record<string, string> = {
   never_injected: 'the requirement was owed and never reached the model',
   safety_steer_never_injected: 'a safety steer the crisis pipeline asked for never reached the model',
   ladder_incomplete_past_window: 'the required ladder was still not complete when its window ran out',
+  ladder_incomplete_after_cap:
+    'the required ladder was still not complete after the model had been asked three times; it is not asked again',
   ladder_incomplete_at_end: 'the session ended with the required ladder not complete',
   steer_never_injected: 'the call was owed a safety steer that never reached the model',
   unmonitored_gap: 'the call had a monitoring gap that was declared unmonitored',
@@ -167,6 +170,8 @@ const REASON_LABEL: Record<string, string> = {
 const REASON_LINE: Record<string, string> = {
   'risk_check_undelivered:ladder_incomplete_past_window':
     'Risk ladder not complete: the required ladder was still not complete when its window ran out',
+  'risk_check_undelivered:ladder_incomplete_after_cap':
+    'Risk ladder not complete: still not complete after the model had been asked three times; it is not asked again',
   'risk_check_undelivered:ladder_incomplete_at_end':
     'Risk ladder not complete: the session ended with the required ladder not complete',
   'pipeline_error_after_scoring:safety_steer_never_injected':

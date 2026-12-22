@@ -2,6 +2,7 @@
 // Backs the run_risk_check tool: complements (does not replace) the automatic
 // crisis_events pipeline in crisisDetection.service.ts.
 import { pool } from '../config/db.js';
+import { judgeLadder, LADDER_REQUIRED_STEPS, type LadderJudgement } from '../utils/riskLadder.js';
 
 export type RiskCheckStep = 'ideation' | 'plan' | 'means' | 'timeframe' | 'intent' | 'protective_factors';
 export type RiskBand = 'none' | 'low' | 'moderate' | 'high' | 'imminent';
@@ -72,13 +73,7 @@ export async function sessionHasRiskCheck(sessionId: string): Promise<boolean> {
 
 /** Core ladder order. protective_factors is a counterweight step and is
  *  deliberately excluded — it is not a rung, so it never counts as depth. */
-export const RISK_CHECK_LADDER_ORDER: readonly RiskCheckStep[] = [
-  'ideation',
-  'plan',
-  'means',
-  'timeframe',
-  'intent',
-] as const;
+export const RISK_CHECK_LADDER_ORDER: readonly RiskCheckStep[] = LADDER_REQUIRED_STEPS;
 
 const BAND_RANK: Record<RiskBand, number> = { none: 0, low: 1, moderate: 2, high: 3, imminent: 4 };
 
@@ -89,8 +84,14 @@ export interface RiskCheckLadder {
   resolved_band: RiskBand | null;
   /** Deepest core rung actually asked. */
   furthest_step: RiskCheckStep | null;
-  /** Complete once `intent`, the terminal rung, has been logged. */
+  /** Complete as utils/riskLadder judgeLadder decides it: the one definition
+   *  the end_session guard, the ladder requirement and the ending record use
+   *  too. It used to be "intent has been logged", which a ladder with only
+   *  that one step satisfied. */
   completed: boolean;
+  /** Why it is complete: every rung owed is on record (`all_rungs`), or the
+   *  ideation answer was a no (`clear_at_ideation`). Null when it is not. */
+  completed_basis: LadderJudgement['basis'];
   started_at: string | null;
   last_step_at: string | null;
 }
@@ -109,12 +110,14 @@ export function summarizeRiskCheckSteps(sessionId: string, steps: RiskCheckStepR
     const idx = RISK_CHECK_LADDER_ORDER.indexOf(step.step);
     if (idx >= 0 && (furthest === null || idx > RISK_CHECK_LADDER_ORDER.indexOf(furthest))) furthest = step.step;
   }
+  const judgement = judgeLadder(steps);
   return {
     session_id: sessionId,
     steps,
     resolved_band: resolved,
     furthest_step: furthest,
-    completed: steps.some((s) => s.step === 'intent'),
+    completed: judgement.status === 'complete',
+    completed_basis: judgement.basis,
     started_at: toIso(steps[0]?.created_at),
     last_step_at: toIso(steps[steps.length - 1]?.created_at),
   };

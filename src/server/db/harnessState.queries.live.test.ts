@@ -218,6 +218,68 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       vi.restoreAllMocks();
     });
 
+    it('a typed chat is owed nothing: its model got the guidance in its own request', async () => {
+      const chat = await session({ type: 'chat' });
+      await userTurn(chat);
+      expect(await owe(chat)).toBeNull();
+      expect(await owe(chat, 'risk_steering')).toBeNull();
+      expect(await owe(chat, 'risk_check_required')).toBeNull();
+      expect(await stored(chat)).toEqual([]);
+      // So the sweep has nothing to write a "never injected" record about.
+      expect((await hs.getSessionsWithOwedSteers())!.includes(chat)).toBe(false);
+      const swept = (await hs.dropStaleOwedSteers(0))!;
+      expect([...swept.ended, ...swept.expired].filter((r) => r.session_id === chat)).toEqual([]);
+      expect(await hs.getSteerDebt([chat])).toEqual({ owed: 0, neverInjected: 0, unmonitoredGap: false });
+    });
+
+    it('a session that has ended is owed nothing', async () => {
+      const ended = await session({ status: 'ended' });
+      expect(await owe(ended)).toBeNull();
+      expect(await stored(ended)).toEqual([]);
+    });
+
+    it('a demo, sandbox or red-team session is owed nothing (it keeps the in-memory hold)', async () => {
+      const all = [
+        await session({ owner: demoUserId }),
+        await session({ isDemo: true }),
+        await session({ owner: sandboxUserId }),
+        await session({ owner: harnessUserId }),
+        await session({ owner: null, id: `redteam_${tag}_owe` }),
+      ];
+      for (const s of all) {
+        expect(await owe(s)).toBeNull();
+        expect(await stored(s)).toEqual([]);
+      }
+    });
+
+    it('a call the server saw finish is owed nothing, though its session row is still active', async () => {
+      const s = await session();
+      await hs.beatSidebandWatch([s], 'a', { attach: true });
+      expect(await owe(s, 'risk_steering')).not.toBeNull();
+      await hs.markSidebandWatchClosed(s, 'vendor_closed');
+      expect(await owe(s)).toBeNull();
+      // And a call that finished before its first heartbeat.
+      const early = await session();
+      expect(await hs.markSidebandWatchClosed(early, 'socket_closed')).toBe(true);
+      expect(await owe(early)).toBeNull();
+      // A new attach is a live call again.
+      await hs.beatSidebandWatch([early], 'a', { attach: true });
+      expect(await owe(early)).not.toBeNull();
+    });
+
+    it('the copy a process delivered from memory closes the stored rows of those kinds as injected', async () => {
+      const s = await session();
+      await owe(s);
+      await owe(s, 'risk_check_required');
+      expect(await hs.markOwedSteersInjected(s, ['safety_protocol', 'risk_steering'])).toBe(1);
+      expect((await stored(s)).map((r) => [r.kind, r.state, r.resolved])).toEqual([
+        ['safety_protocol', 'injected', true],
+        ['risk_check_required', 'owed', false],
+      ]);
+      expect(await hs.markOwedSteersInjected(s, ['safety_protocol'])).toBe(0);
+      expect(await hs.markOwedSteersInjected(s, [])).toBe(0);
+    });
+
     it('the table refuses a kind, a state or an outcome it does not know, and a closed row with no outcome', async () => {
       const s = await session();
       const insert = (cols: string, vals: string) =>
@@ -325,6 +387,20 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(closed!.map((r) => [r.kind, r.session_id])).toEqual([['safety_protocol', s]]);
       expect((await stored(s))[0]).toMatchObject({ state: 'dropped', outcome_reason: 'call_ended', resolved: true });
       expect(await hs.dropOwedSteersOfEndedSession(s)).toEqual([]);
+    });
+
+    it('a call the server saw finish: its debts are closed as "call ended" while the session row is active', async () => {
+      const s = await session();
+      const other_ = await session();
+      await owe(s);
+      await owe(other_);
+      await hs.markSidebandWatchClosed(s, 'vendor_closed');
+      const closed = await hs.dropOwedSteersOfEndedSession(s);
+      expect(closed!.map((r) => r.kind)).toEqual(['safety_protocol']);
+      await owe(other_, 'risk_steering');
+      await hs.markSidebandWatchClosed(other_, 'socket_closed');
+      const swept = (await hs.dropStaleOwedSteers(300))!;
+      expect(swept.ended.filter((r) => r.session_id === other_)).toHaveLength(2);
     });
 
     it('only the kinds named are closed', async () => {
@@ -436,7 +512,6 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
           gap_ms: expect.any(Number),
           risk_on_record: true,
           steer_owed: false,
-          not_a_participant: false,
         },
       ]);
       expect(found[0].gap_ms).toBeGreaterThan(30_000);
@@ -478,25 +553,126 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(await candidates()).toEqual([]);
     });
 
-    it('a demo, sandbox or red-team harness session is marked as not a participant', async () => {
+    it('a demo, sandbox or red-team session is never given a heartbeat, never judged, never closed', async () => {
       const real = await session();
       const demoAccount = await session({ owner: demoUserId });
       const demoFlag = await session({ isDemo: true });
       const sandbox = await session({ owner: sandboxUserId });
       const harness = await session({ owner: harnessUserId });
       const ownerless = await session({ owner: null, id: `redteam_${tag}_x` });
-      const all = [real, demoAccount, demoFlag, sandbox, harness, ownerless];
+      // A typed chat is ended through the same code path: no row for it either.
+      const chat = await session({ type: 'chat' });
+      const all = [real, demoAccount, demoFlag, sandbox, harness, ownerless, chat];
       for (const s of all) await mediumScore(s);
+      await hs.beatSidebandWatch(all, 'a', { attach: true });
       await hs.beatSidebandWatch(all, 'a');
+      for (const s of all) await hs.markSidebandWatchClosed(s, 'socket_closed');
+      const rows = await q(`SELECT session_id FROM sideband_watch WHERE session_id = ANY($1::text[])`, [all]);
+      expect(rows.rows.map((r) => r.session_id)).toEqual([real]);
+      await q(`UPDATE sideband_watch SET closed_at = NULL WHERE session_id = $1`, [real]);
       for (const s of all) await lastSeen(s, 60);
-      const found = Object.fromEntries((await candidates()).map((c) => [c.session_id, c.not_a_participant]));
-      expect(found).toEqual({
-        [real]: false,
-        [demoAccount]: true,
-        [demoFlag]: true,
-        [sandbox]: true,
-        [harness]: true,
-        [ownerless]: true,
+      expect((await candidates()).map((c) => c.session_id)).toEqual([real]);
+    });
+
+    it('a row left behind for such a session (an older server) is still never a candidate', async () => {
+      const harness = await session({ owner: harnessUserId });
+      await mediumScore(harness);
+      await q(`INSERT INTO sideband_watch (session_id, seen_at) VALUES ($1, now() - interval '60 seconds')`, [harness]);
+      expect(await candidates()).toEqual([]);
+    });
+
+    describe('a call that FINISHED is not a gap (the therapy session row stays active until the abandon check)', () => {
+      const riskCall = async () => {
+        const s = await session();
+        await mediumScore(s);
+        await hs.beatSidebandWatch([s], 'a', { attach: true });
+        return s;
+      };
+      const watch = async (s: string) =>
+        (
+          await q(
+            `SELECT closed_at IS NOT NULL AS closed, closed_reason, unmonitored_at IS NOT NULL AS unmonitored
+               FROM sideband_watch WHERE session_id = $1`,
+            [s],
+          )
+        ).rows[0];
+
+      it.each([
+        ['the participant closed the tab (a normal socket close)', 'socket_closed'],
+        ['the call ended normally (the server ended it)', 'server_ended'],
+        ['the vendor closed the call', 'vendor_closed'],
+        ['the vendor cut the call for content', 'vendor_content_close'],
+      ])('%s: never a candidate, never declared, however old the heartbeat', async (_name, reason) => {
+        const s = await riskCall();
+        expect(await hs.markSidebandWatchClosed(s, reason)).toBe(true);
+        await lastSeen(s, 60);
+        expect(await candidates()).toEqual([]);
+        expect(
+          await hs.claimUnmonitored({ sessionId: s, afterSeconds: 30, basis: 'risk_on_record', enforced: true }),
+        ).toBeNull();
+        expect(await watch(s)).toEqual({ closed: true, closed_reason: reason, unmonitored: false });
+        await lastSeen(s, 600);
+        expect(await candidates()).toEqual([]);
+        expect((await hs.getSteerDebt([s]))!.unmonitoredGap).toBe(false);
+      });
+
+      it('REAL sideband loss (nothing saw the call finish) is still judged and declared', async () => {
+        const s = await riskCall();
+        await lastSeen(s, 60);
+        expect((await candidates()).map((c) => c.session_id)).toEqual([s]);
+        expect(
+          await hs.claimUnmonitored({ sessionId: s, afterSeconds: 30, basis: 'risk_on_record', enforced: false }),
+        ).not.toBeNull();
+      });
+
+      it('a periodic beat that raced the close does not bring the finished call back; a new attach does', async () => {
+        const s = await riskCall();
+        await hs.markSidebandWatchClosed(s, 'socket_closed');
+        await lastSeen(s, 60);
+        expect(await hs.beatSidebandWatch([s], 'a')).toEqual([]);
+        expect(await watch(s)).toMatchObject({ closed: true });
+        expect(
+          (
+            await q(`SELECT seen_at < now() - interval '50 seconds' AS old FROM sideband_watch WHERE session_id = $1`, [
+              s,
+            ])
+          ).rows[0].old,
+        ).toBe(true);
+        await hs.beatSidebandWatch([s], 'b', { attach: true });
+        expect(await watch(s)).toEqual({ closed: false, closed_reason: null, unmonitored: false });
+        await lastSeen(s, 60);
+        expect((await candidates()).map((c) => c.session_id)).toEqual([s]);
+      });
+
+      it('a declared gap is resolved when the call is then seen to finish: the health reading clears', async () => {
+        const s = await riskCall();
+        await lastSeen(s, 50);
+        const before = (await hs.getUnmonitoredNow())!.sessions;
+        await hs.claimUnmonitored({ sessionId: s, afterSeconds: 30, basis: 'risk_on_record', enforced: false });
+        expect((await hs.getUnmonitoredNow())!.sessions).toBe(before + 1);
+        await hs.markSidebandWatchClosed(s, 'server_ended');
+        expect((await hs.getUnmonitoredNow())!.sessions).toBe(before);
+        // The first reason is kept; the declaration that did happen stays on the record.
+        await hs.markSidebandWatchClosed(s, 'socket_closed');
+        expect(await watch(s)).toEqual({ closed: true, closed_reason: 'server_ended', unmonitored: false });
+        expect((await hs.getSteerDebt([s]))!.unmonitoredGap).toBe(true);
+      });
+
+      it('age bound: a heartbeat older than two hours is neither a candidate nor a degraded reading', async () => {
+        const fresh = await riskCall();
+        const stale = await riskCall();
+        const before = (await hs.getUnmonitoredNow())!.sessions;
+        await lastSeen(fresh, 50);
+        await lastSeen(stale, 50);
+        for (const s of [fresh, stale]) {
+          await hs.claimUnmonitored({ sessionId: s, afterSeconds: 30, basis: 'risk_on_record', enforced: false });
+        }
+        expect((await hs.getUnmonitoredNow())!.sessions).toBe(before + 2);
+        await lastSeen(stale, hs.GAP_MAX_AGE_SECONDS + 60);
+        expect((await hs.getUnmonitoredNow())!.sessions).toBe(before + 1);
+        const never = await riskCall();
+        await lastSeen(never, hs.GAP_MAX_AGE_SECONDS + 60);
+        expect((await candidates()).map((c) => c.session_id)).not.toContain(never);
       });
     });
 
@@ -589,6 +765,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(await hs.getLadderRequirementEvidence(s)).toEqual({
         required: false,
         delivered: false,
+        deliveredCount: 0,
         firstRequiredAt: null,
       });
     });
@@ -599,8 +776,12 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(await hs.getLadderRequirementEvidence(s)).toMatchObject({ required: true, delivered: false });
       await requirement(s, true);
       const evidence = await hs.getLadderRequirementEvidence(s);
-      expect(evidence).toMatchObject({ required: true, delivered: true });
+      expect(evidence).toMatchObject({ required: true, delivered: true, deliveredCount: 1 });
       expect(evidence.firstRequiredAt).toBeInstanceOf(Date);
+      // The cap counts the requirements that reached the model, not the ones that did not.
+      await requirement(s, true);
+      await requirement(s, false);
+      expect((await hs.getLadderRequirementEvidence(s)).deliveredCount).toBe(2);
     });
 
     it('the stored steps come back in the order they were logged, and the judge reads them', async () => {
@@ -708,8 +889,64 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
         client.release();
         vi.restoreAllMocks();
       }
-      // Still there for everyone else.
+      // Still there for everyone else (once the back-off is over).
+      hs._resetHarnessStateLogThrottleForTests();
       expect(await hs.getOpenOwedSteers(s)).toEqual([]);
+    });
+
+    it('is found out ONCE: one log line, and no further query until the back-off ends', async () => {
+      const s = await session();
+      const client = await pool.connect();
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      let queries = 0;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        await client.query('BEGIN');
+        await client.query('DROP TABLE owed_safety_steers, sideband_watch');
+        holder.pool = {
+          query: async (text: string, params?: unknown[]) => {
+            queries += 1;
+            await client.query('SAVEPOINT one');
+            try {
+              return await client.query(text, params);
+            } catch (err) {
+              await client.query('ROLLBACK TO SAVEPOINT one');
+              throw err;
+            }
+          },
+        };
+        hs._resetHarnessStateLogThrottleForTests();
+        const sweep = async () => {
+          await hs.beatSidebandWatch([s], 'a');
+          await hs.dropStaleOwedSteers(300);
+          await hs.getSessionsWithOwedSteers();
+          await hs.getGapCandidates(30);
+          await hs.getUnmonitoredNow();
+        };
+        await sweep();
+        expect(queries).toBe(1);
+        expect(errors).toHaveBeenCalledTimes(1);
+        expect(String(errors.mock.calls[0][0])).toMatch(/migration 154/);
+        // A sweep every 10 seconds for nine minutes: silence, and nothing asked.
+        for (let i = 0; i < 54; i++) {
+          vi.advanceTimersByTime(10_000);
+          await sweep();
+        }
+        expect(queries).toBe(1);
+        expect(errors).toHaveBeenCalledTimes(1);
+        // Past the back-off: asked once more, one more line.
+        vi.advanceTimersByTime(hs.MISSING_BACKOFF_MS);
+        await sweep();
+        expect(queries).toBe(2);
+        expect(errors).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+        holder.pool = pool;
+        await client.query('ROLLBACK');
+        client.release();
+        vi.restoreAllMocks();
+        hs._resetHarnessStateLogThrottleForTests();
+      }
     });
   });
 });

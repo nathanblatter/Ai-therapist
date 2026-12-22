@@ -1325,6 +1325,26 @@ describe('other shapes', () => {
     ]);
   });
 
+  it('a steer earned by a turn scored after the call closed is "not applicable", not a failed delivery', () => {
+    const t = assembleSessionTrace(
+      records([session('s')], {
+        actions: readOk([
+          action('s', 50, 'safety_protocol', {
+            riskScore: 92,
+            delivered: false,
+            reason: 'not_applicable_call_closed',
+          }),
+        ]),
+      }),
+    );
+    const steer = find(t.events, (e) => e.kind === 'steer');
+    expect(steer.summary).toBe(
+      'Safety-protocol steer (92): not applicable: the call had already closed when this turn was scored, so there was no model to deliver it to',
+    );
+    expect(steer.summary).not.toContain('NOT DELIVERED');
+    expect(steer.detail).toMatchObject({ delivered: false, reason: 'not_applicable_call_closed' });
+  });
+
   it('a recovery call with no link row is part of the story as a derived link, and its stamp is not a risk reading', () => {
     const t = assembleSessionTrace(
       records(

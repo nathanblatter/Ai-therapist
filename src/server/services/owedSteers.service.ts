@@ -46,6 +46,7 @@ import {
   getSessionsWithOwedSteers,
   getSteerDebt,
   markOwedSteerInjected,
+  markOwedSteersInjected,
   releaseOwedSteer,
   upsertOwedSteer,
   type DroppedOwedSteer,
@@ -121,13 +122,49 @@ async function settleOwnWrites(sessionId: string): Promise<void> {
 /**
  * The pipeline asked for this steer and it did not reach the model. Stored in
  * the background: never awaited by the caller, never throws.
+ *
+ * Nothing is stored for a session that has no live voice call to deliver to
+ * (db/harnessState.queries upsertOwedSteer: a typed chat, an ended session, a
+ * call the server saw finish, a demo, sandbox or red-team session). The
+ * caller does not need to know which kind of session it has.
  */
 export function oweSteer(input: OweSteerInput): void {
   if (storeDisabled()) return;
   try {
-    chain(input.sessionId, () => upsertOwedSteer(input));
+    chain(input.sessionId, async () => {
+      const id = await upsertOwedSteer(input);
+      // A newer request cancels older debts of a lower level at the moment
+      // it is made (the same level is replaced by the upsert itself): once
+      // the protocol is asked for, an ordinary steer for an earlier turn must
+      // not be what the model receives.
+      if (id !== null && input.kind === 'safety_protocol') {
+        await dropOwedSteers(input.sessionId, ['risk_steering'], 'superseded');
+      }
+    });
   } catch (err) {
     console.error(`[owed-steer] could not start storing the owed ${input.kind} steer:`, err);
+  }
+}
+
+/**
+ * This process delivered the copy of a steer it held in memory
+ * (crisisIntervention deliverPendingSteer, which sends that copy first and
+ * never waits on the database to do it): the stored row of that kind is the
+ * same debt, closed as injected so no instance sends it again; the protocol
+ * also closes a stored ordinary steer as superseded. Waits for this
+ * process's own write of the row. Never throws.
+ */
+export async function closeOwedAfterMemoryDelivery(
+  sessionId: string,
+  kind: 'safety_protocol' | 'risk_steering',
+): Promise<void> {
+  if (storeDisabled()) return;
+  try {
+    await settleOwnWrites(sessionId);
+    await markOwedSteersInjected(sessionId, [kind]);
+    if (kind === 'safety_protocol') await dropOwedSteers(sessionId, ['risk_steering'], 'superseded');
+  } catch (err) {
+    console.error(`[owed-steer] could not close the stored copy of a delivered steer:`, err);
   }
 }
 
@@ -299,8 +336,11 @@ export async function deliverOwedSteers(
     }
 
     const { sidebandManager } = await import('./sidebandManager.service.js');
-    for (const row of [protocol ?? steer, ladder]) {
-      if (!row) continue;
+    // In the order they were asked for.
+    const due = [protocol ?? steer, ladder]
+      .filter((r): r is OwedSteerRow => r !== undefined)
+      .sort((a, b) => a.requested_at.getTime() - b.requested_at.getTime());
+    for (const row of due) {
       // Only an instance that holds the session's open sideband takes the
       // row: an attempt from anywhere else would spend the claim for nothing.
       if (!sidebandManager.isConnected(sessionId)) {
@@ -414,8 +454,10 @@ export async function readHandoffSteerDebt(
   if (storeDisabled()) return 'unavailable';
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    // This process's own writes for these sessions first, so the answer does
+    // not depend on whether a background write happened to have landed.
     const debt = await Promise.race([
-      getSteerDebt(sessionIds),
+      Promise.all(sessionIds.map((id) => settleOwnWrites(id))).then(() => getSteerDebt(sessionIds)),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error(`steer debt read timed out after ${timeoutMs} ms`)), timeoutMs);
         timer.unref?.();

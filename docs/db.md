@@ -499,13 +499,18 @@ Tested against a real Postgres by `src/server/db/sessionIntegrity.live.test.ts`
 - **`sideband_watch`**: `session_id` PK (FK, ON DELETE CASCADE), `seen_at` (the last
   heartbeat from any app instance holding the session's sideband), `seen_by`,
   `unmonitored_at`, `unmonitored_gap_ms`, `unmonitored_basis`, `enforced`, `recovered_at`,
-  `last_gap_ms`. Indexed on `seen_at` and on `unmonitored_at` where set.
+  `last_gap_ms`, `closed_at` and `closed_reason` (the server saw the vendor call finish:
+  `vendor_closed`, `vendor_content_close`, `socket_closed`, `server_ended`; a closed row is
+  never judged as a gap and no steer is owed to its session; only a new attach clears it).
+  Indexed on `seen_at` and on `unmonitored_at` where set. No row is ever written for a demo,
+  sandbox or red-team session, in either table.
 - Two `system_config` rows seeded `{"enabled": false}`: `sideband_gap_enforcement`,
   `ladder_completion_enforced`.
 
 All access is in `src/server/db/harnessState.queries.ts`. Before the migration is applied
-writes are dropped with a loud `NOT RECORDED: migration 154` log and reads answer "not
-recorded"; the code keeps its in-memory behaviour. Rollback:
+writes are dropped and reads answer "not recorded"; the code keeps its in-memory behaviour.
+The missing tables are found out once, with one loud `NOT RECORDED: migration 154` line, and
+are not asked for again for 10 minutes. Rollback:
 `154_owed_safety_steers_and_sideband_watch_rollback.sql` drops both tables and the two switch
 rows (open debts and the gap history are lost, nothing else).
 

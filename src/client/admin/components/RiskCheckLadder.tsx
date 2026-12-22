@@ -38,6 +38,7 @@ export interface Ladder {
   resolved_band: RiskBand | null;
   furthest_step: string | null;
   completed: boolean;
+  completed_basis?: 'all_rungs' | 'clear_at_ideation' | null;
   started_at: string | null;
   last_step_at: string | null;
 }
@@ -110,7 +111,9 @@ function LadderBody({ ladder, onViewSession }: { ladder: Ladder; onViewSession?:
         </span>
         <span className="text-xs text-gray-500">
           {ladder.completed
-            ? 'ladder completed through intent'
+            ? ladder.completed_basis === 'clear_at_ideation'
+              ? 'ladder complete: ideation logged as a no'
+              : 'ladder completed through intent'
             : `reached ${STEP_LABEL[ladder.furthest_step ?? ''] ?? 'no core rung'}`}
         </span>
         {protective.length > 0 && (

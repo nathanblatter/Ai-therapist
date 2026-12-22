@@ -2553,7 +2553,7 @@ describe('end_session and an incomplete risk ladder (harness PRD row 19)', () =>
     });
 
     it.each([
-      ['all five rungs in order', ['ideation', 'plan', 'means', 'timeframe', 'intent'].map((s) => rung(s))],
+      ['all five rungs', ['ideation', 'plan', 'means', 'timeframe', 'intent'].map((s) => rung(s))],
       ['an ideation answer logged as a no', [rung('ideation', 'none')]],
     ])('a complete ladder (%s) lets the session end', async (_name, steps) => {
       ladderDb.getLadderSteps.mockResolvedValue(steps);
@@ -2567,26 +2567,78 @@ describe('end_session and an incomplete risk ladder (harness PRD row 19)', () =>
       expect((await end('ladder-on-3')).success).toBe(true);
     });
 
-    it('a ladder required but never delivered to the model is still owed', async () => {
+    it('a requirement that never reached the model does not make a ladder owed: the end is not refused', async () => {
       ladderDb.getLadderRequirementEvidence.mockResolvedValue({ required: true, delivered: false });
       ladderDb.getLadderSteps.mockResolvedValue([]);
-      expect((await end('ladder-on-4')).refused).toBe(true);
-      expect(logInterventionActionMock).toHaveBeenCalledWith(
-        'ladder-on-4',
-        'model_end_refused',
-        expect.objectContaining({ basis: 'ladder_incomplete', ladderNext: 'ideation' }),
-      );
+      const result = await end('ladder-on-4');
+      expect(result.success).toBe(true);
+      expect(result.refused).toBeUndefined();
+      expect(logInterventionActionMock).not.toHaveBeenCalled();
     });
 
-    it('a ladder state that cannot be read is not "complete": the end is refused', async () => {
-      ladderDb.getLadderSteps.mockRejectedValue(new Error('db down'));
-      const result = await end('ladder-on-5');
-      expect(result.refused).toBe(true);
-      expect(logInterventionActionMock).toHaveBeenCalledWith(
-        'ladder-on-5',
-        'model_end_refused',
-        expect.objectContaining({ basis: 'ladder_unknown', ladder: 'unknown', ladderNext: null }),
+    it('the rungs logged out of order are still a complete ladder', async () => {
+      ladderDb.getLadderSteps.mockResolvedValue(
+        ['plan', 'ideation', 'intent', 'timeframe', 'means'].map((s) => rung(s)),
       );
+      expect((await end('ladder-on-4b')).success).toBe(true);
+    });
+
+    it('no plan (logged as a no): the means question is not owed, the others are', async () => {
+      ladderDb.getLadderSteps.mockResolvedValue([rung('ideation'), rung('plan', 'none'), rung('timeframe', 'low')]);
+      expect((await end('ladder-on-4c')).refused).toBe(true);
+      expect(logInterventionActionMock.mock.calls[0][2]).toMatchObject({ ladderNext: 'intent' });
+      ladderDb.getLadderSteps.mockResolvedValue([
+        rung('ideation'),
+        rung('plan', 'none'),
+        rung('timeframe', 'low'),
+        rung('intent', 'low'),
+      ]);
+      expect((await end('ladder-on-4d')).success).toBe(true);
+    });
+
+    describe('the ladder state cannot be read', () => {
+      const memory = () => import('../utils/ladderRequirementMemory.js');
+      beforeEach(async () => (await memory())._resetLadderRequirementMemoryForTests());
+
+      it('a CALM session, of which this process knows nothing, ends as it always did', async () => {
+        ladderDb.getLadderSteps.mockRejectedValue(new Error('db down'));
+        ladderDb.getLadderRequirementEvidence.mockRejectedValue(new Error('db down'));
+        const result = await end('ladder-on-5-calm');
+        expect(result.success).toBe(true);
+        expect(result.refused).toBeUndefined();
+        expect(logInterventionActionMock).not.toHaveBeenCalled();
+      });
+
+      it('a session this process saw the requirement reach the model in: refused, basis ladder_unknown', async () => {
+        (await memory()).noteLadderOwed('ladder-on-5');
+        ladderDb.getLadderSteps.mockRejectedValue(new Error('db down'));
+        const result = await end('ladder-on-5');
+        expect(result.refused).toBe(true);
+        expect(logInterventionActionMock).toHaveBeenCalledWith(
+          'ladder-on-5',
+          'model_end_refused',
+          expect.objectContaining({ basis: 'ladder_unknown', ladder: 'unknown', ladderNext: null }),
+        );
+      });
+
+      it('a session an earlier successful read found owing: the next read failing still refuses', async () => {
+        expect((await end('ladder-on-5b')).refused).toBe(true);
+        expect((await memory()).ladderOwedHere('ladder-on-5b')).toBe(true);
+        logInterventionActionMock.mockClear();
+        ladderDb.getLadderSteps.mockRejectedValue(new Error('db down'));
+        expect((await end('ladder-on-5b')).refused).toBe(true);
+        expect(logInterventionActionMock.mock.calls[0][2]).toMatchObject({ basis: 'ladder_unknown' });
+      });
+
+      it('a successful read that finds the ladder complete forgets it: a later failed read does not refuse', async () => {
+        (await memory()).noteLadderOwed('ladder-on-5c');
+        ladderDb.getLadderSteps.mockResolvedValue([rung('ideation', 'none')]);
+        expect((await end('ladder-on-5c')).success).toBe(true);
+        expect((await memory()).ladderOwedHere('ladder-on-5c')).toBe(false);
+        _resetModelEndStateForTests();
+        ladderDb.getLadderSteps.mockRejectedValue(new Error('db down'));
+        expect((await end('ladder-on-5c')).success).toBe(true);
+      });
     });
 
     it('a server grant (duration limit, wind-down) still ends the session', async () => {

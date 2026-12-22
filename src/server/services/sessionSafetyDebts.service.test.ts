@@ -113,7 +113,7 @@ describe('the call ended with its required ladder incomplete', () => {
     expect(m.emit).toHaveBeenCalledTimes(1);
   });
 
-  it('a requirement that never reached the model: not started, and the record says it was never delivered', async () => {
+  it('a requirement that never reached the model is on the record as never delivered, and is NOT flagged as a skipped ladder', async () => {
     m.getLadderRequirementEvidence.mockResolvedValue({ required: true, delivered: false });
     m.getLadderSteps.mockResolvedValue([]);
     expect(await closeOutSafetyDebts('never-told')).toEqual({
@@ -122,13 +122,14 @@ describe('the call ended with its required ladder incomplete', () => {
       ladder_next: 'ideation',
       ladder_requirement_delivered: false,
     });
-    expect(String(m.emit.mock.calls[0][2].message)).toMatch(/not started.*never reached the model/);
+    expect(m.insertIntegrityEventOnce).not.toHaveBeenCalled();
+    expect(m.emit).not.toHaveBeenCalled();
   });
 });
 
 describe('a required ladder that was completed', () => {
   it.each([
-    ['all five rungs', ALL, { ladder: 'complete', ladder_steps_logged: 5, ladder_basis: 'all_rungs_in_order' }],
+    ['all five rungs', ALL, { ladder: 'complete', ladder_steps_logged: 5, ladder_basis: 'all_rungs' }],
     [
       'a no at ideation',
       [rung('ideation', 'none')],

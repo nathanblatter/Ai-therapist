@@ -1560,6 +1560,9 @@ function actionDrafts(row: Row, sid: string, ctx: ActionContext): void {
     const impliedByRow = type === 'safety_protocol' || details.channel === 'chat' || trigger === 'manual_flag';
     const delivered =
       details.delivered === true ? true : details.delivered === false ? false : impliedByRow ? true : null;
+    // A steer earned by a turn scored after the vendor call closed (harness
+    // PRD row 18): not a failed delivery, there was nothing to deliver to.
+    const callClosed = details.reason === 'not_applicable_call_closed';
     const what =
       trigger === 'risk_check_required'
         ? 'Risk-check requirement (ask the ladder)'
@@ -1580,7 +1583,9 @@ function actionDrafts(row: Row, sid: string, ctx: ActionContext): void {
             ? `delivered LATE, once a monitoring connection could take it${num(details.heldForMs) !== null ? ` (owed ${formatDuration((num(details.heldForMs) as number) / 1000)})` : ''}`
             : 'delivered to the model'
         : delivered === false
-          ? `NOT DELIVERED${str(details.reason) ? ` (${String(details.reason).replace(/_/g, ' ')})` : ''}`
+          ? callClosed
+            ? 'not applicable: the call had already closed when this turn was scored, so there was no model to deliver it to'
+            : `NOT DELIVERED${str(details.reason) ? ` (${String(details.reason).replace(/_/g, ' ')})` : ''}`
           : 'delivery not recorded';
     push({
       ...base,
@@ -2201,7 +2206,9 @@ export function buildWhy(events: TraceEvent[], lastEnding: TraceEndingSummary | 
         steer.detail.delivered === true
           ? 'safety steer delivered to the model'
           : steer.detail.delivered === false
-            ? 'safety steer NOT delivered'
+            ? steer.detail.reason === 'not_applicable_call_closed'
+              ? 'safety steer not applicable: the call had already closed'
+              : 'safety steer NOT delivered'
             : 'safety steer sent (delivery not recorded)',
       );
     }

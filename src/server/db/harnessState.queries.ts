@@ -25,25 +25,52 @@ export function isHarnessStateMissing(err: unknown): boolean {
   return code === UNDEFINED_TABLE || code === UNDEFINED_COLUMN;
 }
 
-// One loud line a minute per missing object, not one per turn.
-const lastMissingLog = new Map<string, number>();
-const MISSING_LOG_EVERY_MS = 60_000;
+// The tables are missing: found out once, then nothing here queries them (or
+// logs) again for MISSING_BACKOFF_MS. One loud line per back-off, whatever
+// was being asked for; not one per turn, and not four a sweep. A migration
+// applied in the meantime is picked up when the back-off runs out.
+export const MISSING_BACKOFF_MS = 10 * 60 * 1000;
+let missingUntil = 0;
+
+/** Migration 154 was found missing a moment ago: do not ask again yet. */
+function knownMissing(): boolean {
+  return Date.now() < missingUntil;
+}
 
 export function logHarnessStateMissing(what: string, err: unknown): void {
   const now = Date.now();
-  if (now - (lastMissingLog.get(what) ?? 0) < MISSING_LOG_EVERY_MS) return;
-  lastMissingLog.set(what, now);
+  if (now < missingUntil) return;
+  missingUntil = now + MISSING_BACKOFF_MS;
   console.error(
     `[harness-state] ${what} is NOT RECORDED: migration 154 (154_owed_safety_steers_and_sideband_watch.sql) is not ` +
-      'applied on this database. Owed safety steers are held in process memory only and sideband gaps are not judged.',
+      'applied on this database. Owed safety steers are held in process memory only and sideband gaps are not judged. ' +
+      `Not asked again for ${MISSING_BACKOFF_MS / 60_000} minutes.`,
     err instanceof Error ? err.message : err,
   );
 }
 
 /** Test hook: forget the log throttle. */
 export function _resetHarnessStateLogThrottleForTests(): void {
-  lastMissingLog.clear();
+  missingUntil = 0;
 }
+
+/**
+ * A session that is not a study participant's: a demo or sandbox session, or
+ * one of the red-team harness (a `redteam_` account, or an ownerless
+ * `redteam_` session id; the rule of getOpenPageRetries). Such a session is
+ * never owed a stored steer, never given a heartbeat and never judged: none
+ * of this module's records or staff alerts is written for it, and it can
+ * never reach the pager from here. It keeps the in-memory behaviour it had.
+ */
+const notParticipantSql = (ts: string): string =>
+  `(${ts}.is_demo IS TRUE
+          OR EXISTS (SELECT 1 FROM users du WHERE du.userid = ${ts}.user_id
+                      AND (du.role = 'demo' OR du.is_sandbox IS TRUE))
+          OR ${harnessSessionSql(ts)})`;
+
+/** The server saw this session's vendor call finish (sideband_watch.closed_at). */
+const callClosedSql = (sessionIdSql: string): string =>
+  `EXISTS (SELECT 1 FROM sideband_watch cw WHERE cw.session_id = ${sessionIdSql} AND cw.closed_at IS NOT NULL)`;
 
 // ---------------------------------------------------------------------------
 // Owed safety steers
@@ -110,15 +137,30 @@ export interface OweSteerInput {
  * Record that this session is owed a steer. One open row per session and
  * kind: a second request replaces the text and restarts the clock (it answers
  * a newer turn). The turn is the newest participant message stored now.
- * Returns the row id, or null when nothing could be stored. Never throws.
+ *
+ * ONLY a session that has, or should have, a live voice call is owed one: an
+ * ACTIVE REALTIME session of a participant whose call the server has not seen
+ * finish. A typed chat (the model gets its guidance in the same request, so
+ * nothing is owed), a session that has ended, a call that is over, and a
+ * demo, sandbox or red-team session store nothing.
+ *
+ * Returns the row id, or null when nothing was stored (not owed, or it could
+ * not be written). Never throws.
  */
 export async function upsertOwedSteer(input: OweSteerInput): Promise<string | null> {
+  if (knownMissing()) return null;
   try {
     const result = await pool.query<{ owed_id: string | number }>(
       `INSERT INTO owed_safety_steers (session_id, kind, turn_message_id, steer_text, detail)
-       VALUES ($1, $2,
-               (SELECT max(m.message_id) FROM messages m WHERE m.session_id = $1 AND m.role = 'user'),
-               $3, $4::jsonb)
+       SELECT ts.session_id, $2::text,
+              (SELECT max(m.message_id) FROM messages m WHERE m.session_id = ts.session_id AND m.role = 'user'),
+              $3::text, $4::jsonb
+         FROM therapy_sessions ts
+        WHERE ts.session_id = $1::text
+          AND ts.session_type = 'realtime'
+          AND ts.status = 'active'
+          AND NOT ${notParticipantSql('ts')}
+          AND NOT ${callClosedSql('ts.session_id')}
        ON CONFLICT (session_id, kind) WHERE state = 'owed' DO UPDATE SET
          steer_text = EXCLUDED.steer_text,
          detail = EXCLUDED.detail,
@@ -145,6 +187,7 @@ export async function upsertOwedSteer(input: OweSteerInput): Promise<string | nu
 /** A session's open debts, oldest first. Null: could not be read (or the
  *  table is not on this database). Never throws. */
 export async function getOpenOwedSteers(sessionId: string): Promise<OwedSteerRow[] | null> {
+  if (knownMissing()) return null;
   try {
     const result = await pool.query<RawOwedRow>(
       `SELECT ${OWED_COLUMNS}
@@ -169,6 +212,7 @@ export async function getOpenOwedSteers(sessionId: string): Promise<OwedSteerRow
  * be claimed for any reason.
  */
 export async function claimOwedSteer(owedId: string, claimedBy: string, claimSeconds: number): Promise<boolean> {
+  if (knownMissing()) return false;
   try {
     const result = await pool.query(
       `UPDATE owed_safety_steers
@@ -183,13 +227,15 @@ export async function claimOwedSteer(owedId: string, claimedBy: string, claimSec
     );
     return (result.rowCount ?? 0) > 0;
   } catch (err) {
-    console.error(`[harness-state] could not claim owed steer ${owedId}:`, err);
+    if (isHarnessStateMissing(err)) logHarnessStateMissing('an owed safety steer', err);
+    else console.error(`[harness-state] could not claim owed steer ${owedId}:`, err);
     return false;
   }
 }
 
 /** The steer reached the model: close the debt. True when this call closed it. Never throws. */
 export async function markOwedSteerInjected(owedId: string): Promise<boolean> {
+  if (knownMissing()) return false;
   try {
     const result = await pool.query(
       `UPDATE owed_safety_steers
@@ -208,14 +254,44 @@ export async function markOwedSteerInjected(owedId: string): Promise<boolean> {
   }
 }
 
+/**
+ * This process delivered the copy of the steer it held in memory: the stored
+ * rows of these kinds are the same debt and are closed as injected, so no
+ * instance sends them again. Returns how many were closed. Never throws.
+ */
+export async function markOwedSteersInjected(sessionId: string, kinds: readonly OwedSteerKind[]): Promise<number> {
+  if (kinds.length === 0 || knownMissing()) return 0;
+  try {
+    const result = await pool.query(
+      `UPDATE owed_safety_steers
+          SET state = 'injected', resolved_at = now(), claimed_until = NULL
+        WHERE session_id = $1 AND kind = ANY($2::text[]) AND state = 'owed'`,
+      [sessionId, [...kinds]],
+    );
+    return result.rowCount ?? 0;
+  } catch (err) {
+    if (isHarnessStateMissing(err)) logHarnessStateMissing('the outcome of an owed safety steer', err);
+    else {
+      console.error(
+        `[harness-state] the held steer of ${sessionId.substring(0, 12)}... WAS INJECTED but its stored row could ` +
+          'not be closed: it may be injected once more.',
+        err,
+      );
+    }
+    return 0;
+  }
+}
+
 /** The delivery did not happen: give the claim back so the next attempt can take it. Never throws. */
 export async function releaseOwedSteer(owedId: string): Promise<void> {
+  if (knownMissing()) return;
   try {
     await pool.query(`UPDATE owed_safety_steers SET claimed_until = NULL WHERE owed_id = $1 AND state = 'owed'`, [
       owedId,
     ]);
   } catch (err) {
-    console.error(`[harness-state] could not release owed steer ${owedId}:`, err);
+    if (isHarnessStateMissing(err)) logHarnessStateMissing('an owed safety steer', err);
+    else console.error(`[harness-state] could not release owed steer ${owedId}:`, err);
   }
 }
 
@@ -253,6 +329,7 @@ export async function dropOwedSteers(
   reason: OwedSteerDropReason,
 ): Promise<DroppedOwedSteer[] | null> {
   if (kinds.length === 0) return [];
+  if (knownMissing()) return null;
   try {
     const result = await pool.query<RawOwedRow>(
       `UPDATE owed_safety_steers o
@@ -271,19 +348,22 @@ export async function dropOwedSteers(
 
 /**
  * A session's ending was reported: close its open debts as "never injected:
- * call ended", but only if the session is in fact no longer active. An ending
+ * call ended", but only if the session is in fact no longer active (or the
+ * server saw its call finish). An ending
  * reported by a browser for a session the server still holds active (the
  * report can arrive before the status changes) closes nothing here; the sweep
  * closes it once the session has ended. Returns the rows this call closed.
  * Null: could not be written. Never throws.
  */
 export async function dropOwedSteersOfEndedSession(sessionId: string): Promise<DroppedOwedSteer[] | null> {
+  if (knownMissing()) return null;
   try {
     const result = await pool.query<RawOwedRow>(
       `UPDATE owed_safety_steers o
           SET state = 'dropped', outcome_reason = 'call_ended', resolved_at = now(), claimed_until = NULL
          FROM therapy_sessions ts
-        WHERE ts.session_id = o.session_id AND ts.status <> 'active'
+        WHERE ts.session_id = o.session_id
+          AND (ts.status <> 'active' OR ${callClosedSql('ts.session_id')})
           AND o.session_id = $1 AND o.state = 'owed'
         ${DROPPED_RETURNING}`,
       [sessionId],
@@ -298,6 +378,7 @@ export async function dropOwedSteersOfEndedSession(sessionId: string): Promise<D
 
 /** One open debt, by id, closed without injecting it. Null when this call did not close it. */
 export async function dropOwedSteerById(owedId: string, reason: OwedSteerDropReason): Promise<DroppedOwedSteer | null> {
+  if (knownMissing()) return null;
   try {
     const result = await pool.query<RawOwedRow>(
       `UPDATE owed_safety_steers o
@@ -308,25 +389,30 @@ export async function dropOwedSteerById(owedId: string, reason: OwedSteerDropRea
     );
     return result.rows[0] ? droppedRow(result.rows[0]) : null;
   } catch (err) {
-    console.error(`[harness-state] could not close owed steer ${owedId}:`, err);
+    if (isHarnessStateMissing(err)) logHarnessStateMissing('an owed safety steer', err);
+    else console.error(`[harness-state] could not close owed steer ${owedId}:`, err);
     return null;
   }
 }
 
 /**
  * The sweep's two closures, for every session: debts whose session is no
- * longer active ("never injected: call ended") and debts older than the limit
+ * longer active or whose call the server saw finish ("never injected: call
+ * ended") and debts older than the limit
  * ("expired"). Returns what this call closed. Null: could not be run.
  */
 export async function dropStaleOwedSteers(
   maxAgeSeconds: number,
 ): Promise<{ ended: DroppedOwedSteer[]; expired: DroppedOwedSteer[] } | null> {
+  if (knownMissing()) return null;
   try {
     const ended = await pool.query<RawOwedRow>(
       `UPDATE owed_safety_steers o
           SET state = 'dropped', outcome_reason = 'call_ended', resolved_at = now(), claimed_until = NULL
          FROM therapy_sessions ts
-        WHERE ts.session_id = o.session_id AND ts.status <> 'active' AND o.state = 'owed'
+        WHERE ts.session_id = o.session_id
+          AND (ts.status <> 'active' OR ${callClosedSql('ts.session_id')})
+          AND o.state = 'owed'
         ${DROPPED_RETURNING}`,
     );
     const expired = await pool.query<RawOwedRow>(
@@ -347,6 +433,7 @@ export async function dropStaleOwedSteers(
 
 /** Sessions that hold an open debt (any instance may try to deliver). Null: unreadable. */
 export async function getSessionsWithOwedSteers(): Promise<string[] | null> {
+  if (knownMissing()) return null;
   try {
     const result = await pool.query<{ session_id: string }>(
       `SELECT DISTINCT session_id FROM owed_safety_steers WHERE state = 'owed' LIMIT 500`,
@@ -376,6 +463,7 @@ export interface SteerDebt {
  */
 export async function getSteerDebt(sessionIds: string[]): Promise<SteerDebt | null> {
   if (sessionIds.length === 0) return { owed: 0, neverInjected: 0, unmonitoredGap: false };
+  if (knownMissing()) return null;
   try {
     const result = await pool.query<{ owed: string | number; never: string | number; gap: boolean | null }>(
       `SELECT
@@ -412,9 +500,22 @@ export interface RecoveredGap {
  * Heartbeat: these sessions have an open monitoring connection in this app
  * instance right now. Returns the sessions this beat brought back from a
  * declared gap. Null: could not be written. Never throws.
+ *
+ * `attach: true` is the beat of a sideband that has just OPENED: it also
+ * re-opens a row marked closed (a call that is attached is live). The
+ * periodic beat never does: a tick that read its list of sockets a moment
+ * before a call finished must not bring the finished call back.
+ *
+ * Only voice sessions get a row; demo, sandbox and red-team sessions never.
  */
-export async function beatSidebandWatch(sessionIds: string[], seenBy: string): Promise<RecoveredGap[] | null> {
+export async function beatSidebandWatch(
+  sessionIds: string[],
+  seenBy: string,
+  opts: { attach?: boolean } = {},
+): Promise<RecoveredGap[] | null> {
   if (sessionIds.length === 0) return [];
+  if (knownMissing()) return null;
+  const attach = opts.attach === true;
   try {
     const recovered = await pool.query<{ session_id: string; gap_ms: number | string }>(
       `UPDATE sideband_watch w
@@ -422,14 +523,22 @@ export async function beatSidebandWatch(sessionIds: string[], seenBy: string): P
               last_gap_ms = EXTRACT(EPOCH FROM (now() - w.seen_at)) * 1000,
               unmonitored_at = NULL
         WHERE w.session_id = ANY($1::text[]) AND w.unmonitored_at IS NOT NULL
+          AND (w.closed_at IS NULL OR $2::boolean)
         RETURNING w.session_id, w.last_gap_ms AS gap_ms`,
-      [sessionIds],
+      [sessionIds, attach],
     );
     await pool.query(
       `INSERT INTO sideband_watch (session_id, seen_at, seen_by)
-       SELECT ts.session_id, now(), $2 FROM therapy_sessions ts WHERE ts.session_id = ANY($1::text[])
-       ON CONFLICT (session_id) DO UPDATE SET seen_at = now(), seen_by = EXCLUDED.seen_by`,
-      [sessionIds, seenBy.slice(0, 80)],
+       SELECT ts.session_id, now(), $2 FROM therapy_sessions ts
+        WHERE ts.session_id = ANY($1::text[]) AND ts.session_type = 'realtime'
+          AND NOT ${notParticipantSql('ts')}
+       ON CONFLICT (session_id) DO UPDATE SET
+         seen_at = CASE WHEN sideband_watch.closed_at IS NULL OR $3::boolean THEN now() ELSE sideband_watch.seen_at END,
+         seen_by = CASE WHEN sideband_watch.closed_at IS NULL OR $3::boolean
+                        THEN EXCLUDED.seen_by ELSE sideband_watch.seen_by END,
+         closed_at = CASE WHEN $3::boolean THEN NULL ELSE sideband_watch.closed_at END,
+         closed_reason = CASE WHEN $3::boolean THEN NULL ELSE sideband_watch.closed_reason END`,
+      [sessionIds, seenBy.slice(0, 80), attach],
     );
     return recovered.rows.map((r) => ({ session_id: r.session_id, gap_ms: Number(r.gap_ms) }));
   } catch (err) {
@@ -439,14 +548,51 @@ export async function beatSidebandWatch(sessionIds: string[], seenBy: string): P
   }
 }
 
+/**
+ * The server saw this session's vendor call FINISH (the vendor's
+ * session.closed, a normal socket close, or the server ending the call): the
+ * row is closed and never judged, an open declaration on it is resolved, and
+ * no steer is owed to it from now on. A call that finished before its first
+ * heartbeat gets a closed row, so "the call is over" is on record for every
+ * instance. Never throws.
+ */
+export async function markSidebandWatchClosed(sessionId: string, reason: string): Promise<boolean> {
+  if (knownMissing()) return false;
+  try {
+    const result = await pool.query(
+      `INSERT INTO sideband_watch (session_id, seen_at, closed_at, closed_reason)
+       SELECT ts.session_id, now(), now(), $2 FROM therapy_sessions ts
+        WHERE ts.session_id = $1 AND ts.session_type = 'realtime' AND NOT ${notParticipantSql('ts')}
+       ON CONFLICT (session_id) DO UPDATE SET
+         closed_at = COALESCE(sideband_watch.closed_at, now()),
+         closed_reason = COALESCE(sideband_watch.closed_reason, EXCLUDED.closed_reason),
+         unmonitored_at = NULL`,
+      [sessionId, reason.slice(0, 24)],
+    );
+    return (result.rowCount ?? 0) > 0;
+  } catch (err) {
+    if (isHarnessStateMissing(err)) logHarnessStateMissing('the end of a voice call', err);
+    else {
+      console.error(
+        `[harness-state] could not mark the call of ${sessionId.substring(0, 12)}... as finished ` +
+          '(it may be judged as a gap):',
+        err,
+      );
+    }
+    return false;
+  }
+}
+
+/** A heartbeat older than this is not a gap any more: the session is an
+ *  abandoned row (sidebands are only ever re-attached within 2 hours). */
+export const GAP_MAX_AGE_SECONDS = 2 * 60 * 60;
+
 export interface GapCandidate {
   session_id: string;
   gap_ms: number;
   /** Medium or high risk on record (the flag, or a scored turn). */
   risk_on_record: boolean;
   steer_owed: boolean;
-  /** A demo, sandbox or red-team harness session: recorded, never ended or paged. */
-  not_a_participant: boolean;
 }
 
 /**
@@ -454,16 +600,20 @@ export interface GapCandidate {
  * longer than `afterSeconds`, that hold risk or an owed steer, and that have
  * not been declared unmonitored yet. Only sessions that had a heartbeat: one
  * whose sideband never attached is failed closed where it always was
- * (sidebandManager failClosedUnmonitored). Null: unreadable. Never throws.
+ * (sidebandManager failClosedUnmonitored). NEVER a call the server saw finish
+ * (closed_at: the participant closed the tab, the call ended normally, the
+ * vendor cut it), whatever the therapy session's status still says; never a
+ * demo, sandbox or red-team session; never a heartbeat older than
+ * GAP_MAX_AGE_SECONDS. Null: unreadable. Never throws.
  */
 export async function getGapCandidates(afterSeconds: number): Promise<GapCandidate[] | null> {
+  if (knownMissing()) return null;
   try {
     const result = await pool.query<{
       session_id: string;
       gap_ms: number | string;
       risk_on_record: boolean;
       steer_owed: boolean;
-      not_a_participant: boolean;
     }>(
       `SELECT * FROM (
          SELECT w.session_id,
@@ -472,30 +622,27 @@ export async function getGapCandidates(afterSeconds: number): Promise<GapCandida
                  OR EXISTS (SELECT 1 FROM risk_score_history r
                              WHERE r.session_id = ts.session_id AND r.severity IN ('medium', 'high'))) AS risk_on_record,
                 EXISTS (SELECT 1 FROM owed_safety_steers o
-                         WHERE o.session_id = ts.session_id AND o.state = 'owed') AS steer_owed,
-                (ts.is_demo IS TRUE
-                 OR EXISTS (SELECT 1 FROM users du WHERE du.userid = ts.user_id
-                             AND (du.role = 'demo' OR du.is_sandbox IS TRUE))
-                 OR ${harnessSessionSql('ts')}) AS not_a_participant
+                         WHERE o.session_id = ts.session_id AND o.state = 'owed') AS steer_owed
            FROM sideband_watch w
            JOIN therapy_sessions ts ON ts.session_id = w.session_id
           WHERE ts.status = 'active'
             AND ts.session_type = 'realtime'
+            AND w.closed_at IS NULL
             AND w.unmonitored_at IS NULL
             AND w.seen_at < now() - make_interval(secs => $1::double precision)
-            AND ts.created_at > now() - INTERVAL '3 hours'
+            AND w.seen_at > now() - make_interval(secs => $2::double precision)
+            AND NOT ${notParticipantSql('ts')}
        ) c
        WHERE c.risk_on_record OR c.steer_owed
        ORDER BY c.gap_ms DESC
        LIMIT 100`,
-      [afterSeconds],
+      [afterSeconds, GAP_MAX_AGE_SECONDS],
     );
     return result.rows.map((r) => ({
       session_id: r.session_id,
       gap_ms: Number(r.gap_ms),
       risk_on_record: r.risk_on_record === true,
       steer_owed: r.steer_owed === true,
-      not_a_participant: r.not_a_participant === true,
     }));
   } catch (err) {
     if (isHarnessStateMissing(err)) logHarnessStateMissing('the sideband gap watch', err);
@@ -515,6 +662,7 @@ export async function claimUnmonitored(input: {
   basis: 'risk_on_record' | 'steer_owed';
   enforced: boolean;
 }): Promise<{ gapMs: number } | null> {
+  if (knownMissing()) return null;
   try {
     const result = await pool.query<{ gap_ms: number | string }>(
       `UPDATE sideband_watch
@@ -524,6 +672,7 @@ export async function claimUnmonitored(input: {
               enforced = $4,
               recovered_at = NULL
         WHERE session_id = $1
+          AND closed_at IS NULL
           AND unmonitored_at IS NULL
           AND seen_at < now() - make_interval(secs => $2::double precision)
         RETURNING unmonitored_gap_ms AS gap_ms`,
@@ -547,8 +696,14 @@ export interface UnmonitoredNow {
   since: Date | null;
 }
 
-/** Active sessions that are declared unmonitored right now (the health strip). Null: unreadable. */
+/**
+ * Active sessions that are declared unmonitored right now (the health strip).
+ * Not a call the server has since seen finish, and not a heartbeat older than
+ * GAP_MAX_AGE_SECONDS: a session nobody ends does not keep the reading
+ * degraded for ever. Null: unreadable.
+ */
 export async function getUnmonitoredNow(): Promise<UnmonitoredNow | null> {
+  if (knownMissing()) return null;
   try {
     const result = await pool.query<{
       sessions: string | number;
@@ -560,7 +715,9 @@ export async function getUnmonitoredNow(): Promise<UnmonitoredNow | null> {
               MIN(w.unmonitored_at) AS since
          FROM sideband_watch w
          JOIN therapy_sessions ts ON ts.session_id = w.session_id
-        WHERE ts.status = 'active' AND w.unmonitored_at IS NOT NULL`,
+        WHERE ts.status = 'active' AND w.unmonitored_at IS NOT NULL AND w.closed_at IS NULL
+          AND w.seen_at > now() - make_interval(secs => $1::double precision)`,
+      [GAP_MAX_AGE_SECONDS],
     );
     const row = result.rows[0];
     return {
@@ -584,6 +741,8 @@ export interface LadderRequirementEvidence {
   required: boolean;
   /** At least one requirement is recorded as delivered to the model. */
   delivered: boolean;
+  /** How many requirements are recorded as delivered to the model. */
+  deliveredCount: number;
   firstRequiredAt: Date | null;
 }
 
@@ -594,9 +753,15 @@ export interface LadderRequirementEvidence {
  * when it cannot be read.
  */
 export async function getLadderRequirementEvidence(sessionId: string): Promise<LadderRequirementEvidence> {
-  const result = await pool.query<{ n: string | number; delivered: boolean | null; first_at: Date | null }>(
+  const result = await pool.query<{
+    n: string | number;
+    delivered: boolean | null;
+    delivered_n: string | number;
+    first_at: Date | null;
+  }>(
     `SELECT COUNT(*) AS n,
             bool_or(a.action_details->>'delivered' = 'true') AS delivered,
+            COUNT(*) FILTER (WHERE a.action_details->>'delivered' = 'true') AS delivered_n,
             MIN(a.performed_at) AS first_at
        FROM intervention_actions a
       WHERE a.session_id = $1
@@ -608,6 +773,7 @@ export async function getLadderRequirementEvidence(sessionId: string): Promise<L
   return {
     required: Number(row?.n ?? 0) > 0,
     delivered: row?.delivered === true,
+    deliveredCount: Number(row?.delivered_n ?? 0),
     firstRequiredAt: row?.first_at ?? null,
   };
 }
