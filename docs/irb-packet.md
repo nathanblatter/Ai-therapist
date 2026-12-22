@@ -28,8 +28,10 @@ Code: `src/server/db/irbPacket.queries.ts` (SQL),
   org. Rows with no participant (anonymous sessions, unattributed adverse
   events) count only when the caller's org is `irb-study`, matching the
   adverse-event register.
-- Protocol deviations, eval drift alerts and harness runs are study-global
-  tables (no org column) and are windowed only.
+- Protocol deviations are the caller's organization's rows (migration 157;
+  before it is applied, the irb-study packet lists them all and another
+  organization's lists none). Eval drift alerts and harness runs are
+  study-global tables (no org column) and are windowed only.
 - Counts only, except adverse events and deviations, which the IRB needs as
   records. Those rows never carry `participant_ref`, `user_id`, `session_id`,
   `transcript_excerpt` or any staff username; free text is additionally

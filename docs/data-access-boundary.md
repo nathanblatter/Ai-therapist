@@ -320,13 +320,22 @@ served an active session whose crisis state cannot be read:
    per session, counted from the first such view. After that the view is the
    gated one for 6 hours, however long the read keeps failing and whether or
    not it recovered in between. The live feed (§8.7) has one allowance per
-   session, not per researcher;
+   session, not per researcher, and there it opens safety-critical events
+   only, never ordinary content (harness audit row 14);
 3. every such view is a `data_access_log` row with `gate: state_unknown`, as
    before, and each outage adds **one** integrity event per session served
    this way (`gate_state_unknown_view`, on the session's integrity list and
-   trace) with the number of views and the length of the outage. It is written
-   when the read next succeeds, because while it fails the database is as a
-   rule what is down; an error line is logged at once.
+   trace) with the number of views and the length of the outage, written when
+   the read next succeeds. Since harness audit row 14 the **first** such view
+   of a session is also an integrity event at once (`phase: first_view`, one
+   for the routes and one for the live feed), not at recovery only: an outage
+   that never ends in this process used to leave nothing. While the database
+   is what is down that row is held in memory and written when it answers
+   (`src/server/services/heldIntegrityEvents.ts`); every row not written at
+   the first attempt is counted as a lost safety write. A row the database
+   refuses for good (a kind whose migration is not applied) is dropped and
+   logged; one whose session row is missing is tried 10 times, at least 30
+   seconds apart. Neither holds up the others.
 
 The allowance is in the server process's memory: a restart forgets it (one
 more 15 minutes at most) and loses the integrity rows of an outage still open
@@ -433,6 +442,8 @@ not sent (an allowlist: a column added later is withheld by default):
 | Session feedback | ratings | `comments` |
 | Session row beside the transcript | ids, status, type, times, crisis fields, recording fields, check-in mood and time, the check-in screen's codes | `session_name` (a model's title), `session_goal`, `checkin.topic`, `checkin.goal`, `sideband_error` |
 | Crisis-event adjudication | who, verdict, when; the caller's own note | other reviewers' `note` |
+| Human rating of a session (`GET .../human-ratings`) | every score, who, when; the caller's own rating whole | other raters' per-dimension `note` and `overall_notes` |
+| Session row in a session list (`GET /admin/api/sessions`, `.../sessions/active`) | every other column | `session_name`; and a list search does not match titles |
 | Client chart `crisis_history.csv` (researcher) | every other column | `risk_factors` (a `risk_factors_withheld` column marks the events that have it) |
 
 Working-alliance ratings and session features are numbers and codebook
@@ -455,7 +466,12 @@ values produced from the redacted transcript; they are not gated.
 | Transcript view | R, ended, not flagged | redacted column as stored, including failed, flagged and never-checked rows | verified redacted text; other rows withheld with reason |
 | Live session room (socket) | R, active, not on duty, not flagged, no recent high risk | joins | join refused (`session:join-denied`), shown on the session page |
 | Live session room (socket) | R, admitted on duty, flag, recent high risk or unknown state | joins, no audit row | joins; `live_monitor_join` audit row with the ground |
-| Staff live feed: content-bearing event (§8.7) | R, session open for crisis response (flagged, recent high risk, or state unknown within its bound) | full | full |
+| Staff live feed: content-bearing event (§8.7) | R, session open for crisis response (flagged, or recent high risk) | full | full |
+| Staff live feed: ordinary content-bearing event (transcript, tool call) | R, session state unreadable | full | on duty: full; anyone else: content withheld. An unreadable state opens nothing ordinary |
+| Staff live feed: safety-critical event with content | R, session state unreadable, inside the 15-minute allowance | full | on duty, or read as not on duty in the last 10 minutes: full; duty unknown (never read, or the reading is older): content withheld |
+| Staff live feed: safety-critical event with content | R, session state unreadable, allowance used up | full | on duty: full; anyone else: content withheld |
+| Staff live feed: thread-origin `message:crisis-detected` (no session) | R, severity high or critical, or immediate intervention required | full | full |
+| Staff live feed: thread-origin `message:crisis-detected` | R, any other severity | full | on duty: full; not on duty: `factors` withheld |
 | Staff live feed: content-bearing event | R, active session, on duty | full | full |
 | Staff live feed: content-bearing event | R, active session, not on duty | full | same event, content fields removed, `redaction_withheld` marker |
 | Staff live feed: content-bearing event | R, session not active and not flagged, or nothing known about it | full | same event, content fields removed, marker (on duty or not) |
@@ -468,6 +484,10 @@ values produced from the redacted transcript; they are not gated.
 | Session eval | R, any other session | full | scores plus marker |
 | Feedback comment on the session page | R, gated view | verbatim | withheld with marker |
 | Crisis-event adjudication notes | R, event of a gated session | every note | own note; others withheld with marker |
+| Human rating notes | R, gated session | every rater's notes | own rating whole; other raters' scores, notes withheld with marker |
+| Session lists (all sessions, active sessions): `session_name` | R, session the gate would not serve (state unreadable counts as not served; the `state_unknown` allowance is not used for a list) | title shown, search matches titles | title withheld with marker; search matches id and username only |
+| Redaction Review queue | R, on duty | random unreviewed rows | the same; each read is a `redaction_review_view` audit row with the message ids shown |
+| Redaction Review queue | R, not on duty | random unreviewed rows, live sessions included | rows of sessions that are still active are left out; audit row as above |
 | Client chart zip `crisis_history.csv` | R, any | `risk_factors` exported | `risk_factors` withheld; marker column |
 | `/admin/api/export` full and anonymized | R, any | redacted column as stored | verified text; `redaction_hold` column on every row |
 | Dataset `transcripts.csv` | R, any | redacted column as stored | verified text; `redaction_hold` column |
@@ -480,9 +500,11 @@ values produced from the redacted transcript; they are not gated.
 
 Disclosed so the switch is not read as more than it is:
 
-- Live events that are not tied to a session: a thread-origin
-  `message:crisis-detected` reaches the organization's researchers with its
-  `factors`, like the thread-origin crisis rows (no session to decide on).
+- Thread-origin crisis ROWS (the crisis list and detail of an event with no
+  session). The live thread-origin `message:crisis-detected` event is gated
+  since harness audit row 14 (§8.4): on duty alone, because there is no
+  session state to read, and open to every researcher of the organisation
+  when the event itself says high or critical.
 - A server process that has never completed a read of the switch treats it as
   off (the reader's own rule). For the live feed that is the first moments
   after a start when the database does not answer; the read is started at
@@ -494,11 +516,11 @@ Disclosed so the switch is not read as more than it is:
   risk-calibration and adverse-event excerpts, the participant profile, the
   admin assistant and the work queue.
 - `session_name` and `username` in the non-anonymized researcher export, and
-  `session_name` in session lists, search results and crisis rows. The title
-  is a 3 to 5 word theme a model writes from the transcript (the redacted one
-  when it exists). It is withheld on the gated session page (§8.3) but still
-  appears wherever sessions are listed; gating the lists is a separate
-  decision because every list, search and filter uses it.
+  `session_name` in crisis rows, semantic-search results, the client chart
+  and insights. The title is a 3 to 5 word theme a model writes from the
+  transcript (the redacted one when it exists). It is withheld on the gated
+  session page and, since harness audit row 14, in the two session lists
+  (§8.3); the other places that carry it are not gated yet.
 - The rest of the client chart zip for a researcher: `session_summaries.csv`
   (the model's summary headline, topics, follow-up and safety note),
   `assignments.csv` and `escalations.csv` carry model- or staff-written text
@@ -509,8 +531,10 @@ Disclosed so the switch is not read as more than it is:
   template, and the promote step compares the template against the answers
   to refuse one that still contains them. Each read is already a
   `worksheet_review` audit row. Not gated.
-- Redaction Review itself, which exists to show unverified redacted text to
-  the reviewer.
+- The text Redaction Review shows: it exists to show unverified redacted text
+  to the reviewer, so the text is not withheld. With the switch on the queue
+  leaves out sessions that are still live for a reviewer who is not on duty,
+  and every read of it is audited with the message ids shown (§8.4).
 - Nothing leak-checks a never-checked row automatically (the check runs once,
   when a session's redaction completes). Such rows stay withheld until a
   reviewer approves them in Redaction Review or an operator runs
@@ -604,9 +628,10 @@ decision the transcript route makes (§8.1), per event:
 
 - **The session half** is the same for every researcher and is decided once
   per event (`feedPlanForSession` in `src/server/utils/staffFeedGate.ts`):
-  *open* (crisis-flagged, or active with recent high risk, or active with an
-  unreadable state inside the 15-minute bound), *duty* (active, none of
-  those) or *closed* (not active, or nothing known about the session). The
+  *open* (crisis-flagged, or active with recent high risk), *duty* (active,
+  none of those), *closed* (not active, or nothing known about the session)
+  or, only when the state could not be read and only for a safety-critical
+  event, *responder* (below). The
   state comes from the query the route uses, reused for 3 seconds per session
   so a transcript stream does not put a query per fragment on the pool, and
   read again at once when a crisis event for the session passes through.
@@ -617,6 +642,39 @@ decision the transcript route makes (§8.1), per event:
 | open | full event | full event | unchanged |
 | duty | full event | content withheld | unchanged |
 | closed | content withheld | content withheld | unchanged |
+
+**When the session's state cannot be read** (harness audit row 14). Before,
+an unreadable state made the session *open* for 15 minutes: live transcript
+and tool arguments went in full to every researcher of the organisation, on
+duty or not. Now an unreadable state opens nothing ordinary, and what it
+still opens (a safety-critical event) goes in full only where the
+recipient's duty is known:
+
+| Event, state unreadable | On duty | Read as not on duty in the last 10 min | Duty unknown (never read, or reading older than 10 min) | Unscoped researcher (own organisation unresolved) | Therapist, caseworker |
+| --- | --- | --- | --- | --- | --- |
+| Ordinary content (transcript, tool call), session active at the last reading | full | content withheld | content withheld | not sent (as before) | unchanged |
+| Ordinary content, session not active at the last reading, or never read | content withheld | content withheld | content withheld | not sent | unchanged |
+| Any event of a session this process saw crisis-flagged in the last 10 min | full | full | full | minimal form if safety-critical | unchanged |
+| Safety-critical with content, inside the 15-minute allowance (*responder*) | full | full | content withheld | minimal form | unchanged |
+| Safety-critical with content, allowance used up, or session read as ended | full | content withheld | content withheld | minimal form | unchanged |
+| Safety-critical without content (most crisis and status events) | unchanged | unchanged | unchanged | minimal form | unchanged |
+
+"On duty" includes a socket that was read as on duty and whose duty read is
+now failing: it keeps its place until its declaration lapses (below), so a
+database outage with the gate on never leaves nobody with the content of a
+live crisis. The first content delivered on such an unconfirmed reading, per
+session, is an integrity event (`gate_state_unknown_view`, reason
+`duty_read_failed`). "Content withheld" for a researcher whose duty is
+unknown is the gate's withheld form (the event with its session, severity and
+score: they are a researcher of the session's own organisation), not the
+identity-free minimal form, which stays what an unscoped researcher gets.
+
+**Duty known.** Beside C and X (below) each researcher socket has a second
+pair of rooms, K and KX, which it is in while its duty has been read, on or
+off, no more than 10 minutes ago. A *responder* event is the withheld copy to
+R except X and KX, and the full copy to C and K, in one synchronous block.
+A socket whose duty was never read is in neither and so gets the withheld
+copy without anything having to happen to it.
 
 **An event is never dropped.** "Content withheld" is the same event, to the
 same sockets, with its content-bearing fields removed and a
@@ -637,6 +695,17 @@ An event that is somehow not in the table is treated at run time as
 content-bearing and reduced to a short list of safe fields
 (`event_not_classified`).
 
+**Classification is by field** (harness audit row 14). An event's class lists
+the fields that may reach a researcher the gate would not serve: its ids,
+counts, account names and sentences composed by server code from fixed words
+(`allow`, `minimal`), and codes that pass only while their value is code-like
+(`codes`: a number, a boolean, a date, a short token without spaces). **Every
+other field is content**: removed, and named in the marker. Before, an event
+listed as carrying no content passed whole, so a text field added to it later
+(the vendor's close string on `sideband:disconnected` was the standing case)
+reached everybody. The first time a field is withheld this way it is logged
+once per event and field.
+
 | Event | Fields withheld |
 | --- | --- |
 | `sideband:transcript` | `text`, `delta` |
@@ -649,7 +718,8 @@ content-bearing and reduced to a short list of safe fields
 | `session:safety-tool-anomaly` | `problem` |
 | `sideband:error` | `error` |
 | `sideband:status-update` | `error`, `detail` |
-| every other `session:*`, `sideband:*`, `live:*`, `escalation:*`, `content:wiped`, `note:signed` and `system:*` event | none: ids, enums, numbers, times and staff names only; never altered |
+| `message:crisis-detected` (thread-origin) | `factors` |
+| every other `session:*`, `sideband:*`, `live:*`, `escalation:*`, `content:wiped`, `note:signed` and `system:*` event | none of the fields its class lists (ids, enums, numbers, times, staff names); a field its class does not list is withheld |
 
 **How the duty half is delivered: duty rooms.** A researcher socket on
 declared duty sits in two extra rooms beside its organization's room R: a
@@ -682,8 +752,11 @@ What keeps content from a socket that is not on duty:
   answer it is not waited for past 2.5 s for the end and 2 s for the record
   (about 4.5 s at worst), and that process's sockets follow at its next
   re-check.
-- A duty read that fails is "not on duty": the socket comes out and keeps
-  receiving every event with content withheld.
+- A duty read that fails never puts a socket IN the content room. A socket
+  already there on a successful reading stays until that declaration lapses
+  (its own timers; ending duty still takes it out first), and is recorded as
+  above. A socket that was not on duty keeps receiving every event with
+  content withheld.
 - **Between server processes.** A declaration is announced to the other
   processes through the socket adapter (`feed:duty-changed`) and the request
   is answered only when each has put that account's sockets where the duty
@@ -696,8 +769,9 @@ What keeps content from a socket that is not on duty:
 - **A safety-critical event never loses its content for a researcher on duty
   because the session state could not be read.** When the read fails or is
   too slow, the plan is at least "duty"; for a session that is live as far as
-  anything says, it is the transcript route's responder-first rule
-  (`state_unknown`: open inside the bounded allowance, duty after it).
+  anything says, it is the transcript route's responder-first rule narrowed
+  by what is known of the recipient (`state_unknown`: *responder* inside the
+  bounded allowance, duty after it; see the table above).
 - **With the switch off**, no emit is altered and no duty room is joined.
   Two things still run so that turning it on needs no restart: at most one
   background `system_config` read per 5 s (started by an emit), and one timer

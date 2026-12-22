@@ -9,6 +9,7 @@ import request from 'supertest';
 
 const dbMocks = vi.hoisted(() => ({
   getSessionEval: vi.fn(),
+  getSessionHumanRatings: vi.fn(),
   getRatingQueueRowForSession: vi.fn(async () => null),
   hasHumanRating: vi.fn(async () => false),
   getSessionAccessInfo: vi.fn(async () => ({ user_id: 42, status: 'ended', owner_organization_id: 1 })),
@@ -131,5 +132,89 @@ describe('switch on', () => {
     expect(res.body.blind).toBe(true);
     expect(res.body.eval).not.toHaveProperty('redaction_withheld');
     expect(res.body.eval).not.toHaveProperty('rubric');
+  });
+});
+
+// Harness audit row 14 (vii): a human rater's notes are a person's free text
+// about the raw conversation, with no redacted copy. The eval's rationale was
+// gated; these were not.
+describe('GET /admin/api/sessions/:id/human-ratings', () => {
+  const RATINGS_URL = '/admin/api/sessions/s1/human-ratings';
+  const MINE = {
+    rating_id: 1,
+    session_id: 's1',
+    rater_user_id: 7,
+    rater_username: 't',
+    rubric: { empathy: { score: 4, note: 'I thought the Acme part was handled well' } },
+    overall_notes: 'my own notes about Dana',
+    rubric_version: 'v1',
+    created_at: '2026-12-01T00:00:00.000Z',
+    updated_at: '2026-12-01T00:00:00.000Z',
+  };
+  const THEIRS = {
+    ...MINE,
+    rating_id: 2,
+    rater_user_id: 8,
+    rater_username: 'other',
+    rubric: { empathy: { score: 2, note: 'missed what she said about her boss at Acme' }, safety: { score: 5 } },
+    overall_notes: 'Participant named her sister Dana twice',
+  };
+
+  beforeEach(() => {
+    dbMocks.getSessionHumanRatings.mockResolvedValue([{ ...MINE }, { ...THEIRS }]);
+    // Not a blind rating: that rule is separate and is applied first.
+    dbMocks.getRatingQueueRowForSession.mockResolvedValue(null as never);
+  });
+
+  it('switch off: every rating whole, and no session state is read', async () => {
+    const res = await request(appAs('researcher')).get(RATINGS_URL);
+    expect(res.status).toBe(200);
+    expect(res.body.ratings).toEqual([MINE, THEIRS]);
+    expect(dbMocks.getSessionGateStates).not.toHaveBeenCalled();
+  });
+
+  describe('switch on', () => {
+    beforeEach(() => dbMocks.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: true } }));
+
+    it("researcher, gated session: the caller's own rating whole; another rater's scores kept, notes withheld and named", async () => {
+      const res = await request(appAs('researcher')).get(RATINGS_URL);
+      expect(res.body.ratings).toEqual([
+        MINE,
+        {
+          ...THEIRS,
+          rubric: { empathy: { score: 2 }, safety: { score: 5 } },
+          overall_notes: null,
+          redaction_withheld: { fields: ['overall_notes', 'rubric.empathy.note'], reason: 'raw_derived_not_redacted' },
+        },
+      ]);
+      expect(JSON.stringify(res.body.ratings[1])).not.toContain('Acme');
+      expect(JSON.stringify(res.body.ratings[1])).not.toContain('Dana');
+    });
+
+    it('researcher, crisis-flagged session: everything (crisis response)', async () => {
+      dbMocks.getSessionGateStates.mockResolvedValue(new Map([['s1', { status: 'ended', crisisFlagged: true }]]));
+      const res = await request(appAs('researcher')).get(RATINGS_URL);
+      expect(res.body.ratings).toEqual([MINE, THEIRS]);
+    });
+
+    it('therapist: everything, and nothing about the gate is read', async () => {
+      const res = await request(appAs('therapist')).get(RATINGS_URL);
+      expect(res.body.ratings).toEqual([MINE, THEIRS]);
+      expect(dbMocks.getSessionGateStates).not.toHaveBeenCalled();
+    });
+
+    it('blind rating still comes first: while the caller owes a rating they see only their own, gate or not', async () => {
+      dbMocks.getRatingQueueRowForSession.mockResolvedValue({ queue_id: 1, status: 'queued' } as never);
+      const res = await request(appAs('researcher')).get(RATINGS_URL);
+      expect(res.body.ratings).toEqual([MINE]);
+      expect(res.body).toMatchObject({ blind: true, others_hidden: true });
+    });
+
+    it("only the caller's own rating exists: nothing to withhold, no session state read", async () => {
+      dbMocks.getSessionHumanRatings.mockResolvedValue([{ ...MINE }]);
+      const res = await request(appAs('researcher')).get(RATINGS_URL);
+      expect(res.body.ratings).toEqual([MINE]);
+      expect(dbMocks.getSessionGateStates).not.toHaveBeenCalled();
+    });
   });
 });

@@ -147,7 +147,17 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *   gate_state_unknown_view       with the researcher redaction gate on, the
  *                                 session's crisis state could not be read and
  *                                 a researcher not on duty was served it as a
- *                                 responder (migration 156; one per outage)
+ *                                 responder (migration 156; one at the first
+ *                                 such view of an outage and one when the
+ *                                 read recovers; reason duty_read_failed: the
+ *                                 content went to a researcher kept on duty by
+ *                                 their last reading while the duty read fails)
+ *   care_team_not_notified        a safety-critical staff event could not be
+ *                                 sent to the participant's care team when it
+ *                                 happened (migration 157; reason
+ *                                 caseload_lookup_failed or
+ *                                 session_owner_unresolved; detail.outcome
+ *                                 delivered_late or not_delivered)
  */
 export const INTEGRITY_EVENT_KINDS_141 = [
   'turn_unscored',
@@ -162,6 +172,8 @@ export const INTEGRITY_EVENT_KINDS_141 = [
 /** Kinds added to the CHECK by migration 156 (the staff live feed). Until it
  *  is applied a write of one of these is dropped and logged. */
 export const INTEGRITY_EVENT_KINDS_156 = ['org_unknown_broadcast', 'gate_state_unknown_view'] as const;
+/** Kind added to the CHECK by migration 157 (the care team was not notified). */
+export const INTEGRITY_EVENT_KINDS_157 = ['care_team_not_notified'] as const;
 export const INTEGRITY_EVENT_KINDS = [
   ...INTEGRITY_EVENT_KINDS_141,
   // Added by migration 152 (a turn that was never risk-assessed).
@@ -169,6 +181,7 @@ export const INTEGRITY_EVENT_KINDS = [
   // Added by migration 153 (the crisis card).
   'card_not_shown',
   ...INTEGRITY_EVENT_KINDS_156,
+  ...INTEGRITY_EVENT_KINDS_157,
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
@@ -185,6 +198,7 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   card_not_shown: "Crisis card not confirmed on the participant's screen",
   org_unknown_broadcast: 'Safety alert sent to every organisation without details',
   gate_state_unknown_view: 'Served to a researcher not on duty while its crisis state was unreadable',
+  care_team_not_notified: "A safety alert did not reach the participant's care team when it happened",
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -234,6 +248,10 @@ const REASON_LABEL: Record<string, string> = {
   sandbox_status_unconfirmed: 'an old "sandbox account" reading could not be confirmed',
   no_organization: 'the participant has no organisation on record',
   state_read_failed: 'the session-state read was failing',
+  duty_read_failed:
+    'the safety-monitoring duty read was failing; the researcher was kept on duty by their last reading',
+  caseload_lookup_failed: "the lookup of the participant's care team failed",
+  session_owner_unresolved: "the session's owner could not be determined, so its care team could not be named",
 };
 
 /** Reasons that say more than their kind's label does: the whole line. */

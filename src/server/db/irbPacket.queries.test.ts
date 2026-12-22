@@ -71,14 +71,33 @@ describe('window + scope params', () => {
     }
   });
 
-  it('deviations and drift alerts are study-global (window only); harness excludes dry runs', async () => {
+  it("deviations are the caller's organisation's (157); drift alerts are study-global; harness excludes dry runs", async () => {
     await getIrbDeviations(W);
     await getIrbMonitoringCounts(W);
     const [dev, drift, harness] = calls();
-    expect(dev.params).toEqual([W.from, W.to]);
+    expect(dev.params).toEqual([W.from, W.to, W.orgId]);
+    expect(dev.sql).toContain('AND organization_id = $3');
     expect(drift.params).toEqual([W.from, W.to]);
     expect(harness.params).toEqual([W.from, W.to]);
     expect(harness.sql).toContain('dry_run IS NOT TRUE');
+  });
+
+  it('deviations before migration 157: the study organisation gets the legacy rows, any other organisation none', async () => {
+    const noColumn = Object.assign(new Error('column "organization_id" does not exist'), { code: '42703' });
+    queryMock.mockRejectedValueOnce(noColumn).mockResolvedValueOnce({ rows: [{ deviation_id: 1 }] });
+    expect(await getIrbDeviations(W)).toEqual([{ deviation_id: 1 }]);
+    expect(calls()[1].params).toEqual([W.from, W.to]);
+    expect(calls()[1].sql).not.toContain('organization_id');
+
+    queryMock.mockReset();
+    queryMock.mockRejectedValueOnce(noColumn);
+    expect(await getIrbDeviations({ ...W, orgId: 2, includeUnattributed: false })).toEqual([]);
+    expect(queryMock).toHaveBeenCalledTimes(1);
+
+    // Any other failure is not read as "no column".
+    queryMock.mockReset();
+    queryMock.mockRejectedValueOnce(new Error('connection lost'));
+    await expect(getIrbDeviations(W)).rejects.toThrow('connection lost');
   });
 
   it('data access is scoped by actor OR participant org, like the Data Access view', async () => {

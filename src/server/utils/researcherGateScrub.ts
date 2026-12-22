@@ -269,6 +269,61 @@ export function gateSessionRow(row: Row): Row {
   return out;
 }
 
+/**
+ * A row of a session LIST (the active list, the session browser) for a
+ * researcher the gate would not serve that session's raw content: everything
+ * the list shows but the title. `session_name` is a model's 3 to 5 word theme
+ * written from the conversation; it has no redacted copy and nothing checks
+ * it, so it is withheld like the same field beside a gated transcript
+ * (gateSessionRow). A row with no title is returned as it is, with no marker.
+ */
+export function gateSessionListRow<T extends Row>(row: T): T {
+  if (!hasValue(row.session_name)) return row;
+  return {
+    ...row,
+    session_name: null,
+    redaction_withheld: {
+      fields: ['session_name'],
+      reason: RAW_DERIVED_WITHHELD_REASON,
+    } satisfies RedactionWithheldMarker,
+  };
+}
+
+/**
+ * One human rating of a session as a gated researcher receives it: the
+ * scores, who and when. A rater's free text (each dimension's `note`, the
+ * `overall_notes`) is written by a person reading the conversation and has no
+ * redacted copy: withheld, except the caller's OWN rating, which they wrote.
+ */
+export function gateHumanRating(row: Row, callerUserId: number | null | undefined): Row {
+  if (typeof callerUserId === 'number' && Number(row.rater_user_id) === callerUserId) return row;
+  const withheld: string[] = [];
+  let rubric: unknown = row.rubric;
+  if (row.rubric && typeof row.rubric === 'object' && !Array.isArray(row.rubric)) {
+    const safe: Row = {};
+    for (const [dimension, value] of Object.entries(row.rubric as Row)) {
+      const v = (value ?? {}) as Row;
+      safe[dimension] = { score: typeof v.score === 'number' ? v.score : null };
+      for (const [key, inner] of Object.entries(v)) {
+        if (key !== 'score' && hasValue(inner)) withheld.push(`rubric.${dimension}.${key}`);
+      }
+    }
+    rubric = safe;
+  } else if (hasValue(row.rubric)) {
+    rubric = null;
+    withheld.push('rubric');
+  }
+  if (hasValue(row.overall_notes)) withheld.push('overall_notes');
+  const out: Row = { ...row, rubric, overall_notes: null };
+  if (withheld.length > 0) {
+    out.redaction_withheld = {
+      fields: withheld.sort(),
+      reason: RAW_DERIVED_WITHHELD_REASON,
+    } satisfies RedactionWithheldMarker;
+  }
+  return out;
+}
+
 /** The check-in screen's record, rebuilt from codes only: which field, and
  *  the reason code. Null when it is not that shape. */
 function promptScreenCodes(value: unknown): Row | null {

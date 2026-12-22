@@ -11,8 +11,13 @@ const db = vi.hoisted(() => ({
   MONITORING_DUTY_END: 'monitoring_duty_end',
 }));
 vi.mock('../db/index.js', () => db);
-const integrity = vi.hoisted(() => ({ noteIntegrityEvent: vi.fn() }));
-vi.mock('./sessionIntegrity.service.js', () => integrity);
+// The outage record goes through the held writer (services/heldIntegrityEvents:
+// kept in memory when the database refuses it).
+const integrity = vi.hoisted(() => ({ noteIntegrityEvent: vi.fn(), flushHeldIntegrityEvents: vi.fn() }));
+vi.mock('./heldIntegrityEvents.js', () => ({
+  noteIntegrityEventHeld: integrity.noteIntegrityEvent,
+  flushHeldIntegrityEvents: integrity.flushHeldIntegrityEvents,
+}));
 
 import {
   GATE_READ_TIMEOUT_MS,
@@ -521,26 +526,41 @@ describe('state_unknown is bounded (services/gateStateOutage.ts)', () => {
     }
   });
 
-  it('one integrity event per session for the outage, written when the read recovers; none when no read failed', async () => {
+  it('an integrity event at the FIRST such view of a session and one when the read recovers; none when no read failed', async () => {
     db.getSessionGateStates.mockResolvedValue(new Map());
     await researcherViewOfSession(researcher, 's1', active);
     expect(integrity.noteIntegrityEvent).not.toHaveBeenCalled();
 
     db.getSessionGateStates.mockRejectedValue(new Error('db down'));
     await researcherViewOfSession(researcher, 's1', active);
-    await researcherViewOfSession(researcher, 's1', active);
-    await researcherViewOfSession({ role: 'researcher', userId: 8 }, 's1', active);
-    expect(integrity.noteIntegrityEvent).not.toHaveBeenCalled();
-
-    db.getSessionGateStates.mockResolvedValue(new Map());
-    await researcherViewOfSession(researcher, 'other');
+    // Written now, while the outage is open: a process that dies before the
+    // read recovers has still left the row (or holds it for the database).
     expect(integrity.noteIntegrityEvent).toHaveBeenCalledTimes(1);
     expect(integrity.noteIntegrityEvent).toHaveBeenCalledWith({
       sessionId: 's1',
       kind: 'gate_state_unknown_view',
       reason: 'state_read_failed',
-      detail: expect.objectContaining({ views: 3, max_minutes: STATE_UNKNOWN_MAX_MINUTES }),
+      detail: {
+        phase: 'first_view',
+        surface: 'route',
+        recipient_class: 'off_duty',
+        max_minutes: STATE_UNKNOWN_MAX_MINUTES,
+      },
     });
+    await researcherViewOfSession(researcher, 's1', active);
+    await researcherViewOfSession({ role: 'researcher', userId: 8 }, 's1', active);
+    expect(integrity.noteIntegrityEvent).toHaveBeenCalledTimes(1);
+
+    db.getSessionGateStates.mockResolvedValue(new Map());
+    await researcherViewOfSession(researcher, 'other');
+    expect(integrity.noteIntegrityEvent).toHaveBeenCalledTimes(2);
+    expect(integrity.noteIntegrityEvent).toHaveBeenLastCalledWith({
+      sessionId: 's1',
+      kind: 'gate_state_unknown_view',
+      reason: 'state_read_failed',
+      detail: expect.objectContaining({ phase: 'recovery', views: 3, max_minutes: STATE_UNKNOWN_MAX_MINUTES }),
+    });
+    expect(integrity.flushHeldIntegrityEvents).toHaveBeenCalled();
   });
 
   it('a researcher on duty, and a therapist, never use the allowance', async () => {

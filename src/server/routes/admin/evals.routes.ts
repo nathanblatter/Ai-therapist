@@ -35,7 +35,7 @@ import {
 
 import { summariseSessionFeatures } from '../../services/sessionFeatures.js';
 import { researcherViewOfSession } from '../../services/researcherRedactionGate.service.js';
-import { gateSessionEval } from '../../utils/researcherGateScrub.js';
+import { gateHumanRating, gateSessionEval } from '../../utils/researcherGateScrub.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('evalsRoutes');
@@ -306,7 +306,16 @@ export default function evalsRoutes(): Router {
         ]);
         // Blind: other raters' scores are withheld until the caller has rated,
         // so the second rating stays independent of the first.
-        const visible = state.blind ? ratings.filter((r) => r.rater_user_id === userId) : ratings;
+        const own = state.blind ? ratings.filter((r) => r.rater_user_id === userId) : ratings;
+        // Researcher redaction gate (harness audit row 14; a no-op unless the
+        // switch is on and the caller is a researcher): another rater's notes
+        // are a person's free text about the raw conversation, so they are
+        // withheld and the scores kept, unless the session is open for
+        // response. The caller's own rating is returned whole.
+        const gated =
+          own.some((r) => r.rater_user_id !== userId) &&
+          !(await researcherViewOfSession(gateCaller(req), req.params.sessionId)).legacy;
+        const visible = gated ? own.map((r) => gateHumanRating(r as unknown as Record<string, unknown>, userId)) : own;
         res.json({
           ratings: visible,
           my_user_id: userId,

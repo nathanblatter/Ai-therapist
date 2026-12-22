@@ -25,7 +25,6 @@ import {
 
 const UNDEFINED_TABLE = '42P01';
 const UNDEFINED_COLUMN = '42703';
-const CHECK_VIOLATION = '23514';
 
 function pgCode(err: unknown): string | undefined {
   return (err as { code?: string } | null)?.code;
@@ -76,25 +75,41 @@ function storedMessageId(id: string | number | null | undefined): string | null 
 }
 
 /**
- *   written      the row is there
- *   unsupported  this database cannot hold the event at all: the table is
- *                missing (migration 141) or its CHECK does not allow the kind
- *                yet. Trying again changes nothing until a migration runs
- *   failed       anything else (a timeout, a lost connection): worth a retry
+ * What became of one insert, for a caller that may try again
+ * (services/heldIntegrityEvents.ts):
+ *   - `written`;
+ *   - `rejected`: this database will refuse this row every time (a CHECK, a
+ *     missing table or column, a malformed value). Trying again is pointless;
+ *   - `parent_missing`: the session (or message) row it points at is not
+ *     there. It may land shortly, or never;
+ *   - `unavailable`: anything else (no connection, a timeout, an unknown
+ *     error). It says nothing about the row.
  */
-export type IntegrityWriteOutcome = 'written' | 'unsupported' | 'failed';
+export type IntegrityInsertOutcome = 'written' | 'rejected' | 'parent_missing' | 'unavailable';
+
+const FOREIGN_KEY_VIOLATION = '23503';
+/** SQLSTATE classes that are about the statement or the row, not the moment:
+ *  22 data exception, 23 constraint violation, 42 undefined object or syntax. */
+const PERMANENT_CLASSES: ReadonlySet<string> = new Set(['22', '23', '42']);
+
+/** Sort a failed insert into the outcomes above. Unrecognised is `unavailable`. */
+export function integrityInsertFailure(err: unknown): Exclude<IntegrityInsertOutcome, 'written'> {
+  const code = pgCode(err);
+  if (typeof code !== 'string' || !/^[0-9A-Z]{5}$/.test(code)) return 'unavailable';
+  if (code === FOREIGN_KEY_VIOLATION) return 'parent_missing';
+  return PERMANENT_CLASSES.has(code.slice(0, 2)) ? 'rejected' : 'unavailable';
+}
 
 /**
  * Write one integrity event. Returns true when the row was written. Never
  * throws: recording must not break the path that is being recorded.
  */
 export async function insertIntegrityEvent(input: IntegrityEventInput): Promise<boolean> {
-  return (await writeIntegrityEvent(input)) === 'written';
+  return (await insertIntegrityEventOutcome(input)) === 'written';
 }
 
-/** insertIntegrityEvent, for a caller that waits on the record before it
- *  changes a state: says WHY the row was not written. Never throws. */
-export async function writeIntegrityEvent(input: IntegrityEventInput): Promise<IntegrityWriteOutcome> {
+/** insertIntegrityEvent, saying why a row was not written. Never throws. */
+export async function insertIntegrityEventOutcome(input: IntegrityEventInput): Promise<IntegrityInsertOutcome> {
   try {
     await pool.query(
       `INSERT INTO session_integrity_events (session_id, message_id, kind, reason, detail)
@@ -111,7 +126,6 @@ export async function writeIntegrityEvent(input: IntegrityEventInput): Promise<I
   } catch (err) {
     if (isIntegrityRecordMissing(err)) {
       logIntegrityRecordMissing(`integrity event '${input.kind}'`, err);
-      return 'unsupported';
     } else {
       console.error(
         `[integrity] FAILED to record '${input.kind}'${input.reason ? ` (${input.reason})` : ''} for session ` +
@@ -119,7 +133,7 @@ export async function writeIntegrityEvent(input: IntegrityEventInput): Promise<I
         err,
       );
     }
-    return pgCode(err) === CHECK_VIOLATION ? 'unsupported' : 'failed';
+    return integrityInsertFailure(err);
   }
 }
 

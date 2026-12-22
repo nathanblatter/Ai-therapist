@@ -26,6 +26,12 @@ import {
   type StaffAlertRetraction,
 } from '../../../shared/staffFeed';
 import { createFeedOrder } from '../lib/staffFeedOrder';
+import {
+  SIDEBAND_FEED_GROUP,
+  withSidebandConnected,
+  withSidebandDisconnected,
+  type SidebandConnection,
+} from '../utils/sidebandConnections';
 import { toast } from '../../shared/components/Toast';
 import { getJson, postJson, HttpError } from '../../shared/http';
 import { severityBadgeClass } from '../../shared/severity';
@@ -108,23 +114,6 @@ interface LiveSession {
   crisis_risk_score?: number | null;
   crisis_flagged_at?: string | null;
   crisis_flagged_by?: string | null;
-}
-
-interface SidebandConnection {
-  sessionId: string;
-  callId: string;
-  connectedAt: string;
-  status: string;
-  disconnectedAt?: string;
-  closeCode?: number;
-  closeReason?: string;
-  error?: string;
-  lastUpdate?: string;
-  /**
-   * 'client' marks a GPT-Live crisis RECOVERY session: no backend, no tools
-   * (ai-therapist-282). Absent for older servers and other voice backends.
-   */
-  delegationMode?: 'responses' | 'client' | null;
 }
 
 interface SidebandEvent {
@@ -779,20 +768,8 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     delegationMode?: 'responses' | 'client';
   }) => {
     console.log('[LiveMonitoring] Sideband connected:', data);
-    setSidebandConnections((prev) => {
-      const exists = prev.find((c) => c.sessionId === data.sessionId);
-      if (exists) return prev;
-      return [
-        ...prev,
-        {
-          sessionId: data.sessionId,
-          callId: data.callId,
-          connectedAt: data.connectedAt,
-          status: 'connected',
-          delegationMode: data.delegationMode,
-        },
-      ];
-    });
+    if (!feedOrderRef.current.accept(SIDEBAND_FEED_GROUP, data.sessionId, data)) return;
+    setSidebandConnections((prev) => withSidebandConnected(prev, data));
   };
 
   const handleSidebandDisconnected = (data: {
@@ -802,20 +779,8 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     reason: string;
   }) => {
     console.log('[LiveMonitoring] Sideband disconnected:', data);
-    // Update status instead of removing (keep visible for debugging)
-    setSidebandConnections((prev) =>
-      prev.map((c) =>
-        c.sessionId === data.sessionId
-          ? {
-              ...c,
-              status: 'disconnected',
-              disconnectedAt: data.disconnectedAt,
-              closeCode: data.code,
-              closeReason: data.reason,
-            }
-          : c,
-      ),
-    );
+    if (!feedOrderRef.current.accept(SIDEBAND_FEED_GROUP, data.sessionId, data)) return;
+    setSidebandConnections((prev) => withSidebandDisconnected(prev, data));
   };
 
   const handleSidebandStatusUpdate = (data: {

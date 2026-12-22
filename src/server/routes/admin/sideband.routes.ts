@@ -15,7 +15,7 @@ import type { Request } from 'express';
 import { requireRole } from '../../middleware/auth.js';
 import { broadcastAdminEventForSession } from '../../utils/adminBroadcast.js';
 import { requireSessionClientAccess, therapistScopeId, mayCareTeamAccessSession } from '../../middleware/caseload.js';
-import { orgIdFor } from '../../middleware/org.js';
+import { orgIdFor, isAccountGone } from '../../middleware/org.js';
 import { getActiveSidebandSessions, logSidebandAction, getCaseloadClientIds } from '../../db/index.js';
 
 import { createLogger } from '../../utils/logger.js';
@@ -32,9 +32,19 @@ const log = createLogger('sidebandRoutes');
 // Researchers are organization-scoped (ai-therapist-272): the session owner
 // must be in the caller's org, anonymous sessions irb-study only.
 async function therapistMayAccessSession(req: Request, sessionId: string): Promise<boolean> {
+  let callerOrgId: number | null;
+  try {
+    callerOrgId = await orgIdFor(req);
+  } catch (err) {
+    // The caller's account row is gone: denied like any other caller without
+    // access (404), not a 500 on a live-session control. A lookup that FAILED
+    // still throws.
+    if (isAccountGone(err)) return false;
+    throw err;
+  }
   return mayCareTeamAccessSession(req.session.userRole, req.session.userId, sessionId, {
     caseworkerPolicy: 'deny',
-    callerOrgId: await orgIdFor(req),
+    callerOrgId,
   });
 }
 
