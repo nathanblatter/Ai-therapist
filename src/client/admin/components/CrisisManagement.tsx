@@ -18,6 +18,7 @@ import FlaggedMessageRow, { useFlaggedMessageEvents } from './FlaggedMessageRow'
 import RiskCheckLadder from './RiskCheckLadder';
 import CrisisAdjudication, { type AdjudicationSummary } from './CrisisAdjudication';
 import { formatDateTime } from '../../shared/format';
+import { pageRetryLabel, type PageRetryState } from '../utils/pageRetryLabel';
 import { severityBadgeClass, statusBadgeClass, riskScoreTextClass } from '../../shared/severity';
 
 interface CrisisEvent {
@@ -65,7 +66,16 @@ interface InterventionAction {
   outcome?: string;
   /** JSONB. Paging decisions carry a one-line summary under `paging`
    *  (server: crisisPaging.service): sent, folded into which page, or not paged. */
-  action_details?: { paging?: { summary?: string } | null } | null;
+  action_details?: { paging?: { summary?: string; retry?: PageRetryState | null } | null } | null;
+}
+
+const RETRY_TONE_CLASS = { open: 'text-amber-700', bad: 'text-red-700', done: 'text-gray-600' } as const;
+
+/** Under an undelivered page: whether it is still being retried, or how that ended. */
+function PageRetryLine({ retry }: { retry: PageRetryState | null | undefined }) {
+  const label = pageRetryLabel(retry);
+  if (!label) return null;
+  return <p className={`mt-1 text-xs font-semibold max-w-md ${RETRY_TONE_CLASS[label.tone]}`}>{label.text}</p>;
 }
 
 interface RiskScoreHistory {
@@ -644,6 +654,7 @@ export default function CrisisManagement({ onOpenMessages }: CrisisManagementPro
                               {action.action_details.paging.summary}
                             </p>
                           )}
+                          <PageRetryLine retry={action.action_details?.paging?.retry} />
                         </td>
                         <td className="px-6 py-4">
                           {action.risk_score && (
