@@ -74,3 +74,13 @@ export async function mayAccessSession(
     return false;
   }
 }
+
+/**
+ * Is this request from the session's own participant: the browser that
+ * created it, or the logged-in user it belongs to? Staff never pass, whatever
+ * their organization. For a write only the participant's browser may make.
+ */
+export function isSessionOwner(req: Request, session: SessionOwnershipRow, sessionId: string): boolean {
+  if ((req.session?.ownedSessions ?? []).includes(sessionId)) return true;
+  return session.user_id != null && session.user_id === req.session?.userId;
+}

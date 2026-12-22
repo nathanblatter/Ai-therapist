@@ -35,7 +35,9 @@ import {
 } from '../../utils/openingLine.js';
 import {
   sanitizeCheckin,
-  buildCheckinBlock,
+  applyCheckinScreen,
+  withPromptScreenRecord,
+  assembleContextAndCheckin,
   buildParticipantContextBlock,
   buildToolGuidanceBlock,
   buildLeadConversationBlock,
@@ -44,6 +46,11 @@ import { generateSessionNameAsync } from '../../services/sessionName.service.js'
 import { mayAccessSession, recordSessionOwnership } from '../../utils/sessionOwnership.js';
 import { rememberSessionAccount, rememberSessionParticipant } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart, rememberTurn } from '../../utils/recentTurns.js';
+import {
+  checkinBlockFramingEnabled,
+  checkinPromptScreenEnabled,
+  reportInputScreened,
+} from '../../services/inputScreen.service.js';
 import { requireConsent } from '../../middleware/consent.js';
 import { requireOutsideQuietHours } from '../../middleware/quietHours.js';
 import { requireActiveStudyStatus } from '../../middleware/studyStatus.js';
@@ -266,6 +273,15 @@ export default function chatRoutes(): Router {
         // let getSystemPrompt re-roll internally and never recorded the arm, so
         // chat sessions could not be assigned to a condition for analysis.
         const checkin = sanitizeCheckin(req.body?.checkin);
+        // The check-in is the participant's free text and it goes into the
+        // system prompt (ai-therapist-489). With checkin_prompt_screen on, a
+        // field shaped like an instruction to the assistant is left out of the
+        // prompt; off (the default) the prompt is untouched and the screen
+        // only records what it would have dropped. Either way the stored
+        // check-in and what the crisis pipeline scores stay as typed. Both
+        // switches are read only when there is a check-in.
+        const checkinScreen = applyCheckinScreen(checkin, checkin ? await checkinPromptScreenEnabled() : false);
+        const checkinFraming = checkinScreen.forPrompt ? await checkinBlockFramingEnabled() : false;
         // Memory block when opted in, else the screener cue alone (ai-therapist-345).
         // A text hand-off (continued_from) continues the flagged session
         // itself, with its transcript and crisis first message: no
@@ -295,8 +311,7 @@ export default function chatRoutes(): Router {
           (await getSystemPrompt(userLanguage, 'chat', proactiveOffering)) +
           psychoeducationGuidance +
           buildLeadConversationBlock(leadConversation) +
-          memoryBlock +
-          buildCheckinBlock(checkin);
+          assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
 
         // system_config.chat_model, resolved once here and held for the whole
         // session; stamped into session_configurations.ai_model below so the
@@ -339,9 +354,12 @@ export default function chatRoutes(): Router {
           const { setSessionCheckin } = await import('../../db/index.js');
           // Awaited (it used to be fire-and-forget): the crisis pipeline reads
           // the stored check-in back as context for the first turns.
-          await setSessionCheckin(sessionId, checkin).catch((err) =>
+          await setSessionCheckin(sessionId, withPromptScreenRecord(checkin, checkinScreen)).catch((err) =>
             log.error({ err }, '[ChatStart] Failed to store check-in'),
           );
+          // Staff are told what the screen flagged (in shadow: what it would
+          // have dropped); the participant is not, and nothing they see changes.
+          reportInputScreened(sessionId, 'checkin', checkinScreen.dropped, { shadow: checkinScreen.shadow });
 
           // The check-in's free text goes through the crisis pipeline exactly
           // as a first message would: scored, flagged, paged and steered. Until

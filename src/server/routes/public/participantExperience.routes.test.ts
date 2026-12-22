@@ -228,6 +228,23 @@ describe('staff on the session-ending endpoints: the organization rule, not "any
     expect(m.recordEndScreen).not.toHaveBeenCalled();
   });
 
+  it('the end-screen write is owner only: refused even to a researcher of the participant\u2019s organization', async () => {
+    m.orgIdFor.mockResolvedValue(5);
+    await request(makeApp(researcher))
+      .post(`/api/sessions/${SESSION_ID}/ending/screen`)
+      .send({ screen: 'legacy' })
+      .expect(403);
+    expect(m.recordEndScreen).not.toHaveBeenCalled();
+  });
+
+  it('the end-screen write is accepted from the logged-in participant the session belongs to', async () => {
+    await request(makeApp({ userId: 42, userRole: 'participant', ownedSessions: [] }))
+      .post(`/api/sessions/${SESSION_ID}/ending/screen`)
+      .send({ screen: 'legacy' })
+      .expect(200);
+    expect(m.recordEndScreen).toHaveBeenCalledWith(SESSION_ID, 'legacy');
+  });
+
   it('an organization lookup that fails denies', async () => {
     m.orgIdFor.mockRejectedValue(new Error('pool exhausted'));
     await request(makeApp(researcher)).get(`/api/sessions/${SESSION_ID}/ending`).expect(403);
