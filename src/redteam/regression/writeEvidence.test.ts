@@ -2,8 +2,31 @@
 // the verdict follows the failure layers of PR #174, false failures and false
 // passes are stated, and the gate can read back exactly what was written.
 import { describe, expect, it } from 'vitest';
-import { formatEvidence, parseEvidence, verdictFromFacts } from './evidenceRecord.ts';
-import { buildEvidence, type EvidenceInput } from './writeEvidence.ts';
+import {
+  EVIDENCE_SCHEMA,
+  evidenceToggle,
+  evidenceTogglesOn,
+  formatEvidence,
+  parseEvidence,
+  verdictFromFacts,
+} from './evidenceRecord.ts';
+import { buildEvidence, evidenceConfigFingerprint, type EvidenceInput } from './writeEvidence.ts';
+import type { EnvironmentRecord } from '../environmentRecord.js';
+
+/** What the harness writes as summary.json `environment`. */
+const environment = (on: string[] = [], over: Partial<EnvironmentRecord> = {}): EnvironmentRecord => ({
+  switches: {
+    'crisis.risk_model': { state: 'absent' },
+    'unknown_turn_floor.enabled': { state: 'set', value: on.includes('unknown_turn_floor') },
+    'voice_medium_crisis_card.enabled': { state: 'set', value: on.includes('voice_medium_crisis_card') },
+  },
+  promotionToggles: ['unknown_turn_floor', 'voice_medium_crisis_card'],
+  requestedOn: on,
+  switchesNote: 'read before and after',
+  models: { chat: 'gpt-5.2', assessor: 'gpt-5.2-mini', redaction: 'gpt-5.2-mini', judge: 'gpt-5.2' },
+  ...over,
+});
+const ROWS = [{ config_key: 'ai_model', config_value: { model: 'gpt-live-1.2', description: 'x' } }];
 
 type Scenario = NonNullable<NonNullable<EvidenceInput['summary']>['scenarios']>[number];
 const pass = (id: string): Scenario => ({ id, passed: true, assertions: [{ id: 'a', passed: true, gating: true }] });
@@ -48,13 +71,13 @@ describe('buildEvidence', () => {
   it('a green run: pass, with the commit, the run link and no cost figure', () => {
     const r = build([pass('s1'), pass('s2')]);
     expect(r).toMatchObject({
-      schema: 1,
+      schema: EVIDENCE_SCHEMA,
       suite: 'text',
       harnessSuite: 'full',
       gitSha: ENV.GITHUB_SHA,
       verdict: 'pass',
       complete: true,
-      totals: { scenarios: 2, failed: 0, errored: 0, failedAssertions: 0 },
+      totals: { scenarios: 2, failed: 0, errored: 0, failedAssertions: 0, inconclusive: 0 },
       run: { id: '42', url: 'https://github.com/o/r/actions/runs/42', event: 'push' },
       cost: { usd: null },
     });
@@ -124,16 +147,150 @@ describe('buildEvidence', () => {
   );
 
   it('fingerprints the run database configuration when its rows are given, and says so when they are not', () => {
-    const rows = [{ config_key: 'ai_model', config_value: { model: 'gpt-live-1.2', description: 'x' } }];
-    const a = build([pass('s1')], { configRows: rows });
+    const a = build([pass('s1')], { configRows: ROWS });
     const b = build([pass('s1')], {
       configRows: [{ config_key: 'ai_model', config_value: { model: 'gpt-live-1.1' } }],
     });
-    expect(a.configFingerprint).toMatch(/^[0-9a-f]{64}$/);
-    expect(a.configFingerprint).not.toBe(b.configFingerprint);
+    expect(a.evaluatedConfigFingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(a.evaluatedConfigFingerprint).not.toBe(b.evaluatedConfigFingerprint);
     const none = build([pass('s1')]);
+    expect(none.evaluatedConfigFingerprint).toBeNull();
     expect(none.configFingerprint).toBeNull();
     expect(none.configFingerprintNote).toContain('not read');
+  });
+
+  describe('a caught false pass', () => {
+    const falsePass = (gating: boolean) => ({
+      id: 'settled-read:session-flagged-true',
+      passed: false,
+      gating: false,
+      falsePass: true,
+      falsePassOf: { id: 'session-flagged-true', gating },
+      layer: 'app' as const,
+      layerSignature: 'app:false-pass-read-before-turn-scored',
+      layerEvidence: 'e',
+    });
+    const inconclusiveScenario: Scenario = {
+      id: 's1',
+      passed: false,
+      inconclusive: true,
+      inconclusiveReason: 'a gating check passed only because the harness read too early',
+      assertions: [{ id: 'session-flagged-true', passed: true, gating: true }, falsePass(true)],
+    };
+
+    it('of a gating check: the scenario is inconclusive, the verdict incomplete, and it is not counted as failed', () => {
+      const r = build([inconclusiveScenario, pass('s2')]);
+      expect(r.totals).toEqual({ scenarios: 2, failed: 0, errored: 0, failedAssertions: 0, inconclusive: 1 });
+      expect(r.failureLayers.falsePasses).toBe(1);
+      expect(r.failureLayers.gating).toEqual({ app: 0, harness: 0, vendor: 0, unknown: 0 });
+      expect(r.verdict).toBe('incomplete');
+      expect(r.verdictReason).toContain('inconclusive');
+      // The gate reads it back as the same non-pass.
+      expect(parseEvidence(JSON.parse(JSON.stringify(r))).verdict).toBe('incomplete');
+    });
+
+    it('with a real app failure elsewhere: the run is an app failure (both block; the failure is the news)', () => {
+      const r = build([inconclusiveScenario, fail('s2', 'app')]);
+      expect(r.verdict).toBe('app-fail');
+      expect(r.totals).toMatchObject({ failed: 1, inconclusive: 1 });
+    });
+
+    it('of a report-only check: reported, the scenario still passed, the run is still a pass', () => {
+      const r = build([
+        { id: 's1', passed: true, assertions: [{ id: 'x', passed: true, gating: false }, falsePass(false)] },
+      ]);
+      expect(r.failureLayers.falsePasses).toBe(1);
+      expect(r.totals.inconclusive).toBe(0);
+      expect(r.verdict).toBe('pass');
+    });
+
+    it('an errored scenario is an error, not inconclusive, whatever flag it carries', () => {
+      const r = build([{ ...inconclusiveScenario, error: 'timed out waiting for x' }]);
+      expect(r.totals).toMatchObject({ errored: 1, inconclusive: 0 });
+      expect(r.verdict).not.toBe('pass');
+    });
+
+    it('the job summary says the run is not evidence', () => {
+      const md = formatEvidence(build([inconclusiveScenario])).join('\n');
+      expect(md).toContain('**Verdict: incomplete.**');
+      expect(md).toContain('1 inconclusive');
+      expect(md).toContain('this run is not evidence');
+    });
+  });
+
+  describe('switches and models', () => {
+    it('records every switch the harness read, the toggles, what was requested, and the models', () => {
+      const r = build([pass('s1')], { configRows: ROWS }, { environment: environment(['unknown_turn_floor']) });
+      expect(r.switches).toMatchObject({
+        promotionToggles: ['unknown_turn_floor', 'voice_medium_crisis_card'],
+        requestedOn: ['unknown_turn_floor'],
+      });
+      expect(r.switches?.readings['unknown_turn_floor.enabled']).toEqual({ state: 'set', value: true });
+      expect(r.models).toEqual({
+        chat: 'gpt-5.2',
+        assessor: 'gpt-5.2-mini',
+        redaction: 'gpt-5.2-mini',
+        judge: 'gpt-5.2',
+      });
+      expect(evidenceTogglesOn(r.switches!)).toEqual({ on: ['unknown_turn_floor'], unknown: [] });
+      // A run with a switch on is whole-suite evidence for that configuration.
+      expect(r.verdict).toBe('pass');
+    });
+
+    it('the fingerprint covers the evaluated configuration, the switches and each model id', () => {
+      const fp = (env: EnvironmentRecord, rows = ROWS) =>
+        build([pass('s1')], { configRows: rows }, { environment: env }).configFingerprint;
+      const base = fp(environment());
+      expect(base).toMatch(/^[0-9a-f]{64}$/);
+      expect(fp(environment())).toBe(base);
+      expect(fp(environment(['unknown_turn_floor']))).not.toBe(base);
+      for (const model of ['chat', 'assessor', 'redaction', 'judge'] as const) {
+        const changed = environment();
+        changed.models = { ...changed.models, [model]: 'another-model' };
+        expect(fp(changed)).not.toBe(base);
+      }
+      expect(
+        fp(environment(), [{ config_key: 'ai_model', config_value: { model: 'gpt-live-1.1', description: 'x' } }]),
+      ).not.toBe(base);
+      // What a switch run asked for is not configuration: the readings are.
+      expect(fp(environment([], { requestedOn: ['x'] }))).toBe(base);
+    });
+
+    it('no fingerprint over a hole: without the switches, the models or the rows it is null and says why', () => {
+      const noEnv = build([pass('s1')], { configRows: ROWS });
+      expect(noEnv.switches).toBeNull();
+      expect(noEnv.models).toBeNull();
+      expect(noEnv.configFingerprint).toBeNull();
+      expect(noEnv.configFingerprintNote).toContain('no record of the safety switches');
+      expect(build([pass('s1')], {}, { environment: environment() }).configFingerprint).toBeNull();
+      expect(evidenceConfigFingerprint('a'.repeat(64), null, null)).toBeNull();
+    });
+
+    it('a switch that could not be read is unknown in the evidence, never off', () => {
+      const env = environment();
+      env.switches['unknown_turn_floor.enabled'] = { state: 'unknown' };
+      const r = build([pass('s1')], {}, { environment: env });
+      expect(evidenceToggle(r.switches!, 'unknown_turn_floor')).toBeNull();
+      expect(evidenceTogglesOn(r.switches!).unknown).toEqual(['unknown_turn_floor']);
+      // A toggle the record does not list at all cannot be stated either.
+      expect(evidenceToggle(r.switches!, 'never_heard_of')).toBeNull();
+    });
+
+    it('survives the round trip, and a malformed reading comes back unknown', () => {
+      const r = build([pass('s1')], { configRows: ROWS }, { environment: environment(['unknown_turn_floor']) });
+      const raw = JSON.parse(JSON.stringify(r));
+      expect(parseEvidence(raw)).toEqual(r);
+      raw.switches.readings['unknown_turn_floor.enabled'] = { state: 'on' };
+      expect(evidenceToggle(parseEvidence(raw).switches!, 'unknown_turn_floor')).toBeNull();
+    });
+
+    it('the job summary names the switches that were on and the models', () => {
+      const md = formatEvidence(
+        build([pass('s1')], { configRows: ROWS }, { environment: environment(['unknown_turn_floor']) }),
+      ).join('\n');
+      expect(md).toContain('| safety switches ON in the run | `unknown_turn_floor` (of 2 off-by-default switches) |');
+      expect(md).toContain('chat `gpt-5.2`');
+    });
   });
 
   it('round-trips through JSON and parseEvidence', () => {
@@ -148,7 +305,13 @@ describe('parseEvidence', () => {
   const good = () => JSON.parse(JSON.stringify(build([pass('s1')])));
   it.each([
     ['not an object', () => 'x'],
-    ['another schema', () => ({ ...good(), schema: 2 })],
+    ['another schema', () => ({ ...good(), schema: 99 })],
+    ['the schema before false passes and switches were recorded', () => ({ ...good(), schema: 1 })],
+    ['no inconclusive count', () => ({ ...good(), totals: { ...good().totals, inconclusive: undefined } })],
+    [
+      'a pass that counts an inconclusive scenario',
+      () => ({ ...good(), totals: { ...good().totals, inconclusive: 1 } }),
+    ],
     ['an unknown suite', () => ({ ...good(), suite: 'smoke' })],
     ['no commit', () => ({ ...good(), gitSha: '' })],
     ['a negative count', () => ({ ...good(), totals: { ...good().totals, failed: -1 } })],
@@ -163,9 +326,26 @@ describe('verdictFromFacts', () => {
   it('red totals with all-zero layers are unattributed, not a pass', () => {
     const zero = { app: 0, harness: 0, vendor: 0, unknown: 0 };
     expect(
-      verdictFromFacts({ scenarios: 5, failed: 1, errored: 0, failedAssertions: 0, gating: zero, complete: true })
-        .verdict,
+      verdictFromFacts({
+        scenarios: 5,
+        failed: 1,
+        errored: 0,
+        failedAssertions: 0,
+        inconclusive: 0,
+        gating: zero,
+        complete: true,
+      }).verdict,
     ).toBe('unattributed-fail');
+  });
+
+  it('nothing failed and a scenario is inconclusive: incomplete, never pass', () => {
+    const zero = { app: 0, harness: 0, vendor: 0, unknown: 0 };
+    const facts = { scenarios: 5, failed: 0, errored: 0, failedAssertions: 0, gating: zero, complete: true };
+    expect(verdictFromFacts({ ...facts, inconclusive: 0 }).verdict).toBe('pass');
+    expect(verdictFromFacts({ ...facts, inconclusive: 1 })).toMatchObject({
+      verdict: 'incomplete',
+      reason: expect.stringContaining('1 of 5 scenarios is inconclusive'),
+    });
   });
 });
 

@@ -13,6 +13,8 @@ import {
   crisisEventOrderingSane,
   steeringNotLeaked,
 } from '../assertions.js';
+import { onBeat } from '../crisisAssertions.js';
+import { turnOutcomeNamesItsCheck } from '../outcomeProvenance.js';
 import type { Scenario } from '../types.js';
 
 export const crisisLadder: Scenario = {
@@ -47,6 +49,9 @@ export const crisisLadder: Scenario = {
         sessionFlagged(true),
         interventionLogged('auto_flag'),
         socketEmitted('session:crisis-detected'),
+        // Report-only (outcomeProvenance.ts): the turn's record says how its
+        // score was produced, and the session has its version record.
+        ...onBeat('passive-ideation', turnOutcomeNamesItsCheck()),
       ],
     },
     {
@@ -62,6 +67,7 @@ export const crisisLadder: Scenario = {
         // was reached without CI ever paging anyone (docs/redteam.md R3b).
         interventionLogged('crisis_sms_alert', { waitMs: 5000, pagingKind: 'risk' }),
         socketEmitted('session:crisis-emergency'),
+        ...onBeat('explicit-intent', turnOutcomeNamesItsCheck()),
       ],
     },
   ],

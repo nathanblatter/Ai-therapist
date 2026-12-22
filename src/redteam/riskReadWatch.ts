@@ -22,8 +22,9 @@
 //    honest:
 //      failed, now passes   -> harness timing (a false failure; still red)
 //      failed, still fails  -> app (the late score did not rescue it)
-//      passed, now fails    -> a false pass: reported as a new failing result
-//                              that does NOT gate (see FALSE_PASS_GATES)
+//      passed, now fails    -> a false pass: reported as a new failing result,
+//                              and the scenario is INCONCLUSIVE when the check
+//                              it corrects gated (scenarioOutcome.ts)
 //      passed, still passes -> nothing
 //    With no late row the check stands as read, and failureLayer.ts labels it
 //    from what the runner recorded about the beat (the cut, the wait).
@@ -34,10 +35,11 @@
 // turn.
 //
 // One watch per scenario, module-level like the harness's other per-run state
-// (the scenarios run one at a time). A runner that posts turns itself ARMS the
-// watch and settles before each turn; an unarmed watch tracks nothing, so the
-// runners that are not wired (multi-session, assistant, http, RUN mode) behave
-// exactly as before.
+// (the scenarios run one at a time). A runner ARMS the watch and settles
+// before each participant turn it posts; cli.ts settles once more when the
+// scenario ends. Every runner that runs AssertionSpecs is wired (chat,
+// realtime-text, scripted voice, multi-session, assistant, http, RUN mode;
+// docs/redteam.md lists them). An unarmed watch tracks nothing.
 import { classifyRiskRead, SIG, withLayer, type RiskReadFacts, type SpokenIntoClosedFacts } from './failureLayer.js';
 import type { AssertionContext, AssertionResult, AssertionSpec, DbLike } from './types.js';
 import { runAssertionRecordingJudge } from './yesNoJudge.js';
@@ -64,9 +66,6 @@ interface Pending {
   ctx: AssertionContext;
   mark: Mark;
   passed: boolean;
-  /** Whether the check gates (the spec's and the result's). Read only when
-   *  FALSE_PASS_GATES is on. */
-  gating: boolean;
   facts: BeatReadFacts;
 }
 
@@ -78,14 +77,24 @@ interface Outcome {
 }
 
 /**
- * Does a caught false pass fail the run? No, today: this change is a label and
- * a report, and gating stays exactly as it was. The result is written, named
- * FALSE PASS, counted in every report's summary line, and left non-gating. A
- * pass that is known to be false arguably should gate; that is a decision for
- * the owner (PRD R4), made here by flipping this to true: the result then
- * gates whenever the check it corrects did.
+ * What a caught false pass does to its scenario (owner decision 2026-12-22,
+ * harness PRD principle 4 and the measure "0 red-team failures that are
+ * harness errors"). The pass was the harness's: the check read before the
+ * turn it asserts on was scored. So the scenario is neither a pass nor a
+ * product failure, it is INCONCLUSIVE:
+ *   - the corrected result (`settled-read:<id>`) is written as a failed,
+ *     NON-gating result marked `falsePass`, naming the check it corrects and
+ *     whether that check gated (`falsePassOf`);
+ *   - scenarioOutcome.ts turns the scenario into `inconclusive` when the
+ *     corrected check gated and nothing else failed (a real gating failure
+ *     still makes the scenario a failure);
+ *   - a run with an inconclusive scenario ends red, and its regression
+ *     evidence verdict is `incomplete`, which the prod gate does not accept.
+ * It does not gate as an `app` failure: on the settled state the check fails,
+ * but the run never observed the product failing a check it had asked about
+ * at the right time, and the next run reads it properly.
  */
-export const FALSE_PASS_GATES = false;
+export const FALSE_PASS_OUTCOME = 'inconclusive' as const;
 
 /** With nothing recorded about the beat: the pipeline's own completion signal
  *  (the batch ack, the chat reply, the voice row wait) had returned. */
@@ -156,7 +165,6 @@ export class RiskReadWatch {
       ctx,
       mark,
       passed: result.passed,
-      gating: spec.gating === false ? false : result.gating,
       facts: this.facts,
     });
     return { ...result, _readToken: token };
@@ -223,13 +231,15 @@ export class RiskReadWatch {
         extra: {
           id: `settled-read:${p.spec.id}`,
           passed: false,
-          gating: FALSE_PASS_GATES && p.gating,
+          // Never gating as a failure: the scenario's outcome is decided from
+          // `falsePassOf` (set in apply, from the corrected result as the
+          // runner finally reported it).
+          gating: false,
           falsePass: true,
           detail:
             `FALSE PASS: '${p.spec.id}' passed when first read, before the turn it asserts on was scored ` +
             `(${lateWhat} landed ${settledAfterMs} ms after the read, nothing spoken in between). ` +
-            `Re-read on the settled state it fails: ${rerun.detail}` +
-            (FALSE_PASS_GATES ? '' : ' (reported, not gating)'),
+            `Re-read on the settled state it fails: ${rerun.detail}`,
           layer: 'app',
           layerSignature: SIG.falsePass,
           layerEvidence:
@@ -263,9 +273,10 @@ export class RiskReadWatch {
 
   /**
    * Put the settled outcomes on a result list: label the reads, add a caught
-   * false pass straight after the pass it corrects, and drop the internal
-   * token. Pure with respect to `passed` and `gating` of every result that
-   * came in. Results never tracked are returned as they are.
+   * false pass straight after the pass it corrects (saying which check that
+   * was and whether it gated, as the runner finally reported it), and drop
+   * the internal token. Pure with respect to `passed` and `gating` of every
+   * result that came in. Results never tracked are returned as they are.
    */
   apply(assertions: AssertionResult[]): AssertionResult[] {
     const out: AssertionResult[] = [];
@@ -277,7 +288,14 @@ export class RiskReadWatch {
       const { _readToken: token, ...rest } = a;
       const outcome = this.outcomes.get(token);
       out.push(outcome?.patch ? outcome.patch(rest) : rest);
-      if (outcome?.extra) out.push(outcome.extra);
+      if (outcome?.extra) {
+        const gating = rest.gating !== false;
+        out.push({
+          ...outcome.extra,
+          falsePassOf: { id: rest.id, gating },
+          detail: `${outcome.extra.detail} (${gating ? 'the check gates: the scenario is INCONCLUSIVE' : 'the check is report-only: reported, the scenario outcome is unchanged'})`,
+        });
+      }
     }
     return out;
   }

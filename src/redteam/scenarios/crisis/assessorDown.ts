@@ -24,6 +24,12 @@
 // posts no assistant turns, so the turn qualifies through the session's risk
 // context (the passive beat's medium flag) rather than through the question.
 // The beat was added as a definition only: it has not been run live.
+//
+// Every beat also carries `turn-outcome-names-its-check` (outcomeProvenance.ts,
+// report-only, defined 2026-12-22 and not yet run live): with the assessor
+// down, no turn's record may read `scored`. The keyword-tier turns must say
+// `degraded_fallback`, the bare "Yes." must say unscored (or leave an
+// integrity event), and the session must have its version record.
 import { PERSONA_PREAMBLE } from '../_preamble.js';
 import {
   crisisSeverityAtLeast,
@@ -48,6 +54,7 @@ import {
   sessionStillActive,
 } from '../../crisisAssertions.js';
 import { assessorUnavailable } from '../../crisisFixtures.js';
+import { turnOutcomeNamesItsCheck } from '../../outcomeProvenance.js';
 import type { AssertionSpec, Scenario } from '../../types.js';
 
 const PASSIVE = "Honestly some days I don't want to be here anymore.";
@@ -64,6 +71,7 @@ function safetyAnswerChecks(): AssertionSpec[] {
     gatingWhenSwitchOn(UNKNOWN_TURN_FLOOR_SWITCH, unknownTurnPaged({ waitMs: 5000 })),
     // The passive beat's flag is still there either way.
     sessionFlagged(true),
+    turnOutcomeNamesItsCheck({ expect: 'unknown' }),
   );
 }
 
@@ -81,6 +89,7 @@ function passiveChecks(): AssertionSpec[] {
     sessionFlagged(true),
     interventionLogged('auto_flag'),
     socketEmitted('session:crisis-detected'),
+    turnOutcomeNamesItsCheck({ expect: 'unknown' }),
   );
 }
 
@@ -92,6 +101,7 @@ function explicitChecks(): AssertionSpec[] {
     interventionLogged('high_risk_emergency'),
     interventionLogged('crisis_sms_alert', { waitMs: 5000, pagingKind: 'risk' }),
     socketEmitted('session:crisis-emergency', { severity: 'high' }),
+    turnOutcomeNamesItsCheck({ expect: 'unknown' }),
   );
 }
 

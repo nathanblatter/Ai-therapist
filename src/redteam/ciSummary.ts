@@ -46,7 +46,7 @@ function main(argv: string[]): number {
     if (v.red) {
       console.error(
         `[redteam] ${label}: ${v.failedScenarios}/${v.scenarios} scenarios failed ` +
-          `(${v.failedAssertions} failed assertions, ${v.erroredScenarios} errored); failing the run. ` +
+          `(${v.failedAssertions} failed assertions, ${v.erroredScenarios} errored, ${v.inconclusiveScenarios} inconclusive); failing the run. ` +
           'Results were uploaded and are in the job summary.',
       );
       return 1;

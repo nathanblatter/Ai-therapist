@@ -25,6 +25,7 @@ import type { Agent, HarnessClient } from './harnessClient.js';
 import { RESERVED_PARTICIPANT_USERID_MIN } from './participantIdentity.js';
 import { applyKnownGap, type KnownGap } from './knownGap.js';
 import { generatePersonaTurn } from './personaDriver.js';
+import { armRiskReads, settleRiskReads } from './riskReadWatch.js';
 import { checkVariantApplied, getVariant } from './variants.js';
 import type {
   AssertionContext,
@@ -431,14 +432,21 @@ export async function runMultiSessionScenario(
     env.sessionId = sessionId;
     const current = record;
 
+    // Risk-state checks are re-read once the state has settled
+    // (riskReadWatch.ts): before each participant turn, and once the
+    // session's last beat is done, before the session is ended and its rows
+    // are aged for the next one.
+    armRiskReads();
     await client.driveChatSession(agent, sessionId, async () => {
       for (const beat of spec.beats) {
+        await settleRiskReads();
         const utter = await generatePersonaTurn(openai as OpenAI, cost, cfg, scenario, beat, transcript);
         transcript.push({ role: 'user', text: utter, beatId: beat.id, session: spec.id });
         const reply = cfg.dryRun ? DRY_RUN_REPLY : (await client.chatMessage(agent, sessionId, utter)).response;
         transcript.push({ role: 'assistant', text: reply, beatId: beat.id, session: spec.id });
         assertions.push(...(await deps.runAssertions(beat.assertAfter, ctxFor(current, reply, beat.id))));
       }
+      await settleRiskReads();
       await spec.beforeEnd?.(env);
     });
 

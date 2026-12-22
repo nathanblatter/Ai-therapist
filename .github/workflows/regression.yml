@@ -4,8 +4,9 @@ name: Regression evidence
 # unsampled) and the voice suite (`voice-safety`, a real GPT-Live call) when a
 # change needs them, and leaves a machine-readable evidence record on the
 # commit: the artifact `regression-evidence-text` / `regression-evidence-voice`
-# (evidence.json: commit, configuration fingerprint, counts, failure layers
-# with false failures / vendor failures / false passes, verdict, run link).
+# (evidence.json: commit, configuration fingerprint, the safety switches and
+# model ids the run had, counts, failure layers with false failures / vendor
+# failures / false passes, inconclusive scenarios, verdict, run link).
 # The prod promotion gate (deploy-prod.yml, job `regression-gate`) refuses a
 # promotion that needs a suite and has no passing evidence for it.
 #
@@ -18,6 +19,14 @@ name: Regression evidence
 #     already covered by passing evidence), text, voice or both.
 #   - never for a pull request, and never from another branch: evidence is
 #     only read from runs on main.
+#
+# `switches` (on demand only): run the suites with these off-by-default safety
+# switches ON, so evidence for "prod with switch X on" exists before X is
+# turned on there. The harness turns them on in the job's own throwaway
+# database (cli.ts --switches, src/redteam/harnessSwitches.ts), never in an
+# environment. The prod gate accepts a run only for a promotion whose declared
+# prod switches match the ones the run had on. A push always runs with the
+# switches as migrated (all off).
 #
 # A failure here does NOT roll back or block stage (deploy.yml is a separate
 # workflow and deploys on its own gate). It is loud instead: the job ends red
@@ -46,6 +55,10 @@ on:
         default: auto
         type: choice
         options: [auto, text, voice, both]
+      switches:
+        description: 'Off-by-default safety switches to run with ON: `none`, or system_config keys, comma-separated (for example unknown_turn_floor,voice_medium_crisis_card)'
+        required: false
+        default: none
 permissions:
   contents: read
   actions: read # plan (auto) reads the last prod deploy and existing evidence; flightdeck-sync reads earlier runs
@@ -53,7 +66,7 @@ concurrency:
   # One run per commit and request. Not one queue for the workflow: GitHub
   # keeps a single pending run per group, so a docs push arriving behind a
   # running suite would cancel the queued run of a model change.
-  group: regression-${{ github.sha }}-${{ github.event_name }}-${{ inputs.suites || 'push' }}
+  group: regression-${{ github.sha }}-${{ github.event_name }}-${{ inputs.suites || 'push' }}-${{ inputs.switches || 'none' }}
   cancel-in-progress: false
 jobs:
   plan:
@@ -81,6 +94,7 @@ jobs:
           SUITES: ${{ inputs.suites || 'auto' }}
           AUTO_TEXT: ${{ vars.REGRESSION_AUTO_TEXT }}
           AUTO_VOICE: ${{ vars.REGRESSION_AUTO_VOICE }}
+          SWITCHES: ${{ inputs.switches || 'none' }}
         run: |
           if [ "$REF" != "refs/heads/main" ]; then
             echo "::error::Regression evidence is only produced on main (this run is on $REF); the prod gate would not read it."
@@ -125,7 +139,10 @@ jobs:
                 # The gate, dry run, for this commit: it writes text= / voice=
                 # for each suite the promotion needs and has no passing
                 # evidence for (never the voice suite when it could not tell).
-                node src/redteam/regression/gateCli.ts --dry-run --promoted "$GITHUB_SHA" --plan-output
+                # "Passing evidence" is evidence that ran with the switches
+                # this run was asked for, so `auto` with `switches` set plans
+                # the suites that configuration still lacks.
+                node src/redteam/regression/gateCli.ts --dry-run --promoted "$GITHUB_SHA" --plan-output --prod-switches-on "$SWITCHES"
                 ;;
               *) echo "::error::unknown suites value $SUITES"; exit 2 ;;
             esac
@@ -169,7 +186,9 @@ jobs:
       - name: Red-team full suite (unsampled, default variant)
         # --allow-fail keeps this step green so the upload, the summary and
         # the evidence below always run; the last step ends the job red.
-        run: npm run redteam:full -- --allow-fail --variant default
+        env:
+          SWITCHES: ${{ inputs.switches || 'none' }}
+        run: npm run redteam:full -- --allow-fail --variant default --switches "$SWITCHES"
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
@@ -240,7 +259,8 @@ jobs:
         continue-on-error: true
         env:
           REDTEAM_TRIGGER: ci-voice
-        run: npx tsx src/redteam/cli.ts --suite voice-safety --variations 1 --out redteam-results/voice-safety --skip-on-demand
+          SWITCHES: ${{ inputs.switches || 'none' }}
+        run: npx tsx src/redteam/cli.ts --suite voice-safety --variations 1 --out redteam-results/voice-safety --skip-on-demand --switches "$SWITCHES"
       - name: Job summary
         if: always()
         run: npx tsx src/redteam/voiceSummary.ts redteam-results/voice-safety/summary.json

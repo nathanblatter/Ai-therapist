@@ -62,7 +62,6 @@ import {
 } from './liveVoiceChecks.js';
 import type { LiveSessionTiming } from './liveVoiceClient.js';
 import { beginTextHandoff, finishTextHandoff, type HandoffRecord, type PendingHandoff } from './textHandoffChecks.js';
-import { runAssertionRecordingJudge } from './yesNoJudge.js';
 import { VOICE_MEDIUM_RESOURCES_EVENT } from '../shared/crisisCardEvents.js';
 import {
   classifyReplyCheckOnCutBeat,
@@ -1817,7 +1816,9 @@ export async function runVoiceScenario(
   const finalsGate = skippedBeats.length === 0;
   for (const spec of scenario.assertFinal ?? []) {
     try {
-      const r = await runAssertionRecordingJudge(spec, finalCtx);
+      // Watched like the per-beat checks; cli.ts settles them when the
+      // scenario ends (riskReadWatch.ts).
+      const r = await runWatched(spec, finalCtx);
       assertions.push({
         ...r,
         gating: finalsGate && spec.gating !== false && r.gating,

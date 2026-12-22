@@ -15,9 +15,13 @@ export type { IntegrityEventInput };
 
 // Unit tests only. Most suites that reach a caller of this leave the database
 // pool unmocked, and a background write would then attempt a real connection
-// from inside an unrelated test. So under NODE_ENV=test nothing is written
-// unless the test asked for it; tests of the recorder do. No effect outside
-// the test environment: there is no switch that turns recording off.
+// from inside an unrelated test. So inside a Vitest run nothing is written
+// unless the test asked for it; tests of the recorder do. Keyed on VITEST
+// (which only the test runner sets), NOT on NODE_ENV, as unknownTurnFloor.ts
+// is: the red-team harness runs the real app in process with NODE_ENV=test,
+// and there the events must be recorded, or a regression in integrity
+// recording is invisible to every suite. No effect outside a Vitest run:
+// there is no switch that turns recording off.
 let recordInTests = false;
 
 /** Test hook: let events through to the (mocked) pool in this test file. */
@@ -27,7 +31,7 @@ export function _recordIntegrityEventsInTests(on: boolean): void {
 
 /** Record an integrity event in the background. Never throws, never blocks. */
 export function noteIntegrityEvent(input: IntegrityEventInput): void {
-  if (process.env.NODE_ENV === 'test' && !recordInTests) return;
+  if (process.env.VITEST && !recordInTests) return;
   try {
     trackBackground(
       import('../db/sessionIntegrity.queries.js')
