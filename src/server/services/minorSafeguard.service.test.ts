@@ -49,6 +49,8 @@ vi.mock('./sessionRedaction.service.js', () => ({ redactSession: redactSessionMo
 vi.mock('./sessionName.service.js', () => ({ generateSessionNameAsync: nameSessionMock }));
 vi.mock('./sessionInsights.service.js', () => ({ generateSessionInsightsAsync: insightsMock }));
 vi.mock('./sessionLifecycle.service.js', () => ({ serverEndSession: serverEndSessionMock }));
+// Why the session ended is recorded (harness PRD P3); not under test here.
+vi.mock('./sessionEnding.service.js', () => ({ recordServerEnding: vi.fn(async () => undefined) }));
 
 const {
   detectMinorDisclosurePatterns,

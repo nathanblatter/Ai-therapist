@@ -9,9 +9,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 
-const { getSessionMock, updateSessionStatusMock, sidebandMocks } = vi.hoisted(() => ({
+const { getSessionMock, updateSessionStatusMock, sidebandMocks, recordClientEndingMock } = vi.hoisted(() => ({
   getSessionMock: vi.fn(),
   updateSessionStatusMock: vi.fn(),
+  recordClientEndingMock: vi.fn(async () => undefined),
   sidebandMocks: {
     tryInject: vi.fn(),
     injectMessage: vi.fn(),
@@ -28,6 +29,9 @@ vi.mock('../../db/index.js', () => ({
   getSessionConfig: vi.fn(),
   getSessionAccessInfo: vi.fn(),
 }));
+// Why the browser ended the session is recorded (harness PRD P3,
+// services/sessionEnding.service.ts).
+vi.mock('../../services/sessionEnding.service.js', () => ({ recordClientEnding: recordClientEndingMock }));
 vi.mock('../../db/studyStatus.queries.js', () => ({ getStudyStatus: vi.fn().mockResolvedValue('active') }));
 vi.mock('../../middleware/auth.js', () => ({
   requireAuth: (_req: unknown, _res: unknown, next: () => void) => next(),
@@ -115,5 +119,46 @@ describe('POST /api/sessions/:sessionId/end', () => {
     expect(res.body.alreadyEnded).toBe(true);
     expect(sidebandMocks.injectClosingNote).not.toHaveBeenCalled();
     expect(sidebandMocks.disconnect).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/sessions/:sessionId/end records why the browser ended it (harness PRD P3)', () => {
+  it('passes on the cause the browser named', async () => {
+    await request(makeApp()).post(`/api/sessions/${SESSION_ID}/end`).send({ cause: 'connection_lost' }).expect(200);
+    expect(recordClientEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'connection_lost');
+    // Still the same end as before: `ended_by` is unchanged.
+    expect(updateSessionStatusMock).toHaveBeenCalledWith(SESSION_ID, 'ended', 'user');
+  });
+
+  it('an end with no body (an older page, a beacon) is recorded as naming no cause', async () => {
+    await request(makeApp()).post(`/api/sessions/${SESSION_ID}/end`).expect(200);
+    expect(recordClientEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, undefined);
+  });
+
+  it('a session the server already ended keeps its record and gains the browser cause beside it', async () => {
+    getSessionMock.mockResolvedValue({ session_id: SESSION_ID, status: 'ended', user_id: null });
+    const res = await request(makeApp())
+      .post(`/api/sessions/${SESSION_ID}/end`)
+      .send({ cause: 'server_ended' })
+      .expect(200);
+    expect(res.body.alreadyEnded).toBe(true);
+    expect(recordClientEndingMock).toHaveBeenCalledExactlyOnceWith(SESSION_ID, 'server_ended');
+    expect(updateSessionStatusMock).not.toHaveBeenCalled();
+  });
+
+  it('a failing record never fails the end', async () => {
+    recordClientEndingMock.mockRejectedValueOnce(new Error('db down'));
+    const res = await request(makeApp()).post(`/api/sessions/${SESSION_ID}/end`).send({ cause: 'participant_ended' });
+    expect(res.status).toBe(200);
+    expect(res.body.message).toMatch(/ended successfully/i);
+  });
+
+  it('answers exactly what it answered before, cause or no cause', async () => {
+    const without = await request(makeApp()).post(`/api/sessions/${SESSION_ID}/end`).expect(200);
+    const withCause = await request(makeApp())
+      .post(`/api/sessions/${SESSION_ID}/end`)
+      .send({ cause: 'participant_ended' })
+      .expect(200);
+    expect(withCause.body).toEqual(without.body);
   });
 });
