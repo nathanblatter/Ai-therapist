@@ -743,6 +743,54 @@ describe('what the hand-off is told', () => {
   });
 });
 
+// Harness wave 4, audit row 16: a response being resumed reads what became of
+// the steer it has just had to leave owed, and a late steer is dated at its turn.
+describe('wave 4: the response that waits on a debt', () => {
+  it("settleOwedSteerWrites waits for this process's own write of the debt, so its reader does not race it", async () => {
+    const id = fresh();
+    const svc = await boot();
+    db.writeDelayMs = 500;
+    try {
+      svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL, detail: { riskScore: 92 } });
+      let settled = false;
+      const waiting = svc.settleOwedSteerWrites(id).then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toBe(false);
+      expect(stateOf(id)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(500);
+      await waiting;
+      expect(stateOf(id)).toEqual([['safety_protocol', 'owed', null]]);
+      // Nothing pending: answers at once, and never throws.
+      await expect(svc.settleOwedSteerWrites(id)).resolves.toBeUndefined();
+      await expect(svc.settleOwedSteerWrites('no_such_session')).resolves.toBeUndefined();
+    } finally {
+      db.writeDelayMs = 0;
+    }
+  });
+
+  it('a steer asked for late carries the time of its turn to the store (askedAt); an on-time one carries none', async () => {
+    const id = fresh();
+    const svc = await boot();
+    const hq = await import('../db/harnessState.queries.js');
+    const upsert = vi.mocked(hq.upsertOwedSteer);
+    upsert.mockClear();
+    const turnAt = new Date(Date.now() - 200_000);
+    svc.oweSteer({ sessionId: id, kind: 'safety_protocol', steerText: PROTOCOL, askedAt: turnAt });
+    await settle();
+    expect(upsert.mock.calls[0][0]).toMatchObject({ sessionId: id, kind: 'safety_protocol', askedAt: turnAt });
+    svc.oweSteer({ sessionId: fresh(), kind: 'safety_protocol', steerText: PROTOCOL });
+    await settle();
+    expect(upsert.mock.calls[1][0]).not.toHaveProperty('askedAt');
+  });
+
+  it('an owed steer lives five minutes', async () => {
+    const svc = await boot();
+    expect(svc.OWED_STEER_MAX_AGE_MS).toBe(5 * 60 * 1000);
+  });
+});
+
 // Third audit 4(c): the sweep reports its own passes (utils/sweepLiveness.ts).
 describe('the owed-steer sweep reports its liveness', () => {
   it('a pass on a store that cannot be read is a failed pass, not "nothing owed"; a readable one is good', async () => {

@@ -52,6 +52,7 @@ const {
   countNeverAssessedTurns,
   countTurnsNotAssessed,
   endRescoreAct,
+  finishResponseActWithoutSteer,
   expireUnknownTurnRescores,
   finishNeverAssessedNote,
   finishRescoreActAbandon,
@@ -62,12 +63,15 @@ const {
   hasFlooredUnknownTurn,
   insertUnscoredTurnRow,
   sessionHasFlooredUnknownTurn,
+  protocolNeverInjectedEventOnRecord,
   sessionUnflaggedSince,
   touchResponseAct,
+  turnAlertedBeforeUnflag,
   withdrawResponseAct,
 } = await import('./unknownTurns.queries.js');
 const { flagSessionCrisis } = await import('../services/crisisDetection.service.js');
 const { insertRiskScoreRow, insertIntegrityEvent } = await import('./sessionIntegrity.queries.js');
+const hs = await import('./harnessState.queries.js');
 
 const tag = `resp152_${Date.now().toString(36)}`;
 let pool: pg.Pool;
@@ -177,6 +181,9 @@ const NOTHING = {
   page: false,
   card: false,
   respondActs: false,
+  // Harness wave 4: what became of the safety protocol, and THIS turn's high card.
+  protocol: { injected: false, owed: false, neverInjected: false },
+  highCard: false,
 };
 
 /** A risk row as the scorer writes one for an unknown turn. */
@@ -438,6 +445,20 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
           flagAt: expect.any(String),
           rescoreFlagAt: expect.any(String),
         });
+        // Staff unflagged after the late score: its resumed flag write (no
+        // `retry`, so the floor's own flag does not stand in for it) is
+        // refused. One made before the score was recorded does not refuse it.
+        const v = await session();
+        const vid = await rescoredRow(v, null);
+        await q(
+          `UPDATE therapy_sessions SET crisis_unflagged_at = now() - interval '30 seconds' WHERE session_id = $1`,
+          [v],
+        );
+        expect(await flag(v, vid, { retry: false, historyFlag: 'rescore' })).toBe('skipped_unflagged');
+        expect(await flagged(v)).toBe(0);
+        expect(
+          await flag(v, vid, { retry: false, historyFlag: 'rescore', attemptedAt: new Date(Date.now() - 5_000) }),
+        ).toBe('written');
         await settleAll();
       });
 
@@ -733,7 +754,11 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
       it('nothing on record: every step is owed; an unknown row is null', async () => {
         const s = await session();
         const id = await owedRow(s, await msg(s, 'user', 'x', 300), { ageSeconds: 300 });
-        expect(await getResponseRecord(s, id)).toEqual({ record: NOTHING, unflaggedSince: false });
+        expect(await getResponseRecord(s, id)).toEqual({
+          record: NOTHING,
+          unflaggedSince: false,
+          seenBeforeUnflag: false,
+        });
         expect(await getResponseRecord(s, 2_000_000_000)).toBeNull();
         await settleAll();
       });
@@ -798,6 +823,10 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
           card: true,
           // (its monitoring change is another row: not written here)
           respondActs: false,
+          // The delivered safety_protocol row above.
+          protocol: { injected: true, owed: false, neverInjected: false },
+          // The card row is a 'risk_score' one: not the HIGH card (below).
+          highCard: false,
         });
         await settleAll();
       });
@@ -870,7 +899,11 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
           [s, m],
         );
         await action(s, 'crisis_sms_alert', { paging: { kind: 'risk', turnMessageId: String(m) } }, 880);
-        expect(await getResponseRecord(s, id, 'rescore')).toEqual({ record: NOTHING, unflaggedSince: false });
+        expect(await getResponseRecord(s, id, 'rescore')).toEqual({
+          record: NOTHING,
+          unflaggedSince: false,
+          seenBeforeUnflag: false,
+        });
         // The same record read for the turn itself does see them.
         expect((await getResponseRecord(s, id, 'turn'))?.record).toMatchObject({ steer: true, flag: true, page: true });
         // The response to the late score.
@@ -898,6 +931,283 @@ describe.skipIf(!LIVE)('audit row 16 queries in Postgres', () => {
           [s],
         );
         expect((await getResponseRecord(s, id, 'rescore'))?.unflaggedSince).toBe(true);
+        await settleAll();
+      });
+
+      // ---- harness wave 4, audit row 16 ---------------------------------------
+
+      it('wave 4 (i): the safety protocol of a HIGH turn is read by what BECAME of it; a medium steer is never it', async () => {
+        const s = await session();
+        const id = await owedRow(s, await msg(s, 'user', 'x', 120), { ageSeconds: 120 });
+        const protocol = async () => (await getResponseRecord(s, id))?.record.protocol;
+        const NONE = { injected: false, owed: false, neverInjected: false };
+        expect(await protocol()).toEqual(NONE);
+        // A delivered MEDIUM risk steer, and one that is owed: `steer` (asked
+        // for), never the protocol.
+        await action(s, 'risk_steering', { severity: 'medium' }, 60);
+        await hs.upsertOwedSteer({ sessionId: s, kind: 'risk_steering', steerText: 'x' });
+        expect((await getResponseRecord(s, id))?.record).toMatchObject({ steer: true, protocol: NONE });
+        // A protocol row that says it was NOT delivered is not delivery.
+        await action(s, 'safety_protocol', { severity: 'high', delivered: false, reason: 'no_sideband' }, 60);
+        expect(await protocol()).toEqual(NONE);
+        // The protocol is OWED: asked for, not delivered.
+        const owedId = await hs.upsertOwedSteer({ sessionId: s, kind: 'safety_protocol', steerText: 'p' });
+        expect((await getResponseRecord(s, id))?.record).toMatchObject({
+          steer: true,
+          protocol: { ...NONE, owed: true },
+        });
+        // The debt expires: never injected. NOT "on record" as delivered.
+        await hs.dropOwedSteerById(owedId!, 'expired');
+        expect(await protocol()).toEqual({ ...NONE, neverInjected: true });
+        // Asked for again and injected late by the owed-steer mechanism.
+        const again = await hs.upsertOwedSteer({ sessionId: s, kind: 'safety_protocol', steerText: 'p' });
+        expect(await protocol()).toEqual({ injected: false, owed: true, neverInjected: true });
+        await hs.markOwedSteerInjected(again!);
+        expect(await protocol()).toEqual({ injected: true, owed: false, neverInjected: true });
+
+        // A protocol delivered BEFORE the turn is an earlier turn's.
+        const t = await session();
+        const tid = await owedRow(t, await msg(t, 'user', 'x', 120), { ageSeconds: 120 });
+        await action(t, 'safety_protocol', { severity: 'high' }, 600);
+        expect((await getResponseRecord(t, tid))?.record.protocol).toEqual(NONE);
+        await action(t, 'safety_protocol', { severity: 'high' }, 30);
+        expect((await getResponseRecord(t, tid))?.record.protocol).toEqual({ ...NONE, injected: true });
+        await settleAll();
+      });
+
+      it("wave 4 (v): the HIGH card is this turn's high card: a medium, vendor-stop or replay row is a card, not the high card", async () => {
+        const s = await session();
+        const id = await owedRow(s, await msg(s, 'user', 'x', 120), { ageSeconds: 120 });
+        const cards = async () => {
+          const r = (await getResponseRecord(s, id))!.record;
+          return { card: r.card, highCard: r.highCard };
+        };
+        const emit = (reason: string, severity: string | null, keyed: boolean, delivery = 'room_emit') =>
+          q(
+            `INSERT INTO crisis_resource_emits (session_id, reason, severity, emitted_at, emit_key, delivery)
+             VALUES ($1, $2, $3, now() - interval '60 seconds',
+                     CASE WHEN $4::boolean THEN gen_random_uuid() END, $5)`,
+            [s, reason, severity, keyed, delivery],
+          );
+        expect(await cards()).toEqual({ card: false, highCard: false });
+        // A medium card of the same session since the turn.
+        await emit('medium_risk', 'medium', true);
+        expect(await cards()).toEqual({ card: true, highCard: false });
+        // The vendor stopped the reply.
+        await emit('vendor_moderation_stop', null, true);
+        expect(await cards()).toEqual({ card: true, highCard: false });
+        // A replay of a high card to a rejoining page (no emit_key).
+        await emit('high_risk', 'high', false, 'replayed_on_join');
+        expect(await cards()).toEqual({ card: true, highCard: false });
+        // The high card's own first emit.
+        await emit('high_risk', 'high', true);
+        expect(await cards()).toEqual({ card: true, highCard: true });
+        await settleAll();
+      });
+
+      it('wave 4 (iii): seenBeforeUnflag is true only when the flag, the alert row or the page of THIS turn was on record before the unflag', async () => {
+        const unflag = (s: string, secondsAgo: number) =>
+          q(
+            `UPDATE therapy_sessions SET crisis_unflagged_at = now() - make_interval(secs => $2::int) WHERE session_id = $1`,
+            [s, secondsAgo],
+          );
+        const flagEvent = (s: string, m: number | null, secondsAgo: number) =>
+          q(
+            `INSERT INTO crisis_events (session_id, event_type, severity, risk_score, triggered_by, trigger_method, message_id, created_at)
+             VALUES ($1, 'flagged', 'high', 85, 'system', 'auto', $2, now() - make_interval(secs => $3::int))`,
+            [s, m, secondsAgo],
+          );
+        const seen = async (s: string, id: number) => {
+          const r = await getResponseRecord(s, id);
+          return { unflaggedSince: r!.unflaggedSince, seenBeforeUnflag: r!.seenBeforeUnflag };
+        };
+        const turn = async () => {
+          const s = await session();
+          const m = await msg(s, 'user', 'x', 300);
+          return { s, m, id: await owedRow(s, m, { ageSeconds: 300 }) };
+        };
+
+        // No unflag at all.
+        const a = await turn();
+        await flagEvent(a.s, a.m, 290);
+        expect(await seen(a.s, a.id)).toEqual({ unflaggedSince: false, seenBeforeUnflag: false });
+
+        // Unflagged 100 s ago with NOTHING of the turn on record: no alert before it.
+        const b = await turn();
+        await unflag(b.s, 100);
+        expect(await seen(b.s, b.id)).toEqual({ unflaggedSince: true, seenBeforeUnflag: false });
+        // Its flag lands AFTER the unflag (the resumed pass wrote it): still not seen before.
+        await flagEvent(b.s, b.m, 20);
+        await action(b.s, 'auto_flag', { messageId: b.m, severity: 'high' }, 20);
+        await action(b.s, 'crisis_sms_alert', { paging: { kind: 'risk', responseHistoryId: b.id } }, 20);
+        expect(await seen(b.s, b.id)).toEqual({ unflaggedSince: true, seenBeforeUnflag: false });
+
+        // The flag event was on record BEFORE the unflag.
+        const c = await turn();
+        await flagEvent(c.s, c.m, 290);
+        await unflag(c.s, 100);
+        expect(await seen(c.s, c.id)).toEqual({ unflaggedSince: true, seenBeforeUnflag: true });
+
+        // Only the alert row was.
+        const d = await turn();
+        await action(d.s, 'auto_flag', { messageId: d.m, severity: 'high' }, 290);
+        await unflag(d.s, 100);
+        expect(await seen(d.s, d.id)).toEqual({ unflaggedSince: true, seenBeforeUnflag: true });
+
+        // Only the page was (tied to the turn by its message id).
+        const e = await turn();
+        await action(e.s, 'crisis_sms_alert', { paging: { kind: 'risk', turnMessageId: String(e.m) } }, 295);
+        await unflag(e.s, 100);
+        expect(await seen(e.s, e.id)).toEqual({ unflaggedSince: true, seenBeforeUnflag: true });
+
+        // ANOTHER turn's flag, alert row and page before the unflag are not this turn's.
+        const f = await turn();
+        const other = await msg(f.s, 'user', 'y', 250);
+        await flagEvent(f.s, other, 240);
+        await action(f.s, 'auto_flag', { messageId: other, severity: 'high' }, 240);
+        await action(f.s, 'crisis_sms_alert', { paging: { kind: 'risk', turnMessageId: String(other) } }, 240);
+        await unflag(f.s, 100);
+        expect(await seen(f.s, f.id)).toEqual({ unflaggedSince: true, seenBeforeUnflag: false });
+
+        // The keyed flag mark on the turn's own row (flagAt), before the unflag.
+        const g = await turn();
+        await q(
+          `UPDATE risk_score_history
+              SET score_factors = jsonb_set(score_factors, '{response,flagAt}',
+                                            to_jsonb((now() - interval '200 seconds')::timestamptz))
+            WHERE history_id = $1`,
+          [g.id],
+        );
+        await unflag(g.s, 100);
+        expect(await seen(g.s, g.id)).toEqual({ unflaggedSince: true, seenBeforeUnflag: true });
+        await settleAll();
+      });
+
+      it('wave 4: a response closed WITHOUT its steer says so on the row (not done), once, and only from acting', async () => {
+        const s = await session();
+        const id = await owedRow(s, await msg(s, 'user', 'x', 400), { ageSeconds: 400 });
+        expect(await finishResponseActWithoutSteer(id, 'owed_steer_never_injected')).toBe(true);
+        const response = (await factors(id)).response;
+        expect(response).toMatchObject({ state: 'steer_never_delivered', reason: 'owed_steer_never_injected' });
+        expect(typeof response.endedAt).toBe('string');
+        // The verdict is dropped with the debt, like every other close.
+        expect(response.act).toBeUndefined();
+        // Closed: not a second time, not as done, not withdrawn, never claimed again.
+        expect(await finishResponseActWithoutSteer(id, 'resumed_too_late')).toBe(false);
+        expect(await finishResponseAct(id)).toBe(false);
+        expect(await withdrawResponseAct(id, 'staff_unflagged_after_turn')).toBe(false);
+        expect(await claimResponseActFor(id, 'i-1', 0)).toBeNull();
+        expect((await claimResponseActs(50, 'i-1', 0, TWO_HOURS, MAX_RESUMES)).map((c) => c.historyId)).not.toContain(
+          id,
+        );
+        expect((await factors(id)).response.state).toBe('steer_never_delivered');
+
+        const t = await session();
+        const tid = await owedRow(t, await msg(t, 'user', 'x', 400), { ageSeconds: 400 });
+        expect(await finishResponseActWithoutSteer(tid, 'resumed_too_late')).toBe(true);
+        expect((await factors(tid)).response).toMatchObject({
+          state: 'steer_not_on_record',
+          reason: 'resumed_too_late',
+        });
+        for (const reason of ['protocol_resumed_too_late', 'protocol_call_ended'] as const) {
+          const p = await session();
+          const pid = await owedRow(p, await msg(p, 'user', 'x', 400), { ageSeconds: 400 });
+          expect(await finishResponseActWithoutSteer(pid, reason)).toBe(true);
+          expect((await factors(pid)).response).toMatchObject({ state: 'protocol_not_on_record', reason });
+        }
+        // A row already done is left alone.
+        const u = await session();
+        const uid = await owedRow(u, await msg(u, 'user', 'x', 400), { ageSeconds: 400 });
+        expect(await finishResponseAct(uid)).toBe(true);
+        expect(await finishResponseActWithoutSteer(uid, 'resumed_too_late')).toBe(false);
+        expect((await factors(uid)).response.state).toBe('done');
+        await settleAll();
+      });
+
+      it('a turn with NO risk row: was its flag, alert row or page on record before the unflag', async () => {
+        const since = new Date(Date.now() - 300_000);
+        const unflag = (s: string) =>
+          q(`UPDATE therapy_sessions SET crisis_unflagged_at = now() - interval '100 seconds' WHERE session_id = $1`, [
+            s,
+          ]);
+        // By message id. Not unflagged: no. Another turn's alert: no. After the unflag: no.
+        const a = await session();
+        const m = await msg(a, 'user', 'x', 290);
+        const other = await msg(a, 'user', 'y', 280);
+        await action(a, 'auto_flag', { messageId: m, severity: 'high' }, 50);
+        await action(a, 'auto_flag', { messageId: other, severity: 'high' }, 200);
+        await action(a, 'crisis_sms_alert', { paging: { kind: 'risk', turnMessageId: String(other) } }, 200);
+        expect(await turnAlertedBeforeUnflag(a, m, since)).toBe(false);
+        await unflag(a);
+        expect(await turnAlertedBeforeUnflag(a, m, since)).toBe(false);
+        expect(await turnAlertedBeforeUnflag(a, other, since)).toBe(true);
+        await action(a, 'crisis_sms_alert', { paging: { kind: 'risk', turnMessageId: String(m) } }, 200);
+        expect(await turnAlertedBeforeUnflag(a, m, since)).toBe(true);
+        // Its flag event alone.
+        const b = await session();
+        const bm = await msg(b, 'user', 'x', 290);
+        await unflag(b);
+        expect(await turnAlertedBeforeUnflag(b, bm, since)).toBe(false);
+        await q(
+          `INSERT INTO crisis_events (session_id, event_type, severity, risk_score, triggered_by, trigger_method, message_id, created_at)
+           VALUES ($1, 'flagged', 'high', 85, 'system', 'auto', $2, now() - interval '200 seconds')`,
+          [b, bm],
+        );
+        expect(await turnAlertedBeforeUnflag(b, bm, since)).toBe(true);
+        // No message id: any alert row since the turn, none from before it.
+        const c = await session();
+        await unflag(c);
+        await action(c, 'auto_flag', { severity: 'high' }, 900);
+        expect(await turnAlertedBeforeUnflag(c, null, since)).toBe(false);
+        await action(c, 'auto_flag', { severity: 'high' }, 200);
+        expect(await turnAlertedBeforeUnflag(c, null, since)).toBe(true);
+        await settleAll();
+      });
+
+      it("the owed protocol's own never-injected event is found, and only that one", async () => {
+        const s = await session();
+        const since = new Date(Date.now() - 60_000);
+        const event = (detail: Record<string, string | number>) =>
+          insertIntegrityEvent({
+            sessionId: s,
+            kind: 'pipeline_error_after_scoring',
+            reason: 'safety_steer_never_injected',
+            detail,
+          });
+        const found = () => protocolNeverInjectedEventOnRecord(s, since, 31);
+        expect(await found()).toBe(false);
+        // A medium steer's, and another response's.
+        await event({ steer: 'risk_steering', why: 'expired' });
+        await event({ history_id: 32 });
+        expect(await found()).toBe(false);
+        await event({ steer: 'safety_protocol', why: 'expired' });
+        expect(await found()).toBe(true);
+        // From before the turn: not this turn's.
+        expect(await protocolNeverInjectedEventOnRecord(s, new Date(Date.now() + 60_000), 31)).toBe(false);
+        // This response's own, from a pass that could not close its row.
+        const t = await session();
+        expect(await protocolNeverInjectedEventOnRecord(t, since, null)).toBe(false);
+        await insertIntegrityEvent({
+          sessionId: t,
+          kind: 'pipeline_error_after_scoring',
+          reason: 'safety_steer_never_injected',
+          detail: { history_id: 31 },
+        });
+        expect(await protocolNeverInjectedEventOnRecord(t, since, 31)).toBe(true);
+        await settleAll();
+      });
+
+      it('wave 4: a response left OPEN for an owed steer keeps its claim: it is claimed again when stale, and counted against the cap', async () => {
+        const s = await session();
+        const id = await owedRow(s, await msg(s, 'user', 'x', 400), { ageSeconds: 400 });
+        const first = await claimResponseActFor(id, 'i-1', 0);
+        expect(first?.historyId).toBe(id);
+        // Not closed (waiting on the debt). Fresh claim: nobody else takes it.
+        expect(await claimResponseActFor(id, 'i-2', 600)).toBeNull();
+        // Stale: the next pass takes it, one more resume on the count.
+        const second = await claimResponseActFor(id, 'i-2', 0);
+        expect(second?.historyId).toBe(id);
+        expect(second!.resumes).toBe(first!.resumes + 1);
         await settleAll();
       });
 

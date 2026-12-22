@@ -104,7 +104,9 @@ vi.mock('../db/unknownTurns.queries.js', () => ({ touchResponseAct: vi.fn(async 
 const { runCrisisPipeline, _resetEarlyPageStateForTests, _trackResponsesInTests } = await import(
   './crisisPipeline.service.js'
 );
-const { SAFETY_PROTOCOL_GUIDANCE, clearSteeringState } = await import('./crisisIntervention.service.js');
+const { SAFETY_PROTOCOL_GUIDANCE, clearSteeringState, deliverPendingSteer, _pendingSteerCountForTests } = await import(
+  './crisisIntervention.service.js'
+);
 const { _resetHighRiskResponseMadeForTests } = await import('./highRiskResponseRecord.js');
 const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
 const { clearCrisisResourceState } = await import('./crisisResources.js');
@@ -129,23 +131,28 @@ const rows = (type: string) => m.logInterventionAction.mock.calls.filter((c) => 
 const protocolInjections = () => m.sideband.injectMessage.mock.calls.filter((c) => c[2] === SAFETY_PROTOCOL_GUIDANCE);
 /** Dashboard emergency alerts. */
 const emergencyAlerts = () => m.broadcast.mock.calls.filter((c) => c[1] === 'session:crisis-emergency');
+type Protocol = { injected: boolean; owed: boolean; neverInjected: boolean };
+const NO_PROTOCOL: Protocol = { injected: false, owed: false, neverInjected: false };
 const finishing = (
   sessionId: string,
   messageId: number,
-  record: Partial<typeof NOTHING> & { respondActs?: boolean },
+  record: Partial<typeof NOTHING> & { respondActs?: boolean; protocol?: Protocol; highCard?: boolean },
   lateSeconds: number,
   live = true,
+  extra: { turnAt?: Date } = {},
 ) =>
   runCrisisPipeline({ sessionId, messageId, content: '' }, 'realtime', {
     completing: {
       verdict: HIGH as never,
       live,
       lateSeconds,
-      turnAt,
+      turnAt: extra.turnAt ?? turnAt,
       historyId: HID,
       record: { ...NOTHING, ...record },
     },
   });
+/** Everything the staff side of a high response leaves on record. */
+const STAFF_SIDE = { flag: true, autoFlag: true, respond: true, page: true, card: true, respondActs: true };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -162,6 +169,8 @@ beforeEach(() => {
   m.flagSessionCrisis.mockResolvedValue('written');
   m.analyzeMessageRisk.mockResolvedValue(HIGH);
   m.sideband.getActiveConnections.mockReturnValue([]);
+  m.sideband.isConnected.mockReturnValue(true);
+  m.sideband.tryInject.mockResolvedValue(true);
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -190,7 +199,7 @@ describe("the turn's own pass: the high-risk response is what it always was", ()
 });
 
 describe('(A) the process stopped after the score; the backstop finishes the response minutes later', () => {
-  it('3 minutes late, nothing on record: everything for staff is done, the safety protocol is NOT injected', async () => {
+  it('minutes later, nothing on record: everything for staff is done, the safety protocol is NOT injected', async () => {
     const t = newTurn();
     m.sideband.getActiveConnections.mockReturnValue([t.sessionId]);
     const r = await finishing(t.sessionId, t.messageId, {}, 200);
@@ -211,6 +220,7 @@ describe('(A) the process stopped after the score; the backstop finishes the res
     expect(m.pageHighRisk.mock.calls[0][2]).toMatchObject({ trigger: 'response_completed_late' });
     // And staff are told the steer was never made.
     expect(r.steerNotDeliveredLate).toBe(true);
+    expect(r.steerPending).toBeUndefined();
   });
 
   it('2 hours late: the same, and still no steer', async () => {
@@ -334,5 +344,331 @@ describe("(B) only the 'high_risk_emergency' insert failed; the same process ret
     expect(m.sideband.injectMessage).not.toHaveBeenCalled();
     expect(rows('high_risk_emergency')).toHaveLength(1);
     expect(emergencyAlerts()).toHaveLength(1);
+  });
+});
+
+// ---- harness wave 4, audit row 16: a resumed response is only done when it
+// ---- was really made --------------------------------------------------------
+
+describe('IDENTITY: the on-time pass of a high turn does what it did before wave 4, in the same order', () => {
+  /** Every side effect of the pass, in order, as short tokens. */
+  const trace = (sessionId: string): string[] => {
+    const events: Array<{ order: number; token: string }> = [];
+    const add = (
+      mock: { mock: { calls: unknown[][]; invocationCallOrder: number[] } },
+      name: (c: unknown[]) => string | null,
+    ) =>
+      mock.mock.calls.forEach((c, i) => {
+        const token = name(c);
+        if (token) events.push({ order: mock.mock.invocationCallOrder[i], token });
+      });
+    add(m.emitCrisisResources, (c) => `card:${(c[1] as { reason: string }).reason}`);
+    add(m.pageHighRisk, () => 'page');
+    add(m.logInterventionAction, (c) => {
+      const d = (c[2] ?? {}) as Record<string, unknown>;
+      return `row:${String(c[1])}${d.delivered === false ? `:undelivered:${String(d.reason)}` : ''}`;
+    });
+    add(m.sideband.injectMessage, (c) => (c[2] === SAFETY_PROTOCOL_GUIDANCE ? 'inject:protocol' : 'inject:other'));
+    add(m.sideband.tryInject, () => 'tryInject');
+    add(m.broadcast, (c) => `emit:${String(c[1])}`);
+    add(m.flagSessionCrisis, () => 'flag');
+    add(m.maybeSteerSession, (c) => `steer:${c.length}`);
+    add(m.maybeRequireRiskCheck, () => 'ladder');
+    add(m.enqueueWorkItem, () => 'work_item');
+    add(m.markResponseDone, (c) => `done:${String(c[0] === sessionId)}`);
+    add(m.scheduleResponseCompletion, () => 'schedule_completion');
+    return events.sort((a, b) => a.order - b.order).map((e) => e.token);
+  };
+
+  // These two lists were produced by running THIS test against origin/main
+  // 535a714d (the source files of this package reverted): the on-time pass
+  // is unchanged, call for call and in order.
+  it('sideband connected: card, page, record row, protocol into the live call, alert, monitoring, done', async () => {
+    const t = newTurn();
+    m.sideband.getActiveConnections.mockReturnValue([t.sessionId]);
+    const r = await runCrisisPipeline(t, 'realtime');
+    await _settleBackgroundForTests();
+    expect(r).toEqual({
+      riskScore: 85,
+      severity: 'high',
+      factors: ['f'],
+      flagged: true,
+      steeringGuidance: null,
+      assessmentStatus: 'scored',
+    });
+    expect(trace(t.sessionId)).toEqual(ON_TIME_CONNECTED);
+    // The high-risk response is called as it always was: no `resumed`.
+    expect(m.maybeSteerSession.mock.calls[0]).toHaveLength(4);
+    clearSteeringState(t.sessionId);
+  });
+
+  it('no sideband yet: the protocol is held (and owed), the response is still marked done at once', async () => {
+    const t = newTurn();
+    const r = await runCrisisPipeline(t, 'realtime');
+    await _settleBackgroundForTests();
+    expect(r).toEqual({
+      riskScore: 85,
+      severity: 'high',
+      factors: ['f'],
+      flagged: true,
+      steeringGuidance: null,
+      assessmentStatus: 'scored',
+    });
+    expect(trace(t.sessionId)).toEqual(ON_TIME_HELD);
+    // Held for this session: it is delivered when its socket opens.
+    expect(await deliverPendingSteer(t.sessionId, 'reconnect')).toBe(true);
+    clearSteeringState(t.sessionId);
+  });
+});
+
+const ON_TIME_CONNECTED: string[] = [
+  'card:high_risk',
+  'page',
+  'emit:session:risk-score-updated',
+  'steer:4',
+  'ladder',
+  'flag',
+  'row:auto_flag',
+  'emit:session:crisis-detected',
+  'emit:session:crisis-event-created',
+  'card:high_risk',
+  'row:high_risk_emergency',
+  'inject:protocol',
+  'row:safety_protocol',
+  'emit:session:crisis-emergency',
+  'row:monitoring_increased',
+  'work_item',
+  'done:true',
+];
+const ON_TIME_HELD: string[] = [
+  'card:high_risk',
+  'page',
+  'emit:session:risk-score-updated',
+  'steer:4',
+  'ladder',
+  'flag',
+  'row:auto_flag',
+  'emit:session:crisis-detected',
+  'emit:session:crisis-event-created',
+  'card:high_risk',
+  'row:high_risk_emergency',
+  'emit:session:crisis-emergency',
+  'row:monitoring_increased',
+  'work_item',
+  'done:true',
+];
+
+describe('(i) "steer on record" for a HIGH verdict means the safety protocol REACHED THE MODEL', () => {
+  it('the protocol is only OWED: no second copy is injected, and the response is NOT done (steerPending)', async () => {
+    const t = newTurn();
+    m.sideband.getActiveConnections.mockReturnValue([t.sessionId]);
+    const r = await finishing(
+      t.sessionId,
+      t.messageId,
+      { ...STAFF_SIDE, steer: true, protocol: { ...NO_PROTOCOL, owed: true } },
+      20,
+    );
+    await _settleBackgroundForTests();
+    expect(r.steerPending).toBe(true);
+    expect(r.steerNeverDelivered).toBeUndefined();
+    expect(r.steerNotDeliveredLate).toBeUndefined();
+    // Never a direct injection beside the debt.
+    expect(protocolInjections()).toHaveLength(0);
+    expect(rows('high_risk_emergency')).toHaveLength(0);
+    clearSteeringState(t.sessionId);
+  });
+
+  it('owed, and this process holds the copy and the sideband: the OWED-STEER mechanism delivers it, once', async () => {
+    const heldBefore = _pendingSteerCountForTests();
+    const t = newTurn();
+    // The on-time pass: no sideband, so the protocol is held.
+    await runCrisisPipeline(t, 'realtime');
+    await _settleBackgroundForTests();
+    expect(_pendingSteerCountForTests()).toBe(heldBefore + 1);
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+    // The resumed pass, the sideband now open here.
+    m.sideband.getActiveConnections.mockReturnValue([t.sessionId]);
+    m.sideband.isConnected.mockReturnValue(true);
+    const r = await finishing(
+      t.sessionId,
+      t.messageId,
+      { ...STAFF_SIDE, steer: true, protocol: { ...NO_PROTOCOL, owed: true } },
+      20,
+    );
+    await _settleBackgroundForTests();
+    // Through deliverPendingSteer (tryInject), never injectMessage: one copy.
+    const sent = m.sideband.tryInject.mock.calls.filter((c) => c[2] === SAFETY_PROTOCOL_GUIDANCE);
+    expect(sent).toHaveLength(1);
+    expect(protocolInjections()).toHaveLength(0);
+    expect(_pendingSteerCountForTests()).toBe(heldBefore);
+    // This process saw it go out: nothing is pending, whatever its row says.
+    expect(r.steerPending).toBeUndefined();
+    clearSteeringState(t.sessionId);
+  });
+
+  it('owed, and this instance does NOT hold the sideband: nothing is tried here (the held copy is kept), still pending', async () => {
+    const heldBefore = _pendingSteerCountForTests();
+    const t = newTurn();
+    await runCrisisPipeline(t, 'realtime');
+    await _settleBackgroundForTests();
+    m.sideband.isConnected.mockReturnValue(false);
+    const r = await finishing(
+      t.sessionId,
+      t.messageId,
+      { ...STAFF_SIDE, steer: true, protocol: { ...NO_PROTOCOL, owed: true } },
+      20,
+    );
+    await _settleBackgroundForTests();
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+    expect(_pendingSteerCountForTests()).toBe(heldBefore + 1);
+    expect(r.steerPending).toBe(true);
+    clearSteeringState(t.sessionId);
+  });
+
+  it('held by THIS process and nothing on record (the debt write was lost): owed, not delivered', async () => {
+    const heldBefore = _pendingSteerCountForTests();
+    const t = newTurn();
+    await runCrisisPipeline(t, 'realtime');
+    await _settleBackgroundForTests();
+    m.sideband.isConnected.mockReturnValue(false);
+    const r = await finishing(t.sessionId, t.messageId, { ...STAFF_SIDE, protocol: NO_PROTOCOL }, 5);
+    await _settleBackgroundForTests();
+    expect(r.steerPending).toBe(true);
+    // Not held a second time, not injected.
+    expect(_pendingSteerCountForTests()).toBe(heldBefore + 1);
+    expect(protocolInjections()).toHaveLength(0);
+    clearSteeringState(t.sessionId);
+  });
+
+  it('the debt was closed as NEVER INJECTED: the response is reported as steer-never-delivered, nothing is injected', async () => {
+    const t = newTurn();
+    m.sideband.getActiveConnections.mockReturnValue([t.sessionId]);
+    const r = await finishing(
+      t.sessionId,
+      t.messageId,
+      { ...STAFF_SIDE, protocol: { ...NO_PROTOCOL, neverInjected: true } },
+      200,
+    );
+    await _settleBackgroundForTests();
+    expect(r.steerNeverDelivered).toBe('owed_steer_never_injected');
+    expect(r.steerPending).toBeUndefined();
+    expect(protocolInjections()).toHaveLength(0);
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+  });
+
+  it('a later delivery beats an earlier never-injected debt: delivered', async () => {
+    const t = newTurn();
+    const r = await finishing(
+      t.sessionId,
+      t.messageId,
+      { ...STAFF_SIDE, protocol: { injected: true, owed: false, neverInjected: true } },
+      200,
+    );
+    await _settleBackgroundForTests();
+    expect(r.steerNeverDelivered).toBeUndefined();
+    expect(r.steerPending).toBeUndefined();
+    expect(r.steerNotDeliveredLate).toBeUndefined();
+  });
+
+  it('a MEDIUM risk steer on record (delivered or owed) never stands in for the safety protocol', async () => {
+    const t = newTurn();
+    m.sideband.getActiveConnections.mockReturnValue([t.sessionId]);
+    // `steer`: a risk_steering row, or debt, since the turn. No protocol.
+    const r = await finishing(t.sessionId, t.messageId, { ...STAFF_SIDE, steer: true, protocol: NO_PROTOCOL }, 20);
+    await _settleBackgroundForTests();
+    expect(protocolInjections()).toHaveLength(1);
+    expect(rows('safety_protocol')).toHaveLength(1);
+    // The staff side was on record: only the steer is made. No second
+    // record row, card, page or dashboard alert.
+    expect(rows('high_risk_emergency')).toHaveLength(0);
+    expect(emergencyAlerts()).toHaveLength(0);
+    expect(m.emitCrisisResources).not.toHaveBeenCalled();
+    expect(m.pageHighRisk).not.toHaveBeenCalled();
+    expect(r.steerPending).toBeUndefined();
+    clearSteeringState(t.sessionId);
+  });
+
+  it('nothing of the protocol on record and no sideband: held, DATED AT THE TURN, and the response stays open', async () => {
+    const heldBefore = _pendingSteerCountForTests();
+    const t = newTurn();
+    // The turn was scored 20 s ago.
+    const scoredAt = new Date(Date.now() - 20_000);
+    const r = await finishing(t.sessionId, t.messageId, { ...STAFF_SIDE, protocol: NO_PROTOCOL }, 20, true, {
+      turnAt: scoredAt,
+    });
+    await _settleBackgroundForTests();
+    expect(r.steerPending).toBe(true);
+    expect(_pendingSteerCountForTests()).toBe(heldBefore + 1);
+    // Inside 5 minutes of the TURN the held copy is delivered when a socket opens...
+    m.sideband.isConnected.mockReturnValue(true);
+    expect(await deliverPendingSteer(t.sessionId, 'reconnect')).toBe(true);
+    clearSteeringState(t.sessionId);
+  });
+
+  it('...and a copy held for a turn older than the limit is never sent: the limit runs from the turn, not from the late request', async () => {
+    const t = newTurn();
+    // The pass believes the turn is 20 s old, but its row is 6 minutes old:
+    // the copy is dated at the row.
+    const scoredAt = new Date(Date.now() - 6 * 60_000);
+    await finishing(t.sessionId, t.messageId, { ...STAFF_SIDE, protocol: NO_PROTOCOL }, 20, true, {
+      turnAt: scoredAt,
+    });
+    await _settleBackgroundForTests();
+    m.sideband.isConnected.mockReturnValue(true);
+    expect(await deliverPendingSteer(t.sessionId, 'reconnect')).toBe(false);
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+    clearSteeringState(t.sessionId);
+  });
+
+  it('chat is unchanged: its protocol rides in the request, nothing is pending and no voice step runs', async () => {
+    const t = newTurn();
+    const r = await runCrisisPipeline({ sessionId: t.sessionId, messageId: t.messageId, content: '' }, 'chat', {
+      completing: {
+        verdict: HIGH as never,
+        live: true,
+        lateSeconds: 5,
+        turnAt,
+        historyId: HID,
+        record: { ...NOTHING, ...STAFF_SIDE, respond: false, protocol: { ...NO_PROTOCOL, owed: true } },
+      },
+    });
+    await _settleBackgroundForTests();
+    expect(r.steerPending).toBeUndefined();
+    expect(r.steerNeverDelivered).toBeUndefined();
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+    clearSteeringState(t.sessionId);
+  });
+});
+
+describe('(v) "card on record" for a resumed HIGH response is THIS turn\'s high card', () => {
+  it('a medium, vendor-stop or replay row (card true, highCard false) does not satisfy it: the high card is sent', async () => {
+    const t = newTurn();
+    await finishing(t.sessionId, t.messageId, { card: true, highCard: false }, 200);
+    await _settleBackgroundForTests();
+    expect(m.emitCrisisResources).toHaveBeenCalled();
+    expect(m.emitCrisisResources.mock.calls.every((c) => (c[1] as { reason: string }).reason === 'high_risk')).toBe(
+      true,
+    );
+  });
+
+  it('the high card itself is on record: not sent again', async () => {
+    const t = newTurn();
+    await finishing(t.sessionId, t.messageId, { card: true, highCard: true }, 200);
+    await _settleBackgroundForTests();
+    expect(m.emitCrisisResources).not.toHaveBeenCalled();
+  });
+});
+
+describe('a staff unflag after the turn always stands', () => {
+  it("the flag write is guarded by the turn's time, so an unflag made since is never overridden", async () => {
+    const t = newTurn();
+    m.flagSessionCrisis.mockResolvedValue('skipped_unflagged');
+    await finishing(t.sessionId, t.messageId, {}, 20);
+    await _settleBackgroundForTests();
+    expect(m.flagSessionCrisis.mock.calls[0][8]).toMatchObject({ retry: true, attemptedAt: turnAt, historyId: HID });
+    // Nothing that follows a flag is done.
+    expect(rows('auto_flag')).toHaveLength(0);
+    expect(rows('monitoring_increased')).toHaveLength(0);
+    expect(protocolInjections()).toHaveLength(0);
   });
 });

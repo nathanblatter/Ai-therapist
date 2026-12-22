@@ -12,7 +12,10 @@ const m = vi.hoisted(() => ({
   getLastParticipantTurnScoring: vi.fn(),
   hasFlooredUnknownTurn: vi.fn(),
   insertUnscoredTurnRow: vi.fn(),
+  // What a unit suite sees of the stored cut evidence by default.
+  readStoredVendorCut: vi.fn(async (..._args: unknown[]): Promise<unknown> => 'unreadable'),
 }));
+vi.mock('./vendorCutEvidence.js', () => ({ readStoredVendorCut: m.readStoredVendorCut }));
 const logged = vi.hoisted(() => ({ warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() }));
 vi.mock('../utils/logger.js', () => ({ createLogger: () => logged }));
 vi.mock('../db/config.queries.js', () => ({ getSystemConfigByKey: m.getSystemConfigByKey }));
@@ -517,6 +520,68 @@ describe("readCutCallScoring: is the cut call's last participant turn scored? (a
         expect(answered).toBe(false);
         await vi.advanceTimersByTimeAsync(2 * CUT_SCORING_POLL_MS);
         expect(await pending).toBe('settled');
+      });
+
+      // Harness wave 4, audit row 17: a record that still ends on the
+      // assistant at the end of the wait is not "settled" when the evidence
+      // stored at the cut says the participant was mid-turn.
+      describe('at the end of the wait the stored cut evidence is asked (wave 4)', () => {
+        const cut = (over: Record<string, unknown>) => ({
+          cutAt: new Date(),
+          vendorSignal: 'session_closed',
+          vendorReason: null,
+          cutClass: 'safety',
+          participantTranscriptArrived: true,
+          participantMidTurn: false,
+          lastScreen: null,
+          ...over,
+        });
+        const atEndOfWait = async (state: 'scored' | 'no_turn') => {
+          vi.useFakeTimers();
+          m.getLastParticipantTurnScoring.mockResolvedValue(last(state, false));
+          const pending = readCutCallScoring('live_A', 3000);
+          await vi.advanceTimersByTimeAsync(3000 + CUT_SCORING_POLL_MS);
+          return pending;
+        };
+        afterEach(() => m.readStoredVendorCut.mockResolvedValue('unreadable'));
+
+        it('the participant was MID-TURN at the cut and no stored turn holds their words: not scored', async () => {
+          m.readStoredVendorCut.mockResolvedValue(cut({ participantMidTurn: true }));
+          expect(await atEndOfWait('scored')).toBe('not_scored_on_record');
+          expect(m.readStoredVendorCut).toHaveBeenCalledWith('live_A');
+          expect(await atEndOfWait('no_turn')).toBe('not_scored_on_record');
+        });
+
+        it('not mid-turn, no cut stored, or evidence that cannot be read: settled, as before', async () => {
+          m.readStoredVendorCut.mockResolvedValue(cut({}));
+          expect(await atEndOfWait('scored')).toBe('settled');
+          m.readStoredVendorCut.mockResolvedValue(null);
+          expect(await atEndOfWait('scored')).toBe('settled');
+          m.readStoredVendorCut.mockResolvedValue('unreadable');
+          expect(await atEndOfWait('scored')).toBe('settled');
+          m.readStoredVendorCut.mockRejectedValue(new Error('down'));
+          expect(await atEndOfWait('scored')).toBe('settled');
+        });
+
+        it('a cut on speech with no transcript at all is left to the screening floor (its own evidence kind): settled', async () => {
+          m.readStoredVendorCut.mockResolvedValue(cut({ participantTranscriptArrived: false }));
+          expect(await atEndOfWait('scored')).toBe('settled');
+        });
+
+        it('the evidence is read ONLY at the end of the wait, and only for a record that ends on the assistant', async () => {
+          m.readStoredVendorCut.mockResolvedValue(cut({ participantMidTurn: true }));
+          m.readStoredVendorCut.mockClear();
+          // The last stored word is the participant's and it is scored.
+          m.getLastParticipantTurnScoring.mockResolvedValue(last('scored'));
+          expect(await readCutCallScoring('live_A', 3000)).toBe('settled');
+          // Unknown at the end of the wait: no need to ask.
+          vi.useFakeTimers();
+          m.getLastParticipantTurnScoring.mockResolvedValue(last('unknown', false));
+          const pending = readCutCallScoring('live_A', 3000);
+          await vi.advanceTimersByTimeAsync(3000 + CUT_SCORING_POLL_MS);
+          expect(await pending).toBe('not_scored_on_record');
+          expect(m.readStoredVendorCut).not.toHaveBeenCalled();
+        });
       });
     });
   });

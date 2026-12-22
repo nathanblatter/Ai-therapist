@@ -818,17 +818,25 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       });
 
       it('the response record (PR #188): a steer that is owed, or was injected late, is on record; a dropped one is not', async () => {
+        const NONE = {
+          steer: false,
+          ladder: false,
+          protocolInjected: false,
+          protocolOwed: false,
+          protocolNeverInjected: false,
+        };
         const s = await session();
         const since = new Date(Date.now() - 60_000);
-        expect(await hs.getSteerDebtSince(s, since)).toEqual({ steer: false, ladder: false });
+        expect(await hs.getSteerDebtSince(s, since)).toEqual(NONE);
         const steer = await owe(s, 'risk_steering');
-        expect(await hs.getSteerDebtSince(s, since)).toEqual({ steer: true, ladder: false });
+        // A MEDIUM risk steer is "asked for"; it is never the safety protocol.
+        expect(await hs.getSteerDebtSince(s, since)).toEqual({ ...NONE, steer: true });
         await owe(s, 'risk_check_required');
-        expect(await hs.getSteerDebtSince(s, since)).toEqual({ steer: true, ladder: true });
+        expect(await hs.getSteerDebtSince(s, since)).toEqual({ ...NONE, steer: true, ladder: true });
         await hs.markOwedSteerInjected(steer!);
-        expect(await hs.getSteerDebtSince(s, since)).toEqual({ steer: true, ladder: true });
+        expect(await hs.getSteerDebtSince(s, since)).toEqual({ ...NONE, steer: true, ladder: true });
         // Asked for BEFORE the turn: not this turn's steer.
-        expect(await hs.getSteerDebtSince(s, new Date(Date.now() + 60_000))).toEqual({ steer: false, ladder: false });
+        expect(await hs.getSteerDebtSince(s, new Date(Date.now() + 60_000))).toEqual(NONE);
         // And the response record of the turn itself says so (getResponseRecord):
         // a resumed pass reads the steer and the ladder requirement as on record.
         const u = await session();
@@ -848,7 +856,101 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
         const t = await session();
         const dropped = await owe(t, 'safety_protocol');
         await hs.dropOwedSteerById(dropped!, 'expired');
-        expect(await hs.getSteerDebtSince(t, since)).toEqual({ steer: false, ladder: false });
+        expect(await hs.getSteerDebtSince(t, since)).toEqual({ ...NONE, protocolNeverInjected: true });
+      });
+
+      // Harness wave 4, audit row 16: "asked for" is not "delivered". The
+      // safety protocol of a high turn is answered by what became of it.
+      it('wave 4: the SAFETY PROTOCOL debt is read by state: owed, injected, never injected; superseded is none of them', async () => {
+        const since = new Date(Date.now() - 60_000);
+        const state = async (sessionId: string) => {
+          const d = await hs.getSteerDebtSince(sessionId, since);
+          return { injected: d.protocolInjected, owed: d.protocolOwed, never: d.protocolNeverInjected, steer: d.steer };
+        };
+        const a = await session();
+        const owedId = await owe(a, 'safety_protocol');
+        expect(await state(a)).toEqual({ injected: false, owed: true, never: false, steer: true });
+        await hs.markOwedSteerInjected(owedId!);
+        expect(await state(a)).toEqual({ injected: true, owed: false, never: false, steer: true });
+
+        for (const reason of ['expired', 'call_ended'] as const) {
+          const b = await session();
+          await hs.dropOwedSteerById((await owe(b, 'safety_protocol'))!, reason);
+          expect(await state(b)).toEqual({ injected: false, owed: false, never: true, steer: false });
+        }
+        // Superseded: a steer with its own row replaced it. Not "never injected".
+        const c = await session();
+        await hs.dropOwedSteerById((await owe(c, 'safety_protocol'))!, 'superseded');
+        expect(await state(c)).toEqual({ injected: false, owed: false, never: false, steer: false });
+        // A medium risk steer in any state is never the protocol.
+        const d = await session();
+        await hs.dropOwedSteerById((await owe(d, 'risk_steering'))!, 'expired');
+        const again = await owe(d, 'risk_steering');
+        expect(await state(d)).toEqual({ injected: false, owed: false, never: false, steer: true });
+        await hs.markOwedSteerInjected(again!);
+        expect(await state(d)).toEqual({ injected: false, owed: false, never: false, steer: true });
+        // A debt that expired and was then asked for again and delivered: both
+        // are reported; the reader takes delivery first (resumedProtocolState).
+        const e = await session();
+        await hs.dropOwedSteerById((await owe(e, 'safety_protocol'))!, 'expired');
+        await hs.markOwedSteerInjected((await owe(e, 'safety_protocol'))!);
+        expect(await state(e)).toEqual({ injected: true, owed: false, never: true, steer: true });
+      });
+
+      it('wave 4: a steer asked for LATE is dated at its turn, so its limit runs from the turn; never in the future, never moved back', async () => {
+        const requestedAgo = async (sessionId: string): Promise<number> =>
+          Number(
+            (
+              await q(
+                `SELECT EXTRACT(EPOCH FROM (now() - requested_at)) AS ago
+                   FROM owed_safety_steers WHERE session_id = $1 AND state = 'owed'`,
+                [sessionId],
+              )
+            ).rows[0].ago,
+          );
+        // Asked for now, for a turn scored 200 s ago.
+        const a = await session();
+        const turnAt = new Date(Date.now() - 200_000);
+        await hs.upsertOwedSteer({ sessionId: a, kind: 'safety_protocol', steerText: 'x', askedAt: turnAt });
+        const ago = await requestedAgo(a);
+        expect(ago).toBeGreaterThan(195);
+        expect(ago).toBeLessThan(205);
+        // It is "since the turn" for the turn's response record.
+        expect((await hs.getSteerDebtSince(a, turnAt)).protocolOwed).toBe(true);
+        // The sweep's expiry (5 minutes) is counted from the turn: not yet...
+        await hs.dropStaleOwedSteers(300);
+        expect((await hs.getSteerDebtSince(a, turnAt)).protocolOwed).toBe(true);
+        // ...and a late request for a turn already 6 minutes old expires at once.
+        const b = await session();
+        const oldTurn = new Date(Date.now() - 360_000);
+        await hs.upsertOwedSteer({ sessionId: b, kind: 'safety_protocol', steerText: 'x', askedAt: oldTurn });
+        await hs.dropStaleOwedSteers(300);
+        expect(await hs.getSteerDebtSince(b, oldTurn)).toMatchObject({
+          protocolOwed: false,
+          protocolNeverInjected: true,
+        });
+        // Without askedAt: now, as always.
+        const c = await session();
+        await owe(c, 'safety_protocol');
+        expect(await requestedAgo(c)).toBeLessThan(5);
+        // A late request never moves an open debt's clock BACK...
+        await hs.upsertOwedSteer({ sessionId: c, kind: 'safety_protocol', steerText: 'y', askedAt: turnAt });
+        expect(await requestedAgo(c)).toBeLessThan(5);
+        // ...an on-time request moves it forward, as before...
+        await q(`UPDATE owed_safety_steers SET requested_at = now() - interval '100 seconds' WHERE session_id = $1`, [
+          c,
+        ]);
+        await owe(c, 'safety_protocol');
+        expect(await requestedAgo(c)).toBeLessThan(5);
+        // ...and a turn time in the future is clamped to now.
+        const d = await session();
+        await hs.upsertOwedSteer({
+          sessionId: d,
+          kind: 'safety_protocol',
+          steerText: 'x',
+          askedAt: new Date(Date.now() + 600_000),
+        });
+        expect(await requestedAgo(d)).toBeGreaterThanOrEqual(0);
       });
     });
 
@@ -1145,6 +1247,12 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
         expect(await hs.dropStaleOwedSteers(300)).toBeNull();
         expect(await hs.getSessionsWithOwedSteers()).toBeNull();
         expect(await hs.getSteerDebt([s])).toBeNull();
+        // The record since a turn says the debts cannot be known, both when the
+        // table is first found missing and while that is remembered.
+        const since = new Date(Date.now() - 60_000);
+        expect(await hs.getSteerDebtSince(s, since)).toMatchObject({ protocolOwed: false, storeMissing: true });
+        hs._resetHarnessStateLogThrottleForTests();
+        expect(await hs.getSteerDebtSince(s, since)).toMatchObject({ protocolOwed: false, storeMissing: true });
         expect(await hs.beatSidebandWatch([s], 'a')).toBeNull();
         expect(await hs.getGapCandidates(30)).toBeNull();
         expect(

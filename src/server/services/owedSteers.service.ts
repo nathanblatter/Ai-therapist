@@ -61,6 +61,12 @@ import {
  * the limit the in-memory hold has always had (crisisIntervention
  * PENDING_STEER_TTL_MS): a steer for something said long ago is not replayed
  * into a later reconnect. It is closed as `expired` and staff are told.
+ *
+ * It limits the DELIVERY of a steer that was asked for in time. A response
+ * being resumed may ASK for one only within a minute of its turn
+ * (crisisPipeline RESUMED_STEER_MAX_AGE_S); one it then has to leave owed is
+ * dated at its turn (OweSteerInput.askedAt), so this limit runs from the turn
+ * whichever path asked.
  */
 export const OWED_STEER_MAX_AGE_MS = 5 * 60 * 1000;
 
@@ -118,6 +124,21 @@ async function settleOwnWrites(sessionId: string): Promise<void> {
     }),
   ]);
   clearTimeout(timer);
+}
+
+/**
+ * Wait (bounded) for this process's own background writes of the session's
+ * owed steers, so a reader of the debt does not race the write that created
+ * it (a response being resumed reads what became of the steer it has just
+ * had to leave owed). Never throws.
+ */
+export async function settleOwedSteerWrites(sessionId: string): Promise<void> {
+  if (storeDisabled()) return;
+  try {
+    await settleOwnWrites(sessionId);
+  } catch {
+    // The reader then reads what is there.
+  }
 }
 
 /** Did this process see the session's vendor call finish? False when unknown. Never throws. */

@@ -1,6 +1,7 @@
 // Staff notices about state the harness keeps for a session (harness PRD
 // rows 18 and 19): a voice call with no monitoring connection, a safety steer
-// that never reached the model, a required risk ladder left incomplete; and
+// that never reached the model, a required risk ladder left incomplete, a
+// response withdrawn by an unflag before any alert for it was on record; and
 // (row 21) an under-18 check that could not be completed.
 //
 // Their own event and their own list on the dashboards, NEVER the paging
@@ -19,7 +20,7 @@
 // replaces anything.
 export const HARNESS_STATE_EVENT = 'session:crisis-harness-state';
 
-export type HarnessStateTopic = 'monitoring' | 'steer' | 'ladder' | 'care_team' | 'eligibility';
+export type HarnessStateTopic = 'monitoring' | 'steer' | 'ladder' | 'response' | 'care_team' | 'eligibility';
 
 interface StatusFacts {
   topic: HarnessStateTopic;
@@ -64,6 +65,32 @@ export const HARNESS_STATE_STATUSES = {
     topic: 'steer',
     alarming: true,
     line: "A safety steer this session's risk asked for never reached the voice model. On-call NOT paged. Review the transcript.",
+  },
+  // A response resumed too late to steer. NOT "never reached": a steer that
+  // was delivered and whose row was lost looks the same.
+  steer_not_on_record: {
+    topic: 'steer',
+    alarming: true,
+    line: 'The response to a risk turn was completed too late to steer the voice model, and no steer for this turn is on record. Review the transcript.',
+  },
+  // The same for the safety protocol of a HIGH turn alone: another steer for
+  // the turn is, or may be, on record, so nothing is said about steers.
+  protocol_not_on_record: {
+    topic: 'steer',
+    alarming: true,
+    line: 'The response to a high risk turn was completed too late to give the voice model the safety protocol, and no delivery of the protocol for this turn is on record. Review the transcript.',
+  },
+  protocol_not_on_record_call_ended: {
+    topic: 'steer',
+    alarming: true,
+    line: 'The call ended before the response to a high risk turn was completed, and no delivery of the safety protocol for this turn is on record. Review the transcript.',
+  },
+  // A person unflagged the session after a turn whose flag, alert and page
+  // were not on record by then. The unflag stands.
+  response_withdrawn_no_alert: {
+    topic: 'response',
+    alarming: true,
+    line: "The response to a risk turn was withdrawn because staff unflagged this session after the turn. No alert for that turn's score is on record. Review the transcript.",
   },
   ladder_incomplete: {
     topic: 'ladder',

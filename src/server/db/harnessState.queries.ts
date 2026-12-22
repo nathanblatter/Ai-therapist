@@ -132,6 +132,14 @@ export interface OweSteerInput {
   steerText: string;
   /** Enums and numbers only. */
   detail?: OwedSteerDetail;
+  /**
+   * When the turn this steer answers was scored, for a steer asked for LATE
+   * (a response being resumed, crisisPipeline `completing`). The debt's clock
+   * then starts at the turn, not at the late request, so the limit on an owed
+   * steer (owedSteers OWED_STEER_MAX_AGE_MS) is counted from the turn whichever
+   * path asks. Absent: now, as always. Never moves an open debt's clock back.
+   */
+  askedAt?: Date;
 }
 
 /**
@@ -152,10 +160,14 @@ export async function upsertOwedSteer(input: OweSteerInput): Promise<string | nu
   if (knownMissing()) return null;
   try {
     const result = await pool.query<{ owed_id: string | number }>(
-      `INSERT INTO owed_safety_steers (session_id, kind, turn_message_id, steer_text, detail)
+      `INSERT INTO owed_safety_steers (session_id, kind, turn_message_id, steer_text, detail, requested_at)
        SELECT ts.session_id, $2::text,
               (SELECT max(m.message_id) FROM messages m WHERE m.session_id = ts.session_id AND m.role = 'user'),
-              $3::text, $4::jsonb
+              $3::text, $4::jsonb,
+              /* A late request is dated at its turn (never in the future). The
+                 millisecond covers the precision the app's clock value lost,
+                 so the debt is never dated before the turn's own row. */
+              COALESCE(LEAST($5::timestamptz + interval '1 millisecond', CURRENT_TIMESTAMP), CURRENT_TIMESTAMP)
          FROM therapy_sessions ts
         WHERE ts.session_id = $1::text
           AND ts.session_type = 'realtime'
@@ -166,9 +178,15 @@ export async function upsertOwedSteer(input: OweSteerInput): Promise<string | nu
          steer_text = EXCLUDED.steer_text,
          detail = EXCLUDED.detail,
          turn_message_id = EXCLUDED.turn_message_id,
-         requested_at = CURRENT_TIMESTAMP
+         requested_at = GREATEST(owed_safety_steers.requested_at, EXCLUDED.requested_at)
        RETURNING owed_id`,
-      [input.sessionId, input.kind, input.steerText, JSON.stringify(input.detail ?? {})],
+      [
+        input.sessionId,
+        input.kind,
+        input.steerText,
+        JSON.stringify(input.detail ?? {}),
+        input.askedAt ? input.askedAt.toISOString() : null,
+      ],
     );
     const id = result.rows[0]?.owed_id;
     return id === undefined ? null : String(id);
@@ -491,33 +509,85 @@ export async function getSteerDebt(sessionIds: string[]): Promise<SteerDebt | nu
   }
 }
 
+/** What `getSteerDebtSince` answers. */
+export interface SteerDebtSince {
+  /** A risk steer or the safety protocol is a debt here, still owed or
+   *  injected late: asked for, so a resumed pass does not ask a second time. */
+  steer: boolean;
+  /** The same for the ladder requirement. */
+  ladder: boolean;
+  /** The SAFETY PROTOCOL debt was injected (it reached the model). */
+  protocolInjected: boolean;
+  /** The safety protocol is still owed: asked for and NOT delivered. */
+  protocolOwed: boolean;
+  /** The safety protocol debt was closed without ever reaching the model
+   *  (the call ended, or it expired). */
+  protocolNeverInjected: boolean;
+  /** Set when migration 154 is not applied: no debt can be stored here, so
+   *  "nothing owed" says nothing about what this process may hold. */
+  storeMissing?: true;
+}
+
+const NO_STEER_DEBT: SteerDebtSince = {
+  steer: false,
+  ladder: false,
+  protocolInjected: false,
+  protocolOwed: false,
+  protocolNeverInjected: false,
+};
+
 /**
  * For the response record of a turn (db/unknownTurns.queries
- * getResponseRecord): is a steer, or the ladder requirement, that was asked
- * for since `since` a delivery debt here, still owed or injected late? Such
- * a steer is "on record" for a response being resumed: the debt is delivered
- * by whichever instance holds the sideband (owedSteers.service), so the
- * resumed pass must not ask for it a second time; if it is never delivered
- * it is closed and recorded here as never injected. A debt that was dropped
- * (never injected, or superseded by a steer that has its own row) does not
- * count. Migration 154 not applied: nothing is owed on record (false).
+ * getResponseRecord): what became of the steers, and of the ladder
+ * requirement, that were asked for since `since` and are delivery debts here.
+ *
+ * `steer` / `ladder`: a debt still owed or injected late. It was ASKED FOR,
+ * so a resumed pass must not ask for a second copy; it says nothing about
+ * delivery. A debt that was dropped (never injected, or superseded by a
+ * steer that has its own row) does not count.
+ *
+ * The safety protocol of a HIGH turn is answered by state, because "asked
+ * for" is not "delivered" (audit row 16): `protocolInjected` only when the
+ * debt reached the model, `protocolOwed` while it has not, and
+ * `protocolNeverInjected` when it was closed without reaching it. A medium
+ * `risk_steering` debt is never any of the three.
+ *
+ * Migration 154 not applied: nothing is owed on record (all false, and
+ * `storeMissing`).
  * THROWS on any other failed read, as the response record does.
  */
-export async function getSteerDebtSince(sessionId: string, since: Date): Promise<{ steer: boolean; ladder: boolean }> {
-  if (knownMissing()) return { steer: false, ladder: false };
+export async function getSteerDebtSince(sessionId: string, since: Date): Promise<SteerDebtSince> {
+  if (knownMissing()) return { ...NO_STEER_DEBT, storeMissing: true };
   try {
-    const result = await pool.query<{ steer: boolean | null; ladder: boolean | null }>(
-      `SELECT bool_or(o.kind IN ('safety_protocol', 'risk_steering')) AS steer,
-              bool_or(o.kind = 'risk_check_required') AS ladder
+    const result = await pool.query<{
+      steer: boolean | null;
+      ladder: boolean | null;
+      protocol_injected: boolean | null;
+      protocol_owed: boolean | null;
+      protocol_never: boolean | null;
+    }>(
+      `SELECT bool_or(o.kind IN ('safety_protocol', 'risk_steering') AND o.state IN ('owed', 'injected')) AS steer,
+              bool_or(o.kind = 'risk_check_required' AND o.state IN ('owed', 'injected')) AS ladder,
+              bool_or(o.kind = 'safety_protocol' AND o.state = 'injected') AS protocol_injected,
+              bool_or(o.kind = 'safety_protocol' AND o.state = 'owed') AS protocol_owed,
+              bool_or(o.kind = 'safety_protocol' AND o.state = 'dropped'
+                      AND o.outcome_reason IN ('call_ended', 'expired')) AS protocol_never
          FROM owed_safety_steers o
-        WHERE o.session_id = $1 AND o.requested_at >= $2::timestamptz AND o.state IN ('owed', 'injected')`,
+        WHERE o.session_id = $1 AND o.requested_at >= $2::timestamptz`,
       [sessionId, since],
     );
-    return { steer: result.rows[0]?.steer === true, ladder: result.rows[0]?.ladder === true };
+    const row = result.rows[0];
+    return {
+      steer: row?.steer === true,
+      ladder: row?.ladder === true,
+      protocolInjected: row?.protocol_injected === true,
+      protocolOwed: row?.protocol_owed === true,
+      protocolNeverInjected: row?.protocol_never === true,
+    };
   } catch (err) {
     if (!isHarnessStateMissing(err)) throw err;
     logHarnessStateMissing('the steer debts of a turn', err);
-    return { steer: false, ladder: false };
+    return { ...NO_STEER_DEBT, storeMissing: true };
   }
 }
 
