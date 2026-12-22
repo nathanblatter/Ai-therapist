@@ -306,3 +306,38 @@ describe('getRedactionStatus', () => {
     expect(params).toEqual(['s1']);
   });
 });
+
+// Harness audit row 14 (vii): a researcher the redaction gate applies to is
+// not shown session titles, so their search must not match them either.
+describe('matchSessionName (the title arm of the search)', () => {
+  const TITLE_ARM = "OR ts.session_name ILIKE '%' || $1 || '%'";
+  const WITHOUT =
+    "($1::TEXT IS NULL OR ts.session_id::TEXT ILIKE '%' || $1 || '%' OR u.username ILIKE '%' || $1 || '%')";
+
+  it('absent or true: the search matches titles, in the page and in the count (the SQL it always was)', async () => {
+    await listSessions(FILTERS, null, 1);
+    const [plain] = lastCall();
+    expect(plain).toContain(TITLE_ARM);
+    await listSessions({ ...FILTERS, matchSessionName: true }, null, 1);
+    expect(lastCall()[0]).toBe(plain);
+    queryMock.mockResolvedValue({ rows: [{ total: '0' }] });
+    await countSessions(FILTERS, null, 1);
+    expect(lastCall()[0]).toContain(TITLE_ARM);
+  });
+
+  it('false: the title arm is gone from both, the id and username arms stay, and no parameter moves', async () => {
+    await listSessions(FILTERS, null, 1);
+    const [plain, plainParams] = lastCall();
+    await listSessions({ ...FILTERS, matchSessionName: false }, null, 1);
+    const [sql, params] = lastCall();
+    expect(sql).not.toContain('ts.session_name ILIKE');
+    expect(sql).toContain(WITHOUT);
+    expect(sql).toBe(plain.replace(` ${TITLE_ARM}`, ''));
+    expect(params).toEqual(plainParams);
+
+    queryMock.mockResolvedValue({ rows: [{ total: '0' }] });
+    await countSessions({ ...FILTERS, matchSessionName: false }, null, 1);
+    expect(lastCall()[0]).not.toContain('ts.session_name ILIKE');
+    expect(lastCall()[0]).toContain(WITHOUT);
+  });
+});

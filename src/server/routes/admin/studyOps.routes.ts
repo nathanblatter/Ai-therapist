@@ -2,7 +2,7 @@
 // sessions-per-participant metrics, protocol-deviation CRUD, the anomaly scan,
 // and editable protocol targets. Researcher-only, except the read-only summary
 // which therapists may also view.
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { requireRole } from '../../middleware/auth.js';
 import {
   getStudyOpsSummary,
@@ -12,7 +12,11 @@ import {
   updateDeviation,
   deleteDeviation,
   scanForDeviations,
+  deviationSessionInOrg,
+  isStudyOrganization,
+  DeviationScopeUnavailableError,
 } from '../../db/index.js';
+import { orgIdFor, isAccountGone } from '../../middleware/org.js';
 import { updateSystemConfig } from '../../db/config.queries.js';
 import { parsePagination } from '../../utils/pagination.js';
 
@@ -30,6 +34,24 @@ const ALL_CATEGORIES = [
 ];
 const SEVERITIES = ['minor', 'major'];
 const STATUSES = ['open', 'acknowledged', 'resolved', 'dismissed'];
+
+/**
+ * The caller's organisation, which every deviation row is scoped by (harness
+ * audit row 12). Answers the request itself and returns null when there is
+ * none to scope by: an account whose row is gone is refused (403); orgIdFor
+ * throws on a failed lookup, which reaches the route's catch (500). Never
+ * unscoped.
+ */
+async function deviationOrg(req: Request, res: Response): Promise<number | null> {
+  try {
+    const orgId = await orgIdFor(req);
+    if (typeof orgId === 'number') return orgId;
+  } catch (err) {
+    if (!isAccountGone(err)) throw err;
+  }
+  res.status(403).json({ error: 'Access denied' });
+  return null;
+}
 
 export default function studyOpsRoutes(): Router {
   const router = Router();
@@ -49,7 +71,9 @@ export default function studyOpsRoutes(): Router {
     const status = req.query.status === 'all' ? 'all' : 'open';
     const { limit } = parsePagination(req.query, { defaultLimit: 100, maxLimit: 500 });
     try {
-      res.json({ deviations: await listDeviations(status, limit) });
+      const orgId = await deviationOrg(req, res);
+      if (orgId === null) return;
+      res.json({ deviations: await listDeviations(orgId, status, limit) });
     } catch (err) {
       log.error({ err }, 'Failed to fetch deviations');
       res.status(500).json({ error: 'Failed to fetch deviations' });
@@ -68,17 +92,31 @@ export default function studyOpsRoutes(): Router {
     if (typeof description !== 'string' || description.trim().length === 0) {
       return res.status(400).json({ error: 'description is required' });
     }
+    if (session_id !== undefined && session_id !== null && typeof session_id !== 'string') {
+      return res.status(400).json({ error: 'session_id must be a string' });
+    }
     try {
+      const orgId = await deviationOrg(req, res);
+      if (orgId === null) return;
+      // A deviation may only name a session of the caller's own organisation
+      // (the same answer for "another organisation's" and "no such session").
+      if (session_id && !(await deviationSessionInOrg(orgId, session_id))) {
+        return res.status(404).json({ error: 'session not found' });
+      }
       const row = await createDeviation({
         occurred_at: occurred_at ?? null,
         category,
         severity,
-        session_id: session_id ?? null,
+        session_id: session_id || null,
         description,
         created_by: req.session.username!,
+        organization_id: orgId,
       });
       res.status(201).json({ deviation: row });
     } catch (err) {
+      if (err instanceof DeviationScopeUnavailableError) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
       log.error({ err }, 'Failed to create deviation');
       res.status(500).json({ error: 'Failed to create deviation' });
     }
@@ -96,7 +134,9 @@ export default function studyOpsRoutes(): Router {
       return res.status(400).json({ error: 'severity must be minor or major' });
     }
     try {
-      const row = await updateDeviation(id, { status, description, severity }, req.session.username!);
+      const orgId = await deviationOrg(req, res);
+      if (orgId === null) return;
+      const row = await updateDeviation(orgId, id, { status, description, severity }, req.session.username!);
       if (!row) return res.status(404).json({ error: 'deviation not found' });
       res.json({ deviation: row });
     } catch (err) {
@@ -110,7 +150,9 @@ export default function studyOpsRoutes(): Router {
     const id = parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return res.status(400).json({ error: 'invalid id' });
     try {
-      const ok = await deleteDeviation(id);
+      const orgId = await deviationOrg(req, res);
+      if (orgId === null) return;
+      const ok = await deleteDeviation(orgId, id);
       if (!ok)
         return res
           .status(404)
@@ -123,8 +165,14 @@ export default function studyOpsRoutes(): Router {
   });
 
   // POST scan — run the anomaly auto-flag pass now.
-  router.post('/admin/api/study-ops/scan', requireRole('researcher'), async (_req, res) => {
+  // The scan flags study-level anomalies (configuration drift, arm balance,
+  // session counts, consent versions) and files them with the study
+  // organisation, so only its researchers may run it.
+  router.post('/admin/api/study-ops/scan', requireRole('researcher'), async (req, res) => {
     try {
+      const orgId = await deviationOrg(req, res);
+      if (orgId === null) return;
+      if (!(await isStudyOrganization(orgId))) return res.status(403).json({ error: 'Access denied' });
       const { inserted } = await scanForDeviations();
       res.json({ success: true, inserted });
     } catch (err) {

@@ -75,6 +75,28 @@
 //     never silence a crisis alert, and it no longer shows another
 //     organization's researchers who it is about or what was said.
 //
+// The `org_unknown_broadcast` record is written through
+// services/heldIntegrityEvents.ts: the lookup that failed and the write share
+// a database, so a write the database refuses is counted as a lost safety
+// write at once, held in memory and written when the database answers.
+//
+// THE CARE TEAM (therapists; caseworkers for tier='summary') is looked up per
+// event. When that lookup fails for a safety-critical event, or the session's
+// owner never resolves (so the care team cannot be named at all), the care
+// team was NOT notified, and that is no longer a log line only:
+//   - the lookup is retried in the background (`orgUnknownFollowUpDelaysMs`);
+//     if it then answers, the care team gets the event as a late copy;
+//   - the outcome is a `care_team_not_notified` integrity event on the session
+//     (reason caseload_lookup_failed or session_owner_unresolved; detail
+//     outcome delivered_late or not_delivered), written the same held way;
+//   - when it was not delivered, the researchers who hold the alert (the
+//     participant's organization; the study team when the organization never
+//     resolved) get a staff notice on the session saying so
+//     (`session:crisis-harness-state`, status care_team_not_notified).
+// An ordinary event whose care-team lookup fails is still skipped for the
+// care team (a transcript stream must not queue retries on a failing pool);
+// it is recorded once per session per ten minutes.
+//
 // The researcher redaction gate (system_config.researcher_redaction_gate,
 // docs/data-access-boundary.md section 8) applies to session events sent to a
 // researcher room: see utils/staffFeedGate.ts. With the gate OFF nothing in
@@ -95,23 +117,31 @@ import {
 } from '../db/index.js';
 
 import { createLogger } from './logger.js';
-import { noteIntegrityEvent } from '../services/sessionIntegrity.service.js';
+import { flushHeldIntegrityEvents, noteIntegrityEventHeld } from '../services/heldIntegrityEvents.js';
+import { noteUnconfirmedDutyDelivery } from '../services/gateStateOutage.js';
 import {
-  isContentBearingEvent,
+  gateAltersPayload,
   lateCopy,
   minimalPayload,
+  setUnclassifiedFieldReporter,
   withheldPayload,
   type MinimalAlert,
 } from './staffEventClasses.js';
 import { STAFF_ALERT_RETRACTED_EVENT, type StaffAlertRetraction } from '../../shared/staffFeed.js';
+import { HARNESS_STATE_EVENT, harnessStateLine } from '../../shared/harnessStateNotice.js';
+import { isHarnessReservedName } from './harnessReservedNames.js';
+import { isPagerBlankedHarnessProcess } from './pagerBlankedProcess.js';
 import {
   FEED_STATE_READ_TIMEOUT_MS,
   contentRoom,
+  dutyKnownNoWithheldRoom,
+  dutyKnownRoom,
   expireDueMemberships,
   feedPlanForSession,
   noWithheldRoom,
   noteCrisisSignalForFeed,
   staffFeedGateOn,
+  unconfirmedDutyHolds,
   type FeedPlan,
 } from './staffFeedGate.js';
 import {
@@ -124,6 +154,16 @@ import {
 } from './researcherRooms.js';
 
 const log = createLogger('adminBroadcast');
+
+// A payload field no classification lists is withheld from a researcher the
+// gate would not serve (utils/staffEventClasses.ts): say so once per field, so
+// an operational field added without a classification is found.
+setUnclassifiedFieldReporter((event, field) =>
+  log.warn(
+    `Staff event ${event}: field "${field}" has no classification and is withheld from researchers not on ` +
+      'safety-monitoring duty. Classify it in utils/staffEventClasses.ts.',
+  ),
+);
 
 /** The slice of a socket.io Server we need (keeps tests trivial to mock). */
 export type AdminBroadcastIo = Pick<SocketIOServer, 'to'>;
@@ -358,6 +398,8 @@ function fetchUserAudience(userId: number): Promise<ResearcherAudience> {
       }
       userScopeUnknown.delete(userId);
       userScopeCache.delete(userId);
+      // The database answers: anything held for it can be written now.
+      void flushHeldIntegrityEvents();
       if (userScopeCache.size >= USER_SCOPE_CACHE_MAX) {
         const oldest = userScopeCache.keys().next().value;
         if (oldest !== undefined) userScopeCache.delete(oldest);
@@ -442,6 +484,8 @@ interface ResearcherEmitOptions {
    *  still unknown, do not send the minimal payload a second time, and do not
    *  send researchers with no organization of their own a second copy. */
   afterMinimal?: boolean;
+  /** The session the event is about, when it names one. */
+  sessionId?: string;
 }
 
 // Names an organization-unknown alert across every process: this process's
@@ -455,13 +499,14 @@ function newAlert(): MinimalAlert {
 
 /** The slice of socket.io's BroadcastOperator a gated emit uses. */
 interface ExceptEmitter {
-  except: (room: string) => { emit: (event: string, payload: unknown) => unknown };
+  except: (room: string | string[]) => { emit: (event: string, payload: unknown) => unknown };
 }
 
 /**
- * A content-bearing session event with the gate on. Every researcher who
- * received the event before still receives it; who gets the content is
- * decided by `plan` and, for 'duty', by the duty rooms.
+ * A session event with the gate on, some field of which a researcher the gate
+ * would not serve may not have. Every researcher who received the event
+ * before still receives it; who gets the content is decided by `plan` and,
+ * for 'duty' and 'responder', by the duty rooms.
  */
 function emitGated(
   io: AdminBroadcastIo,
@@ -470,16 +515,34 @@ function emitGated(
   room: string,
   plan: FeedPlan,
   afterMinimal: boolean,
+  sessionId: string | undefined,
 ): void {
   const withheld = withheldPayload(event, payload);
   if (plan === 'open') {
     io.to(room).emit(event, payload);
-  } else if (plan === 'duty') {
+  } else if (plan === 'duty' || plan === 'responder') {
     // One synchronous block, withheld copy first: see staffFeedGate.ts for
-    // why this order and these two rooms cannot lose the event for a socket.
+    // why this order and these rooms cannot lose the event for a socket.
     expireDueMemberships();
-    (io.to(room) as unknown as ExceptEmitter).except(noWithheldRoom(room)).emit(event, withheld);
-    io.to(contentRoom(room)).emit(event, payload);
+    if (plan === 'duty') {
+      (io.to(room) as unknown as ExceptEmitter).except(noWithheldRoom(room)).emit(event, withheld);
+      io.to(contentRoom(room)).emit(event, payload);
+    } else {
+      // The session's state is unreadable and the event is safety-critical:
+      // full to researchers on duty AND to those read as not on duty
+      // recently; withheld from a researcher whose duty is unknown.
+      (io.to(room) as unknown as ExceptEmitter)
+        .except([noWithheldRoom(room), dutyKnownNoWithheldRoom(room)])
+        .emit(event, withheld);
+      io.to([contentRoom(room), dutyKnownRoom(room)]).emit(event, payload);
+    }
+    // Content went to the duty room while some socket of this process sits
+    // there on a duty reading that could not be confirmed: on record, once
+    // per session (services/gateStateOutage.ts).
+    if (sessionId !== undefined) {
+      const holds = unconfirmedDutyHolds();
+      if (holds.sockets > 0) noteUnconfirmedDutyDelivery(sessionId, holds.sockets, holds.oldestReadingAgeMs);
+    }
   } else {
     io.to(room).emit(event, withheld);
   }
@@ -504,7 +567,7 @@ function emitToResearchers(
   const critical = isSafetyCriticalEvent(event);
   if (audience.kind === 'room') {
     if (options.plan !== null) {
-      emitGated(io, event, payload, audience.room, options.plan, options.afterMinimal === true);
+      emitGated(io, event, payload, audience.room, options.plan, options.afterMinimal === true, options.sessionId);
       return;
     }
     io.to(audience.room).emit(event, payload);
@@ -599,21 +662,24 @@ async function finishOrgUnknown(
         `Safety-critical event ${event} for ${subject}: the organization did not resolve; ` +
           'the full event goes to the irb-study researchers',
       );
-      const plan = await gatePlan(event, sessionId, true);
+      const plan = await gatePlan(event, payload, sessionId, true);
       emitToResearchers(
         io,
         event,
         lateCopy(payload, alert, 'irb_study'),
         { kind: 'room', room: ADMIN_BROADCAST_ROOM },
         subject,
-        { plan, alert, afterMinimal: true },
+        { plan, alert, afterMinimal: true, sessionId },
       );
     }
   } catch (err) {
     log.error({ err }, `Could not close the organization-unknown alert ${event} for ${subject}`);
   }
   if (!sessionId) return;
-  noteIntegrityEvent({
+  // Held, not fire-and-forget: the organization did not resolve because the
+  // database was failing, and this row is the only durable record that the
+  // study team was sent another organization's event in full.
+  void noteIntegrityEventHeld({
     sessionId,
     kind: 'org_unknown_broadcast',
     reason: orgUnknownReason(reason),
@@ -642,42 +708,262 @@ async function lookupForEvent<T>(critical: boolean, lookup: () => Promise<T>): P
   }
 }
 
-/** The therapist (and, for tier='summary', caseworker) rooms of a client. */
+/** The two kinds of care-team member an event can go to. */
+type CareRole = 'therapist' | 'caseworker';
+
+/**
+ * One care-team role of a client: look its members up and emit to their
+ * rooms. False when the lookup failed (nobody of that role was sent the
+ * event); true when it answered, with or without members.
+ */
+async function emitToCareRole(
+  io: AdminBroadcastIo,
+  event: string,
+  payload: unknown,
+  participantUserId: number,
+  role: CareRole,
+  retry: boolean,
+): Promise<boolean> {
+  let ids: number[];
+  try {
+    ids = await lookupForEvent(retry, () =>
+      role === 'therapist' ? getTherapistIdsForClient(participantUserId) : getCaseworkerIdsForClient(participantUserId),
+    );
+  } catch (err) {
+    log.error(
+      { err },
+      role === 'therapist'
+        ? `Caseload lookup failed for user ${participantUserId} (event ${event}); therapists skipped`
+        : `Caseworker lookup failed for user ${participantUserId} (event ${event}); caseworkers skipped`,
+    );
+    return false;
+  }
+  for (const id of ids) io.to(role === 'therapist' ? therapistRoom(id) : caseworkerRoom(id)).emit(event, payload);
+  return true;
+}
+
+/**
+ * The therapist (and, for tier='summary', caseworker) rooms of a client.
+ * Returns the roles whose lookup failed: they were NOT sent the event.
+ */
 async function emitToCareTeam(
   io: AdminBroadcastIo,
   event: string,
   payload: unknown,
   participantUserId: number,
   tier: BroadcastTier,
-): Promise<void> {
+): Promise<CareRole[]> {
   const critical = isSafetyCriticalEvent(event);
-  let therapistIds: number[];
-  try {
-    therapistIds = await lookupForEvent(critical, () => getTherapistIdsForClient(participantUserId));
-  } catch (err) {
-    log.error({ err }, `Caseload lookup failed for user ${participantUserId} (event ${event}); therapists skipped`);
-    therapistIds = [];
-  }
-  for (const therapistId of therapistIds) {
-    io.to(therapistRoom(therapistId)).emit(event, payload);
-  }
+  const missed: CareRole[] = [];
+  if (!(await emitToCareRole(io, event, payload, participantUserId, 'therapist', critical))) missed.push('therapist');
+  if (tier !== 'summary') return missed;
+  if (!(await emitToCareRole(io, event, payload, participantUserId, 'caseworker', critical))) missed.push('caseworker');
+  return missed;
+}
 
-  if (tier !== 'summary') return;
-  let caseworkerIds: number[];
+/** session_integrity_events.reason for a care_team_not_notified. */
+type CareTeamMissReason = 'caseload_lookup_failed' | 'session_owner_unresolved';
+
+// An ordinary event whose care-team lookup failed is recorded once per session
+// per interval, not once per transcript fragment. Bounded; cleared when full.
+const ORDINARY_CARE_MISS_EVERY_MS = 10 * 60_000;
+const ordinaryCareMissAt = new Map<string, number>();
+
+function recordCareTeamMiss(
+  sessionId: string | undefined,
+  reason: CareTeamMissReason,
+  detail: Record<string, string | number | boolean | null>,
+): void {
+  if (!sessionId) return;
+  void noteIntegrityEventHeld({ sessionId, kind: 'care_team_not_notified', reason, detail });
+}
+
+/**
+ * Tell the researchers who hold a safety-critical alert that the
+ * participant's care team did NOT get it. A notice on the session, in the
+ * harness-state list of the dashboards (its own list: it never replaces a
+ * paging notice). Codes and a fixed sentence only. Sent to `audience`: the
+ * participant's organization, or the study team when it never resolved.
+ * Never throws.
+ */
+function emitCareTeamNotice(
+  io: AdminBroadcastIo,
+  sessionId: string | undefined,
+  event: string,
+  reason: CareTeamMissReason,
+  roles: readonly CareRole[],
+  audience: ResearcherAudience,
+  subject: string,
+): boolean {
+  // The dashboards key the notice by session; an event that names none
+  // (a thread-origin crisis alert) is in the error log only.
+  if (!sessionId || audience.kind === 'none') return false;
+  // A red-team harness session never raises a staff alert: not from the
+  // harness's own process (which may share its database, and one day its
+  // adapter, with a live server), and not for a session under the harness's
+  // reserved id prefix. Its faults are injected on purpose.
+  if (isPagerBlankedHarnessProcess() || isHarnessReservedName(sessionId)) return false;
   try {
-    caseworkerIds = await lookupForEvent(critical, () => getCaseworkerIdsForClient(participantUserId));
+    const status = 'care_team_not_notified';
+    const payload = {
+      sessionId,
+      status,
+      message: harnessStateLine(status),
+      riskScore: null,
+      event,
+      reason,
+      roles: [...roles],
+      at: new Date().toISOString(),
+    };
+    const room = audience.kind === 'room' ? audience.room : ADMIN_BROADCAST_ROOM;
+    io.to(room).emit(HARNESS_STATE_EVENT, payload);
+    return true;
   } catch (err) {
-    log.error({ err }, `Caseworker lookup failed for user ${participantUserId} (event ${event}); caseworkers skipped`);
-    return;
-  }
-  for (const caseworkerId of caseworkerIds) {
-    io.to(caseworkerRoom(caseworkerId)).emit(event, payload);
+    log.error({ err }, `Could not tell researchers that the care team was not notified of ${event} for ${subject}`);
+    return false;
   }
 }
 
-/** The gate's session half for this event; null when the gate does not apply. */
-async function gatePlan(event: string, sessionId: string | undefined, critical: boolean): Promise<FeedPlan | null> {
-  if (sessionId === undefined || !staffFeedGateOn() || !isContentBearingEvent(event)) return null;
+/** What deliver() knows when a care-team lookup has failed. */
+interface CareTeamMiss {
+  event: string;
+  payload: unknown;
+  userId: number;
+  roles: CareRole[];
+  subject: string;
+  sessionId: string | undefined;
+  /** Names the late copy (the organization-unknown alert, when there is one). */
+  alert: MinimalAlert | null;
+}
+
+/**
+ * The care team's lookup failed for this event (after the in-line retries of
+ * a safety-critical one). Safety-critical: keep trying in the background,
+ * bounded; deliver late if it answers; record the outcome; tell the
+ * researchers if it never did. Ordinary: recorded, throttled. Never throws,
+ * never awaited by the emit.
+ */
+function followUpCareTeam(io: AdminBroadcastIo, miss: CareTeamMiss): void {
+  const { event, userId, subject, sessionId } = miss;
+  if (!isSafetyCriticalEvent(event)) {
+    if (!sessionId) return;
+    const now = Date.now();
+    if (now - (ordinaryCareMissAt.get(sessionId) ?? 0) < ORDINARY_CARE_MISS_EVERY_MS) return;
+    if (ordinaryCareMissAt.size >= USER_SCOPE_CACHE_MAX) ordinaryCareMissAt.clear();
+    ordinaryCareMissAt.set(sessionId, now);
+    recordCareTeamMiss(sessionId, 'caseload_lookup_failed', {
+      event,
+      outcome: 'not_delivered',
+      roles: miss.roles.join('+'),
+      safety_critical: false,
+    });
+    return;
+  }
+  const startedIn = cacheEpoch;
+  const startedAt = Date.now();
+  const stamp = miss.alert ?? newAlert();
+  void (async () => {
+    let pending = [...miss.roles];
+    for (const delay of timing.orgUnknownFollowUpDelaysMs) {
+      await sleep(delay);
+      if (startedIn !== cacheEpoch) return;
+      const still: CareRole[] = [];
+      for (const role of pending) {
+        if (!(await emitToCareRole(io, event, lateCopy(miss.payload, stamp), userId, role, false))) still.push(role);
+      }
+      pending = still;
+      if (pending.length === 0) break;
+    }
+    if (startedIn !== cacheEpoch) return;
+    if (pending.length === 0) {
+      log.warn(`Care team of ${subject} received ${event} late (${Date.now() - startedAt} ms after the event)`);
+      recordCareTeamMiss(sessionId, 'caseload_lookup_failed', {
+        event,
+        outcome: 'delivered_late',
+        roles: miss.roles.join('+'),
+        delay_ms: Date.now() - startedAt,
+        safety_critical: true,
+      });
+      return;
+    }
+    log.error(
+      `Care team of ${subject} was NOT notified of safety-critical event ${event}: the caseload lookup kept failing ` +
+        `(${pending.join(', ')})`,
+    );
+    // Whoever holds the alert on the researcher side is told. Resolved again
+    // now (from the cache when there is one): 20 s have passed.
+    const audience = await resolveResearcherAudience({ kind: 'user', userId }, true);
+    if (startedIn !== cacheEpoch) return;
+    const noticed = emitCareTeamNotice(io, sessionId, event, 'caseload_lookup_failed', pending, audience, subject);
+    recordCareTeamMiss(sessionId, 'caseload_lookup_failed', {
+      event,
+      outcome: 'not_delivered',
+      roles: pending.join('+'),
+      safety_critical: true,
+      staff_notice_sent: noticed,
+    });
+  })().catch((err: unknown) => log.error({ err }, `Care-team follow-up of ${event} for ${subject} failed`));
+}
+
+/**
+ * The session's owner never resolved, so the care team of a safety-critical
+ * event cannot be named and was not notified (every attempt to find the
+ * owner has been made by the caller). Recorded, and the study team, which is
+ * sent the full event in that case, is told. Never throws.
+ */
+function careTeamUnreachable(io: AdminBroadcastIo, event: string, sessionId: string, subject: string): void {
+  log.error(
+    `Care team of ${subject} was NOT notified of safety-critical event ${event}: the session's owner never resolved`,
+  );
+  const noticed = emitCareTeamNotice(
+    io,
+    sessionId,
+    event,
+    'session_owner_unresolved',
+    [],
+    { kind: 'room', room: ADMIN_BROADCAST_ROOM },
+    subject,
+  );
+  recordCareTeamMiss(sessionId, 'session_owner_unresolved', {
+    event,
+    outcome: 'not_delivered',
+    safety_critical: true,
+    staff_notice_sent: noticed,
+  });
+}
+
+/** Thread-origin severities that open an event the way a crisis flag or a
+ *  recent high score opens a session's. */
+const OPENING_SEVERITIES: ReadonlySet<string> = new Set(['high', 'critical']);
+
+/**
+ * The gate's decision for an event that names NO session (a thread-origin
+ * crisis alert): there is no session state to read, so it is decided on duty
+ * alone, and opened to every researcher of the organization only by what the
+ * event itself says (a high or critical severity, or
+ * requiresImmediateIntervention): the same two things that open a session's
+ * events. Synchronous: nothing is read.
+ */
+function userEventPlan(payload: unknown): FeedPlan {
+  const p = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+  if (typeof p.severity === 'string' && OPENING_SEVERITIES.has(p.severity)) return 'open';
+  if (p.requiresImmediateIntervention === true) return 'open';
+  return 'duty';
+}
+
+/**
+ * The gate's decision for this event; null when the gate does not apply: the
+ * switch is off, or no field of this payload would be withheld from anybody
+ * (utils/staffEventClasses.ts gateAltersPayload).
+ */
+async function gatePlan(
+  event: string,
+  payload: unknown,
+  sessionId: string | undefined,
+  critical: boolean,
+): Promise<FeedPlan | null> {
+  if (!staffFeedGateOn() || !gateAltersPayload(event, payload)) return null;
+  if (sessionId === undefined) return userEventPlan(payload);
   return feedPlanForSession(sessionId, critical ? timing.criticalWaitMs : FEED_STATE_READ_TIMEOUT_MS, critical);
 }
 
@@ -707,8 +993,13 @@ async function followUpUserAudience(
     if (startedIn !== cacheEpoch) return 'abandoned';
     if (audience.kind === 'unknown') continue;
     if (audience.kind === 'none') return 'sandbox';
-    const plan = await gatePlan(event, sessionId, true);
-    emitToResearchers(io, event, lateCopy(payload, alert), audience, subject, { plan, alert, afterMinimal: true });
+    const plan = await gatePlan(event, payload, sessionId, true);
+    emitToResearchers(io, event, lateCopy(payload, alert), audience, subject, {
+      plan,
+      alert,
+      afterMinimal: true,
+      sessionId,
+    });
     return 'delivered';
   }
   return 'unresolved';
@@ -736,12 +1027,12 @@ async function deliver(
   // copy that says so.
   const out = prior ? lateCopy(payload, prior) : payload;
   // Read from memory, never awaited: with the gate off there is no await
-  // here and the emit below is the one this function always made.
-  const gated =
-    audience.kind === 'room' && sessionId !== undefined && staffFeedGateOn() && isContentBearingEvent(event);
-  const plan = gated ? await gatePlan(event, sessionId, critical) : null;
+  // here and the emit below is the one this function always made. (A session
+  // event awaits its state read, bounded; an event with no session does not.)
+  const gated = audience.kind === 'room' && staffFeedGateOn() && gateAltersPayload(event, payload);
+  const plan = gated ? await gatePlan(event, payload, sessionId, critical) : null;
   const alert = prior ?? (audience.kind === 'unknown' && critical ? newAlert() : null);
-  emitToResearchers(io, event, out, audience, subject, { plan, alert, afterMinimal: prior !== null });
+  emitToResearchers(io, event, out, audience, subject, { plan, alert, afterMinimal: prior !== null, sessionId });
   // Researchers everywhere have the minimal alert (sent just now, or by the
   // caller): keep looking for the owning organization. The care team below is
   // not held up by it.
@@ -751,7 +1042,12 @@ async function deliver(
         ? followUpUserAudience(io, event, payload, owner.userId, subject, sessionId, alert)
         : Promise.resolve<FollowOutcome>('unresolved')
       : null;
-  if (owner.kind === 'user') await emitToCareTeam(io, event, out, owner.userId, tier);
+  if (owner.kind === 'user') {
+    const missed = await emitToCareTeam(io, event, out, owner.userId, tier);
+    if (missed.length > 0) {
+      followUpCareTeam(io, { event, payload, userId: owner.userId, roles: missed, subject, sessionId, alert });
+    }
+  }
   if (!followUp || !alert) {
     return audience.kind === 'room' ? 'delivered' : audience.kind === 'none' ? 'sandbox' : 'unresolved';
   }
@@ -786,8 +1082,9 @@ function ownerFromUserId(participantUserId: number | null | undefined): EventOwn
  *   every researcher receives a safety-critical one as a minimal payload, and
  *   the owning organization's the full event once the lookup resolves.
  * - A care-team lookup that fails skips those rooms (retried first for a
- *   safety-critical event). Lookup failures are logged, never thrown: an
- *   emit must not crash a service.
+ *   safety-critical event, then again in the background, and recorded: see
+ *   the file header). Lookup failures are logged, never thrown: an emit must
+ *   not crash a service.
  */
 export async function broadcastAdminEvent(
   io: AdminBroadcastIo,
@@ -968,10 +1265,12 @@ export async function broadcastAdminEventForSession(
     }
     if (startedIn !== cacheEpoch) return;
     // The session owner never resolved: the care team cannot be named either
-    // (finishOrgUnknown sends the full event to the irb-study researchers).
+    // (finishOrgUnknown sends the full event to the irb-study researchers,
+    // and careTeamUnreachable records it and tells them).
     const outcome: FollowOutcome =
       late.kind !== 'unknown' ? await deliver(io, event, payload, late, tier, subject, sessionId, alert) : 'unresolved';
     await finishOrgUnknown(io, event, payload, alert, outcome, unknownReason, subject, sessionId);
+    if (late.kind === 'unknown') careTeamUnreachable(io, event, sessionId, subject);
   })().catch((err: unknown) => log.error({ err }, `Follow-up of ${event} for ${subject} failed`));
 }
 

@@ -36,6 +36,8 @@ name: PR verify
 #     src/server/db/sessionEndings.queries.live.test.ts       PAGING_SQL_DATABASE_URL
 #     src/server/db/datasetExport.orgScope.live.test.ts       EXPORT_SCOPE_SQL_DATABASE_URL
 #     src/server/db/staffScope.live.test.ts                   STAFF_SCOPE_SQL_DATABASE_URL
+#     src/server/db/randomUserIds.live.test.ts                USER_IDS_SQL_DATABASE_URL
+#     src/server/db/deviationScope.live.test.ts               DEVIATION_SCOPE_SQL_DATABASE_URL
 #     src/server/utils/staffFeedGate.cluster.live.test.ts     FEED_CLUSTER_SQL_DATABASE_URL
 #   To add another file that follows the same pattern (skipped unless its
 #   *_DATABASE_URL variable names a throwaway database, no model call): add
@@ -199,6 +201,8 @@ jobs:
           CARD_DELIVERY_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           EXPORT_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           STAFF_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          USER_IDS_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          DEVIATION_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           # Two server processes joined by the Postgres socket adapter. It
           # COMMITS its own rows and removes them (two processes cannot share
           # a transaction), so it stays last in the list.
@@ -232,6 +236,8 @@ jobs:
             src/server/db/sessionEndings.queries.live.test.ts
             src/server/db/datasetExport.orgScope.live.test.ts
             src/server/db/staffScope.live.test.ts
+            src/server/db/randomUserIds.live.test.ts
+            src/server/db/deviationScope.live.test.ts
             src/server/utils/staffFeedGate.cluster.live.test.ts
         run: |
           set -o pipefail

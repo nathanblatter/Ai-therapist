@@ -465,7 +465,8 @@ apart.
 - **`session_integrity_events`**: `event_id` BIGSERIAL, `session_id` (FK, ON DELETE CASCADE),
   `message_id` BIGINT NULL (FK, ON DELETE SET NULL: the event outlives a deleted message), `kind` (CHECK),
   `reason`, `detail` JSONB (never message text), `occurred_at`. Indexed on `session_id` and on
-  `message_id` where present. Written only by `insertIntegrityEvent`, which never throws.
+  `message_id` where present. Written by `insertIntegrityEvent`, which never throws (`insertIntegrityEventOutcome` also
+  says why a row was refused).
 - **`session_integrity_flags`** (view): one row per `therapy_sessions` row; booleans
   `vendor_cut`, `unscored_turn`, `assessor_degraded`, `redaction_failed`,
   `handoff_incomplete`, `risk_check_undelivered`, `sideband_gap`, `pipeline_error`, `any_flag`,
@@ -679,6 +680,17 @@ row, and narrows the CHECK only when no `card_not_shown` event is stored. Verifi
 scratch database built by the bootstrap: applied, applied again, rolled back, applied again;
 SQL exercised by `src/server/db/crisisCardDelivery.queries.live.test.ts`
 (`CARD_DELIVERY_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
+
+## User ids (migration 161)
+
+`users.userid` defaults to `random_user_id()`: an unused random number from 10,000,000 to
+99,999,999, so an id no longer says how many accounts exist or who joined first. Accounts
+created before the migration keep their sequential id. An id is not a secret; access is
+decided by role and ownership checks. Never order by `userid` to mean "oldest first": use
+`created_at`. The anonymized export numbers its `RID_` labels in sequential-id order and then
+by join date (`src/server/db/export.queries.ts`), so a new account does not renumber earlier
+ones. SQL exercised by `src/server/db/randomUserIds.live.test.ts`
+(`USER_IDS_SQL_DATABASE_URL`, throwaway database only; runs in the `sql-tests` CI job).
 
 ## Audit tables and their read surfaces
 

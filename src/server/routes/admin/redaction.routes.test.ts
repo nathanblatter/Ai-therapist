@@ -21,6 +21,10 @@ const dbMocks = vi.hoisted(() => ({
   getEscalationById: vi.fn(),
   getOrganizationIdForUser: vi.fn(),
   getIrbStudyOrgId: vi.fn(),
+  // The researcher redaction gate (switch and duty) and the access audit.
+  getSystemConfigByKey: vi.fn(),
+  getMonitoringDuty: vi.fn(),
+  logDataAccess: vi.fn(),
 }));
 vi.mock('../../db/index.js', () => dbMocks);
 
@@ -51,6 +55,9 @@ beforeEach(() => {
   dbMocks.approveRedaction.mockResolvedValue('recorded');
   dbMocks.getMessageOwner.mockResolvedValue({ session_id: 's1', user_id: 9, owner_organization_id: IRB_ORG });
   dbMocks.getIrbStudyOrgId.mockResolvedValue(IRB_ORG);
+  dbMocks.getSystemConfigByKey.mockResolvedValue(null);
+  dbMocks.getMonitoringDuty.mockResolvedValue({ onDuty: false, since: null, expiresAt: null });
+  dbMocks.logDataAccess.mockResolvedValue(undefined);
 });
 
 describe('GET /redact/api/messages', () => {
@@ -65,6 +72,50 @@ describe('GET /redact/api/messages', () => {
   it('is researcher-only', async () => {
     expect((await request(appAs('therapist')).get('/redact/api/messages')).status).toBe(403);
     expect(dbMocks.getRandomRedactedMessages).not.toHaveBeenCalled();
+  });
+
+  // Harness audit row 14 (vii): the review queue under the redaction gate.
+  it('switch off: one argument to the query, no duty read, no audit row (what it was)', async () => {
+    await request(appAs('researcher')).get('/redact/api/messages');
+    expect(dbMocks.getRandomRedactedMessages.mock.calls).toEqual([[IRB_ORG]]);
+    expect(dbMocks.getMonitoringDuty).not.toHaveBeenCalled();
+    expect(dbMocks.logDataAccess).not.toHaveBeenCalled();
+  });
+
+  describe('switch on', () => {
+    beforeEach(() => dbMocks.getSystemConfigByKey.mockResolvedValue({ config_value: { enabled: true } }));
+
+    it('not on duty: rows of a session that is still LIVE are left out, and the read is audited with what was shown', async () => {
+      dbMocks.getRandomRedactedMessages.mockResolvedValue([{ message_id: 42 }, { message_id: 43 }]);
+      const res = await request(appAs('researcher')).get('/redact/api/messages');
+      expect(res.status).toBe(200);
+      expect(res.body.messages).toEqual([{ message_id: 42 }, { message_id: 43 }]);
+      expect(dbMocks.getRandomRedactedMessages.mock.calls).toEqual([[IRB_ORG, { excludeActiveSessions: true }]]);
+      expect(dbMocks.logDataAccess).toHaveBeenCalledWith({
+        accessedBy: 7,
+        role: 'researcher',
+        action: 'redaction_review_view',
+        detail: { gate: 'review_queue', live_sessions_excluded: true, message_ids: ['42', '43'] },
+      });
+    });
+
+    it('on safety-monitoring duty: the whole queue, audited as on duty', async () => {
+      dbMocks.getMonitoringDuty.mockResolvedValue({ onDuty: true, since: 'a', expiresAt: 'b' });
+      await request(appAs('researcher')).get('/redact/api/messages');
+      expect(dbMocks.getRandomRedactedMessages.mock.calls).toEqual([[IRB_ORG]]);
+      expect(dbMocks.logDataAccess).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'redaction_review_view',
+          detail: { gate: 'on_duty', live_sessions_excluded: false, message_ids: ['42'] },
+        }),
+      );
+    });
+
+    it('the backlog counts are not narrowed: what waits for review is still counted', async () => {
+      const res = await request(appAs('researcher')).get('/redact/api/messages');
+      expect(res.body).toMatchObject({ flagged_unreviewed: 1, errored_unreviewed: 3 });
+      expect(dbMocks.countLeakCheckBacklog).toHaveBeenCalledWith(IRB_ORG);
+    });
   });
 });
 

@@ -32,6 +32,8 @@ const dbMocks = vi.hoisted(() => {
     getCaseworkerIdsForClient: vi.fn(),
     isAssigned: vi.fn(),
     getOrganizationIdForUser: vi.fn(),
+    getUserOrgScope: vi.fn(),
+    logDataAccess: vi.fn(),
     // imported by middleware/caseload.ts + utils/adminBroadcast.ts
     getSessionAccessInfo: vi.fn(),
     getMessageOwner: vi.fn(),
@@ -487,6 +489,16 @@ describe('POST /admin/api/escalations/:id/claim', () => {
     const res = await request(appAs('therapist', 8)).post('/admin/api/escalations/11/claim');
     expect(res.status).toBe(500);
     expect(dbMocks.insertEscalationEvent).not.toHaveBeenCalled();
+  });
+
+  // Harness audit row 12 (ii): orgIdFor refuses an account whose row is gone.
+  // Claiming a crisis escalation must then be a denial, not a 500.
+  it('404s a caller whose account row is gone, and claims nothing', async () => {
+    dbMocks.getOrganizationIdForUser.mockResolvedValue(null);
+    dbMocks.getUserOrgScope.mockResolvedValue(null); // no such row
+    const res = await request(appAs('therapist', 8)).post('/admin/api/escalations/11/claim');
+    expect(res.status).toBe(404);
+    expect(dbMocks.claimEscalationAudited).not.toHaveBeenCalled();
   });
 
   it('404s a therapist from a different org', async () => {

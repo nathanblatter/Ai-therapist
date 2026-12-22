@@ -17,6 +17,8 @@ const dbMocks = vi.hoisted(() => ({
   insertCaseloadAudit: vi.fn(),
   getOrganizationIdForUser: vi.fn(),
   getIrbStudyOrgId: vi.fn(),
+  getUserOrgScope: vi.fn(),
+  logDataAccess: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('../../db/index.js', () => dbMocks);
 
@@ -104,6 +106,9 @@ describe('GET /admin/api/work-items', () => {
   it('scopes a researcher with no org row to the irb-study fallback org (orgIdFor contract)', async () => {
     dbMocks.getOrganizationIdForUser.mockResolvedValue(null);
     dbMocks.getIrbStudyOrgId.mockResolvedValue(99);
+    // A row that exists and has no organisation (a missing row is refused:
+    // org.test.ts). The fallback is audited.
+    dbMocks.getUserOrgScope.mockResolvedValue({ organization_id: null });
     const res = await request(appAs('researcher', 3)).get('/admin/api/work-items');
     expect(res.status).toBe(200);
     expect(dbMocks.listWorkItemsForOrg).toHaveBeenCalledWith(99, expect.anything());
@@ -151,6 +156,23 @@ describe('screener_trend items follow the same scoping as every kind', () => {
     dbMocks.isAssigned.mockResolvedValue(false);
     expect((await request(appAs('therapist', 70)).post('/admin/api/work-items/5/ack')).status).toBe(404);
     expect((await request(appAs('therapist', 70)).post('/admin/api/work-items/5/resolve').send({})).status).toBe(404);
+  });
+
+  // Harness audit row 12 (ii): orgIdFor refuses an account whose row is gone.
+  // A work item can be a crisis follow-up, so the refusal is a denial here,
+  // never a 500.
+  it('a researcher whose account row is gone gets 404 on ack and resolve, and nothing is changed', async () => {
+    dbMocks.getOrganizationIdForUser.mockResolvedValue(null);
+    dbMocks.getUserOrgScope.mockResolvedValue(null); // no such row
+    const gone = appAs('researcher', 3); // no organisation stamped on the session
+    expect((await request(gone).post('/admin/api/work-items/5/ack')).status).toBe(404);
+    expect((await request(gone).post('/admin/api/work-items/5/resolve').send({})).status).toBe(404);
+    expect(dbMocks.ackWorkItemForOrg).not.toHaveBeenCalled();
+    expect(dbMocks.resolveWorkItemForOrg).not.toHaveBeenCalled();
+    // The list has no catch of its own for it: denied by status too.
+    const list = await request(gone).get('/admin/api/work-items');
+    expect(list.status).not.toBe(200);
+    expect(dbMocks.listWorkItemsForOrg).not.toHaveBeenCalled();
   });
 
   it('participants can never read them', async () => {

@@ -32,6 +32,8 @@ const dbMocks = vi.hoisted(() => ({
   getEscalationById: vi.fn(),
   getOrganizationIdForUser: vi.fn(async () => 1),
   getIrbStudyOrgId: vi.fn(async () => 1),
+  getUserOrgScope: vi.fn(),
+  logDataAccess: vi.fn(),
 }));
 vi.mock('../../db/index.js', () => dbMocks);
 
@@ -145,6 +147,29 @@ describe('PUT /admin/api/crisis/events/:eventId/adjudication', () => {
           .send({ verdict: 'confirmed' })
       ).status,
     ).toBe(404);
+  });
+
+  // Harness audit row 12 (ii): orgIdFor refuses an account whose row is gone.
+  // On a crisis route that is "not found", like any caller without access,
+  // never a 500.
+  it('404s a researcher whose account row is gone, and records no verdict', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      // No organisation stamped on the session: orgIdFor looks it up.
+      (req as unknown as { session: Record<string, unknown> }).session = {
+        userId: 1,
+        userRole: 'researcher',
+        username: 'tester',
+      };
+      next();
+    });
+    app.use(crisisRoutes());
+    dbMocks.getOrganizationIdForUser.mockResolvedValue(null as never);
+    dbMocks.getUserOrgScope.mockResolvedValue(null); // no such row
+    const res = await request(app).put('/admin/api/crisis/events/12/adjudication').send({ verdict: 'confirmed' });
+    expect(res.status).toBe(404);
+    expect(dbMocks.upsertCrisisEventAdjudication).not.toHaveBeenCalled();
   });
 
   it('is denied to caseworkers (403) even when assigned', async () => {

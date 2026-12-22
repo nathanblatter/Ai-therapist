@@ -185,8 +185,15 @@ describe('PII exclusion (query source guard)', () => {
   });
 
   it('excludes demo traffic in every query', () => {
-    const occurrences = (queriesSrc.match(/is_demo IS NOT TRUE/g) ?? []).length;
+    // One predicate, used by every session-scoped read (harness audit row
+    // 22: it also excludes the red-team harness's sessions).
+    expect(queriesSrc).toMatch(
+      /const studySessionSql = \(\): string => `ts\.is_demo IS NOT TRUE AND NOT \$\{harnessSessionSql\('ts'\)\}`;/,
+    );
+    const occurrences = (queriesSrc.match(/\$\{studySessionSql\(\)\}/g) ?? []).length;
     expect(occurrences).toBeGreaterThanOrEqual(10);
+    // No read of therapy_sessions scopes on is_demo alone any more.
+    expect((queriesSrc.match(/is_demo IS NOT TRUE/g) ?? []).length).toBe(1);
   });
 
   // Eval program WP2: raters and adjudicators appear as a role, never a name,

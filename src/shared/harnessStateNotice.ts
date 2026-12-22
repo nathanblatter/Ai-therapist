@@ -19,7 +19,7 @@
 // replaces anything.
 export const HARNESS_STATE_EVENT = 'session:crisis-harness-state';
 
-export type HarnessStateTopic = 'monitoring' | 'steer' | 'ladder' | 'eligibility';
+export type HarnessStateTopic = 'monitoring' | 'steer' | 'ladder' | 'care_team' | 'eligibility';
 
 interface StatusFacts {
   topic: HarnessStateTopic;
@@ -79,6 +79,14 @@ export const HARNESS_STATE_STATUSES = {
     topic: 'ladder',
     alarming: true,
     line: 'This session ended with the structured risk check it required not complete. On-call NOT paged. Review the session.',
+  },
+  // A safety alert of this session did not reach the participant's care team
+  // (utils/adminBroadcast.ts): the caseload lookup kept failing, or the
+  // session's owner never resolved. Sent to the researchers who hold the alert.
+  care_team_not_notified: {
+    topic: 'care_team',
+    alarming: true,
+    line: "CARE TEAM NOT NOTIFIED: a safety alert for this session could not be sent to the participant's therapist or caseworker (the care-team lookup failed). Contact them directly if the participant has a care team.",
   },
   // The age gate (services/ageConfirmFailure.ts): the pattern screen matched
   // and the confirmation could not be obtained. This alone does not end the

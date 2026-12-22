@@ -40,7 +40,18 @@ const REDACTED_TEXT_SHA256_SQL = `encode(sha256(convert_to(content_redacted, 'UT
  * (participant free text from thought records and fear ladders) are eligible
  * for verification too, and to the caller's organization (272).
  */
-export async function getRandomRedactedMessages(orgId: number): Promise<Record<string, unknown>[]> {
+export async function getRandomRedactedMessages(
+  orgId: number,
+  opts: { excludeActiveSessions?: boolean } = {},
+): Promise<Record<string, unknown>[]> {
+  // Researcher redaction gate (harness audit row 14): text of a session that
+  // is still live goes only to a researcher on safety-monitoring duty, in the
+  // review queue as on every other surface. Off (the default): today's SQL.
+  const liveClause = opts.excludeActiveSessions
+    ? `
+      AND NOT EXISTS (SELECT 1 FROM therapy_sessions live
+                       WHERE live.session_id = messages.session_id AND live.status = 'active')`
+    : '';
   const result = await pool.query(
     `SELECT message_id, content_redacted, role, message_type, created_at,
            ${REDACTED_TEXT_SHA256_SQL} AS redacted_sha256,
@@ -48,7 +59,7 @@ export async function getRandomRedactedMessages(orgId: number): Promise<Record<s
            COALESCE((metadata->>'redaction_passthrough')::boolean, false) AS redaction_passthrough
     FROM messages
     WHERE content_redacted IS NOT NULL AND ${REDACTABLE_ROWS_SQL}
-      AND ${sessionOrgScopeSql('$1')}
+      AND ${sessionOrgScopeSql('$1')}${liveClause}
     ORDER BY ${leakCheckFlaggedUnreviewedSql()} DESC, ${leakCheckErroredUnreviewedSql()} DESC, RANDOM()
     LIMIT 20`,
     [orgId],

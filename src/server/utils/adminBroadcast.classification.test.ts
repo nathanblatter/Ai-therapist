@@ -9,8 +9,10 @@ import {
   NOT_YET_SENT,
   ORG_UNKNOWN_SAFE_KEYS,
   STAFF_EVENT_CLASSES,
+  gateAltersPayload,
   isContentBearingEvent,
   minimalPayload,
+  setUnclassifiedFieldReporter,
   withheldPayload,
 } from './staffEventClasses.js';
 import { STAFF_FEED_WITHHELD_LABELS, staffFeedOperationalLine, staffFeedWithheld } from '../../shared/staffFeed.js';
@@ -209,6 +211,174 @@ describe('withheldPayload: the event without its content', () => {
       severity: 'high',
       redaction_withheld: { fields: ['note'], reason: 'event_not_classified' },
     });
+  });
+});
+
+// Harness audit row 14 (vi). The gate used to decide by event NAME: an event
+// listed as carrying no content was sent whole, whatever fields it held. Four
+// such events did hold text nothing validated; each is pinned here.
+describe('classification is by field: an unclassified field is content', () => {
+  const withheldOf = (event: string, payload: Record<string, unknown>) =>
+    (withheldPayload(event, payload).redaction_withheld as { fields: string[] }).fields;
+
+  it("sideband:disconnected: the vendor's close string is withheld, the event still arrives", () => {
+    const at = new Date();
+    const payload = { sessionId: 's1', reason: 'closed: participant Maria said goodbye', disconnectedAt: at };
+    expect(gateAltersPayload('sideband:disconnected', payload)).toBe(true);
+    expect(withheldPayload('sideband:disconnected', payload)).toEqual({
+      sessionId: 's1',
+      disconnectedAt: at,
+      redaction_withheld: { fields: ['reason'], reason: 'monitoring_duty_required' },
+    });
+  });
+
+  it('live:closed: a short close code passes; a sentence under the same key, and the raw usage object, do not', () => {
+    expect(gateAltersPayload('live:closed', { sessionId: 's1', reason: 'client_closed' })).toBe(false);
+    const payload = { sessionId: 's1', reason: 'the caller said they were done', usage: { prompt: 'raw' } };
+    expect(gateAltersPayload('live:closed', payload)).toBe(true);
+    expect(withheldOf('live:closed', payload)).toEqual(['reason', 'usage']);
+  });
+
+  it('live:delegation: the target passes only while it is a code', () => {
+    const ok = { sessionId: 's1', delegationId: 'd1', offsetMs: 120, target: 'risk_check' };
+    expect(gateAltersPayload('live:delegation', ok)).toBe(false);
+    expect(withheldOf('live:delegation', { ...ok, target: 'ask Maria about her sister' })).toEqual(['target']);
+  });
+
+  it('sideband:attach-failed: the quoted connection error is withheld', () => {
+    const payload = { sessionId: 's1', liveSessionId: 'live_1', error: 'ECONNRESET while sending "I told Maria"' };
+    expect(withheldPayload('sideband:attach-failed', payload)).toEqual({
+      sessionId: 's1',
+      liveSessionId: 'live_1',
+      redaction_withheld: { fields: ['error'], reason: 'monitoring_duty_required' },
+    });
+  });
+
+  it('a text field ADDED to an event later is withheld until somebody classifies it', () => {
+    const payload = {
+      sessionId: 's1',
+      lastActivity: new Date(),
+      totalMessages: 4,
+      preview: 'the last thing they said',
+    };
+    expect(gateAltersPayload('session:activity', payload)).toBe(true);
+    const out = withheldPayload('session:activity', payload);
+    expect(out).not.toHaveProperty('preview');
+    expect(out.totalMessages).toBe(4);
+    expect(out.redaction_withheld).toEqual({ fields: ['preview'], reason: 'monitoring_duty_required' });
+  });
+
+  it('and is reported once per event and field, so it gets classified (never once per fragment)', () => {
+    const seen: string[] = [];
+    setUnclassifiedFieldReporter((event, field) => seen.push(`${event}.${field}`));
+    try {
+      for (let i = 0; i < 5; i++) withheldPayload('session:activity', { sessionId: 's1', preview: `p${i}` });
+      withheldPayload('session:activity', { sessionId: 's1', other: 'free text here' });
+      // Declared content is not "unclassified": it is not reported.
+      withheldPayload('sideband:transcript', { sessionId: 's1', delta: 'words' });
+      expect(seen).toEqual(['session:activity.preview', 'session:activity.other']);
+      // A reporter that throws never costs the event.
+      setUnclassifiedFieldReporter(() => {
+        throw new Error('logger down');
+      });
+      expect(() => withheldPayload('session:activity', { sessionId: 's1', preview: 'x' })).not.toThrow();
+    } finally {
+      setUnclassifiedFieldReporter(null);
+    }
+  });
+
+  it('a common operational key passes only while its value is a code: a sentence never does', () => {
+    const out = withheldPayload('session:risk-score-updated', {
+      sessionId: 's1',
+      riskScore: 71,
+      severity: 'the participant described a plan in detail',
+    });
+    expect(out).toEqual({
+      sessionId: 's1',
+      riskScore: 71,
+      redaction_withheld: { fields: ['severity'], reason: 'monitoring_duty_required' },
+    });
+  });
+
+  it('an empty field is kept as it is: the shape of the event does not change and nothing is "withheld"', () => {
+    const payload = { sessionId: 's1', outcome: 'unrecorded', kind: null, level: null, riskScore: null, message: 'm' };
+    expect(gateAltersPayload('session:page-decision', payload)).toBe(false);
+    expect(withheldPayload('session:page-decision', payload)).toEqual({
+      ...payload,
+      redaction_withheld: { fields: [], reason: 'monitoring_duty_required' },
+    });
+  });
+
+  it("the server's own delivery note is never content", () => {
+    const delivery = { late: true, alertId: 'a-1', at: 'x', ageMs: 5 };
+    expect(gateAltersPayload('session:risk-score-updated', { sessionId: 's1', feed_delivery: delivery })).toBe(false);
+    expect(
+      withheldPayload('sideband:transcript', { sessionId: 's1', delta: 'w', feed_delivery: delivery }),
+    ).toMatchObject({
+      feed_delivery: delivery,
+    });
+  });
+
+  it('gateAltersPayload: true for an unknown event and for one that declares content, whatever the payload', () => {
+    expect(gateAltersPayload('session:something-new', { sessionId: 's1' })).toBe(true);
+    expect(gateAltersPayload('sideband:transcript', { sessionId: 's1' })).toBe(true);
+    expect(gateAltersPayload('session:activity', null)).toBe(false);
+  });
+
+  // What the events are known to send today (the call sites, 2026-12-22):
+  // none of these is altered, so with the gate on they are sent exactly as
+  // with it off, to everybody, and the gate is not consulted for them.
+  it.each([
+    [
+      'session:page-decision',
+      {
+        sessionId: 's1',
+        outcome: 'not_delivered',
+        kind: 'crisis',
+        level: 2,
+        riskScore: 80,
+        foldedIntoSessionId: null,
+        foldedIntoActionId: null,
+        message: 'Page NOT sent',
+        at: new Date(),
+      },
+    ],
+    [
+      'session:risk-score-updated',
+      { sessionId: 's1', riskScore: 40, severity: 'medium', at: new Date(), unknown: true },
+    ],
+    [
+      'session:risk-check-required',
+      { sessionId: 's1', riskScore: 70, severity: 'high', threshold: 60, delivered: true, requiredAt: new Date() },
+    ],
+    [
+      'session:moderation-terminated',
+      { sessionId: 's1', cause: 'self_harm', crisisFlagged: true, timestamp: new Date() },
+    ],
+    [
+      'session:crisis-timer-extended',
+      { sessionId: 's1', previousLimitMinutes: 20, ceilingMinutes: 45, extendedAt: new Date() },
+    ],
+    [
+      'session:crisis-flagged',
+      { sessionId: 's1', severity: 'high', flaggedBy: 'dr.lee', message: 'Session flagged by dr.lee' },
+    ],
+    [
+      'session:crisis-harness-state',
+      {
+        sessionId: 's1',
+        status: 'care_team_not_notified',
+        message: 'CARE TEAM NOT NOTIFIED: ...',
+        riskScore: null,
+        event: 'session:crisis-detected',
+        reason: 'caseload_lookup_failed',
+        roles: ['therapist'],
+        at: 'x',
+      },
+    ],
+    ['session:started', { sessionId: 's1', userId: 42, username: 'p042', startedAt: new Date() }],
+  ] as Array<[string, Record<string, unknown>]>)('%s as it is sent today is not altered', (event, payload) => {
+    expect(gateAltersPayload(event, payload)).toBe(false);
   });
 });
 

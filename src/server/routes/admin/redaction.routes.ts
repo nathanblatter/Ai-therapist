@@ -13,7 +13,9 @@ import {
   countLeakCheckBacklog,
   updateRedactedContent,
   approveRedaction,
+  logDataAccess,
 } from '../../db/index.js';
+import { loadGateContext } from '../../services/researcherRedactionGate.service.js';
 
 import { createLogger } from '../../utils/logger.js';
 
@@ -56,7 +58,34 @@ export default function redactionRoutes(): Router {
   router.get('/redact/api/messages', requireRole('researcher'), async (req, res) => {
     try {
       const orgId = await callerOrgId(req);
-      const [messages, backlog] = await Promise.all([getRandomRedactedMessages(orgId), countLeakCheckBacklog(orgId)]);
+      // Researcher redaction gate (harness audit row 14). Redaction Review
+      // exists to show a reviewer text nobody has verified yet, so it cannot
+      // be gated like a transcript. With the switch on it is narrowed to what
+      // the gate's own rule allows and put on record:
+      //   - rows of a session that is still LIVE are shown only to a
+      //     researcher on safety-monitoring duty (the live-content rule);
+      //   - every read of the queue is a row in the data-access audit, naming
+      //     the messages that were shown.
+      // Switch off: the query, the response and the audit are what they were.
+      const gate = await loadGateContext({ role: req.session.userRole, userId: req.session.userId });
+      const [messages, backlog] = await Promise.all([
+        gate.applies && !gate.onDuty
+          ? getRandomRedactedMessages(orgId, { excludeActiveSessions: true })
+          : getRandomRedactedMessages(orgId),
+        countLeakCheckBacklog(orgId),
+      ]);
+      if (gate.applies) {
+        void logDataAccess({
+          accessedBy: req.session.userId ?? null,
+          role: req.session.userRole ?? null,
+          action: 'redaction_review_view',
+          detail: {
+            gate: gate.onDuty ? 'on_duty' : 'review_queue',
+            live_sessions_excluded: !gate.onDuty,
+            message_ids: messages.map((m) => String(m.message_id)),
+          },
+        });
+      }
       res.json({
         messages,
         flagged_unreviewed: backlog.flaggedUnreviewed,
