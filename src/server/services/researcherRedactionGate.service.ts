@@ -90,10 +90,11 @@ export const SESSION_STATE_MAX_AGE_MS = 10 * 60_000;
 const SESSION_STATE_CACHE_MAX = 5_000;
 
 // The unit suite runs one module instance across many cases that each set
-// the switch differently, so the caches are off under NODE_ENV=test unless a
+// the switch differently, so the caches are off inside a Vitest run unless a
 // test turns them on (configureGateCachesForTest). Everywhere else they are
-// on.
-let cachesEnabled = process.env.NODE_ENV !== 'test';
+// on. Keyed on VITEST, not NODE_ENV: the red-team harness runs the real app
+// with NODE_ENV=test and must exercise the gate as deployed.
+let cachesEnabled = !process.env.VITEST;
 const sessionStates = new Map<string, { state: SessionGateState; at: number }>();
 
 /** Tests only: turn the caches on or off, and forget everything they hold. */
@@ -318,6 +319,13 @@ function boundStateUnknown(
 export async function gatedSessionPredicate(
   caller: GateCaller,
   sessionIds: Array<string | null | undefined>,
+  options: {
+    /** 'gated': a session whose state cannot be read is gated outright, and
+     *  the caller's state_unknown allowance is neither used nor started. For
+     *  a field nobody needs in order to respond (a session's title in a
+     *  list): the responder-first exception is for content. */
+    unknownState?: 'allowance' | 'gated';
+  } = {},
 ): Promise<{ applies: boolean; isGated: (sessionId: string | null | undefined) => boolean }> {
   const ctx = await loadGateContext(caller);
   if (!ctx.applies) return { applies: false, isGated: () => false };
@@ -330,7 +338,11 @@ export async function gatedSessionPredicate(
       if (typeof sessionId !== 'string' || !sessionId) return false;
       let gated = decided.get(sessionId);
       if (gated === undefined) {
-        gated = !boundStateUnknown(caller, sessionId, decideForSession(ctx, states.get(sessionId) ?? null)).legacy;
+        const decision = decideForSession(ctx, states.get(sessionId) ?? null);
+        gated =
+          options.unknownState === 'gated' && decision.basis === 'state_unknown'
+            ? true
+            : !boundStateUnknown(caller, sessionId, decision).legacy;
         decided.set(sessionId, gated);
       }
       return gated;

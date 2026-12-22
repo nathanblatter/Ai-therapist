@@ -46,8 +46,12 @@ import {
 } from '../../db/sessionConfigRecords.queries.js';
 import { registrySwitchDescriptions, registrySwitchIds } from '../../utils/sessionConfigRecord.js';
 import { RAW_DERIVED_WITHHELD_REASON, type ResearcherGateInfo } from '../../../shared/researcherRedactionGate.js';
-import { researcherViewOfSession } from '../../services/researcherRedactionGate.service.js';
-import { gateSessionFeedback, gateSessionRow } from '../../utils/researcherGateScrub.js';
+import {
+  gatedSessionPredicate,
+  loadGateContext,
+  researcherViewOfSession,
+} from '../../services/researcherRedactionGate.service.js';
+import { gateSessionFeedback, gateSessionListRow, gateSessionRow } from '../../utils/researcherGateScrub.js';
 import { transcriptContentColumn } from '../../utils/transcriptView.js';
 import { createLogger } from '../../utils/logger.js';
 
@@ -74,6 +78,33 @@ async function recordingGate(
   return { withheld: !view.legacy, applies, basis: view.basis };
 }
 
+/**
+ * Session LIST rows for the caller (harness audit row 14). With the
+ * researcher redaction gate on, a researcher gets a session's title only
+ * where the transcript route would serve them that session raw now (it
+ * carries a crisis flag, or it is live and they are on duty, and so on):
+ * every other row has `session_name` withheld with the marker. The title is a
+ * model's summary of the conversation and nothing verifies it. Gate off, or
+ * any other role: the rows as they are, and nothing is read.
+ */
+async function gateListedSessionNames<T extends { session_id?: unknown }>(req: Request, rows: T[]): Promise<T[]> {
+  if (req.session.userRole !== 'researcher' || rows.length === 0) return rows;
+  const gate = await gatedSessionPredicate(
+    { role: req.session.userRole, userId: req.session.userId },
+    rows.map((r) => (typeof r.session_id === 'string' ? r.session_id : null)),
+    // A title is not something a responder needs: when a session's state
+    // cannot be read it is withheld, and listing sessions never uses or
+    // starts the state_unknown allowance of the transcript view.
+    { unknownState: 'gated' },
+  );
+  if (!gate.applies) return rows;
+  return rows.map((r) =>
+    typeof r.session_id === 'string' && gate.isGated(r.session_id)
+      ? (gateSessionListRow(r as unknown as Record<string, unknown>) as unknown as T)
+      : r,
+  );
+}
+
 export default function adminSessionsRoutes(): Router {
   const router = Router();
 
@@ -84,7 +115,7 @@ export default function adminSessionsRoutes(): Router {
     try {
       const scope = await careTeamScopeId(req);
       const orgId = scope === null ? await orgIdFor(req) : null;
-      const sessions = await getActiveSessions(scope, orgId);
+      const sessions = await gateListedSessionNames(req, await getActiveSessions(scope, orgId));
       res.json({ sessions });
     } catch (err) {
       log.error({ err }, 'Failed to fetch active sessions');
@@ -247,10 +278,16 @@ export default function adminSessionsRoutes(): Router {
 
       const scope = await careTeamScopeId(req);
       const orgId = scope === null ? await orgIdFor(req) : null;
-      const [sessions, totalCount] = await Promise.all([
-        listSessions(filters, scope, orgId),
-        countSessions(filters, scope, orgId),
+      // Researcher redaction gate: a researcher it applies to is not shown
+      // titles of gated sessions (below), so their search does not match
+      // titles either. Gate off or another role: today's query.
+      const gateApplies = (await loadGateContext({ role: req.session.userRole, userId: req.session.userId })).applies;
+      const listFilters = gateApplies ? { ...filters, matchSessionName: false } : filters;
+      const [listed, totalCount] = await Promise.all([
+        listSessions(listFilters, scope, orgId),
+        countSessions(listFilters, scope, orgId),
       ]);
+      const sessions = gateApplies ? await gateListedSessionNames(req, listed) : listed;
 
       // Each row's integrity flags, read from the derived view. Null when the
       // view is not on this database (migration 141): "not recorded", which

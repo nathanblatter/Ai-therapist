@@ -16,20 +16,36 @@
 //      read keeps failing, and whether or not it recovered in between: a
 //      database that fails, recovers and fails again does not restart the
 //      allowance.
-//   3. Every such view is already a row in the data-access audit with
-//      `gate: state_unknown`. In addition each outage raises ONE integrity
-//      event per session that was served this way (`gate_state_unknown_view`,
-//      shown on the session's integrity list and its trace), written when the
-//      state read next succeeds (while it is failing the database is, as a
-//      rule, the thing that is down), with how many views there were and how
-//      long the outage lasted. An error-level log line is written at once.
+//   3. Every such view by a route is already a row in the data-access audit
+//      with `gate: state_unknown`. In addition the integrity record of the
+//      session (`gate_state_unknown_view`, shown on its integrity list and its
+//      trace) gets:
+//        - one event AT THE FIRST SUCH VIEW of the session in an outage, per
+//          surface and recipient class (detail.phase first_view; surface
+//          route or feed; recipient_class off_duty), not only when the read
+//          recovers: an outage that outlives the process used to leave no
+//          row at all;
+//        - one event when the state read next succeeds, with how many views
+//          there were and how long the outage lasted (detail.phase recovery).
+//      Both are written through services/heldIntegrityEvents.ts: while the
+//      state read is failing the database is, as a rule, the thing that is
+//      down, so a refused write is counted as a lost safety write at once,
+//      held in memory and written when the database answers. An error-level
+//      log line is written at once.
+//   4. The live feed serves a second class under an unreadable read: a
+//      researcher socket kept in the content room on its LAST duty reading
+//      while the duty read fails (utils/staffFeedGate.ts). The first delivery
+//      of a session's content that way is an event of the same kind
+//      (reason duty_read_failed, recipient_class on_duty_unconfirmed), once
+//      per session per UNCONFIRMED_DUTY_NOTE_EVERY_MS.
 //
 // The allowance is held in this process's memory. A restart forgets it, which
 // restarts the allowance (the widening direction, bounded by one more
-// STATE_UNKNOWN_MAX_MINUTES), and loses the integrity rows of an outage that
-// was still open (the log line and the audit rows remain).
+// STATE_UNKNOWN_MAX_MINUTES). The first-view row is attempted at once, so a
+// restart no longer loses the record of an outage that was still open unless
+// the database refused it for the whole of the process's remaining life.
 import { createLogger } from '../utils/logger.js';
-import { noteIntegrityEvent } from './sessionIntegrity.service.js';
+import { flushHeldIntegrityEvents, noteIntegrityEventHeld } from './heldIntegrityEvents.js';
 
 const log = createLogger('gateStateOutage');
 
@@ -47,7 +63,14 @@ interface Outage {
   since: number;
   /** Sessions served under state_unknown in this outage, and how often. */
   served: Map<string, number>;
+  /** `${sessionId}|${surface}`: a first-view event was written for it. */
+  firstViews: Set<string>;
 }
+
+/** How often one session's delivery to unconfirmed-duty sockets is recorded. */
+export const UNCONFIRMED_DUTY_NOTE_EVERY_MS = 15 * 60_000;
+/** sessionId -> when its unconfirmed-duty delivery was last recorded. */
+const unconfirmedDutyNoted = new Map<string, number>();
 
 let outage: Outage | null = null;
 /** `${viewer}|${sessionId}` -> when that viewer was first served it. */
@@ -57,6 +80,7 @@ const windows = new Map<string, number>();
 export function _resetGateStateOutageForTests(): void {
   outage = null;
   windows.clear();
+  unconfirmedDutyNoted.clear();
 }
 
 /** Is a session-state outage open in this process? */
@@ -67,7 +91,7 @@ export function gateStateOutageOpen(): boolean {
 /** A session-state read failed (threw or timed out). Never throws. */
 export function noteGateStateReadFailed(): void {
   if (outage) return;
-  outage = { since: Date.now(), served: new Map() };
+  outage = { since: Date.now(), served: new Map(), firstViews: new Set() };
   log.error(
     'Researcher redaction gate: the session-state read is FAILING. Researchers not on duty are served active ' +
       `sessions as responders (state_unknown) for at most ${STATE_UNKNOWN_MAX_MINUTES} minutes each.`,
@@ -85,13 +109,44 @@ export function noteGateStateReadOk(): void {
       `${closed.served.size} session(s) were served under state_unknown.`,
   );
   for (const [sessionId, views] of closed.served) {
-    noteIntegrityEvent({
+    void noteIntegrityEventHeld({
       sessionId,
       kind: 'gate_state_unknown_view',
       reason: 'state_read_failed',
-      detail: { views, outage_ms: outageMs, max_minutes: STATE_UNKNOWN_MAX_MINUTES },
+      detail: { phase: 'recovery', views, outage_ms: outageMs, max_minutes: STATE_UNKNOWN_MAX_MINUTES },
     });
   }
+  // The database answers again: the first-view rows it refused can be written.
+  void flushHeldIntegrityEvents();
+}
+
+/**
+ * Content of this session was delivered on the live feed to researcher
+ * sockets kept in the content room on a duty reading that could not be
+ * confirmed (the duty read is failing). Recorded once per session per
+ * UNCONFIRMED_DUTY_NOTE_EVERY_MS. Never throws.
+ */
+export function noteUnconfirmedDutyDelivery(sessionId: string, sockets: number, oldestReadingAgeMs: number): void {
+  const now = Date.now();
+  if (now - (unconfirmedDutyNoted.get(sessionId) ?? 0) < UNCONFIRMED_DUTY_NOTE_EVERY_MS) return;
+  if (unconfirmedDutyNoted.size >= WINDOWS_MAX) unconfirmedDutyNoted.clear();
+  unconfirmedDutyNoted.set(sessionId, now);
+  log.error(
+    `Researcher redaction gate: live content of session ${sessionId.substring(0, 12)}... went to ${sockets} ` +
+      'researcher socket(s) on duty by their LAST reading; the duty read is failing.',
+  );
+  void noteIntegrityEventHeld({
+    sessionId,
+    kind: 'gate_state_unknown_view',
+    reason: 'duty_read_failed',
+    detail: {
+      phase: 'first_view',
+      surface: 'feed',
+      recipient_class: 'on_duty_unconfirmed',
+      sockets_this_process: sockets,
+      oldest_duty_reading_age_s: Math.round(oldestReadingAgeMs / 1000),
+    },
+  });
 }
 
 /**
@@ -124,11 +179,28 @@ export function allowStateUnknownView(viewer: number | typeof FEED_VIEWER, sessi
   if (now - first > STATE_UNKNOWN_MAX_MINUTES * 60_000) return false;
   if (outage) {
     const views = outage.served.get(sessionId) ?? 0;
-    if (views === 0) {
+    const surface = viewer === FEED_VIEWER ? 'feed' : 'route';
+    const firstKey = `${sessionId}|${surface}`;
+    if (!outage.firstViews.has(firstKey)) {
+      outage.firstViews.add(firstKey);
       log.error(
         `Researcher redaction gate: session ${sessionId.substring(0, 12)}... served under state_unknown ` +
-          '(crisis state unreadable); an integrity event is written when the read recovers.',
+          `(crisis state unreadable; ${surface}); recorded now, and again when the read recovers.`,
       );
+      // At the first view, not on recovery only (harness audit row 14).
+      void noteIntegrityEventHeld({
+        sessionId,
+        kind: 'gate_state_unknown_view',
+        reason: 'state_read_failed',
+        detail: {
+          phase: 'first_view',
+          surface,
+          // The feed: every researcher of the organization read as not on
+          // duty (a socket whose duty is unknown is not sent the content).
+          recipient_class: 'off_duty',
+          max_minutes: STATE_UNKNOWN_MAX_MINUTES,
+        },
+      });
     }
     outage.served.set(sessionId, views + 1);
   }

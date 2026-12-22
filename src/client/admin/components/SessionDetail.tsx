@@ -35,6 +35,8 @@ import SessionConfigRecord from './SessionConfigRecord';
 import RiskCheckLadder from './RiskCheckLadder';
 import { useSocket } from '../hooks/useSocket';
 import useAuth from '../hooks/useAuth';
+import { createFeedOrder } from '../lib/staffFeedOrder';
+import { SIDEBAND_FEED_GROUP } from '../utils/sidebandConnections';
 import { toast } from '../../shared/components/Toast';
 import { deleteJson, getJson, postJson, HttpError } from '../../shared/http';
 import { formatDateTime } from '../../shared/format';
@@ -228,6 +230,7 @@ export default function SessionDetail({
   const [messageType, setMessageType] = useState('visible'); // 'visible' or 'invisible'
   const [sendingMessage, setSendingMessage] = useState(false);
   const [sidebandConnected, setSidebandConnected] = useState(false);
+  const feedOrderRef = useRef(createFeedOrder());
   const [showInstructionsModal, setShowInstructionsModal] = useState(false);
   const [newInstructions, setNewInstructions] = useState('');
   const [updatingInstructions, setUpdatingInstructions] = useState(false);
@@ -476,8 +479,11 @@ export default function SessionDetail({
       }
     };
 
+    // Ordered (lib/staffFeedOrder.ts): a late copy of a disconnect must not
+    // undo the reconnect that followed it.
     const handleSidebandConnected = (data: SidebandData) => {
       if (data.sessionId === sessionId) {
+        if (!feedOrderRef.current.accept(SIDEBAND_FEED_GROUP, sessionId, data)) return;
         console.log('Sideband connected:', data);
         setSidebandConnected(true);
         setSession((prev) => (prev ? { ...prev, sideband_connected: true } : prev));
@@ -486,6 +492,7 @@ export default function SessionDetail({
 
     const handleSidebandDisconnected = (data: SidebandData) => {
       if (data.sessionId === sessionId) {
+        if (!feedOrderRef.current.accept(SIDEBAND_FEED_GROUP, sessionId, data)) return;
         console.log('Sideband disconnected:', data);
         setSidebandConnected(false);
         setSession((prev) => (prev ? { ...prev, sideband_connected: false } : prev));

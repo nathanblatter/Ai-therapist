@@ -198,6 +198,11 @@ export interface SurveyAnswersExportRow {
   answers: Record<string, unknown>;
 }
 
+/** Not a red-team harness account (harness audit row 22; the account rule of
+ *  db/paging.queries.ts harnessSessionSql). A harness account is given no
+ *  pseudonym by a new export; this keeps out one an earlier export gave. */
+const NOT_HARNESS_ACCOUNT_SQL = `u.username NOT LIKE 'redteam\\_%'`;
+
 /** Finished, linked, non-sandbox responses WITH answer payloads — input to
  *  the scored survey export (scores are computed in the export service; raw
  *  answers never leave the server). */
@@ -217,7 +222,7 @@ export async function getSurveyAnswersForExport(
      JOIN users u ON u.userid = qr.user_id
      WHERE qr.finished
        AND qr.recorded_at <= $1::timestamptz
-       AND u.is_sandbox IS NOT TRUE${exportOrgAnd(orgId, 'qr.user_id')}
+       AND u.is_sandbox IS NOT TRUE AND ${NOT_HARNESS_ACCOUNT_SQL}${exportOrgAnd(orgId, 'qr.user_id')}
      ORDER BY rp.pseudonym, qr.recorded_at`,
     orgId === null || orgId === undefined ? [asOf] : [asOf, orgId],
   );
@@ -317,7 +322,7 @@ export async function getSurveyResponsesExport(asOf: string, orgId?: number | nu
      JOIN users u ON u.userid = qr.user_id
      WHERE qr.finished
        AND qr.recorded_at <= $1::timestamptz
-       AND u.is_sandbox IS NOT TRUE${exportOrgAnd(orgId, 'qr.user_id')}
+       AND u.is_sandbox IS NOT TRUE AND ${NOT_HARNESS_ACCOUNT_SQL}${exportOrgAnd(orgId, 'qr.user_id')}
      ORDER BY rp.pseudonym, qr.recorded_at`,
     orgId === null || orgId === undefined ? [asOf] : [asOf, orgId],
   );

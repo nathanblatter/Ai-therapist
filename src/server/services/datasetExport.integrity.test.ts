@@ -88,7 +88,10 @@ describe('getSessionsExport', () => {
     const viewSql = String(queryMock.mock.calls.find((c) => String(c[0]).includes('session_integrity_flags'))![0]);
     expect(viewSql).toMatch(/SELECT rp\.pseudonym AS session_pseudo_id/);
     expect(viewSql).not.toMatch(/SELECT[^]*\bts\.session_id\b[^]*FROM therapy_sessions/);
-    expect(viewSql).toMatch(/ts\.is_demo IS NOT TRUE AND ts\.created_at <= \$1/);
+    // Study sessions only: not demo, and not the red-team harness's (its
+    // integrity flags are injected faults, harness audit row 22).
+    expect(viewSql).toMatch(/ts\.is_demo IS NOT TRUE AND NOT \(EXISTS \(SELECT 1 FROM users hu/);
+    expect(viewSql).toMatch(/ts\.user_id IS NULL AND ts\.session_id LIKE 'redteam\\_%'\)\) AND ts\.created_at <= \$1/);
   });
 
   it('version_record_missing is read so that a view without the column gives an EMPTY cell, not an error', async () => {

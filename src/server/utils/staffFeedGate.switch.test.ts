@@ -34,10 +34,16 @@ const loader = async (keys: readonly string[]) => {
   return rows;
 };
 
+// The feed reads the switch everywhere but inside a Vitest run (keyed on
+// VITEST, which only the runner sets), so these tests take the variable away
+// while the module loads, as services/sessionIntegrity.guard.test.ts does.
+const savedVitest = process.env.VITEST;
+
 beforeEach(async () => {
   vi.resetModules();
   vi.clearAllMocks();
   vi.stubEnv('NODE_ENV', 'production');
+  delete process.env.VITEST;
   vi.useFakeTimers({ now: new Date('2026-12-22T10:00:00.000Z') });
   Object.assign(database, { enabled: false, down: false, hang: false, reads: 0 });
   switches = await import('./safetySwitches.js');
@@ -48,6 +54,7 @@ afterEach(() => {
   switches._resetSafetySwitchesForTests();
   vi.useRealTimers();
   vi.unstubAllEnvs();
+  process.env.VITEST = savedVitest;
 });
 
 describe('the switch as the live feed reads it', () => {
@@ -103,4 +110,57 @@ describe('the switch as the live feed reads it', () => {
       expect(await researcherRedactionGateEnabled()).toBe(enabled);
     }
   });
+});
+
+// Harness audit row 14, path 17. The feed's test bypass was keyed on
+// NODE_ENV=test. The red-team harness runs the real app in process with
+// NODE_ENV=test, so there the feed's gate was permanently OFF whatever the
+// switch said: a harness run "with the gate on" exercised none of it.
+describe('where the switch is read at all', () => {
+  /** A fresh copy of the module under the given environment. */
+  async function loadWith(env: { NODE_ENV: string; VITEST?: string }): Promise<Feed> {
+    switches._resetSafetySwitchesForTests();
+    vi.resetModules();
+    vi.stubEnv('NODE_ENV', env.NODE_ENV);
+    if (env.VITEST === undefined) delete process.env.VITEST;
+    else process.env.VITEST = env.VITEST;
+    switches = await import('./safetySwitches.js');
+    switches._configureSafetySwitchesForTests({ loader });
+    return import('./staffFeedGate.js');
+  }
+
+  it('the harness-run app (NODE_ENV=test, no test runner): the feed follows the switch, on and off', async () => {
+    database.enabled = true;
+    const harness = await loadWith({ NODE_ENV: 'test' });
+    await switches.bootSafetySwitches();
+    expect(harness.staffFeedGateOn()).toBe(true);
+    database.enabled = false;
+    await switches.refreshSafetySwitches({ afterChange: true });
+    expect(harness.staffFeedGateOn()).toBe(false);
+  });
+
+  it('primeStaffFeedGate reads there too', async () => {
+    database.enabled = true;
+    const harness = await loadWith({ NODE_ENV: 'test' });
+    await harness.primeStaffFeedGate();
+    expect(harness.staffFeedGateOn()).toBe(true);
+    expect(database.reads).toBe(1);
+  });
+
+  it.each(['production', 'development', 'test'])(
+    'inside a Vitest run (NODE_ENV=%s) the gate is off unless a test sets it, and nothing is read',
+    async (nodeEnv) => {
+      database.enabled = true;
+      const unit = await loadWith({ NODE_ENV: nodeEnv, VITEST: 'true' });
+      await switches.bootSafetySwitches();
+      const reads = database.reads;
+      await unit.primeStaffFeedGate();
+      expect(unit.staffFeedGateOn()).toBe(false);
+      expect(database.reads).toBe(reads);
+      unit.setStaffFeedGateForTest(true);
+      expect(unit.staffFeedGateOn()).toBe(true);
+      unit.setStaffFeedGateForTest(null);
+      expect(unit.staffFeedGateOn()).toBe(false);
+    },
+  );
 });

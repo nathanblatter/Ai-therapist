@@ -375,7 +375,8 @@ export async function getIrbAdverseEvents(w: IrbWindow): Promise<IrbAdverseEvent
 }
 
 // ---------------------------------------------------------------------------
-// Protocol deviations (record-level; the table is study-global, not per org)
+// Protocol deviations (record-level; the caller's organisation's rows only,
+// migration 157)
 // ---------------------------------------------------------------------------
 
 export interface IrbDeviationRecord {
@@ -390,14 +391,26 @@ export interface IrbDeviationRecord {
 }
 
 export async function getIrbDeviations(w: IrbWindow): Promise<IrbDeviationRecord[]> {
-  const r = await pool.query<IrbDeviationRecord>(
-    `SELECT deviation_id, occurred_at, source, category, severity, status, description, resolved_at
+  const select = `SELECT deviation_id, occurred_at, source, category, severity, status, description, resolved_at
        FROM protocol_deviations
-      WHERE occurred_at >= $1::timestamptz AND occurred_at <= $2::timestamptz
-      ORDER BY occurred_at ASC, deviation_id ASC`,
-    [w.from, w.to],
-  );
-  return r.rows;
+      WHERE occurred_at >= $1::timestamptz AND occurred_at <= $2::timestamptz`;
+  const order = 'ORDER BY occurred_at ASC, deviation_id ASC';
+  try {
+    // The caller's organisation only (migration 157, harness audit row 12).
+    const r = await pool.query<IrbDeviationRecord>(`${select} AND organization_id = $3 ${order}`, [
+      w.from,
+      w.to,
+      w.orgId,
+    ]);
+    return r.rows;
+  } catch (err) {
+    if ((err as { code?: string } | null)?.code !== '42703') throw err;
+    // No organisation column yet: every row is the study organisation's (the
+    // migration's own backfill), so only its packet lists them.
+    if (!w.includeUnattributed) return [];
+    const r = await pool.query<IrbDeviationRecord>(`${select} ${order}`, [w.from, w.to]);
+    return r.rows;
+  }
 }
 
 // ---------------------------------------------------------------------------

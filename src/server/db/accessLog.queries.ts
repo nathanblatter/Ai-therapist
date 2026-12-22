@@ -43,7 +43,17 @@ export type DataAccessAction =
   | 'live_monitor_join'
   /** With the researcher redaction gate on, a researcher asked for a session
    *  recording (raw audio) and it was withheld: detail.gate is the basis. */
-  | 'recording_withheld';
+  | 'recording_withheld'
+  /** A signed-in account whose row has no organisation was served as the
+   *  study organisation (middleware/org.ts orgIdFor, harness audit row 12).
+   *  Not an access to one participant's data: a record that a scope was
+   *  decided by a fallback. detail.reason and detail.served_as_org. */
+  | 'organization_fallback'
+  /** With the researcher redaction gate on, a researcher opened the
+   *  Redaction Review queue, which shows redacted text nobody has verified
+   *  yet: detail.message_ids names what was shown, detail.gate the ground
+   *  (on_duty, or review_queue with live sessions left out). */
+  | 'redaction_review_view';
 
 export interface DataAccessLogInput {
   /** userid of the account performing the access (null if unknown). */
@@ -140,6 +150,8 @@ export const DATA_ACCESS_ACTIONS: readonly DataAccessAction[] = [
   'monitoring_duty_end',
   'live_monitor_join',
   'recording_withheld',
+  'organization_fallback',
+  'redaction_review_view',
 ] as const;
 
 export function isDataAccessAction(value: unknown): value is DataAccessAction {
