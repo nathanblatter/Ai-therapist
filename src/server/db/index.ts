@@ -89,3 +89,5 @@ export * from './mail.queries.js';
 export * from './allianceRatings.queries.js';
 // Structured per-session features (ai-therapist-172, migration 135).
 export * from './sessionFeatures.queries.js';
+// Recent on-call page deliveries for the admin health strip (PRD S3).
+export * from './pagingHealth.queries.js';

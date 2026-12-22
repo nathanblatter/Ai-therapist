@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   systemConfig: {} as Record<string, unknown>,
   checkin: null as Record<string, unknown> | null,
   runCheckinCrisisScreen: vi.fn(),
+  identifierBlocked: false,
 }));
 
 vi.mock('../../db/index.js', () => dbMocks);
@@ -72,13 +73,15 @@ vi.mock('../../utils/harness.js', () => ({ isNonStudyUser: () => false }));
 // The real identifier derivation (ai-therapist-306); only the block detector is stubbed.
 vi.mock('../../utils/safetyIdentifier.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../utils/safetyIdentifier.js')>()),
-  isIdentifierBlockedError: () => false,
+  isIdentifierBlockedError: () => mocks.identifierBlocked,
 }));
 vi.mock('../../services/crisisAlert.service.js', () => ({ reportOpenAIQuotaExhausted: mocks.reportQuota }));
 vi.mock('../../services/crisisPipeline.service.js', () => ({ runCheckinCrisisScreen: mocks.runCheckinCrisisScreen }));
 
 const { default: liveSessionRoutes, PROVIDER_UNAVAILABLE_BODY } = await import('./liveSession.routes.js');
 const { deliverLiveOpening } = await import('../../services/liveOpening.service.js');
+const { vendorHealthSnapshot, _resetVendorHealthForTests } = await import('../../services/vendorHealth.service.js');
+const { _resetHealthAlertsForTests } = await import('../../services/healthAlert.service.js');
 const { liveOpeningInstruction, DEFAULT_CRISIS_CONTACT } = await import('../../../shared/openingPrompt.js');
 
 function upstream(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -192,6 +195,56 @@ describe('POST /api/live/session when the voice provider refuses the mint', () =
     expect(res.body).toMatchObject({ session_id: 'sess_live_1', sdp: 'answer' });
     expect(dbMocks.createActiveRealtimeSession).toHaveBeenCalled();
     expect(mocks.connectAndWait).toHaveBeenCalled();
+  });
+});
+
+// Health strip (PRD S3): the mint is one of the two signals of the voice
+// vendor connection (services/vendorHealth.service, the real module here).
+describe('POST /api/live/session feeds vendor health', () => {
+  const healthy = () => upstream(200, { session: { id: 'sess_live_1' }, transport: { sdp: 'answer' } });
+  beforeEach(() => {
+    _resetVendorHealthForTests();
+    _resetHealthAlertsForTests();
+  });
+
+  it('two refused mints in a row read degraded with the error class; the next good mint recovers', async () => {
+    expect(vendorHealthSnapshot().status).toBe('unknown');
+    mocks.upstreamFetch.mockResolvedValue(upstream(503, { error: { code: 'server_is_overloaded' } }));
+    await start();
+    expect(vendorHealthSnapshot().status).toBe('unknown');
+    mocks.upstreamFetch.mockResolvedValue(upstream(503, { error: { code: 'server_is_overloaded' } }));
+    await start();
+    expect(vendorHealthSnapshot()).toMatchObject({ status: 'degraded', detail: 'mint:overloaded' });
+
+    mocks.upstreamFetch.mockResolvedValue(healthy());
+    expect((await start()).status).toBe(201);
+    expect(vendorHealthSnapshot()).toMatchObject({ status: 'ok', detail: null });
+  });
+
+  it('a timeout, a malformed-request rejection and an unusable answer each count as a failure', async () => {
+    mocks.upstreamFetch.mockRejectedValue(new DOMException('The operation timed out', 'TimeoutError'));
+    await start();
+    expect(vendorHealthSnapshot().signals.mint.consecutiveFailures).toBe(1);
+    mocks.upstreamFetch.mockResolvedValue(upstream(400, { error: { code: 'invalid_request_error' } }));
+    await start();
+    expect(vendorHealthSnapshot()).toMatchObject({ status: 'degraded', detail: 'mint:http_400' });
+    mocks.upstreamFetch.mockResolvedValue(upstream(200, { session: {} }));
+    await start();
+    expect(vendorHealthSnapshot()).toMatchObject({ status: 'degraded', detail: 'mint:invalid_response' });
+    expect(vendorHealthSnapshot().signals.mint.consecutiveFailures).toBe(3);
+  });
+
+  it('a blocked safety identifier is about one participant, not the vendor', async () => {
+    for (let i = 0; i < 3; i++) {
+      mocks.upstreamFetch.mockResolvedValue(
+        upstream(400, { error: { code: 'safety_identifier_blocked', message: 'safety identifier is blocked' } }),
+      );
+      mocks.identifierBlocked = true;
+      await start();
+    }
+    mocks.identifierBlocked = false;
+    expect(vendorHealthSnapshot().signals.mint.consecutiveFailures).toBe(0);
+    expect(vendorHealthSnapshot().status).toBe('unknown');
   });
 });
 

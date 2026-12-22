@@ -3,6 +3,46 @@ import { Router } from 'express';
 import { getDatabasePoolStats, pingDatabase } from '../../db/health.queries.js';
 import { unhandledRejectionCount } from '../../utils/processPolicy.js';
 import { redactionHealthSnapshot } from '../../services/redactionHealth.service.js';
+import { getHarnessHealth, type HealthComponentName, type HealthStatus } from '../../services/harnessHealth.service.js';
+
+/** What the public deep check says about the harness: which component, its
+ *  status and since when. No `detail`, no `source`, no error class: this route
+ *  has no auth, and "paging: no_channel_configured" would tell anyone that the
+ *  on-call cannot be reached. The full reading is on GET /admin/api/health. */
+export interface PublicHealthBlock {
+  status: HealthStatus;
+  components: Array<{ component: HealthComponentName; status: HealthStatus; since: string | null }>;
+  checkedAt: string;
+}
+
+/** Longest the harness health block may hold the deep check back. The
+ *  container healthcheck has its own timeout; a slow reading must not fail it. */
+export const HEALTH_BLOCK_TIMEOUT_MS = 1500;
+
+/** The health-strip block (PRD S3), bounded. A reading that did not arrive in
+ *  time is reported as unknown, never as ok. Never throws. */
+async function harnessHealthBlock(): Promise<PublicHealthBlock> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const snapshot = await Promise.race([
+      getHarnessHealth(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('health block timed out')), HEALTH_BLOCK_TIMEOUT_MS);
+      }),
+    ]);
+    // Built field by field, never spread: a field added to the admin reading
+    // later must not appear here by default.
+    return {
+      status: snapshot.status,
+      components: snapshot.components.map((c) => ({ component: c.component, status: c.status, since: c.since })),
+      checkedAt: snapshot.checkedAt,
+    };
+  } catch {
+    return { status: 'unknown', components: [], checkedAt: new Date().toISOString() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export default function healthRoutes(): Router {
   const router = Router();
@@ -27,8 +67,14 @@ export default function healthRoutes(): Router {
   // scripts/prod-uptime-check.sh. Redaction runs after a session, so its
   // outage must not take the app down, block the deploy that fixes it, or
   // page anyone by this route. Status, error class and since when only.
+  //
+  // `health` (PRD S3) is the four components of the admin health strip: risk
+  // assessor, redaction, paging, vendor, each ok / degraded / unknown with
+  // since when, and nothing else (no detail, no error class: see
+  // PublicHealthBlock). It is a reading only: it changes neither the
+  // HTTP code nor the top-level `status`, for the same reason.
   router.get('/health/deep', async (_req, res) => {
-    const db = await pingDatabase();
+    const [db, health] = await Promise.all([pingDatabase(), harnessHealthBlock()]);
     const r = redactionHealthSnapshot();
     const redaction = {
       status: r.status,
@@ -40,6 +86,7 @@ export default function healthRoutes(): Router {
       status: db && r.status === 'ok' ? 'ok' : 'degraded',
       db,
       redaction,
+      health,
       // Pool in-use/waiting counts and timeouts since start (ai-therapist-366).
       pool: getDatabasePoolStats(),
       unhandledRejections: unhandledRejectionCount(),
