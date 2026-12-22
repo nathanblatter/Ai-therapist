@@ -167,9 +167,12 @@ export async function getEndingEvidence(sessionId: string): Promise<EndingEviden
 
 /**
  * How many paging decisions against these sessions REACHED the on-call: a
- * page recorded as delivered, or an event folded into a page that was
+ * page recorded as delivered, an event folded into a page that was
  * (crisisPaging.service: `paging.delivered` true, or `paging.decision`
- * 'folded'). A page that was attempted and not delivered does not count.
+ * 'folded'), or a page no channel accepted at first whose retry was later
+ * delivered or acknowledged by the on-call (`paging.retry.state`,
+ * ai-therapist-499). A page that was attempted and not delivered, or whose
+ * retry is still owed, capped or suppressed, does not count.
  */
 export async function countPagesThatReachedOnCall(sessionIds: string[]): Promise<number> {
   if (sessionIds.length === 0) return 0;
@@ -179,7 +182,8 @@ export async function countPagesThatReachedOnCall(sessionIds: string[]): Promise
       WHERE ia.session_id = ANY($1::text[])
         AND ia.action_details ? 'paging'
         AND (ia.action_details #>> '{paging,delivered}' = 'true'
-             OR ia.action_details #>> '{paging,decision}' = 'folded')`,
+             OR ia.action_details #>> '{paging,decision}' = 'folded'
+             OR ia.action_details #>> '{paging,retry,state}' IN ('delivered', 'acknowledged'))`,
     [sessionIds],
   );
   return Number(result.rows[0]?.n) || 0;

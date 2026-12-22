@@ -253,6 +253,19 @@ describe.skipIf(!LIVE)('session endings against a scratch Postgres', () => {
       expect(await queries.countPagesThatReachedOnCall([s])).toBe(0);
     });
 
+    it('a page no channel accepted counts once its retry is delivered, and not while it is still owed', async () => {
+      const owed = await makeSession('retry_owed', { high: true });
+      const base = { kind: 'high_risk', decision: 'not_delivered', delivered: false };
+      await action(owed, 'crisis_sms_alert', { paging: { ...base, retry: { state: 'pending', attempts: 1 } } });
+      expect(await queries.countPagesThatReachedOnCall([owed])).toBe(0);
+      const capped = await makeSession('retry_capped', { high: true });
+      await action(capped, 'crisis_sms_alert', { paging: { ...base, retry: { state: 'capped' } } });
+      expect(await queries.countPagesThatReachedOnCall([capped])).toBe(0);
+      const sent = await makeSession('retry_delivered', { high: true });
+      await action(sent, 'crisis_sms_alert', { paging: { ...base, retry: { state: 'delivered' } } });
+      expect(await queries.countPagesThatReachedOnCall([sent])).toBe(1);
+    });
+
     it('an event folded into a delivered page counts as reaching the on-call', async () => {
       const s = await makeSession('folded', { high: true });
       await action(s, 'crisis_sms_alert', { paging: { kind: 'vendor_cut', decision: 'folded' } });
