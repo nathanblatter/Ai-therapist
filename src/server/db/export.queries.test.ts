@@ -49,7 +49,10 @@ describe('getAnonymizedExport', () => {
     // ROW_NUMBER() numbers each output row, so a user with N messages would
     // get N distinct "research ids" — destroying the per-user pseudonym.
     expect(sql).not.toContain('ROW_NUMBER()');
-    expect(sql).toContain('DENSE_RANK() OVER (ORDER BY u.userid)');
+    expect(sql).toMatch(/DENSE_RANK\(\) OVER \(ORDER BY [^)]*u\.userid\)/);
+    // By id alone, a new account's random id (migration 161) would renumber
+    // the participants after it.
+    expect(sql).not.toContain('OVER (ORDER BY u.userid)');
   });
 
   it('labels anonymous-session rows ANON instead of ranking NULL userids', async () => {

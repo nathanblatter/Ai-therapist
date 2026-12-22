@@ -70,6 +70,17 @@ async function getMetadataExportUnbounded(f: ExportFilters, orgId?: number | nul
   return result.rows;
 }
 
+/** The first id of the random range (migration 161). Lower ids were issued in
+ *  order by the sequence. */
+const FIRST_RANDOM_USERID = 10_000_000;
+
+/** The order research ids are numbered in: accounts with a sequential id by
+ *  that id, as always, then accounts with a random id by when they joined. By
+ *  id alone, a new random id would land between two others and renumber every
+ *  participant after it in the next export. */
+const RESEARCH_ID_ORDER = `u.userid >= ${FIRST_RANDOM_USERID},
+             CASE WHEN u.userid >= ${FIRST_RANDOM_USERID} THEN u.created_at END, u.userid`;
+
 /** Messages with per-user research IDs in place of identities. */
 async function getAnonymizedExportUnbounded(
   f: ExportFilters,
@@ -85,7 +96,7 @@ async function getAnonymizedExportUnbounded(
       m.session_id,
       ts.session_name,
       CASE WHEN u.userid IS NULL THEN 'ANON'
-           ELSE 'RID_' || LPAD(DENSE_RANK() OVER (ORDER BY u.userid)::TEXT, 3, '0') END as research_id,
+           ELSE 'RID_' || LPAD(DENSE_RANK() OVER (ORDER BY ${RESEARCH_ID_ORDER})::TEXT, 3, '0') END as research_id,
       m.role,
       m.message_type,
       ${messageTextSql(contentColumn, 'm', verifiedOnly)} as message,
