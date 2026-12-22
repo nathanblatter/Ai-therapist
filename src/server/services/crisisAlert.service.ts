@@ -372,7 +372,9 @@ export async function sendCrisisAlertDetailed(message: string | PageMessage): Pr
     const { enabled, phone } = await resolveAlertTarget();
     if (!enabled) {
       log.warn('[alert] on-call paging disabled via admin config; skipping');
-      return { delivered: false, skipped: 'disabled', channels: [] };
+      const skippedDelivery: AlertDelivery = { delivered: false, skipped: 'disabled', channels: [] };
+      notePagingHealth(skippedDelivery);
+      return skippedDelivery;
     }
     const sends: Array<Promise<AlertChannelResult>> = [];
     const sendNames: AlertChannelName[] = [];
@@ -388,7 +390,9 @@ export async function sendCrisisAlertDetailed(message: string | PageMessage): Pr
       log.warn(
         '[alert] on-call paging not configured (no on-call phone, or neither IMESSAGE_API_KEY nor CRISIS_SMS_*); skipping',
       );
-      return { delivered: false, skipped: 'not_configured', channels: [] };
+      const skippedDelivery: AlertDelivery = { delivered: false, skipped: 'not_configured', channels: [] };
+      notePagingHealth(skippedDelivery);
+      return skippedDelivery;
     }
     // Each sender is written never to reject; allSettled makes sure one that
     // does anyway cannot hide what the other channel did.
@@ -408,12 +412,40 @@ export async function sendCrisisAlertDetailed(message: string | PageMessage): Pr
     );
     const delivery: AlertDelivery = { delivered: channels.some((c) => c.ok), skipped: null, channels };
     reportChannelFailures(delivery);
+    notePagingHealth(delivery);
     return delivery;
   } catch (err) {
     // Never let a paging failure bubble up into the crisis-detection flow.
     log.error({ err }, '[alert] on-call page failed');
-    return { delivered: false, skipped: null, channels: [] };
+    const delivery: AlertDelivery = { delivered: false, skipped: null, channels: [] };
+    notePagingHealth(delivery);
+    return delivery;
   }
+}
+
+/** Tell the health strip what this page did (pagingHealth.service, PRD S3).
+ *  Fire-and-forget: never awaited by a page, never throws. */
+function notePagingHealth(delivery: AlertDelivery): void {
+  void import('./pagingHealth.service.js')
+    .then((m) => m.notePageDelivery(delivery))
+    .catch((err: unknown) => log.error({ err }, '[alert] failed to record paging health'));
+}
+
+/** Where a page would go right now, without sending one: the admin switch,
+ *  whether an on-call phone is set (never the number), and which channels this
+ *  process has configuration for. The same resolution the send path uses, so
+ *  it answers "would a page be skipped?" (health strip, PRD S3). Never throws. */
+export async function describePagingTarget(): Promise<{
+  enabled: boolean;
+  hasPhone: boolean;
+  channels: Record<AlertChannelName, boolean>;
+}> {
+  const { enabled, phone } = await resolveAlertTarget();
+  return {
+    enabled,
+    hasPhone: phone !== '',
+    channels: { imessage: imessageConfigured(), aws_sms: awsSmsConfigured() },
+  };
 }
 
 /**

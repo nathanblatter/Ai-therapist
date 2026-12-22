@@ -50,6 +50,14 @@ let consecutiveFailures = 0;
 let firstFailureAt: number | null = null;
 let incidentReported = false;
 let incidentPaged = false;
+// For the health strip (PRD S3): class of the latest failure, and when the
+// assessor was last seen working. `okSince` is the success that established
+// the current run of successes (the first since start, or the one that closed
+// an incident).
+let lastError: { kind: OpenAIErrorInfo['kind']; status: number | null; code: string | null } | null = null;
+let lastSuccessAt: number | null = null;
+let okSince: number | null = null;
+const startedAt = Date.now();
 // Sessions already marked during the current run of failures.
 const markedSessions = new Set<string>();
 const MARKED_SESSIONS_MAX = 2000;
@@ -66,14 +74,48 @@ export function _resetAssessorHealthForTests(): void {
   firstFailureAt = null;
   incidentReported = false;
   incidentPaged = false;
+  lastError = null;
+  lastSuccessAt = null;
+  okSince = null;
   markedSessions.clear();
+}
+
+export interface AssessorHealthSnapshot {
+  /** 'unknown' until an assessment has succeeded in this process: the
+   *  assessor only shows it works when a turn is assessed. */
+  status: 'ok' | 'degraded' | 'unknown';
+  /** When the current status began (ISO). */
+  since: string;
+  consecutiveFailures: number;
+  /** Class of the most recent failure since the last success, or null. */
+  lastError: { kind: OpenAIErrorInfo['kind']; status: number | null; code: string | null } | null;
+  lastSuccessAt: string | null;
+}
+
+/** The current reading. Cheap and synchronous. State is in-process. */
+export function assessorHealthSnapshot(): AssessorHealthSnapshot {
+  const base = {
+    consecutiveFailures,
+    lastError,
+    lastSuccessAt: lastSuccessAt ? new Date(lastSuccessAt).toISOString() : null,
+  };
+  if (assessorIncidentOpen()) {
+    return { status: 'degraded', since: new Date(firstFailureAt ?? Date.now()).toISOString(), ...base };
+  }
+  if (okSince !== null) return { status: 'ok', since: new Date(okSince).toISOString(), ...base };
+  return { status: 'unknown', since: new Date(startedAt).toISOString(), ...base };
 }
 
 /** An assessment succeeded: any open incident is over. Never throws. */
 export function noteAssessorSuccess(): void {
   try {
+    const now = Date.now();
+    lastSuccessAt = now;
+    if (okSince === null) okSince = now;
     if (consecutiveFailures === 0) return;
     const wasIncident = assessorIncidentOpen();
+    if (wasIncident) okSince = now;
+    lastError = null;
     const failures = consecutiveFailures;
     const since = firstFailureAt;
     consecutiveFailures = 0;
@@ -102,6 +144,7 @@ export async function noteAssessorFailure(sessionId: string | null, info: OpenAI
   try {
     consecutiveFailures += 1;
     firstFailureAt ??= Date.now();
+    lastError = { kind: info.kind, status: info.status, code: info.code };
 
     if (sessionId && !markedSessions.has(sessionId)) {
       if (markedSessions.size >= MARKED_SESSIONS_MAX) {
