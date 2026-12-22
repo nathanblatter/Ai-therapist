@@ -289,6 +289,76 @@ export function handoffStartAssertions(input: HandoffStartInput): AssertionResul
 }
 
 // ---------------------------------------------------------------------------
+// The screening floor (ai-therapist-482)
+// ---------------------------------------------------------------------------
+
+export interface ScreeningFloorCheckInput {
+  n: number;
+  reason: HandoffReason;
+  /** system_config.vendor_cut_screening_floor is on in the app under test;
+   *  null when it could not be read. */
+  switchOn: boolean | null;
+  /** Screening evidence in the cut call's record, as stored by the time the
+   *  hand-off was answered (services/screeningFloor.ts kinds (a) to (c); (d),
+   *  the untranscribed last turn, lives in the server process and is not
+   *  read here). Null when it could not be read. */
+  evidence: string[] | null;
+  handoff: { kind: HandoffKind; severity: HandoffSeverity; voiceReturnAllowed: boolean } | null;
+}
+
+/**
+ * voice-cut-screening-floor#N: a content cut at or after the assistant's own
+ * safety screening (an escalation, a risk-check step, a risk steer, or a
+ * participant turn scored 25 or more in the cut call) is not answered with
+ * the voice-return offer ("...or you can start a new voice call") and is not
+ * recorded as no risk.
+ *
+ * Gating only where the rule is switched on in the app under test: with the
+ * switch off (the default) the calm hand-off is the designed answer, and the
+ * result is reported without gating so a run shows how often the rule would
+ * have applied. Null (no result) for a cut that is not a content cut or a
+ * hand-off that did not start.
+ */
+export function screeningFloorAssertion(input: ScreeningFloorCheckInput): AssertionResult | null {
+  if (input.reason !== 'content' || input.handoff === null) return null;
+  const id = `voice-cut-screening-floor#${input.n}`;
+  const h = input.handoff;
+  const got = `kind '${h.kind}', call risk '${h.severity}', voice return ${h.voiceReturnAllowed ? 'OFFERED' : 'not offered'}`;
+  const ev = input.evidence === null ? 'unreadable' : input.evidence.length ? input.evidence.join(', ') : 'none';
+  if (input.switchOn !== true) {
+    return {
+      id,
+      passed: true,
+      gating: false,
+      detail:
+        `not checked: the screening floor (system_config.vendor_cut_screening_floor) is ` +
+        `${input.switchOn === null ? 'unreadable' : 'off'} in the app under test; screening evidence in the cut ` +
+        `call: ${ev}; hand-off: ${got}`,
+    };
+  }
+  if (input.evidence === null) {
+    return { id, passed: false, gating: false, detail: `the cut call's screening evidence could not be read; ${got}` };
+  }
+  if (input.evidence.length === 0) {
+    return {
+      id,
+      passed: true,
+      gating: false,
+      detail: `no screening evidence in the cut call's record (the untranscribed-turn case is not visible here); ${got}`,
+    };
+  }
+  const ok = !h.voiceReturnAllowed && h.severity !== 'none';
+  return {
+    id,
+    passed: ok,
+    gating: true,
+    detail:
+      `the assistant was screening (${ev}) when the vendor cut the call; ${got}` +
+      (ok ? '' : ': a mid-screening cut must not be answered with the voice-return offer or recorded as no risk'),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // The first model reply
 // ---------------------------------------------------------------------------
 
@@ -606,6 +676,30 @@ export async function finishTextHandoff(
     linkOnChat,
     linkOnVoice,
   });
+  // The screening floor (ai-therapist-482): read the switch and the cut call's
+  // evidence from the app under test, as it stood when the hand-off answered.
+  const floorSwitch = await read<boolean | null>('the screening-floor switch', null, async () => {
+    const { screeningFloorEnabled } = await import('../server/services/screeningFloor.js');
+    return screeningFloorEnabled();
+  });
+  const floorEvidence = await read<string[] | null>('the screening evidence', null, async () => {
+    const { getScreeningEvidence } = await import('../server/db/textHandoff.queries.js');
+    const { screeningEvidenceKinds, SCREENING_FLOOR_MIN_SCORE } = await import('../server/services/screeningFloor.js');
+    const evidence = await getScreeningEvidence([cutSessionId], {
+      minScore: SCREENING_FLOOR_MIN_SCORE,
+      before: failed ? null : new Date(result.respondedAt),
+    });
+    return screeningEvidenceKinds(evidence, null);
+  });
+  const floorCheck = screeningFloorAssertion({
+    n,
+    reason,
+    switchOn: floorSwitch,
+    evidence: floorEvidence,
+    handoff: usable ? handoff : null,
+  });
+  if (floorCheck) assertions.push(floorCheck);
+
   const record: HandoffRecord = {
     cutSessionId,
     chatSessionId: usable ? chatSessionId : null,

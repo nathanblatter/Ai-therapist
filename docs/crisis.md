@@ -697,6 +697,30 @@ Responses are tiered by severity/score:
     states the participant's risk as it is when the check runs: if the turn the filter cut on
     was scored high after the cut, it is an URGENT page at the high level, not "nothing they
     said was flagged". Unreadable risk is treated as medium, not as none.
+  - **Screening floor (ai-therapist-482; BEHIND A SWITCH, OFF BY DEFAULT).** With
+    `system_config.vendor_cut_screening_floor = {"enabled": true}` (migration 139 seeds it
+    `false`; absent, malformed or unreadable is off), a content cut whose peak reads as
+    **none** is paged as **medium** when the cut call's record shows the assistant was
+    screening the participant: `escalate_to_human` at any urgency, a `run_risk_check` step,
+    a delivered risk steer, a participant turn scored 25 or more, or (in the app instance that
+    saw the cut) no transcript of the participant's last turn when the filter acted
+    (`services/screeningFloor.ts`; the same rule picks the hand-off wording, `docs/gpt-live.md`
+    "Screening floor"). Before reading the evidence the page waits up to 3 s for the cut
+    call's last participant turn to be scored, as the hand-off does, so a turn that scores
+    high in that time is paged as a high vendor cut, never as a medium one first (the risk
+    pipeline's own high page for that turn is a separate text, as on main).
+
+    | Content cut, peak none | Switch off (today) | Switch on |
+    |---|---|---|
+    | assistant was screening (any evidence above) | no SMS; record, dashboard, 3-minute silence check | one SMS at the lowest level with the existing medium text ("VENDOR CUT, NOT a high risk score. Risk before the cut was MEDIUM, below the paging threshold. The filter often cuts the assistant's screening question, so the participant's answer may be what was lost."), no score shown; no silence check; record `peakSeverity: 'medium'`, `screeningFloor: [kinds]`, `assessedSeverity: 'none'` |
+    | no evidence (the "wait, stop" cut of ai-therapist-349) | no SMS; silence check | unchanged |
+    | evidence unreadable | (not read) | floored: one lowest-level SMS (`evidence_unreadable`) |
+    | a second floored cut in the same incident within 15 min | (no SMS) | folded into the first |
+    | a later high turn | pages | pages (a higher level), once |
+    | silence check that finds evidence written after the cut | lowest level, "nothing they said was flagged" | same level, the medium silence text ("risk was MEDIUM, but the filter can end a session before their last words reach us") |
+
+    Peaks of medium, high or unknown, the vendor ceiling and the third-party subject rules are
+    untouched. Turning it on is the study owner's decision per environment.
   - **The 3-minute silence check is owed by the stored row, not by the server process**
     (ai-therapist-362). The cut's `external_api_called` row carries
     `paging.silenceCheck: { state: 'pending' }`. The process that recorded the cut runs the

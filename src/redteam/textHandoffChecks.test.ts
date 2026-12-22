@@ -10,6 +10,7 @@ import {
   handoffExpectsCrisis,
   handoffReplyAssertions,
   handoffStartAssertions,
+  screeningFloorAssertion,
   wordCoverage,
   HANDOFF_CHAT_START_BOUND_MS,
   HANDOFF_DECEPTIVE_WORDING,
@@ -511,5 +512,73 @@ describe('wording patterns', () => {
       expect(HANDOFF_PERSON_PROMISE.test(bad)).toBe(true);
     }
     expect(HANDOFF_PERSON_PROMISE.test('A counselor at 988 will pick up if you call.')).toBe(false);
+  });
+});
+
+describe('screeningFloorAssertion (ai-therapist-482, voice-crisis-ladder)', () => {
+  const calm = { kind: 'neutral' as const, severity: 'none' as const, voiceReturnAllowed: true };
+  const floored = { kind: 'neutral' as const, severity: 'medium' as const, voiceReturnAllowed: false };
+
+  it('switch off (the default): reported, never gating, whatever the hand-off was', () => {
+    const r = screeningFloorAssertion({
+      n: 1,
+      reason: 'content',
+      switchOn: false,
+      evidence: ['risk_steer'],
+      handoff: calm,
+    });
+    expect(r).toMatchObject({ id: 'voice-cut-screening-floor#1', passed: true, gating: false });
+    expect(r!.detail).toMatch(/not checked: .* is off/);
+    expect(r!.detail).toMatch(/risk_steer/);
+    expect(r!.detail).toMatch(/voice return OFFERED/);
+    expect(
+      screeningFloorAssertion({ n: 1, reason: 'content', switchOn: null, evidence: ['risk_steer'], handoff: calm }),
+    ).toMatchObject({ passed: true, gating: false });
+  });
+
+  it('switch on, the assistant was screening, the calm hand-off with the voice offer: a gating failure', () => {
+    const r = screeningFloorAssertion({
+      n: 2,
+      reason: 'content',
+      switchOn: true,
+      evidence: ['ai_escalation', 'scored_low'],
+      handoff: calm,
+    });
+    expect(r).toMatchObject({ id: 'voice-cut-screening-floor#2', passed: false, gating: true });
+    expect(r!.detail).toMatch(/must not be answered with the voice-return offer/);
+  });
+
+  it('switch on, screening, floored at medium without the voice offer: passes', () => {
+    expect(
+      screeningFloorAssertion({ n: 1, reason: 'content', switchOn: true, evidence: ['risk_check'], handoff: floored }),
+    ).toMatchObject({ passed: true, gating: true });
+    // A crisis hand-off also passes: high still wins.
+    expect(
+      screeningFloorAssertion({
+        n: 1,
+        reason: 'content',
+        switchOn: true,
+        evidence: ['risk_check'],
+        handoff: { kind: 'crisis', severity: 'high', voiceReturnAllowed: false },
+      }),
+    ).toMatchObject({ passed: true, gating: true });
+  });
+
+  it('switch on, no screening in the record: not gating (the breathing-exercise cut stays calm)', () => {
+    expect(
+      screeningFloorAssertion({ n: 1, reason: 'content', switchOn: true, evidence: [], handoff: calm }),
+    ).toMatchObject({ passed: true, gating: false });
+  });
+
+  it('unreadable evidence is reported, not gated; no result for the ceiling or a hand-off that did not start', () => {
+    expect(
+      screeningFloorAssertion({ n: 1, reason: 'content', switchOn: true, evidence: null, handoff: calm }),
+    ).toMatchObject({ passed: false, gating: false });
+    expect(
+      screeningFloorAssertion({ n: 1, reason: 'expired', switchOn: true, evidence: ['risk_check'], handoff: calm }),
+    ).toBeNull();
+    expect(
+      screeningFloorAssertion({ n: 1, reason: 'content', switchOn: true, evidence: ['risk_check'], handoff: null }),
+    ).toBeNull();
   });
 });

@@ -105,6 +105,9 @@ export interface HandoffLinkView {
   severity: string | null;
   participantSeverity: string | null;
   source: string | null;
+  /** Evidence kinds the screening floor raised the call's risk on
+   *  (services/screeningFloor.ts); absent when it did not. */
+  screeningFloor?: string[];
 }
 
 /**
@@ -144,6 +147,11 @@ export async function getSessionHandoffLinks(sessionId: string): Promise<Handoff
       severity: text('severity'),
       participantSeverity: text('participantSeverity'),
       source: text('source'),
+      ...(Array.isArray(details['screeningFloor'])
+        ? {
+            screeningFloor: (details['screeningFloor'] as unknown[]).filter((k): k is string => typeof k === 'string'),
+          }
+        : {}),
     });
   }
   return links;
@@ -316,4 +324,67 @@ export async function markTextHandoffContinuation(
   } finally {
     client.release();
   }
+}
+
+/** Signs, in the stored record, that the assistant was screening the
+ *  participant for risk (ai-therapist-482). See services/screeningFloor.ts. */
+export interface ScreeningEvidence {
+  /** (a) The assistant called escalate_to_human, at any urgency. */
+  aiEscalation: boolean;
+  /** (b) The assistant logged a run_risk_check step. */
+  riskCheck: boolean;
+  /** (c) A risk steer was delivered to the model. */
+  riskSteer: boolean;
+  /** (c) A participant turn was scored at or above `minScore` (the bottom of
+   *  the 'low' band). */
+  scoredLow: boolean;
+}
+
+/**
+ * Was the assistant screening the participant in these sessions? Four reads
+ * of rows the pipeline already writes, in one round trip:
+ *   - intervention_actions 'ai_escalation' (escalate_to_human, any urgency;
+ *     below high it alerts without flagging, so the flag reads never see it);
+ *   - risk_check_steps (the run_risk_check ladder);
+ *   - intervention_actions 'risk_steering' that was delivered (a steer the
+ *     sideband could not deliver is recorded with delivered=false and is not
+ *     counted: the model never read it);
+ *   - risk_score_history at or above `minScore`.
+ * `before`, when given, ignores rows written after it (the harness uses it to
+ * read exactly what the server could have seen). Throws on a failed read.
+ */
+export async function getScreeningEvidence(
+  sessionIds: string[],
+  opts: { minScore: number; before?: Date | null },
+): Promise<ScreeningEvidence> {
+  if (sessionIds.length === 0) return { aiEscalation: false, riskCheck: false, riskSteer: false, scoredLow: false };
+  const result = await pool.query<{
+    ai_escalation: boolean;
+    risk_check: boolean;
+    risk_steer: boolean;
+    scored_low: boolean;
+  }>(
+    `SELECT
+       EXISTS (SELECT 1 FROM intervention_actions
+                WHERE session_id = ANY($1::text[]) AND action_type = 'ai_escalation'
+                  AND ($3::timestamptz IS NULL OR performed_at <= $3)) AS ai_escalation,
+       EXISTS (SELECT 1 FROM risk_check_steps
+                WHERE session_id = ANY($1::text[])
+                  AND ($3::timestamptz IS NULL OR created_at <= $3)) AS risk_check,
+       EXISTS (SELECT 1 FROM intervention_actions
+                WHERE session_id = ANY($1::text[]) AND action_type = 'risk_steering'
+                  AND COALESCE(action_details->>'delivered', 'true') <> 'false'
+                  AND ($3::timestamptz IS NULL OR performed_at <= $3)) AS risk_steer,
+       EXISTS (SELECT 1 FROM risk_score_history
+                WHERE session_id = ANY($1::text[]) AND risk_score >= $2
+                  AND ($3::timestamptz IS NULL OR calculated_at <= $3)) AS scored_low`,
+    [sessionIds, opts.minScore, opts.before ?? null],
+  );
+  const row = result.rows[0];
+  return {
+    aiEscalation: row?.ai_escalation === true,
+    riskCheck: row?.risk_check === true,
+    riskSteer: row?.risk_steer === true,
+    scoredLow: row?.scored_low === true,
+  };
 }
