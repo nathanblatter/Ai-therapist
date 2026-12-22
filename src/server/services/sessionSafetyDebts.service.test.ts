@@ -82,6 +82,7 @@ describe('the call ended with its required ladder incomplete', () => {
       ladder: 'incomplete',
       ladder_steps_logged: 2,
       ladder_next: 'means',
+      ladder_owed_rungs: 'means,timeframe,intent',
     });
     expect(m.insertIntegrityEventOnce).toHaveBeenCalledWith({
       sessionId: 'owing',
@@ -120,6 +121,7 @@ describe('the call ended with its required ladder incomplete', () => {
       ladder: 'not_started',
       ladder_steps_logged: 0,
       ladder_next: 'ideation',
+      ladder_owed_rungs: 'ideation,plan,means,timeframe,intent',
       ladder_requirement_delivered: false,
     });
     expect(m.insertIntegrityEventOnce).not.toHaveBeenCalled();

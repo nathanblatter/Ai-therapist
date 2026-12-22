@@ -911,12 +911,22 @@ a session nobody ends does not keep the pill degraded.
 
 #### Ladder completion (row 19)
 
-**One definition.** `judgeLadder` (`utils/riskLadder.ts`) decides from the stored
-`risk_check_steps` alone, and everything that says "complete" calls it: the requirement, the
-`end_session` guard, the ending record, and the admin risk-check panel
-(`summarizeRiskCheckSteps.completed`, which used to mean "an `intent` step is logged" and so
-called a ladder with only that one step complete). It goes no further than text the code
-already gives the model:
+**One definition for code, shown beside the recorded measure.** `judgeLadder`
+(`utils/riskLadder.ts`) decides from the stored `risk_check_steps` alone, and everything in
+code that acts on "complete" calls it: the requirement, the `end_session` guard, the ending
+record and the staff flags.
+
+The admin risk-check panel's `completed` is **not** changed. It is a recorded research
+measure and means what it always has: an `intent` step is logged
+(`summarizeRiskCheckSteps`). The judge's answer is a separate pair of fields beside it,
+`ladder_complete_by_code` and `ladder_owed_rungs`, in the same response, and the panel and
+the session trace show both readings with what each means ("Recorded measure (an intent step
+is logged)" and "Judged by code (every question owed is logged)"). They can differ: a ladder
+with only `intent` logged is `completed` and not complete by code; an ideation step logged
+as a no is complete by code and not `completed`. No export, session feature or codebook
+column is derived from either (the dataset carries `n_risk_check_steps` only).
+
+The judge goes no further than text the code already gives the model:
 
 | Clause | The text it rests on |
 |---|---|
@@ -952,7 +962,8 @@ Unconditional:
   (`risk_check_undelivered` / `ladder_incomplete_past_window`, with a Live Monitoring notice).
 - When a session ends, by any path, `session_endings.detail` says what it owed: `ladder`
   (`complete`, `incomplete`, `not_started`, `unknown`), `ladder_steps_logged`, `ladder_next`,
-  `ladder_basis` (`all_rungs` or `clear_at_ideation`), `ladder_requirement_delivered: false`,
+  `ladder_owed_rungs`, `ladder_basis` (`all_rungs` or `clear_at_ideation`; all of these are
+  the reading by code), `ladder_requirement_delivered: false`,
   `safety_steers_never_injected`,
   `sideband_unmonitored_gap`. Keys are added only when there is something to say; a session
   that owed nothing has the ending record it always had. An owed ladder left incomplete at

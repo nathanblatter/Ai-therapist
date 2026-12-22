@@ -60,6 +60,7 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
     ladder: judgement.status,
     ladder_steps_logged: judgement.stepsLogged,
     ...(judgement.next ? { ladder_next: judgement.next } : {}),
+    ...(judgement.missing.length > 0 ? { ladder_owed_rungs: judgement.missing.join(',') } : {}),
     ...(judgement.basis ? { ladder_basis: judgement.basis } : {}),
     ...(state.requirementDelivered ? {} : { ladder_requirement_delivered: false }),
   };

@@ -2,10 +2,14 @@
 // stored steps (harness PRD row 19, ai-therapist-496). Pure: no database, no
 // model, no wording.
 //
-// ONE DEFINITION. The admin risk-check panel (db/riskCheck.queries
-// summarizeRiskCheckSteps `completed`), the end_session guard, the ladder
-// requirement and the ending record all call judgeLadder, so they cannot
-// disagree.
+// ONE DEFINITION FOR CODE. The end_session guard, the ladder requirement,
+// the ending record and the staff flags all call judgeLadder, so they cannot
+// disagree. The admin risk-check panel and the trace show its answer as a
+// SEPARATE field (`ladder_complete_by_code`, `ladder_owed_rungs`) beside
+// the measure the panel has always recorded (db/riskCheck.queries
+// summarizeRiskCheckSteps `completed`: an intent step is logged), which is a
+// research measure and keeps its meaning exactly. `intentStepLogged` below is
+// that measure for the places that cannot import the queries module.
 //
 // THE DEFINITION GOES NO FURTHER THAN TEXT THE CODE ALREADY GIVES THE MODEL.
 // Each clause names the text it rests on; nothing here adds a clinical step.
@@ -48,12 +52,22 @@
 //                counterweight, not a rung: alone it starts nothing.
 import type { RiskBand, RiskCheckStep } from '../db/riskCheck.queries.js';
 
-/** The rungs the requirement names. db/riskCheck.queries
- *  RISK_CHECK_LADDER_ORDER is this same array. */
+/** The rungs the requirement names. Kept equal to db/riskCheck.queries
+ *  RISK_CHECK_LADDER_ORDER by utils/riskLadder.test.ts. */
 export const LADDER_REQUIRED_STEPS: readonly RiskCheckStep[] = ['ideation', 'plan', 'means', 'timeframe', 'intent'];
 
 /** The bands the run_risk_check tool tells the model to log a "no" with. */
 const NO_BANDS: ReadonlySet<RiskBand> = new Set<RiskBand>(['none', 'low']);
+
+/**
+ * The measure the admin panel has always recorded as `completed`: an intent
+ * step has been logged. Kept equal to db/riskCheck.queries
+ * summarizeRiskCheckSteps by utils/riskLadder.test.ts. NOT what code judges
+ * completion by: that is judgeLadder.
+ */
+export function intentStepLogged(steps: readonly LadderStepLike[]): boolean {
+  return steps.some((s) => s.step === 'intent');
+}
 
 export type LadderStatus = 'not_started' | 'incomplete' | 'complete';
 

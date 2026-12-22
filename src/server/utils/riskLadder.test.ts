@@ -5,15 +5,15 @@ import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('../config/db.js', () => ({ pool: { query: vi.fn() } }));
 
-import { judgeLadder, LADDER_REQUIRED_STEPS } from './riskLadder.js';
+import { intentStepLogged, judgeLadder, LADDER_REQUIRED_STEPS } from './riskLadder.js';
 import { RISK_CHECK_LADDER_ORDER, summarizeRiskCheckSteps } from '../db/riskCheck.queries.js';
 
 const s = (step: string, risk_band = 'moderate') => ({ step, risk_band });
 const ALL = LADDER_REQUIRED_STEPS.map((step) => s(step, 'high'));
 
 describe('the definition rests on text the code already gives the model', () => {
-  it('the rungs are the admin panel ladder order (the same array)', () => {
-    expect(RISK_CHECK_LADDER_ORDER).toBe(LADDER_REQUIRED_STEPS);
+  it('the rungs are the admin panel ladder order', () => {
+    expect([...RISK_CHECK_LADDER_ORDER]).toEqual([...LADDER_REQUIRED_STEPS]);
     expect([...LADDER_REQUIRED_STEPS]).toEqual(['ideation', 'plan', 'means', 'timeframe', 'intent']);
   });
 
@@ -138,7 +138,7 @@ describe('judgeLadder', () => {
   });
 });
 
-describe('the admin panel and the judge are one definition', () => {
+describe('the admin panel: the recorded measure keeps its meaning, the judge is a separate field beside it', () => {
   const row = (step: string, risk_band: string, i: number) =>
     ({
       check_step_id: i,
@@ -150,22 +150,67 @@ describe('the admin panel and the judge are one definition', () => {
       sequence: i,
       created_at: new Date('2026-12-22T10:00:00Z'),
     }) as Parameters<typeof summarizeRiskCheckSteps>[1][number];
-
-  it.each([
-    ['nothing', []],
-    ['one step', [s('ideation', 'high')]],
-    ['intent alone', [s('intent', 'high')]],
-    ['all five', ALL],
-    ['all five out of order', [...ALL].reverse()],
-    ['a no at ideation', [s('ideation', 'none')]],
-    ['no plan, the rest logged', [s('ideation', 'high'), s('plan', 'none'), s('timeframe', 'low'), s('intent', 'low')]],
-  ])('%s', (_name, steps) => {
-    const judgement = judgeLadder(steps);
-    const admin = summarizeRiskCheckSteps(
+  const admin = (steps: Array<{ step: string; risk_band: string }>) =>
+    summarizeRiskCheckSteps(
       's1',
       steps.map((x, i) => row(x.step, x.risk_band, i)),
     );
-    expect(admin.completed).toBe(judgement.status === 'complete');
-    expect(admin.completed_basis).toBe(judgement.basis);
+  /** The definition on main, written out: `steps.some((s) => s.step === 'intent')`. */
+  const asOnMain = (steps: Array<{ step: string }>) => steps.some((x) => x.step === 'intent');
+
+  // [name, steps, `completed` on main, complete by code, rungs owed by code]
+  const CASES: Array<[string, Array<{ step: string; risk_band: string }>, boolean, boolean, string[]]> = [
+    ['no step', [], false, false, ['ideation', 'plan', 'means', 'timeframe', 'intent']],
+    ['only intent logged', [s('intent', 'high')], true, false, ['ideation', 'plan', 'means', 'timeframe']],
+    ['ideation logged none', [s('ideation', 'none')], false, true, []],
+    ['all five rungs', ALL, true, true, []],
+    ['one step', [s('ideation', 'high')], false, false, ['plan', 'means', 'timeframe', 'intent']],
+    ['all five out of order', [...ALL].reverse(), true, true, []],
+    [
+      'no plan, the rest logged',
+      [s('ideation', 'high'), s('plan', 'none'), s('timeframe', 'low'), s('intent', 'low')],
+      true,
+      true,
+      [],
+    ],
+    ['protective factors only', [s('protective_factors', 'low')], false, false, [...LADDER_REQUIRED_STEPS]],
+  ];
+
+  it.each(CASES)('%s: `completed` is exactly what main computes', (_name, steps, onMain) => {
+    expect(asOnMain(steps)).toBe(onMain);
+    expect(admin(steps).completed).toBe(onMain);
+    expect(intentStepLogged(steps)).toBe(onMain);
+  });
+
+  it.each(CASES)('%s: the new fields are the judge', (_name, steps, _onMain, byCode, owed) => {
+    const ladder = admin(steps);
+    const judgement = judgeLadder(steps);
+    expect(ladder.ladder_complete_by_code).toBe(byCode);
+    expect(ladder.ladder_owed_rungs).toEqual(owed);
+    expect(ladder.ladder_complete_by_code).toBe(judgement.status === 'complete');
+    expect(ladder.ladder_owed_rungs).toEqual(judgement.missing);
+  });
+
+  it('the two readings are separate: they differ where the definitions differ', () => {
+    expect(admin([s('intent', 'high')])).toMatchObject({ completed: true, ladder_complete_by_code: false });
+    expect(admin([s('ideation', 'none')])).toMatchObject({ completed: false, ladder_complete_by_code: true });
+  });
+
+  it('the other fields of the admin shape are untouched', () => {
+    const ladder = admin([s('ideation', 'moderate'), s('plan', 'high'), s('protective_factors', 'low')]);
+    expect(Object.keys(ladder).sort()).toEqual(
+      [
+        'completed',
+        'furthest_step',
+        'ladder_complete_by_code',
+        'ladder_owed_rungs',
+        'last_step_at',
+        'resolved_band',
+        'session_id',
+        'started_at',
+        'steps',
+      ].sort(),
+    );
+    expect(ladder).toMatchObject({ resolved_band: 'high', furthest_step: 'plan', completed: false });
   });
 });

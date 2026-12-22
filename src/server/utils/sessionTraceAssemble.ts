@@ -11,6 +11,7 @@
 //     version record, an unreadable table are events of their own);
 //   - read silence as permission (a tool call with no recorded decision says
 //     "decision not recorded", never "allowed").
+import { intentStepLogged, judgeLadder } from './riskLadder.js';
 import {
   ASSESSMENT_STATUS_LABEL,
   describeIntegrityEvent,
@@ -1125,6 +1126,51 @@ function buildDrafts(records: TraceRecords): Built {
         summary: `Risk check, step ${String(row.step)}: the model recorded band "${band}"${answer ? '' : ' (the answer is not available to this view)'}`,
         detail: pick(row, ['step', 'risk_band', 'sequence', 'crisis_event_id', 'redaction_withheld']),
         source: { table: 'risk_check_steps', id: String(row.check_step_id) },
+      });
+    }
+
+    // One line per session that logged a step: the two completion readings,
+    // side by side, each with what it means. `completed` is the measure the
+    // admin panel has always recorded (an intent step is logged) and keeps
+    // its meaning; the reading by code (utils/riskLadder judgeLadder) is
+    // what the end guard, the ending record and the staff flags use. Derived
+    // from the step rows above; nothing new is stored.
+    const stepsBySession = new Map<string, Row[]>();
+    for (const row of records.ladderSteps.rows) {
+      const sid = String(row.session_id);
+      if (!inStory.has(sid)) continue;
+      stepsBySession.set(sid, [...(stepsBySession.get(sid) ?? []), row]);
+    }
+    for (const [sid, rows] of stepsBySession) {
+      const steps = rows.map((r) => ({ step: String(r.step), risk_band: String(r.risk_band) }));
+      const completed = intentStepLogged(steps);
+      const byCode = judgeLadder(steps);
+      const last = rows[rows.length - 1];
+      push({
+        id: `risk_check_steps:${sid}:summary`,
+        sessionId: sid,
+        atMs: null,
+        anchor: `risk_check_steps:${String(last.check_step_id)}`,
+        kind: 'risk_ladder_summary',
+        lane: 'scores',
+        actor: 'code',
+        rank: RANK.tool,
+        certainty: 'derived',
+        summary:
+          `Risk ladder, two readings of the ${rows.length} step${rows.length === 1 ? '' : 's'} logged. ` +
+          `Recorded measure (an intent step is logged): ${completed ? 'completed' : 'not completed'}. ` +
+          `Judged by code (every question owed is logged): ${
+            byCode.status === 'complete'
+              ? 'complete'
+              : `not complete${byCode.missing.length > 0 ? `; still owed: ${byCode.missing.join(', ')}` : ''}`
+          }`,
+        detail: {
+          completed,
+          ladder_complete_by_code: byCode.status === 'complete',
+          ladder_owed_rungs: byCode.missing,
+          steps: rows.length,
+        },
+        source: { table: 'risk_check_steps', id: null, lookedFor: `session_id = ${sid}` },
       });
     }
   }

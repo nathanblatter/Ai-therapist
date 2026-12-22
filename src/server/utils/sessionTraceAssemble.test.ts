@@ -1327,6 +1327,50 @@ describe('other shapes', () => {
     ]);
   });
 
+  it('the risk ladder gets ONE line with both readings and what each means (harness PRD row 19)', () => {
+    const step = (id: number, name: string, band: string, sid = 's'): Row => ({
+      check_step_id: id,
+      session_id: sid,
+      step: name,
+      risk_band: band,
+      sequence: id,
+      created_at: at(100 + id),
+      answer: null,
+    });
+    const line = (steps: Row[]) => {
+      const t = assembleSessionTrace(records([session('s')], { ladderSteps: readOk(steps) }));
+      const all = t.events.filter((e) => e.kind === 'risk_ladder_summary');
+      expect(all.length).toBe(steps.length > 0 ? 1 : 0);
+      return all[0];
+    };
+    // No step: no line.
+    expect(line([])).toBeUndefined();
+    // Only intent: the recorded measure says completed, code says not.
+    const onlyIntent = line([step(1, 'intent', 'high')]);
+    expect(onlyIntent.summary).toBe(
+      'Risk ladder, two readings of the 1 step logged. Recorded measure (an intent step is logged): completed. ' +
+        'Judged by code (every question owed is logged): not complete; still owed: ideation, plan, means, timeframe',
+    );
+    expect(onlyIntent.certainty).toBe('derived');
+    expect(onlyIntent.detail).toEqual({
+      completed: true,
+      ladder_complete_by_code: false,
+      ladder_owed_rungs: ['ideation', 'plan', 'means', 'timeframe'],
+      steps: 1,
+    });
+    // Ideation logged as a no: the other way round.
+    expect(line([step(1, 'ideation', 'none')]).summary).toBe(
+      'Risk ladder, two readings of the 1 step logged. Recorded measure (an intent step is logged): not completed. ' +
+        'Judged by code (every question owed is logged): complete',
+    );
+    // All five: both.
+    const all = ['ideation', 'plan', 'means', 'timeframe', 'intent'].map((n, i) => step(i + 1, n, 'high'));
+    expect(line(all).detail).toMatchObject({ completed: true, ladder_complete_by_code: true, ladder_owed_rungs: [] });
+    // The step rows themselves are still there, unchanged in number.
+    const t = assembleSessionTrace(records([session('s')], { ladderSteps: readOk(all) }));
+    expect(t.events.filter((e) => e.kind === 'risk_check_step')).toHaveLength(5);
+  });
+
   it('a steer earned by a turn scored after the call closed is "not applicable", not a failed delivery', () => {
     const t = assembleSessionTrace(
       records([session('s')], {

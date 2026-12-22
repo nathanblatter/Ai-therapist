@@ -103,6 +103,7 @@ export const TRACE_KINDS = [
   'risk_score',
   'risk_score_missing',
   'risk_check_step',
+  'risk_ladder_summary',
   // flags
   'flag_raised',
   'flag_changed',
