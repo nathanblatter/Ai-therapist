@@ -68,7 +68,8 @@ import { vendorHealthSnapshot } from './vendorHealth.service.js';
 import { getPagingHealth } from './pagingHealth.service.js';
 import { sessionConfigRecordHealth } from './sessionConfigRecord.service.js';
 import { getRedactionBacklog } from '../db/redactionBacklog.queries.js';
-import { safetySwitchHealth, safetySwitchReadiness } from '../utils/safetySwitches.js';
+import { refuseUntilSwitchesReadEnabled } from '../middleware/switchReadinessGate.js';
+import { safetySwitchHealth, safetySwitchesInForce, safetySwitchReadiness } from '../utils/safetySwitches.js';
 import { sweepProblems, sweepReading, type SweepReading } from '../utils/sweepLiveness.js';
 import { outputGuardHealthSnapshot } from './outputGuardHealth.js';
 import { outputGuardFailureSnapshot } from '../utils/outputGuardCounts.js';
@@ -272,10 +273,15 @@ function safetySwitchesHealth(): ComponentHealth {
     return { component: 'safety_switches', status: s.status, since: s.since, detail: s.detail, source: 'process' };
   }
   const readiness = safetySwitchReadiness();
+  // A gate is on, and a restart that cannot read it would serve with it off:
+  // said, without changing the status (the switches themselves are fine).
+  const unguarded =
+    !refuseUntilSwitchesReadEnabled() && Object.values(safetySwitchesInForce() ?? {}).some((s) => s.value === true);
   const parts = [
     ...(s.detail ? [s.detail] : []),
     ...(readiness.ready ? [] : ['not_ready']),
     ...(readiness.basis === 'last_known_good' ? ['ready_on_last_known_good'] : []),
+    ...(unguarded ? ['refuse_until_read_off'] : []),
   ];
   return {
     component: 'safety_switches',

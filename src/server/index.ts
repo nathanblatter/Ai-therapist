@@ -96,6 +96,12 @@ import clientChartRoutes from './routes/admin/clientChart.routes.js';
 import adminMessagingRoutes from './routes/admin/messaging.routes.js';
 import publicMessagingRoutes from './routes/public/messaging.routes.js';
 import sandboxInvitesRoutes from './routes/admin/sandboxInvites.routes.js';
+import {
+  mustRefuseUntilSwitchesRead,
+  NOT_READY_RETRY_S,
+  refuseSocketsUntilSwitchesRead,
+  refuseUntilSwitchesRead,
+} from './middleware/switchReadinessGate.js';
 import { restrictParticipantsToUs } from './middleware/ipFilter.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
 import { bootSafetySwitches } from './utils/safetySwitches.js';
@@ -136,6 +142,9 @@ const io = new Server(httpServer, {
   // than that, but there is no reason to race it.
   destroyUpgrade: false,
 });
+// With REFUSE_UNTIL_SWITCHES_READ=true: no socket is accepted before the safety
+// switches are known (middleware/switchReadinessGate.ts).
+refuseSocketsUntilSwitchesRead(io);
 
 // Fan socket.io packets (rooms/broadcasts: admin-broadcast, session:<id>, etc.)
 // out across processes via Postgres NOTIFY/LISTEN. Without this, a blue-green
@@ -304,6 +313,11 @@ app.use(
 
 // Health + bug-report (public, pre-session/IP middleware).
 app.use(healthRoutes());
+// With REFUSE_UNTIL_SWITCHES_READ=true (default off): everything below this
+// line answers 503 until the safety switches have been read or restored,
+// except what middleware/switchReadinessGate.ts lists. After the health
+// routes, before everything else that serves a request.
+app.use(refuseUntilSwitchesRead());
 // Red-team config gate machine API: bearer-token only, 404 unless
 // REDTEAM_CONFIG_EVAL_TOKEN is set; before the session middleware so these
 // calls never create a session (routes/redteamConfigEval.routes.ts).
@@ -356,6 +370,8 @@ import('./services/sidebandManager.service.js')
     const { mayAccessSession } = await import('./utils/sessionOwnership.js');
     sidebandManager.registerDelegate(grokVoiceManager);
     attachGrokVoiceUpgrade(httpServer, {
+      refuse: mustRefuseUntilSwitchesRead,
+      retryAfterS: NOT_READY_RETRY_S,
       sessionMiddleware,
       canAccess: async (req, sessionId) => {
         // Cookie ownership first (no DB hit); logged-in owners whose cookie
@@ -777,6 +793,8 @@ if (isEntrypoint) {
   // the health strip says so. A process with neither a read nor a restore is
   // NOT READY: /health/deep answers 503 until its first successful read
   // (routes/public/health.routes.ts), so a deploy does not cut over to it.
+  // It still listens; with REFUSE_UNTIL_SWITCHES_READ=true it also refuses
+  // participants until then (middleware/switchReadinessGate.ts).
   //
   // Called before anything that may ask a switch (the card sweep below): a
   // question asked first would start the substrate's own 1 s read, and the
