@@ -3,7 +3,7 @@
 // assessment question — the single most sensitive free text in the crisis
 // surface — so the caseworker (summary-tier) scrub is the load-bearing test
 // here, alongside role and ownership enforcement.
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 
@@ -28,6 +28,12 @@ const dbMocks = vi.hoisted(() => ({
 }));
 vi.mock('../../db/index.js', () => dbMocks);
 
+const answerDb = vi.hoisted(() => ({ getIdeationAnswerRecord: vi.fn() }));
+vi.mock('../../db/ladderAnswer.queries.js', () => answerDb);
+
+const { _forceHarnessStateSwitchForTests, LADDER_COMPLETION_CONFIG_KEY } = await import(
+  '../../services/harnessStateSwitches.js'
+);
 const { default: crisisRoutes } = await import('./crisis.routes.js');
 
 function appAs(role: string, userId = 1, orgId?: number) {
@@ -184,5 +190,45 @@ describe('GET /admin/api/crisis/events?sessionId (researcher org scope)', () => 
     expect((await request(appAs('researcher', 1, 1)).get('/admin/api/crisis/events?sessionId=sess_1')).status).toBe(
       200,
     );
+  });
+});
+
+describe('the verdict staff see (ladder_completion_enforced)', () => {
+  const NO = { ...LADDER, steps: [{ ...LADDER.steps[0], risk_band: 'none' }], ladder_complete_by_code: true };
+  const get = async () => {
+    const one = await request(appAs('therapist')).get('/admin/api/sessions/sess_1/risk-check');
+    const all = await request(appAs('caseworker')).get('/admin/api/users/42/risk-checks');
+    return [one.body.ladder, all.body.ladders[0]];
+  };
+  beforeEach(() => {
+    dbMocks.getSessionRiskCheckLadder.mockResolvedValue(NO);
+    dbMocks.getParticipantRiskCheckLadders.mockResolvedValue([NO]);
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, true);
+  });
+  afterEach(() => _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, null));
+
+  it('on: the verdict the end guard acts on, with why', async () => {
+    answerDb.getIdeationAnswerRecord.mockResolvedValue({
+      loggedAt: 0,
+      readAt: 60_000,
+      turns: [],
+      unsaved: [],
+      requirements: [],
+    });
+    for (const ladder of await get()) {
+      expect(ladder.server_check).toEqual({ status: 'incomplete', owed: ['ideation'], reason: 'unanswered' });
+    }
+  });
+
+  it('on, and the record cannot be read: unknown, never complete', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    answerDb.getIdeationAnswerRecord.mockRejectedValue(new Error('down'));
+    for (const ladder of await get()) expect(ladder.server_check.status).toBe('unknown');
+  });
+
+  it('off: the response is what it was, and nothing more is read', async () => {
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, false);
+    for (const ladder of await get()) expect(ladder).not.toHaveProperty('server_check');
+    expect(answerDb.getIdeationAnswerRecord).not.toHaveBeenCalled();
   });
 });

@@ -5,7 +5,7 @@
 // ONE DEFINITION FOR CODE. The end_session guard, the ladder requirement,
 // the ending record and the staff flags all call judgeLadder (through
 // services/riskLadderState judgeStoredLadder), so they cannot disagree. The
-// admin risk-check panel and the trace show its reading of the steps alone as
+// admin risk-check panel and the trace show its reading as
 // a SEPARATE field (`ladder_complete_by_code`, `ladder_owed_rungs`) beside
 // the measure the panel has always recorded (db/riskCheck.queries
 // summarizeRiskCheckSteps `completed`: an intent step is logged), which is a
@@ -43,11 +43,11 @@
 //           owed: the text does not make them depend on a method.
 //
 //   4. The model never declares itself done. With ladder_completion_enforced
-//      on, the caller passes what the server's own assessment of that ideation
-//      answer says (utils/ladderAnswer.ts): only 'confirmed' (scored, below
-//      medium) lets clause 3 "(2) if yes" end the ladder. Otherwise ideation is
-//      still owed. Without that argument (the switch off, and the admin and
-//      trace readings of the steps alone) the steps decide, as before.
+//      on, the caller passes what the server's own record says of the answer
+//      (utils/ladderAnswer.ts): only 'confirmed' lets clause 3 "(2) if yes" end
+//      the ladder. Otherwise ideation is still owed. A ladder with every rung on
+//      record is not complete either when nobody was asked ('unanswered').
+//      Without that argument (the switch off) the steps decide, as before.
 //
 // NOT DECIDED HERE (owner: see the PR, "definition needs owner"): whether a
 // plan logged as a no needs the same confirmation before `means` is waived
@@ -93,8 +93,8 @@ export interface LadderJudgement {
   notOwed: RiskCheckStep[];
   /** Distinct rungs on record. */
   stepsLogged: number;
-  /** Set only when ideation was logged as a no that the server's assessment
-   *  does not bear out (clause 4): why not. */
+  /** Set only when the steps alone read complete and the server's record does
+   *  not bear them out (clause 4): why not. */
   ideationNo?: Exclude<IdeationAnswer, 'confirmed'>;
 }
 
@@ -153,6 +153,18 @@ export function judgeLadder(
   const missing = LADDER_REQUIRED_STEPS.filter(
     (r) => (!latest.has(r) && !notOwed.includes(r)) || (r === 'ideation' && unborneNo !== null),
   );
+  // Clause 4: every rung is logged, and the record shows no answer behind them.
+  if (missing.length === 0 && (ideationAnswer === 'unanswered' || ideationAnswer === 'pending')) {
+    return {
+      status: 'incomplete',
+      basis: null,
+      missing: ['ideation'],
+      next: 'ideation',
+      notOwed,
+      stepsLogged: latest.size,
+      ideationNo: ideationAnswer,
+    };
+  }
   if (missing.length === 0) {
     return { status: 'complete', basis: 'all_rungs', missing: [], next: null, notOwed, stepsLogged: latest.size };
   }

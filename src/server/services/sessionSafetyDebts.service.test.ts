@@ -50,7 +50,7 @@ const answered = (score: { score: number; severity: string | null; assessed: boo
     readAt,
     turns: [
       turn('user', 40_000, { score: 55, severity: 'medium', assessed: true }),
-      turn('assistant', 30_000, null),
+      { ...turn('assistant', 30_000, null), questions: [{ safety: true, at: 0 }] },
       turn('user', 1_000, score),
     ],
     unsaved: [],

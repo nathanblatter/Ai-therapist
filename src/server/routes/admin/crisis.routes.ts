@@ -45,6 +45,8 @@ import {
   type AdjudicationVerdict,
 } from '../../db/index.js';
 import type { RiskCheckLadder } from '../../db/index.js';
+import { enforcedLadderVerdict } from '../../services/riskLadderState.service.js';
+import type { LadderVerdict } from '../../../shared/ladderVerdict.js';
 
 import { createLogger } from '../../utils/logger.js';
 import { clearCrisisRaised, noteCrisisRaised } from '../../utils/modelEndAuthorization.js';
@@ -77,6 +79,16 @@ async function callerOrgOrDenied(req: Request): Promise<number | null> {
     if (isAccountGone(err)) return null;
     throw err;
   }
+}
+
+// With ladder_completion_enforced on, the ladder carries the verdict the
+// requirement and the end guard act on, so staff are not told "complete" where
+// code says otherwise. Off: the response is what it was.
+async function withEnforcedVerdict(
+  ladder: RiskCheckLadder,
+): Promise<RiskCheckLadder & { server_check?: LadderVerdict }> {
+  const verdict = ladder.steps.length > 0 ? await enforcedLadderVerdict(ladder.session_id, ladder.steps) : null;
+  return verdict ? { ...ladder, server_check: verdict } : ladder;
 }
 
 // Summary-tier projection for a risk-check ladder: the summary shape (bands,
@@ -537,7 +549,7 @@ export default function crisisRoutes(): Router {
     requireSessionClientAccess(),
     async (req, res) => {
       try {
-        const ladder = await getSessionRiskCheckLadder(req.params.sessionId);
+        const ladder = await withEnforcedVerdict(await getSessionRiskCheckLadder(req.params.sessionId));
         if (dataTierFor(req.session.userRole) !== 'summary' && (await sessionIsGated(req, req.params.sessionId))) {
           return res.json({ ladder: gateRiskCheckLadder(ladder) });
         }
@@ -581,7 +593,7 @@ export default function crisisRoutes(): Router {
         return res.status(400).json({ error: 'Invalid user id' });
       }
       try {
-        const ladders = await getParticipantRiskCheckLadders(userId);
+        const ladders = await Promise.all((await getParticipantRiskCheckLadders(userId)).map(withEnforcedVerdict));
         if (dataTierFor(req.session.userRole) !== 'summary') {
           const gate = await gatedSessionPredicate(
             gateCaller(req),

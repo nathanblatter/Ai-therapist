@@ -4,7 +4,8 @@
 // (sessionSafetyDebts.service). The rule itself is utils/riskLadder.ts.
 import { getLadderRequirementEvidence, getLadderSteps } from '../db/harnessState.queries.js';
 import { judgeLadder, type LadderJudgement, type LadderStepLike } from '../utils/riskLadder.js';
-import { judgeIdeationAnswer } from '../utils/ladderAnswer.js';
+import { judgeIdeationAnswer, judgeRungsAnswered } from '../utils/ladderAnswer.js';
+import type { LadderVerdict } from '../../shared/ladderVerdict.js';
 import { withReadDeadline } from '../utils/readDeadline.js';
 import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
 import { clearLadderOwed, noteLadderOwed } from '../utils/ladderRequirementMemory.js';
@@ -29,18 +30,45 @@ export function ladderOwed(state: LadderState): boolean {
 
 /**
  * Judge the stored steps as code acts on them. With ladder_completion_enforced
- * on, a ladder that rests on the model's "no" at ideation is complete only if
- * the server's own assessment of the participant's answer bears it out
- * (utils/ladderAnswer); only such a ladder costs a read. Off: the steps alone,
- * nothing read. THROWS when the answer cannot be read in time: an unreadable
- * answer is an unreadable ladder, never a complete one.
+ * on, steps that alone read complete are complete only if the server's own
+ * record bears them out (utils/ladderAnswer); only such a ladder costs a read.
+ * Off: the steps alone, nothing read. THROWS when the record cannot be read in
+ * time: an unreadable answer is an unreadable ladder, never a complete one.
  */
-export async function judgeStoredLadder(sessionId: string, steps: readonly LadderStepLike[]): Promise<LadderJudgement> {
+export async function judgeStoredLadder(
+  sessionId: string,
+  steps: readonly LadderStepLike[],
+  deadlineMs?: number,
+): Promise<LadderJudgement> {
   const bySteps = judgeLadder(steps);
-  if (bySteps.basis !== 'clear_at_ideation' || !ladderCompletionEnforcedOn()) return bySteps;
+  if (bySteps.status !== 'complete' || !ladderCompletionEnforcedOn()) return bySteps;
   const { getIdeationAnswerRecord } = await import('../db/ladderAnswer.queries.js');
-  const record = await withReadDeadline(getIdeationAnswerRecord(sessionId), 'ladder answer');
-  return judgeLadder(steps, record === null ? 'unscored' : judgeIdeationAnswer(record));
+  const record = await withReadDeadline(getIdeationAnswerRecord(sessionId), 'ladder answer', deadlineMs);
+  if (record === null) return judgeLadder(steps, 'unanswered');
+  if (bySteps.basis === 'all_rungs') return judgeLadder(steps, judgeRungsAnswered(record));
+  const saidYes = steps.some((s) => s.step === 'ideation' && s.risk_band !== 'none' && s.risk_band !== 'low');
+  return judgeLadder(steps, judgeIdeationAnswer(record, saidYes));
+}
+
+/**
+ * The verdict the requirement and the end guard act on, for the staff views.
+ * Null with the switch off (nothing is enforced, nothing is read). A record
+ * that cannot be read is `unknown`, never complete. Never throws.
+ */
+export async function enforcedLadderVerdict(
+  sessionId: string,
+  steps: readonly LadderStepLike[],
+): Promise<LadderVerdict | null> {
+  if (!ladderCompletionEnforcedOn()) return null;
+  try {
+    const judgement = await judgeStoredLadder(sessionId, steps);
+    const reason = judgement.ideationNo ?? null;
+    // An unconfirmed "no" owes the ideation question; what follows depends on it.
+    return { status: judgement.status, owed: reason ? ['ideation'] : judgement.missing, reason };
+  } catch (err) {
+    console.error('[ladder] could not read the verdict for a staff view (shown as unknown):', err);
+    return { status: 'unknown', owed: [], reason: null };
+  }
 }
 
 /** Read and judge. THROWS when either read fails: the caller decides what an

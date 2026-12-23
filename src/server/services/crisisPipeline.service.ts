@@ -1041,19 +1041,26 @@ export async function runCrisisPipeline(
       // the participant about their OWN suicidal thoughts. If the participant
       // voices thoughts of their own, that turn is scored as theirs and
       // requires the ladder as usual.
-      let ladderGuidance: string | null = null;
-      try {
-        const noLadder = subject !== null || sessionOver || record?.ladder === true || tooLateToSteer();
-        ladderGuidance = noLadder
-          ? null
-          : await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
-        if (!noLadder) did.add('ladder');
-      } catch (err) {
-        stepFailed('ladder', err);
-      }
-      if (ladderGuidance) {
-        steeringGuidance = steeringGuidance ? `${steeringGuidance}\n\n${ladderGuidance}` : ladderGuidance;
-      }
+      // With ladder_completion_enforced on it runs AFTER the flag, the alerts and
+      // the response below: it then reads how the ladder stands, and nothing
+      // staff are waiting for may wait for that read.
+      const requireLadder = async (): Promise<void> => {
+        let ladderGuidance: string | null = null;
+        try {
+          const noLadder = subject !== null || sessionOver || record?.ladder === true || tooLateToSteer();
+          ladderGuidance = noLadder
+            ? null
+            : await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
+          if (!noLadder) did.add('ladder');
+        } catch (err) {
+          stepFailed('ladder', err);
+        }
+        if (ladderGuidance) {
+          steeringGuidance = steeringGuidance ? `${steeringGuidance}\n\n${ladderGuidance}` : ladderGuidance;
+        }
+      };
+      const ladderAfterFlag = ladderCompletionEnforcedOn();
+      if (!ladderAfterFlag) await requireLadder();
 
       // ---- Flagging ---- (identical to the original realtime logic)
       // An unreadable state is treated as unflagged: the turn flags, and a
@@ -1640,6 +1647,7 @@ export async function runCrisisPipeline(
           stepFailed('page', err);
         }
       }
+      if (ladderAfterFlag) await requireLadder();
     } else if (!late && subject === null && ladderCompletionEnforcedOn()) {
       // Audit row 19, behind system_config.ladder_completion_enforced (with
       // it off this branch is never entered). The enforced repeat of a

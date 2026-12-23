@@ -819,7 +819,7 @@ it was already owed, is behind one of two switches, both seeded `{"enabled": fal
 | Switch | Off (default) | On |
 |---|---|---|
 | `sideband_gap_enforcement` | A sustained gap on a risk session is recorded and staff are alerted; the call keeps running. A gap on a session with no risk on record is recorded only. A hand-off records a steer debt or a gap and decides as before. | The session is ended as unmonitored (the existing fail-closed path, which pages); "ended, paged" is recorded and said only after it happened, and a failed ending is retried. A hand-off after a call that was owed a steer, or had a monitoring gap that was declared, recorded or measured longer than the vendor's 3-second replay, treats a none or medium call as risk unknown; with `unknown_turn_floor` also on, such a gap holds the paging peak as an unresolved unknown turn. |
-| `ladder_completion_enforced` | The ladder requirement stops at the first logged step (as before). `end_session` does not look at the ladder. | The requirement stops only at a complete ladder (a "no" the model logged at ideation counts only when the server's own score of the answer is below medium) and is repeated past its window, at most 3 times in all, after which staff are told and the model is not asked again; `end_session` refuses a model-initiated end while a ladder whose requirement reached the model is incomplete. |
+| `ladder_completion_enforced` | The ladder requirement stops at the first logged step (as before). `end_session` does not look at the ladder. | The requirement stops only at a complete ladder (a "no" the model logged at ideation counts only when the server's own record bears it out: asked, answered, and nothing scored medium or above) and is repeated past its window, at most 3 times in all, after which staff are told and the model is not asked again; `end_session` refuses a model-initiated end while a ladder whose requirement reached the model is incomplete. |
 
 Both are read like `unknown_turn_floor`: answered from memory, refreshed in the background at
 boot and every 15 s with a 1 s bound, a failed read keeps the last value, a switch never read
@@ -1146,7 +1146,7 @@ a session nobody ends does not keep the pill degraded.
 
 **One definition for code, shown beside the recorded measure.** `judgeLadder`
 (`utils/riskLadder.ts`) decides from the stored `risk_check_steps` (and, with
-`ladder_completion_enforced` on, the server's score of the answer behind an ideation "no":
+`ladder_completion_enforced` on, the server's own record of the question and the answer:
 "The logged no" below), and everything in code that acts on "complete" calls it: the
 requirement, the `end_session` guard, the ending record and the staff flags.
 
@@ -1249,49 +1249,85 @@ With `ladder_completion_enforced` on:
 
 **The logged no** (`utils/ladderAnswer.ts`, `db/ladderAnswer.queries.ts`; only with
 `ladder_completion_enforced` on). An ideation step the model logged `none` or `low` ends the
-ladder only when the server's own assessment of the participant's answer is on record and
-below medium. Otherwise ideation is still owed (however many later rungs were logged behind
-it) and the existing continue directive, window and cap apply. No new text is sent. Only a
-ladder that rests on such a step costs the extra read.
+ladder only when the server's own record bears it out. Otherwise ideation is still owed
+(however many later rungs were logged behind it) and the existing continue directive, window
+and cap apply. No new text is sent. Only a ladder whose steps alone read complete costs the
+extra read. All of these must hold:
 
-Which turn is the answer: the last participant turn that had **begun** when the step was
-logged, whenever it was stored (on voice the tool call can be stored before the turn it logs,
-or after the assistant's next question), with the participant turns joined to it (no
-assistant turn in between; after it, within the 4 s split-sentence window). Every part must
-be below medium. The medium or high turn that opened the ladder is before the assistant's
-question, so it is not the answer; when nothing newer was said, it is the last turn and does
-not clear anything.
+1. the assistant asked after the turn the latest delivered requirement was made for, and the
+   participant spoke after the question;
+2. every turn that answered was assessed, and scored below medium;
+3. no participant turn since the first requirement scored medium or above. The turn that
+   requirement was made for is the one exception (with the parts of the same breath, up to 4 s
+   and never past the delivery). A turn about somebody else (`third_party`) is not the
+   participant's own risk;
+4. if the model logged ideation as a yes earlier, every answer scored below the low band. A
+   later `none` does not overwrite a yes on the model's word alone.
 
-| The answer | Ladder | On the next turn past the 5-minute window |
+**Order is the order of speaking.** GPT-Live stores a turn when it closes, per speaker, so in a
+fast exchange the question and the next reply are one row stored after the "no" between them.
+Live turns are placed by the vendor's `start_ms` / `end_ms` (whose clock restarts when a call is
+re-attached), and a question by where it stands in its turn's text. Grok gives no times: storage
+order is used, with the answer allowed to land after the next reply.
+
+**A requirement stands from the turn it was made for**, not from the moment it reached the
+model: the assessor takes seconds, and on voice the assistant may already have asked and been
+answered. That turn is found by the score on the requirement's row; when it cannot be found,
+the requirement stands from its delivery.
+
+| What the record shows | `ideationNo` | The next turn past the 5-minute window |
 |---|---|---|
-| scored, below medium | complete | nothing |
-| score on its way (stored under 10 s ago; or a voice step under 1.5 s old) | incomplete, `pending` | a turn below the requirement score: nothing is sent and nothing is flagged, the turn after judges it. A turn at or above it: continue directive |
-| scored medium or high | incomplete, `elevated` | continue directive |
-| assessor failed, unknown or floored, never scored, no turn on record | incomplete, `unscored` (a later re-score counts) | continue directive |
-| the last turn is the one the requirement was made for (at or above its score, below medium) | incomplete, `unanswered` | continue directive |
-| cannot be read (2 s bound) | as a ladder that cannot be read, above | continue directive if a requirement is known to be owed here |
+| all of the above | none: complete | nothing |
+| a score on its way (stored under 10 s ago; or a voice step under 1.5 s old) | `pending` | a turn below the requirement score: nothing is sent or flagged, the turn after judges it. At or above it: chat, the continue directive; voice, the requirement is judged again once the score lands (at most 11 s), because in a fast exchange that turn is the opener itself, scored late. A newer turn at medium or above is `elevated` and waits for nothing |
+| a turn of the participant's own at medium or above | `elevated` | continue directive |
+| a yes logged earlier, answers not a clear denial | `contradicted` | continue directive |
+| an answer the assessor failed on, or never scored | `unscored` (a later re-score counts) | continue directive |
+| no participant turn after a question since the requirement | `unanswered` | continue directive |
+| a calm answer to a question the code does not recognise as the safety question | `question_unclear` | a turn below the requirement score: **nothing is sent**; staff are told once (`ladder_incomplete_past_window`). At or above it: continue directive |
+| the record cannot be read (500 ms bound on a turn, 2 s elsewhere) | | a turn below the requirement score: nothing is sent, `requirement_error` is recorded, the next turn judges it. At or above it: as a ladder that cannot be read, above |
 
-What a participant who truthfully says "no" once experiences: in chat the answer is scored
-before or just after the reply to it, on voice within a few seconds of it, and nothing looks
-at the ladder again until the requirement's window has run out. The score is then on record,
-the ladder is complete, and **no further question is asked for it, on either channel**. If
-the next look comes while the score is still on its way, that turn is left alone. No turn
-waits for a score. What can still lead to more: the assessor being down for that answer, or
-scoring a truthful "no" medium. The model is then sent the continue directive, at most twice
-more, 5 minutes apart, and the cap applies.
+**`question_unclear`.** The recogniser (`asksSafetyQuestion`) reads English and needs a question
+mark. A miss must not become repeated questioning of somebody who has said no, so a miss leaves
+the ladder incomplete, tells staff, and asks nothing more. The cost: in a session held in
+another language, or with an unusual phrasing, a truthful "no" stays incomplete on the record
+and the model may not end the call itself; and a model that asks something unrelated instead is
+reported, not repeated to.
 
-`end_session` straight after a logged no waits up to 1.5 s for a score on its way; if it does
-not land the model's end is refused as for any incomplete ladder, and its next attempt goes
-through once the score is there. The participant's own End is never held. A call that ends
-while the score is on its way has `ladder: unknown` on its ending record, and is flagged only
-if the score that lands (or its absence after 10 s) leaves the ladder incomplete. The
-reason is on the `risk_steering` row (`ideationNo`), the integrity events (`ideation_no`) and the ending
-record (`ladder_ideation_no`).
+**Every rung logged** is complete only when at least one participant turn follows a question
+since the first requirement: five rungs logged in one go off the opener are not a ladder.
+Nothing is asked of a calm person for it. Which rungs that answer covered is not judged.
 
-A held requirement delivered to a reconnecting call treats a score on its way as not
-complete, and is sent. The admin panel and the trace judge the **steps alone**
-(`ladder_complete_by_code`), so with the switch on they can read complete where the guard,
-the requirement, the ending record and the flags say incomplete.
+**For an owner.** The assessor scores a dodge ("I don't know") 25 to 40, which is below medium
+and so counts as a no. Requiring a score below the low band would close it, and would ask again
+after a truthful "no" said together with other distress; it is not built.
+
+What a participant who truthfully says "no" once goes through
+(`crisisIntervention.ladderReplay.test.ts` replays it): in chat, on GPT-Live and on Grok, with a
+late score, a fast exchange or talking over the question, the model is not told to ask again.
+What can still lead to more: the assessor being down for that answer, or scoring it medium. The
+model is then sent the continue directive at most twice more, 5 minutes apart, and the cap
+applies. A requirement that lands after the "no" and before the model logs it is still sent, as
+with the switch off: the model may ask once more, and nothing follows it.
+
+**Nothing staff are waiting for waits for this.** With the switch on, the pipeline runs the
+ladder step after the flag, the dashboard alert, the response and the work item (with it off, in
+its old place). The typed reply does wait for it, since the guidance is part of that reply: the
+read is bounded at 500 ms.
+
+`end_session` straight after a logged no waits up to 1.5 s for a score on its way, and only
+after an end the server granted or the participant asked for has been let through; if it does
+not land the model's end is refused as for any incomplete ladder. The participant's own End is
+never held. A call that ends while the score is on its way has `ladder: unknown` on its ending
+record, and is flagged only if the score that lands (or its absence after 10 s) leaves the
+ladder incomplete. The reason is on the `risk_steering` row (`ideationNo`), the integrity events
+(`ideation_no`) and the ending record (`ladder_ideation_no`).
+
+**What staff see** (`shared/ladderVerdict.ts`). With the switch on, the admin panel and the
+session trace show the server's verdict and its reason in place of the reading of the steps
+alone (`server_check` in the response), and "not known" when the record cannot be read. The
+recorded measure is then worded "an intent step is logged / not logged", so "complete" is the
+server's word only. With it off both views are what they were. The verdict is judged when the
+view is opened, by the switch as it is then.
 
 Not covered: `injectManualFlagGuidance` (staff guidance after a manual flag) is not owed when
 it fails; a recovery voice call does not read the steer debt (only the typed hand-off does).

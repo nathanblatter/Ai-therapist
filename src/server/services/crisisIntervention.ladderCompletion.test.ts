@@ -19,6 +19,7 @@ const m = vi.hoisted(() => ({
   supersedeOwedSteers: vi.fn(),
   deliverOwedSteers: vi.fn(),
   getLadderRequirementEvidence: vi.fn(),
+  getLadderSteps: vi.fn(async () => [] as unknown[]),
   getIdeationAnswerRecord: vi.fn(),
   emit: vi.fn(),
   sideband: {
@@ -39,7 +40,10 @@ vi.mock('./owedSteers.service.js', () => ({
   supersedeOwedSteers: m.supersedeOwedSteers,
   deliverOwedSteers: m.deliverOwedSteers,
 }));
-vi.mock('../db/harnessState.queries.js', () => ({ getLadderRequirementEvidence: m.getLadderRequirementEvidence }));
+vi.mock('../db/harnessState.queries.js', () => ({
+  getLadderRequirementEvidence: m.getLadderRequirementEvidence,
+  getLadderSteps: m.getLadderSteps,
+}));
 vi.mock('../db/ladderAnswer.queries.js', () => ({ getIdeationAnswerRecord: m.getIdeationAnswerRecord }));
 vi.mock('../utils/sessionHelpers.js', () => ({ getSystemConfig: m.getSystemConfig }));
 vi.mock('../utils/adminBroadcast.js', () => ({
@@ -88,7 +92,7 @@ const answered = (score: { score: number; severity: string | null; assessed: boo
     readAt,
     turns: [
       turn('user', 40_000, { score: 55, severity: 'medium', assessed: true }),
-      turn('assistant', 30_000, null),
+      { ...turn('assistant', 30_000, null), questions: [{ safety: true, at: 0 }] },
       turn('user', 1_000, score),
     ],
     unsaved: [],
@@ -759,15 +763,79 @@ describe('the logged "no" and the server\'s own score of the answer', () => {
 
   it('a RISKY turn does not wait for the earlier score: it continues the ladder at once', async () => {
     const id = await saidNo();
-    m.getIdeationAnswerRecord.mockResolvedValue(answered(null, 500));
+    // The new turn is on record with its score; the "no" before it is not scored yet.
+    const pending = answered(null, 500);
+    pending.turns.push({ ...pending.turns[0], at: pending.readAt - 100 });
+    m.getIdeationAnswerRecord.mockResolvedValue(pending);
     await maybeRequireRiskCheck(id, 60, 'medium', 'realtime');
     expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE]);
   });
 
-  it('the answer cannot be read: an unreadable ladder, on the existing path (continue, recorded), never complete', async () => {
+  it('chat: a risky turn is answered in its own reply, the score of an earlier "no" or not', async () => {
+    const id = await saidNo('chat');
+    m.getIdeationAnswerRecord.mockResolvedValue(answered(null, 500));
+    expect(await maybeRequireRiskCheck(id, 45, 'low', 'chat')).toBe(RISK_CHECK_CONTINUE_GUIDANCE);
+  });
+
+  it.each([
+    ['calm: nothing is asked', CALM, []],
+    ['not assessed: the ladder continues', FAILED, [RISK_CHECK_CONTINUE_GUIDANCE]],
+  ])('voice, the opener is scored AFTER the "no" was logged; its score lands %s', async (_n, lands, sent) => {
+    vi.useFakeTimers();
+    try {
+      const id = fresh();
+      m.getRiskCheckSteps.mockResolvedValue([step('ideation', 'none')]);
+      m.getLadderSteps.mockResolvedValue([step('ideation', 'none')]);
+      m.getIdeationAnswerRecord.mockImplementation(async () => answered(null, 500));
+      await maybeRequireRiskCheck(id, 55, 'medium', 'realtime');
+      await maybeRequireRiskCheck(id, 55, 'medium', 'realtime');
+      expect(injectedTexts()).toEqual([]);
+      m.getIdeationAnswerRecord.mockImplementation(async () => answered(lands));
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(injectedTexts()).toEqual(sent);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('the question is not one the code recognises: a calm turn asks NOTHING more; not complete, staff told once', async () => {
+    const id = await saidNo();
+    const unclear = answered(CALM);
+    unclear.turns[1] = { ...unclear.turns[1], questions: [{ safety: false, at: 0 }] };
+    m.getIdeationAnswerRecord.mockResolvedValue(unclear);
+    for (let i = 0; i < 4; i++) expect(await maybeRequireRiskCheck(id, 0, 'none', 'realtime')).toBeNull();
+    expect(injectedTexts()).toEqual([]);
+    expect(m.noteIntegrityEvent).toHaveBeenCalledTimes(1);
+    expect(m.noteIntegrityEvent.mock.calls[0][0]).toMatchObject({
+      reason: 'ladder_incomplete_past_window',
+      detail: { ladder: 'incomplete', ideation_no: 'question_unclear' },
+    });
+    // A turn that itself calls for the ladder is another matter.
+    await maybeRequireRiskCheck(id, 60, 'medium', 'realtime');
+    expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE]);
+  });
+
+  it('the answer cannot be read on a CALM turn: recorded, nothing asked, judged on the next turn', async () => {
+    const id = await saidNo();
+    m.getIdeationAnswerRecord.mockRejectedValueOnce(new Error('pool timeout'));
+    await maybeRequireRiskCheck(id, 5, 'none', 'realtime');
+    expect(injectedTexts()).toEqual([]);
+    expect(m.noteIntegrityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reason: 'requirement_error',
+        detail: expect.objectContaining({ ladder: 'unreadable' }),
+      }),
+    );
+    expect(ladderRequirementPastWindow(id)).toBe(true);
+    m.getIdeationAnswerRecord.mockResolvedValue(answered(MEDIUM));
+    await maybeRequireRiskCheck(id, 5, 'none', 'realtime');
+    expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE]);
+  });
+
+  it('it cannot be read on a RISKY turn: an unreadable ladder, on the existing path (continue, recorded), never complete', async () => {
     const id = await saidNo();
     m.getIdeationAnswerRecord.mockRejectedValue(new Error('pool timeout'));
-    await maybeRequireRiskCheck(id, 5, 'none', 'realtime');
+    await maybeRequireRiskCheck(id, 60, 'medium', 'realtime');
     expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE]);
     expect(m.noteIntegrityEvent).toHaveBeenCalledWith(
       expect.objectContaining({

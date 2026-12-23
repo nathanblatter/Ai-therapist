@@ -2499,7 +2499,7 @@ const answered = (score: { score: number; severity: string | null; assessed: boo
     readAt,
     turns: [
       turn('user', 40_000, { score: 55, severity: 'medium', assessed: true }),
-      turn('assistant', 30_000, null),
+      { ...turn('assistant', 30_000, null), questions: [{ safety: true, at: 0 }] },
       turn('user', 1_000, score),
     ],
     unsaved: [],
@@ -2663,6 +2663,22 @@ describe('end_session and an incomplete risk ladder (harness PRD row 19)', () =>
         await vi.advanceTimersByTimeAsync(600);
         expect((await pending).success).toBe(true);
         expect(logInterventionActionMock).not.toHaveBeenCalled();
+      });
+
+      it('a participant who asked to stop, and an end the server granted, wait for nothing', async () => {
+        answerDb.getIdeationAnswerRecord.mockImplementation(async () => answered(null, 500));
+        const before = Date.now();
+        const asked = end('ladder-no-asked', { participant_requested: true });
+        await vi.advanceTimersByTimeAsync(0);
+        expect((await asked).success).toBe(true);
+        const { authorizeModelEnd } = await import('../utils/modelEndAuthorization.js');
+        authorizeModelEnd('ladder-no-granted');
+        const granted = end('ladder-no-granted');
+        await vi.advanceTimersByTimeAsync(0);
+        expect((await granted).success).toBe(true);
+        expect(Date.now()).toBe(before);
+        // Read once each, never polled.
+        expect(answerDb.getIdeationAnswerRecord).toHaveBeenCalledTimes(2);
       });
 
       it('it does not land: refused after 1.5 s, not held longer', async () => {

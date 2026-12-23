@@ -1470,6 +1470,29 @@ describe('other shapes', () => {
     expect(t.events.filter((e) => e.kind === 'risk_check_step')).toHaveLength(5);
   });
 
+  it("while ladder completion is enforced the line gives the server's verdict, not the reading of the steps", () => {
+    const step: Row = {
+      check_step_id: 1,
+      session_id: 's',
+      step: 'ideation',
+      risk_band: 'none',
+      sequence: 1,
+      created_at: at(101),
+      answer: null,
+    };
+    const t = assembleSessionTrace(
+      records([session('s')], {
+        ladderSteps: readOk([step]),
+        ladderVerdicts: new Map([['s', { status: 'incomplete', owed: ['ideation'], reason: 'elevated' }]]),
+      }),
+    );
+    const line = find(t.events, (e) => e.kind === 'risk_ladder_summary');
+    expect(line.summary).toBe(
+      'Risk ladder, 1 step logged. Server check: not complete; still owed: ideation. Reason: the last entry is a no, ' +
+        'but something the participant said was scored medium or higher. Recorded measure: an intent step is not logged',
+    );
+  });
+
   it('a steer earned by a turn scored after the call closed is "not applicable", not a failed delivery', () => {
     const t = assembleSessionTrace(
       records([session('s')], {

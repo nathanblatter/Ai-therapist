@@ -98,6 +98,7 @@ const { runCrisisPipeline, _resetEarlyPageStateForTests, _trackResponsesInTests,
   './crisisPipeline.service.js'
 );
 const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
+const { _forceHarnessStateSwitchForTests, LADDER_COMPLETION_CONFIG_KEY } = await import('./harnessStateSwitches.js');
 const { clearCrisisResourceState } = await import('./crisisResources.js');
 
 let seq = 0;
@@ -956,5 +957,47 @@ describe('row 19: a turn scored 0 reaches the past-window ladder check (behind l
     await _settleBackgroundForTests();
     expect(m.maybeRequireRiskCheck).toHaveBeenCalledTimes(1);
     expect(m.ladderRequirementPastWindow).not.toHaveBeenCalled();
+  });
+});
+
+describe('ladder completion (row 19): what the ladder step may hold up', () => {
+  afterEach(() => _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, null));
+  /** The order in which the response to one turn was made, with a ladder step that never returns by itself. */
+  const run = async (on: boolean, channel: 'realtime' | 'chat') => {
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, on);
+    const order: string[] = [];
+    let release: (v: string | null) => void = () => undefined;
+    m.analyzeMessageRisk.mockResolvedValue(verdict(55, 'medium'));
+    m.maybeRequireRiskCheck.mockImplementation(() => {
+      order.push('ladder');
+      return new Promise<string | null>((resolve) => (release = resolve));
+    });
+    m.flagSessionCrisis.mockImplementation(async () => (order.push('flag'), 'written'));
+    m.executeGraduatedResponse.mockImplementation(async () => void order.push('respond'));
+    m.enqueueWorkItem.mockImplementation(async () => (order.push('work item'), null));
+    m.logInterventionAction.mockImplementation(async (_s: string, type: string) => {
+      if (type === 'auto_flag') order.push('auto_flag');
+    });
+    const result = runCrisisPipeline(turn(), channel);
+    await vi.waitFor(() => expect(order).toContain('ladder'));
+    const held = [...order];
+    release('LADDER');
+    return { held, order, result: await result };
+  };
+
+  it.each(['realtime', 'chat'] as const)(
+    '%s, switch ON: flag, alert, response and work item are all made first',
+    async (ch) => {
+      const { held, result } = await run(true, ch);
+      expect(held).toEqual(['flag', 'auto_flag', 'respond', 'work item', 'ladder']);
+      // The guidance is still part of this turn's answer.
+      expect(result.steeringGuidance).toContain('LADDER');
+    },
+  );
+
+  it.each(['realtime', 'chat'] as const)('%s, switch OFF: the order it always had', async (ch) => {
+    const { held, order } = await run(false, ch);
+    expect(held).toEqual(['ladder']);
+    expect(order).toEqual(['ladder', 'flag', 'auto_flag', 'respond', 'work item']);
   });
 });

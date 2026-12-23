@@ -1769,13 +1769,20 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       s: string,
       role: 'user' | 'assistant',
       secondsAgo: number,
-      opts: { type?: string; metadata?: Record<string, unknown> } = {},
+      opts: { type?: string; metadata?: Record<string, unknown>; content?: string } = {},
     ): Promise<number> => {
       const r = await q(
         `INSERT INTO messages (session_id, role, message_type, content, metadata, created_at)
-         VALUES ($1, $2, $3, 'words', $4::jsonb, now() - make_interval(secs => $5::double precision))
+         VALUES ($1, $2, $3, $6, $4::jsonb, now() - make_interval(secs => $5::double precision))
          RETURNING message_id`,
-        [s, role, opts.type ?? 'text', opts.metadata ? JSON.stringify(opts.metadata) : null, secondsAgo],
+        [
+          s,
+          role,
+          opts.type ?? 'text',
+          opts.metadata ? JSON.stringify(opts.metadata) : null,
+          secondsAgo,
+          opts.content ?? (role === 'assistant' ? 'Are you having thoughts of suicide?' : 'words'),
+        ],
       );
       return Number(r.rows[0].message_id);
     };
@@ -1864,16 +1871,59 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(await verdict(s)).toBe('elevated');
     });
 
-    it('the requirement that reached the model is read with the score that triggers one', async () => {
+    const required = (s: string, secondsAgo: number, details: Record<string, unknown>) =>
+      q(
+        `INSERT INTO intervention_actions (session_id, action_type, action_details, performed_by, performed_at)
+         VALUES ($1, 'risk_steering', $2::jsonb, 'system', now() - make_interval(secs => $3::double precision))`,
+        [s, JSON.stringify({ trigger: 'risk_check_required', threshold: 40, ...details }), secondsAgo],
+      );
+
+    it('the requirement that reached the model is read with the turn it was made for', async () => {
       const s = await session();
       await score(s, await said(s, 'user', 10), 45, 'low');
-      await q(
-        `INSERT INTO intervention_actions (session_id, action_type, action_details, performed_by, performed_at)
-         VALUES ($1, 'risk_steering', $2::jsonb, 'system', now() - interval '8 seconds')`,
-        [s, JSON.stringify({ trigger: 'risk_check_required', delivered: true, riskScore: 45, threshold: 40 })],
-      );
+      await required(s, 8, { delivered: true, riskScore: 45 });
       await logNo(s, 5);
       expect(await verdict(s)).toBe('unanswered');
+      expect((await getIdeationAnswerRecord(s))!.requirements).toMatchObject([{ score: 45 }]);
+    });
+
+    it('a requirement that was held is dated when it was made; one that never arrived is not read', async () => {
+      const s = await session();
+      await required(s, 30, { delivered: true, riskScore: 55, heldForMs: 20_000 });
+      await required(s, 25, { delivered: false, riskScore: 60 });
+      await logNo(s, 5);
+      const { requirements } = (await getIdeationAnswerRecord(s))!;
+      expect(requirements).toHaveLength(1);
+      expect(requirements[0].at - requirements[0].madeAt!).toBe(20_000);
+    });
+
+    it('a fast exchange on GPT-Live: the question and the reply are one row, stored after the "no"', async () => {
+      const s = await session();
+      const live = (start: number, end: number) => ({ channel: 'live', start_ms: start, end_ms: end });
+      await score(s, await said(s, 'user', 60, { type: 'voice', metadata: live(0, 3000) }), 55, 'medium');
+      await required(s, 58, { delivered: true, riskScore: 55 });
+      await score(s, await said(s, 'user', 51.6, { type: 'voice', metadata: live(11_000, 11_400) }), 4, null);
+      await said(s, 'assistant', 45, {
+        type: 'response',
+        metadata: live(8000, 18_000),
+        content:
+          'Are you having thoughts of suicide? Thank you for telling me. Shall we go on with what you were saying?',
+      });
+      await logNo(s, 44);
+      expect(await verdict(s)).toBe('confirmed');
+    });
+
+    it('a disclosure a while before the "no", or after it, counts; one about somebody else does not', async () => {
+      const s = await session();
+      await score(s, await said(s, 'user', 900), 55, 'medium');
+      await required(s, 898, { delivered: true, riskScore: 55 });
+      await said(s, 'assistant', 890);
+      await score(s, await said(s, 'user', 880), 5, null);
+      await score(s, await said(s, 'user', 700), 90, 'high', 'scored', { third_party: true });
+      await logNo(s, 690);
+      expect(await verdict(s)).toBe('confirmed');
+      await score(s, await said(s, 'user', 10), 70, 'high');
+      expect(await verdict(s)).toBe('elevated');
     });
   });
 
