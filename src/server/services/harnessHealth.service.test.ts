@@ -225,6 +225,9 @@ describe('harness health snapshot', () => {
 });
 
 describe('safety switches reading (wave 3)', () => {
+  // On, so the pill says nothing about it here (its own suite is at the end).
+  beforeEach(() => vi.stubEnv('REFUSE_UNTIL_SWITCHES_READ', 'true'));
+  afterEach(() => vi.unstubAllEnvs());
   it('ok when every switch was read; degraded, naming the switches and since when, once a value is past its maximum age; ok again on recovery; one alert', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-22T10:00:00.000Z'));
@@ -711,5 +714,25 @@ describe('boot readiness on the Safety switches pill (staff only; the public che
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('REFUSE_UNTIL_SWITCHES_READ on the Safety switches pill (ai-therapist-504)', () => {
+  beforeEach(() => vi.useFakeTimers({ now: new Date('2026-12-22T10:00:00.000Z') }));
+  afterEach(() => vi.unstubAllEnvs());
+  const withRow = (enabled: boolean) =>
+    switchesRead(vi.fn(async () => new Map<string, unknown>([['unknown_turn_floor', { enabled }]])));
+
+  it('off while a switch is on: said in the detail, the status unchanged', async () => {
+    await withRow(true);
+    expect(await reading('safety_switches')).toMatchObject({ status: 'ok', detail: 'refuse_until_read_off' });
+  });
+
+  it('off with every switch off, or on: nothing is said', async () => {
+    await withRow(false);
+    expect((await reading('safety_switches')).detail).toBeNull();
+    await withRow(true);
+    vi.stubEnv('REFUSE_UNTIL_SWITCHES_READ', 'true');
+    expect((await reading('safety_switches')).detail).toBeNull();
   });
 });

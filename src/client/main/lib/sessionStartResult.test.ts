@@ -31,6 +31,13 @@ describe('classifySessionStartRefusal', () => {
     expect(classifySessionStartRefusal(503, null)).toBeNull();
   });
 
+  it('a server that cannot start any session is a refusal when it says so in its own words, which the page shows', () => {
+    expect(classifySessionStartRefusal(503, { error: 'database_unavailable', message: 'call 988' })).toBe(
+      'provider_unavailable',
+    );
+    expect(classifySessionStartRefusal(503, { error: 'database_unavailable' })).toBeNull();
+  });
+
   it('returns null for statuses that are transport failures, not refusals', () => {
     // 503 monitoring_unavailable and 500s throw in the caller instead; the
     // recovery path treats a throw as an immediate failover too.

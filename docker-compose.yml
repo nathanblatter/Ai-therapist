@@ -28,6 +28,8 @@ services:
       # of running with every gate off. Both replicas of a blue-green swap share
       # the file. Fixed here (compose precedence) so the .env cannot move it.
       SAFETY_SWITCH_STATE_FILE: /var/lib/ai-therapist/safety-switches/safety-switches.json
+      # true = refuse participants until the safety switches are known (.env.example).
+      REFUSE_UNTIL_SWITCHES_READ: ${REFUSE_UNTIL_SWITCHES_READ:-}
       SESSION_SECRET: ${SESSION_SECRET}
       CORS_ORIGIN: https://ai-therapist.nathanblatter.com
       # Sign-in through Squawk (auth-service-33). All five unset => legacy

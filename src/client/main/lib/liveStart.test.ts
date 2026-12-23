@@ -110,6 +110,10 @@ describe('requestLiveSession', () => {
       refusal: 'quiet_hours',
       body: { error: 'quiet_hours', quietHours: { startHour: 22, endHour: 6 } },
     });
+    // The crisis line is in the server's own words (App.tsx shows body.message).
+    const body = { error: 'database_unavailable', message: 'call 988' };
+    reply(503, body);
+    expect(await ask()).toEqual({ kind: 'refused', refusal: 'provider_unavailable', body });
   });
 
   it('an unrecognised failure is a session-request failure', async () => {
