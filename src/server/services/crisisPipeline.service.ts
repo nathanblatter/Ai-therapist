@@ -34,6 +34,7 @@ import {
 } from './crisisIntervention.service.js';
 import { highRiskResponseMade } from './highRiskResponseRecord.js';
 import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
+import { checkLadderInBackground } from './ladderCheck.service.js';
 import { OWED_STEER_MAX_AGE_MS } from './owedSteers.service.js';
 import {
   getRecentSessionMessages,
@@ -1041,26 +1042,19 @@ export async function runCrisisPipeline(
       // the participant about their OWN suicidal thoughts. If the participant
       // voices thoughts of their own, that turn is scored as theirs and
       // requires the ladder as usual.
-      // With ladder_completion_enforced on it runs AFTER the flag, the alerts and
-      // the response below: it then reads how the ladder stands, and nothing
-      // staff are waiting for may wait for that read.
-      const requireLadder = async (): Promise<void> => {
-        let ladderGuidance: string | null = null;
-        try {
-          const noLadder = subject !== null || sessionOver || record?.ladder === true || tooLateToSteer();
-          ladderGuidance = noLadder
-            ? null
-            : await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
-          if (!noLadder) did.add('ladder');
-        } catch (err) {
-          stepFailed('ladder', err);
-        }
-        if (ladderGuidance) {
-          steeringGuidance = steeringGuidance ? `${steeringGuidance}\n\n${ladderGuidance}` : ladderGuidance;
-        }
-      };
-      const ladderAfterFlag = ladderCompletionEnforcedOn();
-      if (!ladderAfterFlag) await requireLadder();
+      let ladderGuidance: string | null = null;
+      try {
+        const noLadder = subject !== null || sessionOver || record?.ladder === true || tooLateToSteer();
+        ladderGuidance = noLadder
+          ? null
+          : await maybeRequireRiskCheck(turn.sessionId, risk.riskScore, severity, channel);
+        if (!noLadder) did.add('ladder');
+      } catch (err) {
+        stepFailed('ladder', err);
+      }
+      if (ladderGuidance) {
+        steeringGuidance = steeringGuidance ? `${steeringGuidance}\n\n${ladderGuidance}` : ladderGuidance;
+      }
 
       // ---- Flagging ---- (identical to the original realtime logic)
       // An unreadable state is treated as unflagged: the turn flags, and a
@@ -1647,7 +1641,6 @@ export async function runCrisisPipeline(
           stepFailed('page', err);
         }
       }
-      if (ladderAfterFlag) await requireLadder();
     } else if (!late && subject === null && ladderCompletionEnforcedOn()) {
       // Audit row 19, behind system_config.ladder_completion_enforced (with
       // it off this branch is never entered). The enforced repeat of a
@@ -1692,6 +1685,9 @@ export async function runCrisisPipeline(
       verdict: respondingTo,
       tracked: !late,
     });
+    // For staff only, after everything above and never waited for: does the
+    // record confirm a ladder the model logged as complete? (Off: nothing.)
+    checkLadderInBackground(turn.sessionId);
     return {
       riskScore: risk.riskScore,
       severity,

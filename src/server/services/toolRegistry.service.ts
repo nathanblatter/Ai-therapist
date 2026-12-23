@@ -347,9 +347,7 @@ export class ToolRegistry {
    * ladder_completion_enforced, services/harnessStateSwitches.ts, off by
    * default and answered from memory). With it on, a session in which the
    * crisis pipeline's ladder requirement REACHED the model and whose ladder is
-   * not complete on record (utils/riskLadder.ts; a "no" the model logged at
-   * ideation needs the server's own score of the answer, waited for briefly
-   * when it is on its way) is guarded too, whether or
+   * not complete on record (utils/riskLadder.ts) is guarded too, whether or
    * not it is crisis-flagged: the same grants, the same participant-request
    * rule and the same refusal apply (basis `ladder_incomplete`). Only a
    * requirement recorded as DELIVERED to the model counts: one that never
@@ -428,18 +426,13 @@ export class ToolRegistry {
     // The ladder: only with its switch on, and only where the guard does not
     // already apply.
     let ladderNext: string | null = null;
-    /** Set while a "no" logged a moment ago has its score still on the way. */
-    let ladderWait: (() => Promise<boolean>) | null = null;
     if (basis === null && ladderCompletionEnforcedOn()) {
       try {
-        const { readLadderState, ladderOwed, awaitIdeationAnswer } = await import('./riskLadderState.service.js');
+        const { readLadderState, ladderOwed } = await import('./riskLadderState.service.js');
         const ladder = await withReadDeadline(readLadderState(sessionId), 'end_session ladder state');
         if (ladderOwed(ladder)) {
           basis = 'ladder_incomplete';
           ladderNext = ladder.judgement.next;
-          if (ladder.judgement.ideationNo === 'pending') {
-            ladderWait = async () => !ladderOwed(await awaitIdeationAnswer(sessionId, ladder));
-          }
         }
       } catch (err) {
         // The ladder cannot be read. That refuses the end ONLY when this
@@ -506,10 +499,6 @@ export class ToolRegistry {
         return null;
       }
     }
-    // A short wait for the score, so a calm person's goodbye is not refused
-    // over a race. Only here: an end the server granted, or one the participant
-    // asked for, waits for nothing.
-    if (ladderWait !== null && (await ladderWait())) return null;
 
     console.warn(
       `[end_session] REFUSED model-initiated end for crisis-flagged session ${sessionId.substring(0, 12)}… ` +

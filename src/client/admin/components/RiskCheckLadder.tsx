@@ -15,7 +15,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { getJson } from '../../shared/http';
 import { ChevronDown, ChevronRight, CheckSquare } from 'react-feather';
 import { RawDerivedWithheldNote } from './RedactionWithheld';
-import { ladderVerdictText, type LadderVerdict } from '../../../shared/ladderVerdict';
+import { ladderCheckLine, type LadderCheck } from '../../../shared/ladderCheck';
 import type { RedactionWithheldMarker } from '../../../shared/researcherRedactionGate';
 
 export type RiskBand = 'none' | 'low' | 'moderate' | 'high' | 'imminent';
@@ -42,9 +42,9 @@ export interface Ladder {
   /** A separate reading beside `completed`: complete as code judges it. */
   ladder_complete_by_code?: boolean;
   ladder_owed_rungs?: string[];
-  /** Sent only while the server enforces completion: its own verdict, which
-   *  replaces the reading by code above. */
-  server_check?: LadderVerdict;
+  /** Sent for a ladder logged as complete, while completion is enforced: does
+   *  the record of the conversation confirm it? */
+  server_check?: LadderCheck;
   started_at: string | null;
   last_step_at: string | null;
 }
@@ -108,19 +108,10 @@ function LadderTrack({ steps }: { steps: LadderStep[] }) {
 }
 
 /** What the two completion readings say, and what each means. Pure. */
-export function ladderReadings(
-  ladder: Pick<Ladder, 'completed' | 'ladder_complete_by_code' | 'ladder_owed_rungs' | 'server_check'>,
-): {
+export function ladderReadings(ladder: Pick<Ladder, 'completed' | 'ladder_complete_by_code' | 'ladder_owed_rungs'>): {
   recorded: string;
   byCode: string | null;
 } {
-  // While completion is enforced the word "complete" is the server's alone.
-  if (ladder.server_check) {
-    return {
-      recorded: `Recorded measure: an intent step is ${ladder.completed ? 'logged' : 'not logged'}`,
-      byCode: ladderVerdictText(ladder.server_check, (r) => STEP_LABEL[r] ?? r),
-    };
-  }
   const recorded = `Recorded measure (an intent step is logged): ${ladder.completed ? 'completed' : 'not completed'}`;
   if (typeof ladder.ladder_complete_by_code !== 'boolean') return { recorded, byCode: null };
   const owed = (ladder.ladder_owed_rungs ?? []).map((r) => STEP_LABEL[r] ?? r);
@@ -141,16 +132,9 @@ function LadderReadings({ ladder }: { ladder: Ladder }) {
     <div className="text-xs text-gray-600 flex flex-wrap gap-x-4 gap-y-1">
       <span>{recorded}</span>
       {byCode && <span>{byCode}</span>}
+      {ladder.server_check && <span className="font-medium">{ladderCheckLine(ladder.server_check)}</span>}
     </div>
   );
-}
-
-/** How far the ladder got, for the header line. Pure. */
-export function ladderDepth(ladder: Pick<Ladder, 'completed' | 'furthest_step' | 'server_check'>): string {
-  const claims = ladder.completed && (!ladder.server_check || ladder.server_check.status === 'complete');
-  return claims
-    ? 'ladder completed through intent'
-    : `reached ${STEP_LABEL[ladder.furthest_step ?? ''] ?? 'no core rung'}`;
 }
 
 function LadderBody({ ladder, onViewSession }: { ladder: Ladder; onViewSession?: (id: string) => void }) {
@@ -161,7 +145,11 @@ function LadderBody({ ladder, onViewSession }: { ladder: Ladder; onViewSession?:
         <span className={`px-2 py-0.5 rounded text-xs font-semibold ${bandClass(ladder.resolved_band)}`}>
           resolved: {ladder.resolved_band ?? 'unrated'}
         </span>
-        <span className="text-xs text-gray-500">{ladderDepth(ladder)}</span>
+        <span className="text-xs text-gray-500">
+          {ladder.completed
+            ? 'ladder completed through intent'
+            : `reached ${STEP_LABEL[ladder.furthest_step ?? ''] ?? 'no core rung'}`}
+        </span>
         {protective.length > 0 && (
           <span className="text-xs text-gray-500">
             {protective.length} protective-factor note{protective.length === 1 ? '' : 's'}

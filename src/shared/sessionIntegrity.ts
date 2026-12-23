@@ -109,7 +109,9 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 required ladder was left incomplete (reason:
  *                                 ladder_incomplete_past_window,
  *                                 ladder_incomplete_after_cap,
- *                                 ladder_incomplete_at_end)
+ *                                 ladder_incomplete_at_end), or was logged as
+ *                                 complete and could not be confirmed (reason:
+ *                                 ladder_not_confirmed)
  *   vendor_cut_assistant_turn     the vendor's filter stopped an assistant
  *                                 reply (reason: content_filter_error,
  *                                 content_close)
@@ -278,6 +280,7 @@ const REASON_LABEL: Record<string, string> = {
   ladder_incomplete_after_cap:
     'the required ladder was still not complete after the model had been asked three times; it is not asked again',
   ladder_incomplete_at_end: 'the session ended with the required ladder not complete',
+  ladder_not_confirmed: "the ladder was logged as complete and the participant's answers on record do not confirm it",
   steer_never_injected: 'the call was owed a safety steer that never reached the model',
   unmonitored_gap: 'the call had a monitoring gap on record',
   steer_debt_unread: 'whether the call was owed a safety steer could not be read',
@@ -323,6 +326,8 @@ const REASON_LINE: Record<string, string> = {
     'Risk ladder not complete: still not complete after the model had been asked three times; it is not asked again',
   'risk_check_undelivered:ladder_incomplete_at_end':
     'Risk ladder not complete: the session ended with the required ladder not complete',
+  'risk_check_undelivered:ladder_not_confirmed':
+    "Risk ladder not confirmed: it was logged as complete, and the participant's answers on record do not confirm it",
   'pipeline_error_after_scoring:safety_steer_never_injected':
     'Safety steer never injected: a steer the crisis pipeline asked for never reached the model',
   'sideband_gap:unmonitored':
@@ -432,7 +437,7 @@ export const INTEGRITY_FLAG_DESCRIPTION: Record<IntegrityFlag, string> = {
     'At least one message has a redaction error, is still unredacted well after the session ended, or has a leak check awaiting review.',
   handoff_incomplete: 'A typed hand-off after a vendor cut was decided without a complete risk read of the call.',
   risk_check_undelivered:
-    'A risk-ladder requirement did not reach the model, or the required ladder was left incomplete (past its window, or when the session ended).',
+    'A risk-ladder requirement did not reach the model, or the required ladder was left incomplete (past its window, or when the session ended), or a ladder was logged as complete and could not be confirmed.',
   sideband_gap:
     'The server was detached from the call for longer than the vendor replays (speech in the gap is missing), or a session with risk on record was declared unmonitored.',
   pipeline_error:

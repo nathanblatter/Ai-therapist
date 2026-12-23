@@ -133,6 +133,11 @@ export const HARNESS_STATE_STATUSES = {
     alarming: true,
     line: 'This session ended with the structured risk check it required not complete. On-call NOT paged. Review the session.',
   },
+  ladder_not_confirmed: {
+    topic: 'ladder',
+    alarming: true,
+    line: 'The structured risk check was logged as complete, but the server could not confirm it. On-call NOT paged. Review the session.',
+  },
   // A safety alert of this session did not reach the participant's care team
   // (utils/adminBroadcast.ts): the caseload lookup kept failing, or the
   // session's owner never resolved. Sent to the researchers who hold the alert.

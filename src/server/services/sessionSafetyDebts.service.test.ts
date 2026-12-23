@@ -16,8 +16,8 @@ vi.mock('../db/harnessState.queries.js', () => ({
   getLadderRequirementEvidence: m.getLadderRequirementEvidence,
   getLadderSteps: m.getLadderSteps,
 }));
-const answerDb = vi.hoisted(() => ({ getIdeationAnswerRecord: vi.fn() }));
-vi.mock('../db/ladderAnswer.queries.js', () => answerDb);
+const recordDb = vi.hoisted(() => ({ getLadderRecord: vi.fn() }));
+vi.mock('../db/ladderAnswer.queries.js', () => recordDb);
 vi.mock('./owedSteers.service.js', () => ({ closeOwedSteersAtEnd: m.closeOwedSteersAtEnd }));
 vi.mock('../utils/adminBroadcast.js', () => ({
   broadcastAdminEventForSession: (...args: unknown[]) => {
@@ -33,31 +33,6 @@ import {
 } from './sessionSafetyDebts.service.js';
 import { _forceHarnessStateSwitchForTests, LADDER_COMPLETION_CONFIG_KEY } from './harnessStateSwitches.js';
 
-/** The conversation around a logged ideation "no" (utils/ladderAnswer): a medium
- *  opener, the assistant's question, and the participant's answer. */
-const answered = (score: { score: number; severity: string | null; assessed: boolean } | null, ageMs = 60_000) => {
-  const readAt = Date.now();
-  const loggedAt = readAt - ageMs;
-  const turn = (role: string, before: number, s: typeof score) => ({
-    role,
-    at: loggedAt - before,
-    voice: false,
-    spanMs: null,
-    score: s,
-  });
-  return {
-    loggedAt,
-    readAt,
-    turns: [
-      turn('user', 40_000, { score: 55, severity: 'medium', assessed: true }),
-      { ...turn('assistant', 30_000, null), questions: [{ safety: true, at: 0 }] },
-      turn('user', 1_000, score),
-    ],
-    unsaved: [],
-    requirements: [],
-  };
-};
-const CALM = { score: 5, severity: null, assessed: true };
 const rung = (step: string, risk_band = 'high') => ({ step, risk_band });
 const ALL = ['ideation', 'plan', 'means', 'timeframe', 'intent'].map((s) => rung(s));
 
@@ -219,58 +194,34 @@ describe('unknown is written as unknown, never left out', () => {
   });
 });
 
-describe('an ideation "no" at the end of the call (ladder_completion_enforced)', () => {
-  const MEDIUM = { score: 55, severity: 'medium', assessed: true };
+describe('a ladder logged as complete that the server cannot confirm (ladder_completion_enforced)', () => {
+  const NO_ANSWER = { firstLoggedAt: 0, lastLoggedAt: 0, readAt: 90_000, turns: [], requirements: [] };
   beforeEach(() => {
     m.getLadderRequirementEvidence.mockResolvedValue({ required: true, delivered: true });
     m.getLadderSteps.mockResolvedValue([rung('ideation', 'none')]);
+    recordDb.getLadderRecord.mockReset().mockResolvedValue(NO_ANSWER);
+  });
+  const COMPLETE = { ladder: 'complete', ladder_steps_logged: 1, ladder_basis: 'clear_at_ideation' };
+
+  it('on: the ladder reads complete as before, and the ending record adds what the check found', async () => {
     _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, true);
+    expect(await closeOutSafetyDebts('unconfirmed-on')).toEqual({ ...COMPLETE, ladder_server_check: 'no_answer' });
+    expect(m.insertIntegrityEventOnce.mock.calls.map((c) => c[0].reason)).toEqual(['ladder_not_confirmed']);
   });
 
-  it('borne out by the server: complete, nobody told', async () => {
-    answerDb.getIdeationAnswerRecord.mockImplementation(async () => answered(CALM));
-    expect(await closeOutSafetyDebts('no-calm')).toMatchObject({
-      ladder: 'complete',
-      ladder_basis: 'clear_at_ideation',
-    });
+  it('off: the ending record is what it was', async () => {
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, false);
+    expect(await closeOutSafetyDebts('unconfirmed-off')).toEqual(COMPLETE);
+    expect(recordDb.getLadderRecord).not.toHaveBeenCalled();
     expect(m.insertIntegrityEventOnce).not.toHaveBeenCalled();
   });
 
-  it('scored medium: recorded incomplete, with why, and flagged', async () => {
-    answerDb.getIdeationAnswerRecord.mockImplementation(async () => answered(MEDIUM));
-    expect(await closeOutSafetyDebts('no-medium')).toMatchObject({
-      ladder: 'incomplete',
-      ladder_next: 'ideation',
-      ladder_ideation_no: 'elevated',
-    });
-    expect(m.insertIntegrityEventOnce).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ['calm', CALM, 0],
-    ['medium', MEDIUM, 1],
-  ])(
-    'its score is still on the way: "unknown" at once, and flagged only by what lands (%s)',
-    async (n, lands, flags) => {
-      vi.useFakeTimers();
-      answerDb.getIdeationAnswerRecord
-        .mockImplementationOnce(async () => answered(null, 500))
-        .mockImplementation(async () => answered(lands));
-      expect(await closeOutSafetyDebts(`no-pending-${n}`)).toEqual({ ladder: 'unknown' });
-      expect(m.insertIntegrityEventOnce).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(3_000);
-      expect(m.insertIntegrityEventOnce).toHaveBeenCalledTimes(flags);
-    },
-  );
-
-  it('switch OFF: the steps decide and the score is never read (identity)', async () => {
-    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, false);
-    answerDb.getIdeationAnswerRecord.mockImplementation(async () => answered(MEDIUM));
-    expect(await closeOutSafetyDebts('no-off')).toEqual({
-      ladder: 'complete',
-      ladder_steps_logged: 1,
-      ladder_basis: 'clear_at_ideation',
-    });
-    expect(answerDb.getIdeationAnswerRecord).not.toHaveBeenCalled();
+  it('a record that never answers holds the ending no longer than before', async () => {
+    vi.useFakeTimers();
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, true);
+    recordDb.getLadderRecord.mockReturnValue(new Promise(() => undefined));
+    const facts = closeOutSafetyDebts('unconfirmed-slow');
+    await vi.advanceTimersByTimeAsync(700);
+    expect(await facts).toEqual({ ...COMPLETE, ladder_server_check: 'unknown' });
   });
 });

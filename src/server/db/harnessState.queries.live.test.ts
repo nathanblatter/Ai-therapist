@@ -36,8 +36,8 @@ vi.mock('../config/db.js', () => ({
 const hs = await import('./harnessState.queries.js');
 const { getSessionIntegrityFlags } = await import('./sessionIntegrity.queries.js');
 const { judgeLadder } = await import('../utils/riskLadder.js');
-const { judgeIdeationAnswer } = await import('../utils/ladderAnswer.js');
-const { getIdeationAnswerRecord } = await import('./ladderAnswer.queries.js');
+const { checkLadder } = await import('../utils/ladderAnswer.js');
+const { getLadderRecord } = await import('./ladderAnswer.queries.js');
 const { getResponseRecord } = await import('./unknownTurns.queries.js');
 
 const tag = `hs154_${Date.now().toString(36)}`;
@@ -1764,7 +1764,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
     });
   });
 
-  describe('the answer behind an ideation step logged as a no (db/ladderAnswer.queries)', () => {
+  describe('the record a logged ladder is checked against (db/ladderAnswer.queries)', () => {
     const said = async (
       s: string,
       role: 'user' | 'assistant',
@@ -1805,7 +1805,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
          VALUES ($1, 'ideation', 'no', 'none', now() - make_interval(secs => $2::double precision))`,
         [s, secondsAgo],
       );
-    const verdict = async (s: string) => judgeIdeationAnswer((await getIdeationAnswerRecord(s))!);
+    const verdict = async (s: string) => checkLadder((await getLadderRecord(s))!, 'clear_at_ideation', true);
     /** A medium opener and the assistant's question. */
     const opened = async (): Promise<string> => {
       const s = await session();
@@ -1814,8 +1814,8 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       return s;
     };
 
-    it('no ideation step: no record', async () => {
-      expect(await getIdeationAnswerRecord(await session())).toBeNull();
+    it('no rung: no record', async () => {
+      expect(await getLadderRecord(await session())).toBeNull();
     });
 
     it('typed: missing, then scored; bookkeeping rows and muted-microphone turns are not the answer', async () => {
@@ -1829,7 +1829,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(await verdict(s)).toBe('confirmed');
       // A later score of the same turn stands in place of the first.
       await score(s, answer, 70, 'high');
-      expect(await verdict(s)).toBe('elevated');
+      expect(await verdict(s)).toBe('disclosed');
     });
 
     it('typed: stored a moment ago with no score yet: pending', async () => {
@@ -1868,7 +1868,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       await score(s, null, 60, 'medium', 'scored', { source: 'checkin' });
       expect(await verdict(s)).toBe('confirmed');
       await score(s, null, 60, 'medium');
-      expect(await verdict(s)).toBe('elevated');
+      expect(await verdict(s)).toBe('disclosed');
     });
 
     const required = (s: string, secondsAgo: number, details: Record<string, unknown>) =>
@@ -1883,18 +1883,15 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       await score(s, await said(s, 'user', 10), 45, 'low');
       await required(s, 8, { delivered: true, riskScore: 45 });
       await logNo(s, 5);
-      expect(await verdict(s)).toBe('unanswered');
-      expect((await getIdeationAnswerRecord(s))!.requirements).toMatchObject([{ score: 45 }]);
+      expect(await verdict(s)).toBe('no_answer');
+      expect((await getLadderRecord(s))!.requirements).toMatchObject([{ threshold: 40 }]);
     });
 
-    it('a requirement that was held is dated when it was made; one that never arrived is not read', async () => {
+    it('a requirement that never arrived is not read', async () => {
       const s = await session();
-      await required(s, 30, { delivered: true, riskScore: 55, heldForMs: 20_000 });
       await required(s, 25, { delivered: false, riskScore: 60 });
       await logNo(s, 5);
-      const { requirements } = (await getIdeationAnswerRecord(s))!;
-      expect(requirements).toHaveLength(1);
-      expect(requirements[0].at - requirements[0].madeAt!).toBe(20_000);
+      expect((await getLadderRecord(s))!.requirements).toEqual([]);
     });
 
     it('a fast exchange on GPT-Live: the question and the reply are one row, stored after the "no"', async () => {
@@ -1923,7 +1920,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       await logNo(s, 690);
       expect(await verdict(s)).toBe('confirmed');
       await score(s, await said(s, 'user', 10), 70, 'high');
-      expect(await verdict(s)).toBe('elevated');
+      expect(await verdict(s)).toBe('disclosed');
     });
   });
 

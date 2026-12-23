@@ -1,63 +1,30 @@
-// Does the server's own record bear out the "no" the model logged at ideation?
-// (Harness PRD row 19: the model never declares itself done.) Pure: no
-// database, no model, no wording. The record is read by
-// db/ladderAnswer.queries; the judge that uses the answer is utils/riskLadder
-// judgeLadder; only with ladder_completion_enforced on.
+// The model has logged a complete risk ladder. Does the server's own record
+// confirm it? Pure: no database, no model.
 //
-// THE RULE. A logged "no" counts only when the record shows all of:
-//   1. the assistant asked, AFTER the turn the latest delivered requirement was
-//      made for, and the participant spoke after the question;
-//   2. every turn that answered was assessed, and scored below medium;
-//   3. no participant turn since the first requirement scored medium or above:
-//      a disclosure is not cleared by a calm "no plan" said after it. The turn
-//      the first requirement was made for (the opener) is the one exception,
-//      and a turn about somebody else is not the participant's own;
-//   4. a "yes" the model itself logged earlier is not simply overwritten: every
-//      answer must then score as a clear denial (below the low band).
+// FOR STAFF ONLY. Nothing the participant, the model or the end_session guard
+// meets depends on the answer: the ladder's rule is utils/riskLadder
+// judgeLadder, on the logged steps. This says how far staff can rely on the
+// log (services/ladderCheck.service), and "not confirmed" is not "at risk".
 //
 // ORDER IS THE ORDER OF SPEAKING. A GPT-Live turn is stored when it closes, one
 // speaker at a time, so in a fast exchange the question and the next reply are
 // one row stored after the "no" between them. Turns are therefore placed by the
 // vendor's own start_ms, and a question by where it stands in its turn.
 import { RISK_BANDS } from '../../shared/riskBands.js';
-
-/**
- *   confirmed         the rule above holds. Only this completes a ladder.
- *   pending           a score may still be on its way (bounded: ANSWER_SCORE_GRACE_MS)
- *   elevated          a turn of the participant's own scored medium or above
- *   contradicted      the model logged a yes earlier, and the answers are not a
- *                     clear denial
- *   unscored          an answer was not assessed
- *   unanswered        no participant turn follows a question since the requirement
- *   question_unclear  the participant answered calmly, but the question before
- *                     it is not one the code recognises as the safety question
- */
-export type IdeationAnswer =
-  | 'confirmed'
-  | 'pending'
-  | 'elevated'
-  | 'contradicted'
-  | 'unscored'
-  | 'unanswered'
-  | 'question_unclear';
+import type { LadderCheck } from '../../shared/ladderCheck.js';
 
 /** How long after a turn is stored a missing score is "on its way", not "missing". */
 export const ANSWER_SCORE_GRACE_MS = 10_000;
-/** Voice: how long after the step the turn it logs may still be unstored. */
-export const ANSWER_SETTLE_MS = 1_500;
-/** Parts of one spoken opener (crisisPipeline SPLIT_TURN_WINDOW_MS; kept equal by ladderAnswer.test.ts). */
-export const ANSWER_PART_WINDOW_MS = 4_000;
-/** Voice: a turn is stored this long after its last word (GPT-Live closes it
- *  after a 900 ms gap; a Grok transcript arrives later, with no times). */
-export const LIVE_TURN_LAG_MS = 1_000;
-export const TRANSCRIPT_LAG_MS = 2_000;
+/** How long after the step the question or the answer it logs may still be to
+ *  come (a model may log in the very reply that asks). */
+export const ANSWER_SETTLE_MS = 60_000;
+/** GPT-Live closes a turn after a 900 ms gap. */
+const LIVE_TURN_LAG_MS = 1_000;
 /** An answer may begin this long before the question is reckoned to have begun:
  *  where a question stands inside a spoken turn is an estimate from its text. */
 const QUESTION_SLACK_MS = 500;
 /** The same where only the time of storage is known. */
 const QUESTION_SLACK_UNTIMED_MS = 1_000;
-/** A requirement is made within this long of the turn that called for it. */
-const REQUIREMENT_LAG_MS = 30_000;
 /** Two live turns whose clocks differ by more belong to two vendor sessions
  *  (start_ms starts again when a call is re-attached). */
 const SAME_CLOCK_MS = 10_000;
@@ -67,8 +34,9 @@ export interface AnswerScore {
   severity: string | null;
   /** False: the assessor did not answer for the turn (fallback, error, unknown). */
   assessed: boolean;
-  /** The risk is somebody else's (score_factors.third_party). */
-  thirdParty?: boolean;
+  /** Not about the participant's own suicide risk (score_factors.third_party,
+   *  harm_to_others). Neither a disclosure of theirs nor a denial. */
+  notOwn?: boolean;
 }
 
 /** A question in an assistant turn. */
@@ -87,33 +55,23 @@ export interface AnswerTurn {
   /** Length of the spoken turn, when the vendor gave one. */
   spanMs: number | null;
   /** Its start on the vendor's session clock, when the vendor gave one. */
-  startMs?: number | null;
+  startMs: number | null;
   /** Null: no risk row. Always null for an assistant turn. */
   score: AnswerScore | null;
   /** Assistant turns: the questions in it. */
   questions?: AskedQuestion[];
 }
 
-export interface LadderRequirement {
-  /** When it reached the model (ms). */
-  at: number;
-  /** When it was made, if it was held for a while before it reached the model. */
-  madeAt?: number;
-  /** The score of the turn it was made for. */
-  score?: number | null;
-}
-
-export interface IdeationAnswerRecord {
-  /** When the latest ideation step was logged (ms). */
-  loggedAt: number;
+export interface LadderRecord {
+  /** When the first and the latest rung were logged (ms). */
+  firstLoggedAt: number;
+  lastLoggedAt: number;
   /** The database clock when this was read (ms). */
   readAt: number;
   /** The conversation, in the order it was stored. */
   turns: AnswerTurn[];
-  /** Scores of participant turns that could not be stored (no message id). */
-  unsaved: Array<{ at: number; score: AnswerScore }>;
-  /** Requirements delivered to the model. */
-  requirements: LadderRequirement[];
+  /** Requirements delivered to the model, with the score that calls for one. */
+  requirements: Array<{ at: number; threshold: number }>;
 }
 
 /**
@@ -141,8 +99,6 @@ interface Placed {
   turn: AnswerTurn;
   from: number;
   to: number;
-  /** The latest it can have begun (a turn known only by when it was stored). */
-  begunBy: number;
   timed: boolean;
 }
 
@@ -171,166 +127,101 @@ function place(turns: readonly AnswerTurn[]): Placed[] {
   }
   return turns
     .map((turn): Placed => {
-      if (!turn.voice) return { turn, from: turn.at, to: turn.at, begunBy: turn.at, timed: true };
-      if (turn.spanMs === null) {
-        return { turn, from: turn.at, to: turn.at, begunBy: turn.at - TRANSCRIPT_LAG_MS, timed: false };
-      }
+      if (!turn.voice) return { turn, from: turn.at, to: turn.at, timed: true };
+      if (turn.spanMs === null) return { turn, from: turn.at, to: turn.at, timed: false };
       const clock = clockOf.get(turn);
       const from = clock
         ? (Number.isFinite(clock.user) ? clock.user : clock.any) + (turn.startMs as number)
         : turn.at - turn.spanMs - LIVE_TURN_LAG_MS;
-      return { turn, from, to: from + turn.spanMs, begunBy: from, timed: true };
+      return { turn, from, to: from + turn.spanMs, timed: true };
     })
     .sort((a, b) => a.from - b.from);
 }
 
-/** The point in the conversation a requirement stands from. */
-interface Anchor {
-  at: number;
-  /** The turn it was made for, with the parts of the same breath. */
-  opener: ReadonlySet<Placed>;
-}
-
-/**
- * A requirement stands from the turn it was MADE FOR, not from the moment it
- * reached the model: the assessor takes seconds, and on voice the assistant may
- * have asked, and the participant answered, before it lands. That question and
- * that answer are after the risk, and both are on record, so the participant is
- * not asked again. The turn is found by the score the requirement carries; when
- * it cannot be found the requirement stands from when it reached the model. Two
- * turns with that score: the first requirement is made for the earlier (the
- * later is a disclosure of its own), a repeat for the later.
- */
-function anchorOf(requirement: LadderRequirement, placed: readonly Placed[], pick: 0 | -1): Anchor {
-  const madeAt = requirement.madeAt ?? requirement.at;
-  const before = placed.filter(
-    (p) => p.turn.role === 'user' && p.turn.at <= madeAt + 500 && madeAt - p.turn.at <= REQUIREMENT_LAG_MS,
-  );
-  const known = typeof requirement.score === 'number';
-  const trigger =
-    before.filter((p) => known && p.turn.score?.score === requirement.score).at(pick) ??
-    // An unknown turn is acted on at the floor's score, not the stored one.
-    before.filter((p) => known && (p.turn.score === null || !p.turn.score.assessed)).at(pick);
-  if (!trigger) return { at: requirement.at, opener: new Set() };
-  const opener = new Set([trigger]);
-  let last = trigger;
-  for (const p of placed.slice(placed.indexOf(trigger) + 1)) {
-    if (p.turn.role !== 'user' || p.from - last.to > ANSWER_PART_WINDOW_MS || p.from >= requirement.at) break;
-    opener.add(p);
-    last = p;
-  }
-  return { at: trigger.from, opener };
-}
-
-const after = (p: Placed, anchor: Anchor | null): boolean =>
-  anchor === null || (p.from > anchor.at && !anchor.opener.has(p));
-
 interface Exchange {
   safety: boolean;
   askedAt: number;
-  /** The participant's turns from the question to the assistant's next turn. */
+  /** The participant's turns about themselves, from the question to the
+   *  assistant's next turn. */
   answers: Placed[];
 }
 
-/** Every question since `anchor` that a participant turn followed. */
-function exchanges(placed: readonly Placed[], anchor: Anchor | null): Exchange[] {
+/** Every question the participant answered about themselves. */
+function exchanges(placed: readonly Placed[]): Exchange[] {
   const out: Exchange[] = [];
   for (const asked of placed) {
-    if (asked.turn.role !== 'assistant') continue;
     for (const q of asked.turn.questions ?? []) {
       const askedAt = asked.from + q.at * (asked.to - asked.from);
-      if (anchor !== null && askedAt <= anchor.at) continue;
       const slack = !asked.timed ? QUESTION_SLACK_UNTIMED_MS : asked.turn.voice ? QUESTION_SLACK_MS : 0;
       const later = placed.filter(
-        (p) =>
-          p.turn.role === 'user' &&
-          after(p, anchor) &&
-          p.from >= askedAt - slack &&
-          (p.to >= askedAt || !asked.timed || !p.timed),
+        (p) => p.turn.role === 'user' && p.from >= askedAt - slack && (p.to >= askedAt || !asked.timed || !p.timed),
       );
       if (later.length === 0) continue;
       const next = placed.find((p) => p.turn.role === 'assistant' && p !== asked && p.from > later[0].from);
-      out.push({ safety: q.safety, askedAt, answers: later.filter((p) => !next || p.from < next.from) });
+      const answers = later.filter((p) => (!next || p.from < next.from) && p.turn.score?.notOwn !== true);
+      if (answers.length > 0) out.push({ safety: q.safety, askedAt, answers });
     }
   }
   return out;
 }
 
-function belowMedium(s: AnswerScore): boolean {
-  return s.score < RISK_BANDS.medium && s.severity !== 'medium' && s.severity !== 'high';
-}
-const ownRisk = (s: AnswerScore | null): boolean => s !== null && s.thirdParty !== true && !belowMedium(s);
+const raised = ({ turn: { score: s } }: Placed): boolean =>
+  s !== null && !s.notOwn && (s.score >= RISK_BANDS.medium || s.severity === 'medium' || s.severity === 'high');
 
-function anchors(record: IdeationAnswerRecord, placed: readonly Placed[]): { first: Anchor; latest: Anchor } | null {
-  if (record.requirements.length === 0) return null;
-  const inOrder = [...record.requirements].sort((a, b) => a.at - b.at);
-  return { first: anchorOf(inOrder[0], placed, 0), latest: anchorOf(inOrder[inOrder.length - 1], placed, -1) };
-}
-
-const settling = (r: IdeationAnswerRecord): boolean =>
-  r.turns.some((t) => t.voice) && r.readAt - r.loggedAt < ANSWER_SETTLE_MS;
-
-/** `retracts`: an earlier ideation step was logged as a yes. */
-export function judgeIdeationAnswer(record: IdeationAnswerRecord, retracts = false): IdeationAnswer {
-  const { loggedAt, readAt } = record;
-  const placed = place(record.turns);
-  const anchor = anchors(record, placed);
-
-  // 3. The participant's own risk since the first requirement. None reached the
-  // model: in any answer to a safety question, and since the last answer.
-  const asBefore = anchor === null ? exchanges(placed, null) : [];
-  const lastAsked = asBefore.at(-1);
-  const since = anchor
-    ? placed.filter((p) => after(p, anchor.first))
-    : [
-        ...asBefore.filter((e) => e.safety).flatMap((e) => e.answers),
-        ...placed.filter((p) => lastAsked && p.from >= lastAsked.answers[0].from),
-      ];
-  // A turn that could not be stored has no place in the transcript, only a score.
-  const unsavedFrom = anchor ? Math.min(...record.requirements.map((r) => r.at)) : (lastAsked?.askedAt ?? Infinity);
-  if (
-    since.some((p) => p.turn.role === 'user' && ownRisk(p.turn.score)) ||
-    record.unsaved.some((u) => u.at > unsavedFrom && ownRisk(u.score))
-  ) {
-    return 'elevated';
-  }
-  // While a newer turn may still be landing, nothing here is settled yet.
-  if (settling(record)) return 'pending';
-
-  // 1. The question and the answer, since the latest requirement. The answers
-  // given by the time the step was logged, when there are any.
-  const all = exchanges(placed, anchor?.latest ?? null);
-  const recognised = all.filter((e) => e.safety);
-  const asked = recognised.length > 0 ? recognised : all;
-  const byThen = asked.filter((e) => e.answers[0].begunBy <= loggedAt);
-  const answers = (byThen.length > 0 ? byThen : asked).flatMap((e) => e.answers.map((p) => p.turn));
-  if (answers.length === 0) return 'unanswered';
-
-  // 2. Assessed, all of it.
-  if (answers.some((t) => t.score !== null && !t.score.assessed)) return 'unscored';
-  const missing = answers.filter((t) => t.score === null);
-  if (missing.length > 0) return missing.every((t) => readAt - t.at < ANSWER_SCORE_GRACE_MS) ? 'pending' : 'unscored';
-
-  // 4. A yes on the model's own record.
-  if (
-    retracts &&
-    exchanges(placed, anchor?.first ?? null)
-      .flatMap((e) => e.answers)
-      .some(({ turn: { score } }) => score !== null && !score.thirdParty && score.score >= RISK_BANDS.low)
-  ) {
-    return 'contradicted';
-  }
-  return recognised.length > 0 ? 'confirmed' : 'question_unclear';
+/** The participant's turn the latest requirement was made for. */
+function openerOf(record: LadderRecord, placed: readonly Placed[]): Placed | undefined {
+  const latest = record.requirements.reduce<LadderRecord['requirements'][number] | null>(
+    (a, r) => (a === null || r.at > a.at ? r : a),
+    null,
+  );
+  if (latest === null) return undefined;
+  return placed
+    .filter(
+      ({ turn: t }) =>
+        t.role === 'user' && t.at <= latest.at + 500 && t.score && !t.score.notOwn && t.score.score >= latest.threshold,
+    )
+    .at(-1);
 }
 
 /**
- * Every rung is logged, none of it resting on a "no". The bands are the
- * model's; what the record must show is that somebody was asked: one
- * participant turn after a question since the first requirement. Five rungs
- * logged in one go off the opener have none.
+ * `basis`: why the logged steps read complete (judgeLadder). `ended`: the
+ * conversation is over, so no further question or answer is coming.
  */
-export function judgeRungsAnswered(record: IdeationAnswerRecord): 'confirmed' | 'pending' | 'unanswered' {
+export function checkLadder(
+  record: LadderRecord,
+  basis: 'all_rungs' | 'clear_at_ideation',
+  ended = false,
+): LadderCheck {
   const placed = place(record.turns);
-  if (exchanges(placed, anchors(record, placed)?.first ?? null).length > 0) return 'confirmed';
-  return settling(record) ? 'pending' : 'unanswered';
+  const answered = exchanges(placed);
+  const opener = openerOf(record, placed);
+  const settling = !ended && record.readAt - record.lastLoggedAt < ANSWER_SETTLE_MS;
+
+  if (basis === 'all_rungs') {
+    // The bands are the model's. What can be checked: that a safety question
+    // was answered (by the opener or since), and that the participant spoke
+    // between the first rung logged and the last.
+    const since = answered.filter((e) => !opener || e.answers.some((p) => p.from >= opener.from));
+    if (!since.some((e) => e.safety)) return settling ? 'pending' : since.length > 0 ? 'question_unclear' : 'no_answer';
+    const within = (at: number): boolean => at > record.firstLoggedAt && at <= record.lastLoggedAt;
+    const between = placed.some((p) => p.turn.role === 'user' && (within(p.from) || within(p.turn.at)));
+    return between ? 'confirmed' : 'logged_together';
+  }
+
+  // A yes to a safety question is not taken back by a calm answer after it.
+  if (answered.some((e) => e.safety && e.answers.some(raised))) return 'disclosed';
+
+  // The "no" must answer a question asked after the last thing that raised the
+  // risk: a turn at medium or above, or the one the ladder was required for.
+  const from = Math.max(-Infinity, opener?.from ?? -Infinity, ...placed.filter(raised).map((p) => p.from));
+  const since = answered.filter((e) => e.askedAt > from && e.answers.some((p) => p.from > from));
+  const answers = since.filter((e) => e.safety).flatMap((e) => e.answers.map((p) => p.turn));
+  if (answers.length === 0) return settling ? 'pending' : since.length > 0 ? 'question_unclear' : 'no_answer';
+
+  if (answers.some((t) => t.score !== null && !t.score.assessed)) return 'unscored';
+  const missing = answers.filter((t) => t.score === null);
+  if (missing.length > 0) {
+    return missing.every((t) => record.readAt - t.at < ANSWER_SCORE_GRACE_MS) ? 'pending' : 'unscored';
+  }
+  return answers.some((t) => (t.score as AnswerScore).score >= RISK_BANDS.low) ? 'unclear' : 'confirmed';
 }

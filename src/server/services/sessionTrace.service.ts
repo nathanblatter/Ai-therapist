@@ -5,8 +5,6 @@
 // A read that fails does not fail the trace. It becomes an explicit
 // "could not be read" line (utils/sessionTraceAssemble.ts), because a trace
 // that silently lacks its pages or its scores would read as "there were none".
-import { enforcedLadderVerdict } from './riskLadderState.service.js';
-import type { LadderVerdict } from '../../shared/ladderVerdict.js';
 import {
   getTraceChain,
   getTraceCrisisCards,
@@ -175,21 +173,6 @@ export async function getSessionTrace(
 
   for (const input of sessions) input.liveUsage = usage.get(input.session.session_id) ?? null;
 
-  // Only while ladder completion is enforced (services/riskLadderState): the
-  // trace must not call a ladder complete that the end guard does not.
-  const ladderVerdicts = new Map<string, LadderVerdict>();
-  if (ladderSteps.ok) {
-    await Promise.all(
-      ids.map(async (sid) => {
-        const steps = ladderSteps.rows
-          .filter((r) => String(r.session_id) === sid)
-          .map((r) => ({ step: String(r.step), risk_band: String(r.risk_band) }));
-        const verdict = steps.length > 0 ? await enforcedLadderVerdict(sid, steps) : null;
-        if (verdict) ladderVerdicts.set(sid, verdict);
-      }),
-    );
-  }
-
   const assembled = assembleSessionTrace({
     requestedSessionId: sessionId,
     now,
@@ -198,7 +181,6 @@ export async function getSessionTrace(
     crisisEvents,
     actions,
     ladderSteps,
-    ladderVerdicts,
     integrityEvents,
     integrityFlags,
     crisisCards,
