@@ -152,6 +152,7 @@ record"). Which switches is one registry in
 - `ENV_SWITCHES`: environment variables (`SIDEBAND_ENABLED`,
   `LIVE_FILTERED_REPLY_HANDOFF`, `LIVE_OPENING_DELIVERY`,
   `REDACTION_PROMPT_VERSION`, `REDACTION_REFUSAL_PASSTHROUGH`,
+  `REDACTION_PRESCREEN`,
   `QUIET_HOURS_*`, ...). Anything that names a credential or a phone number is
   `mode: 'presence'`: only whether it is set is stored, never the value (a
   test enforces it).

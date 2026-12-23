@@ -313,4 +313,71 @@ describe('a signed-in browser, in a real server process with no database', () =>
       expect((await get(servers.production, p, { ...abroad, cookie: '' })).status, p).toBe(403);
     }
   });
+
+  const PAGE = { Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' };
+
+  it.each([
+    ['none', '/'],
+    ['production', '/'],
+    ['production', '/login'],
+    ['production', '/api/auth/squawk/callback?code=one-time&state=s'],
+    ['production', '/api/auth/cognito/callback?code=one-time&state=s'],
+  ] as const)('loading a page (%s server, %s) gets the page that retries by itself', async (name, p) => {
+    const res = await get(servers[name], p, PAGE);
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).toBe('15');
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('content-type')).toMatch(/^text\/html/);
+    // The cookie is left alone: the session is there again when the database is.
+    expect(res.headers.get('set-cookie')).toBeNull();
+    // Word for word the page a not-ready server shows.
+    const refused = await fetch(`http://127.0.0.1:${servers.refusing.port}/`, { headers: PAGE });
+    expect(refused.status).toBe(503);
+    expect(await res.text()).toBe(await refused.text());
+  });
+
+  it('a staff page keeps the JSON error: a link with a fragment would never reload itself', async () => {
+    const res = await get(servers.none, '/admin', PAGE);
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error: 'Internal server error' });
+  });
+
+  it('HEAD of a page answers as GET does, without the body', async () => {
+    const res = await fetch(`http://127.0.0.1:${servers.production.port}/`, {
+      method: 'HEAD',
+      headers: { cookie, ...PAGE },
+    });
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).toBe('15');
+    expect(await res.text()).toBe('');
+  });
+
+  it('the original error is still logged, once, and the request is logged as an error', async () => {
+    const p = '/progress?logged=once';
+    await get(servers.none, p, PAGE);
+    const lines = () =>
+      servers.none
+        .log()
+        .split('\n')
+        .filter((line) => line.includes(p));
+    await vi.waitFor(() => expect(lines().some((line) => /"statusCode":503/.test(line))).toBe(true));
+    const unhandled = lines().filter((line) => line.includes('Unhandled error'));
+    expect(unhandled).toHaveLength(1);
+    expect(unhandled[0]).toMatch(/ECONNREFUSED/);
+    expect(lines().find((line) => /"statusCode":503/.test(line))).toMatch(/"level":(50|"error")/);
+  });
+
+  it('API callers and form posts keep the JSON error', async () => {
+    for (const headers of [{}, { Accept: '*/*' }, { Accept: 'application/json' }] as Record<string, string>[]) {
+      const res = await get(servers.none, '/api/auth/status', headers);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toMatchObject({ error: 'Internal server error' });
+      expect(res.headers.get('retry-after')).toBeNull();
+    }
+    const post = await fetch(`http://127.0.0.1:${servers.none.port}/join/token`, {
+      method: 'POST',
+      headers: { cookie, ...PAGE },
+    });
+    expect(post.status).toBe(500);
+  });
 });

@@ -7,8 +7,13 @@ interface HttpError extends Error {
   status?: number;
 }
 
-export function errorHandler(err: HttpError, req: Request, res: Response, _next: NextFunction): void {
+/** The one log line for a request that ended in an error. */
+export function logUnhandledError(err: unknown, req: Request): void {
   log.error({ err, method: req.method, url: req.originalUrl }, 'Unhandled error');
+}
+
+export function errorHandler(err: HttpError, req: Request, res: Response, _next: NextFunction): void {
+  logUnhandledError(err, req);
 
   const status = err.status || 500;
   const body: Record<string, string> = {

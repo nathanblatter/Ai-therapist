@@ -150,6 +150,7 @@ describe('the switch registry', () => {
       'env.LIVE_FILTERED_REPLY_HANDOFF',
       'env.SIDEBAND_ENABLED',
       'env.REDACTION_REFUSAL_PASSTHROUGH',
+      'env.REDACTION_PRESCREEN',
       'features.disabled_tools',
       'features.lead_conversation_enabled',
       'crisis.risk_check_min_score',

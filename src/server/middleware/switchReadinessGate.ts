@@ -31,7 +31,7 @@
 //              attachGrokVoiceUpgrade
 import { ServerResponse, type IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { Request, RequestHandler } from 'express';
+import type { Request, RequestHandler, Response } from 'express';
 import type { Server } from 'socket.io';
 import { databaseRetryMessage, RETRY_SENTENCE } from '../utils/databaseRetryMessage.js';
 import { safetySwitchReadiness } from '../utils/safetySwitches.js';
@@ -147,18 +147,28 @@ export const NOT_READY_PAGE = `<!DOCTYPE html>
 `;
 
 /** A browser loading a page or posting a form names text/html; fetch() does not. */
-const wantsPage = (req: Request): boolean => req.accepts(['json', 'html']) === 'html';
+export const wantsPage = (req: Request): boolean => req.accepts(['json', 'html']) === 'html';
+
+/** Everything the refusal page and the JSON refusal have in common. */
+function refusal(res: Response): Response {
+  return res
+    .status(503)
+    .set({ 'Retry-After': String(NOT_READY_RETRY_S), 'Cache-Control': 'no-store' })
+    .vary('Accept');
+}
+
+/** 503 with the page above. Also for a page load whose session could not be
+ *  read (sessionStoreDown.ts). */
+export function sendNotReadyPage(res: Response): void {
+  refusal(res).type('html').send(NOT_READY_PAGE);
+}
 
 /** Express middleware: 503 for everything that may not pass while not ready. */
 export function refuseUntilSwitchesRead(): RequestHandler {
   return (req, res, next) => {
     if (!mustRefuseUntilSwitchesRead() || passesWhileNotReady(req.method, req.path)) return next();
-    res
-      .status(503)
-      .set({ 'Retry-After': String(NOT_READY_RETRY_S), 'Cache-Control': 'no-store' })
-      .vary('Accept');
-    if (wantsPage(req)) res.type('html').send(NOT_READY_PAGE);
-    else res.json(notReadyBody());
+    if (wantsPage(req)) sendNotReadyPage(res);
+    else refusal(res).json(notReadyBody());
   };
 }
 
