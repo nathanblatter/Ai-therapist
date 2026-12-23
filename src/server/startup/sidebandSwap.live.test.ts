@@ -5,8 +5,12 @@
 //  - A call that began on the old container of a deploy AFTER the new one had
 //    made its start-up look is handed over when the old one is told to stop.
 //  - The vendor refusing the new one ends and pages nothing; it is tried again.
+//  - A page to the on-call that is on its way is finished before the process
+//    ends, or written down as owed.
 //  - A container that is paused, or cut off from the database, keeps its calls:
 //    nobody attaches a second time, for however long it is away.
+//
+// SWAP_TEST_LONG=1 uses longer times away.
 //
 // Skipped unless asked for, like harnessState.queries.live.test.ts:
 //
@@ -34,6 +38,9 @@ const dbName = (() => {
 })();
 const LIVE = URL_ !== '' && (dbName.startsWith('rt_') || dbName.includes('scratch'));
 
+const LONG = process.env.SWAP_TEST_LONG === '1';
+/** How long a database is away. */
+const OUTAGE_S = LONG ? 45 : 32;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /** SWAP_TEST_LOGS=1 shows what the processes print. */
 const logs = process.env.SWAP_TEST_LOGS ? 'inherit' : 'ignore';
@@ -59,6 +66,22 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
   const refuse = new Map<string, number>();
   const of = (call: string) => attaches.filter((a) => a.call === call);
   const open = (call: string) => of(call).filter((a) => a.closedAt === null);
+  /** The pager's bridge: what it answers, after how long; and what it was asked. */
+  const bridge = { status: 200, delayMs: 0 };
+  const pages: Array<{ text: string; status: number; answered: boolean }> = [];
+  const pager = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      const page = { text: (JSON.parse(body) as { message: string }).message, status: bridge.status, answered: false };
+      pages.push(page);
+      setTimeout(() => {
+        if (res.destroyed) return;
+        page.answered = true;
+        res.writeHead(page.status).end('{}');
+      }, bridge.delayMs);
+    });
+  });
   const vendor = createServer();
   const wss = new WebSocketServer({ noServer: true });
   vendor.on('upgrade', (req, socket, head) => {
@@ -104,8 +127,7 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
     url.hostname = '127.0.0.1';
     url.port = String((proxy.address() as AddressInfo).port);
     const env: NodeJS.ProcessEnv = { ...process.env };
-    // Not "inside Vitest". The empty paging variables of vitest.config.ts stay:
-    // nothing here can page.
+    // Not "inside Vitest".
     for (const k of Object.keys(env)) if (k.startsWith('VITEST')) delete env[k];
     const child = fork(fileURLToPath(new URL('./sidebandSwap.child.ts', import.meta.url)), [], {
       execArgv: ['--import', 'tsx'],
@@ -113,9 +135,15 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
         ...env,
         DATABASE_URL: url.toString(),
         NODE_ENV: 'test',
-        LOG_LEVEL: 'fatal',
+        LOG_LEVEL: process.env.SWAP_TEST_LOGS ? 'error' : 'fatal',
         // vitest.config.ts says 'off', which would make it a harness child.
         SOCKET_PG_ADAPTER: '',
+        // The only channel is the stand-in, and the number is fictitious.
+        IMESSAGE_API_URL: `http://127.0.0.1:${(pager.address() as AddressInfo).port}`,
+        IMESSAGE_API_KEY: 'stand-in',
+        CRISIS_ALERT_PHONE: '+15555550100',
+        CRISIS_SMS_AWS_REGION: '',
+        CRISIS_SMS_ORIGINATION_IDENTITY: '',
         VENDOR_PORT: String((vendor.address() as AddressInfo).port),
       },
       stdio: ['ignore', logs, logs, 'ipc'],
@@ -140,13 +168,27 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
     };
   }
 
-  async function call(on: Container, name: string, opts: { high?: boolean; type?: string } = {}): Promise<string> {
+  /** Somebody else: pages about one participant are folded into one. */
+  async function participant(name: string): Promise<number> {
+    return (
+      await db.query(
+        `INSERT INTO users (username, password, role, organization_id) VALUES ($1, 'x', 'participant', 1) RETURNING userid`,
+        [`${RUN}_${name}`],
+      )
+    ).rows[0].userid;
+  }
+
+  async function call(
+    on: Container,
+    name: string,
+    opts: { high?: boolean; type?: string; user?: number } = {},
+  ): Promise<string> {
     const id = `${RUN}_${name}`;
     await db.query(
       `INSERT INTO therapy_sessions
          (session_id, user_id, status, session_type, openai_live_session_id, crisis_flagged, crisis_severity)
        VALUES ($1, $2, 'active', $3, $1, $4, $5)`,
-      [id, userId, opts.type ?? 'realtime', opts.high === true, opts.high ? 'high' : null],
+      [id, opts.user ?? userId, opts.type ?? 'realtime', opts.high === true, opts.high ? 'high' : null],
     );
     await db.query(
       `INSERT INTO session_configurations (session_id, ai_model, live_backend_model) VALUES ($1, 'gpt-live-1.2', 'm')`,
@@ -205,9 +247,15 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
   }
 
   let next: Container[];
+  /** system_config.crisis_alert as it was. */
+  let paging: unknown;
   beforeAll(async () => {
     db = new pg.Pool({ connectionString: URL_ });
     await new Promise<void>((resolve) => vendor.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => pager.listen(0, '127.0.0.1', resolve));
+    paging = (await db.query(`SELECT config_value FROM system_config WHERE config_key = 'crisis_alert'`)).rows[0]
+      ?.config_value;
+    await db.query(`UPDATE system_config SET config_value = '{"enabled": true}' WHERE config_key = 'crisis_alert'`);
     userId = (
       await db.query(
         `INSERT INTO users (username, password, role, organization_id) VALUES ($1, 'x', 'participant', 1) RETURNING userid`,
@@ -218,17 +266,26 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
   }, 60_000);
   // The next test's processes look for live calls when they start.
   afterEach(async () => {
-    await db.query(`UPDATE therapy_sessions SET status = 'ended' WHERE user_id = $1`, [userId]);
+    Object.assign(bridge, { status: 200, delayMs: 0 });
+    await db.query(`UPDATE therapy_sessions SET status = 'ended' WHERE session_id LIKE $1`, [`${RUN}%`]);
   });
   afterAll(async () => {
     for (const p of processes) p.kill('SIGKILL');
     await sleep(200);
-    await db.query('DELETE FROM therapy_sessions WHERE user_id = $1', [userId]);
-    await db.query('DELETE FROM users WHERE userid = $1', [userId]);
+    await db.query('DELETE FROM therapy_sessions WHERE session_id LIKE $1', [`${RUN}%`]);
+    await db.query('DELETE FROM adverse_event_reports WHERE session_ref LIKE $1', [`${RUN}%`]);
+    await db.query('DELETE FROM users WHERE username LIKE $1', [`${RUN}%`]);
+    if (paging !== undefined) {
+      await db.query(`UPDATE system_config SET config_value = $1 WHERE config_key = 'crisis_alert'`, [
+        JSON.stringify(paging),
+      ]);
+    }
     await db.end();
     for (const p of proxies) p.close();
     vendor.closeAllConnections();
     vendor.close();
+    pager.closeAllConnections();
+    pager.close();
   });
 
   it('a container told to stop: every call is monitored by one other process, and only calls that still run are', async () => {
@@ -265,6 +322,117 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
     await monitoredOnce(mine);
   }, 60_000);
 
+  describe('pages to the on-call when the process is told to stop', () => {
+    const DISCLOSURE = 'I am going to kill myself tonight';
+    const rows = async (id: string) =>
+      (
+        await db.query(
+          `SELECT action_details #>> '{paging,decision}' AS decision, action_details #>> '{paging,retry,state}' AS retry
+             FROM intervention_actions WHERE session_id = $1 AND action_type = 'crisis_sms_alert' ORDER BY action_id`,
+          [id],
+        )
+      ).rows as Array<{ decision: string; retry: string | null }>;
+    /** Pages about this session; a system alert (the assessor has no network here) is not one. */
+    const about = (id: string) => pages.filter((p) => p.text.includes(id));
+    const stopped = (c: Container) =>
+      vi.waitFor(() => expect(c.process.exitCode).toBe(0), { timeout: 10_000, interval: 50 });
+    /** What another instance's sweep does, once the first retry is due (30 s after the row). */
+    const sweep = async (id: string) => {
+      await db.query(
+        `UPDATE intervention_actions SET performed_at = performed_at - interval '31 s'
+          WHERE session_id = $1 AND action_type = 'crisis_sms_alert'`,
+        [id],
+      );
+      for (const c of next) c.process.send({ sweep: true });
+      await sleep(3_000);
+    };
+    const chat = async (on: Container, name: string) => {
+      const id = `${RUN}_${name}`;
+      await db.query(
+        `INSERT INTO therapy_sessions (session_id, user_id, status, session_type) VALUES ($1, $2, 'active', 'chat')`,
+        [id, await participant(name)],
+      );
+      on.process.send({ chat: id, text: DISCLOSURE });
+      return id;
+    };
+
+    it('a slow page about words that were unfinished when the call changed hands: delivered once, recorded once', async () => {
+      const old = await container();
+      const id = await call(old, 'slowpage', { user: await participant('slowpage') });
+      // Both have the call, as after a start-up look; only the old one heard this.
+      next[0].process.send({ start: id });
+      await vi.waitFor(() => expect(of(id)).toHaveLength(2));
+      await sleep(1_000);
+      bridge.delayMs = 2_500;
+      const hear = of(id)[0].ws;
+      hear.send(JSON.stringify({ type: 'session.input_transcript.delta', delta: DISCLOSURE, start_ms: 1, end_ms: 2 }));
+      await sleep(100);
+      old.process.kill('SIGTERM');
+      await stopped(old);
+      expect(about(id).map((p) => p.answered)).toEqual([true]);
+      expect(await rows(id)).toEqual([{ decision: 'paged', retry: null }]);
+      await sweep(id);
+      expect(about(id)).toHaveLength(1);
+    }, 60_000);
+
+    it('typed chat, no voice call: the page is delivered once; with nothing under way the process ends at once', async () => {
+      const [busy, idle] = await Promise.all([container(), container()]);
+      bridge.delayMs = 2_500;
+      const id = await chat(busy, 'chatpage');
+      await sleep(100);
+      busy.process.kill('SIGTERM');
+      const from = Date.now();
+      idle.process.kill('SIGTERM');
+      await stopped(idle);
+      note(`an idle process was gone ${Date.now() - from} ms after it was told to stop`);
+      expect(Date.now() - from).toBeLessThan(1_500);
+      await stopped(busy);
+      expect(about(id).map((p) => p.answered)).toEqual([true]);
+      expect(await count(`SELECT count(*) AS n FROM adverse_event_reports WHERE session_id = $1`, id)).toBe(1);
+      expect(await rows(id)).toEqual([{ decision: 'paged', retry: null }]);
+      await sweep(id);
+      expect(about(id)).toHaveLength(1);
+    }, 60_000);
+
+    it('a page that is refused is owed on record, and another instance delivers it once', async () => {
+      const old = await container();
+      Object.assign(bridge, { status: 500, delayMs: 1_000 });
+      const id = await chat(old, 'refused');
+      await sleep(100);
+      old.process.kill('SIGTERM');
+      await stopped(old);
+      expect(await rows(id)).toEqual([{ decision: 'not_delivered', retry: 'pending' }]);
+      Object.assign(bridge, { status: 200, delayMs: 0 });
+      await sweep(id);
+      await sweep(id);
+      expect(about(id).map((p) => p.status)).toEqual([500, 200]);
+      expect(await rows(id)).toEqual([
+        { decision: 'not_delivered', retry: 'delivered' },
+        { decision: 'paged', retry: null },
+      ]);
+    }, 60_000);
+
+    it('a page that has no answer when the time is up is owed on record, and another instance delivers it once', async () => {
+      const old = await container();
+      bridge.delayMs = 4_500;
+      const first = await chat(old, 'intime');
+      await vi.waitFor(() => expect(about(first)).toHaveLength(1), { timeout: 5_000 });
+      old.process.kill('SIGTERM');
+      await sleep(4_000);
+      // New work while it is finishing: not waited for beyond the limit.
+      bridge.delayMs = 60_000;
+      const late = await chat(old, 'late');
+      await stopped(old);
+      expect(await rows(first)).toEqual([{ decision: 'paged', retry: null }]);
+      expect(await rows(late)).toEqual([{ decision: 'not_delivered', retry: 'pending' }]);
+      bridge.delayMs = 0;
+      await sweep(late);
+      await sweep(late);
+      expect(about(late)).toHaveLength(2);
+      expect((await rows(late)).map((r) => r.decision)).toEqual(['not_delivered', 'paged']);
+    }, 60_000);
+  });
+
   it.each([503, 429])(
     'the vendor answers %i for a while: nothing is ended or paged, and it is tried again',
     async (status) => {
@@ -294,9 +462,9 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
   );
 
   it('a container that is away for a time, but not told to stop, keeps its calls, and nobody else attaches', async () => {
-    const away = [60, 90, 120];
-    const all6 = await Promise.all(Array.from({ length: 6 }, () => container()));
-    const [refusedWhilePaused, noDatabase, refusedNoDatabase, ...paused] = all6;
+    const away = LONG ? [60, 90, 120] : [35];
+    const started = await Promise.all(Array.from({ length: 3 + away.length }, () => container()));
+    const [refusedWhilePaused, noDatabase, refusedNoDatabase, ...paused] = started;
     const held = await Promise.all(paused.map((c, i) => calls(c, `pause${away[i]}_`, 2)));
     const heldRefused = await calls(refusedWhilePaused, 'pauseref_', 2);
     const healthy = await calls(noDatabase, 'nodb_', 8);
@@ -313,8 +481,8 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
     };
     await Promise.all([
       ...paused.map((c, i) => at(away[i], () => void c.process.kill('SIGCONT'))),
-      at(60, () => void refusedWhilePaused.process.kill('SIGCONT')),
-      at(45, () => {
+      at(away[0], () => void refusedWhilePaused.process.kill('SIGCONT')),
+      at(OUTAGE_S, () => {
         noDatabase.database.restore();
         refusedNoDatabase.database.restore();
       }),
@@ -329,13 +497,13 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
     await monitoredOnce([...held.flat(), ...healthy]);
     for (const id of all) expect(of(id), id).toHaveLength(1);
   }, 240_000);
-  it('the database is away for everybody for 45 s: none of 8 healthy calls is attached to twice', async () => {
+  it('the database is away for everybody for a time: none of 8 healthy calls is attached to twice', async () => {
     const holder = await container();
     const ids = await calls(holder, 'outage_', 8);
     await sleep(1_000);
     const everyone = [holder, ...next];
     for (const c of everyone) c.database.cut();
-    await sleep(45_000);
+    await sleep(OUTAGE_S * 1000);
     // The holder's own way back is the last.
     for (const c of next) c.database.restore();
     await sleep(3_000);

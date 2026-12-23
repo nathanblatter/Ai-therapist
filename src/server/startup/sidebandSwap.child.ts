@@ -19,7 +19,12 @@ const vendorPort = Number(process.env.VENDOR_PORT);
     port: vendorPort,
     createConnection: () => net.connect(vendorPort, '127.0.0.1'),
   });
-globalThis.fetch = () => Promise.reject(new Error('stand-in: no network'));
+const realFetch = globalThis.fetch;
+// The one address that is let through is the test's own stand-in for the pager.
+const pager = `${process.env.IMESSAGE_API_URL}/`;
+if (!pager.startsWith('http://127.0.0.1:')) throw new Error('refusing a pager that is not the stand-in');
+globalThis.fetch = (url, init) =>
+  String(url).startsWith(pager) ? realFetch(url, init) : Promise.reject(new Error('stand-in: no network'));
 
 async function main(): Promise<void> {
   if (!process.send) throw new Error('run by sidebandSwap.live.test.ts only');
@@ -36,7 +41,13 @@ async function main(): Promise<void> {
   const jobs = (await import('./backgroundJobs.js')) as { startSidebandReattach?: () => void };
   if (jobs.startSidebandReattach) jobs.startSidebandReattach();
   else setTimeout(() => void sidebandManager.reattachActiveSessions('sk-test'), 5_000);
-  process.on('message', (m: { start: string }) => {
+  process.on('message', (m: { start?: string; chat?: string; text?: string; sweep?: boolean }) => {
+    if (m.sweep) void import('../services/crisisPaging.service.js').then((p) => p.sweepPageRetries());
+    if (m.chat) {
+      const turn = { sessionId: m.chat, messageId: null, content: m.text ?? '' };
+      void import('../services/crisisPipeline.service.js').then((p) => p.runCrisisPipeline(turn, 'chat'));
+    }
+    if (!m.start) return;
     void sidebandManager
       .connect(m.start, m.start, 'sk-test', { model: 'gpt-live-1.2', backendModel: 'm' })
       .catch((err: unknown) => console.error(err));

@@ -181,8 +181,8 @@ export default function liveSessionRoutes(): Router {
           return res.status(400).json({ error: 'An SDP offer is required' });
         }
         // This container is stopping: a call that began now would have to be
-        // handed over at once.
-        if (isHandingOver()) return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
+        // handed over at once. A crisis recovery is not turned away for that.
+        if (isHandingOver() && req.body?.recovery !== true) return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
 
         // GPT-Live is the only voice backend, but ai_model remains admin-editable
         // and a typo there would otherwise be sent to OpenAI as a model id and

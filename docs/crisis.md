@@ -1872,7 +1872,10 @@ Responses are tiered by severity/score:
     claim is over 60 s stale) **and due**, so a restart, a deploy or the weekly reboot changes
     only the timing and two app instances never both send. No migration: the state is JSON on a
     row that already exists, and rows written before this carry no `retry` and are never picked
-    up. Before every attempt the retry checks that the page is still owed, and stops (state on
+    up. A process that is told to stop waits for the pages it is sending; for one that has no
+    answer 8 s after the signal it writes such a row before it ends (`owePagesInFlight`,
+    docs/gpt-live.md under Reconnects). If the channel had taken that page after all, the
+    on-call gets a second text, marked `DELAYED`. Before every attempt the retry checks that the page is still owed, and stops (state on
     the row, with a `reason`) when:
     - `suppressed`: a red-team harness session (below), a demo session
       (`therapy_sessions.is_demo`) or a sandbox account. Sandbox pages are suppressed before

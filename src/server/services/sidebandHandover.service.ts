@@ -8,6 +8,9 @@
 // a call, so an instance that is merely slow, paused or cut off from the
 // database never loses one, and nobody has to guess whether it is alive.
 //
+// With or without a call, pages to the on-call that are on their way, turns that
+// are being scored and what follows from them are finished first.
+//
 // `docker stop` kills the process 10 s after the signal. Whatever nobody has
 // taken by LISTEN_MS is let go of, still on offer, so that its last words are
 // stored and scored in the time that is left.
@@ -15,14 +18,18 @@ import { createLogger } from '../utils/logger.js';
 import { INSTANCE } from '../utils/instanceId.js';
 import { beatSidebandWatch, harnessStateKnownMissing } from '../db/harnessState.queries.js';
 import { isHandoverMark, readSidebandHolders, releaseSidebands } from '../db/sidebandHandover.queries.js';
+import { settleBackground } from '../utils/backgroundWork.js';
 import { within } from './sidebandCloseStatus.js';
 
 const log = createLogger('sideband-handover');
 
 /** From the signal: how long this instance goes on monitoring calls nobody has taken. */
-export const LISTEN_MS = 7_000;
-/** From the signal: the process ends by then. Before docker's 10 s are over. */
-export const EXIT_MS = 9_300;
+export const LISTEN_MS = 5_000;
+/** From the signal: a page that has no answer by then is written down as owed. */
+export const OWE_MS = 8_000;
+/** From the signal: the process ends by then. A second before docker's 10 s are
+ *  over, because a busy process learns of the signal late. */
+export const EXIT_MS = 8_800;
 const POLL_MS = 250;
 const SETTLE_MS = 500;
 /** Another instance's beat this recent means it monitors the call (it beats every 10 s). */
@@ -75,21 +82,32 @@ export async function handOverSidebands(): Promise<void> {
     const rest = sidebandManager.callsToHandOver().held;
     if (rest.length > 0) log.warn({ calls: rest.length }, 'nobody has taken these voice calls yet; they stay on offer');
     for (const id of rest) letGo(id);
-    if (letGoOf === 0) return;
-    // What was said last is stored and scored before the process ends.
     // The assistant's own words are stored without anything to wait on.
+    const stored = letGoOf > 0 ? new Promise((resolve) => setTimeout(resolve, SETTLE_MS)) : null;
+    const settled = Promise.allSettled([sidebandManager.turnsSettled(), stored]).then(() =>
+      settleBackground(from + EXIT_MS),
+    );
+    let done = false;
+    void settled.then(() => (done = true));
+    await within(settled, left(OWE_MS)).catch(() => undefined);
+    if (done) return;
     await within(
-      Promise.all([sidebandManager.turnsSettled(), new Promise((resolve) => setTimeout(resolve, SETTLE_MS))]),
+      import('./crisisPaging.service.js').then((m) => m.owePagesInFlight()),
       left(EXIT_MS),
     );
+    await within(settled, left(EXIT_MS)).catch(() => undefined);
   } catch (err) {
     log.error({ err }, 'handing over the voice calls failed');
   }
 }
 
-/** On SIGTERM: hand over, then end the process. With no call it ends at once. */
+/** On SIGTERM: hand over, then end the process. With nothing under way it ends at once. */
 export function installSidebandHandover(): void {
-  process.once('SIGTERM', () => {
+  let stopping = false;
+  // `on`, not `once`: a second signal must not end a process that is finishing.
+  process.on('SIGTERM', () => {
+    if (stopping) return;
+    stopping = true;
     setTimeout(() => process.exit(0), EXIT_MS);
     void handOverSidebands().finally(() => process.exit(0));
   });

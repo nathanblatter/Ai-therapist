@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
   release: vi.fn(),
   beat: vi.fn(),
   missing: false,
+  owe: vi.fn(async () => undefined),
 }));
 vi.mock('./sidebandManager.service.js', () => ({
   sidebandManager: {
@@ -33,14 +34,18 @@ vi.mock('../db/sidebandHandover.queries.js', async (original) => ({
   readSidebandHolders: h.read,
   releaseSidebands: h.release,
 }));
+vi.mock('./crisisPaging.service.js', () => ({ owePagesInFlight: h.owe }));
 vi.mock('../config/db.js', () => ({ pool: {} }));
 
+import { trackBackground, trackTurn } from '../utils/backgroundWork.js';
 import {
   _resetSidebandHandoverForTests,
   EXIT_MS,
   handOverSidebands,
+  installSidebandHandover,
   isHandingOver,
   LISTEN_MS,
+  OWE_MS,
 } from './sidebandHandover.service.js';
 
 /** seen_by of each call's row. */
@@ -119,8 +124,8 @@ describe('handing over the voice calls of an instance that stops', () => {
   it('with no call it ends at once, and without migration 154 too', async () => {
     h.held = [];
     let ended = run();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(ended()).toBe(0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(ended()).toBeLessThanOrEqual(100);
     _resetSidebandHandoverForTests();
     h.held = ['a'];
     h.missing = true;
@@ -150,6 +155,67 @@ describe('handing over the voice calls of an instance that stops', () => {
 
   it('the start command lets the signal through: npm signals the shell, which is replaced by the server', () => {
     const { scripts } = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'));
-    expect(scripts.start).toMatch(/^NODE_ENV=production exec tsx /);
+    expect(scripts.start).toMatch(/^NODE_ENV=production exec node --import tsx /);
+  });
+
+  describe('work that is under way, with no voice call', () => {
+    const after = (ms: number, then?: () => void) =>
+      new Promise<void>((resolve) =>
+        setTimeout(() => {
+          then?.();
+          resolve();
+        }, ms),
+      );
+    beforeEach(() => {
+      h.held = [];
+    });
+
+    it('a turn, the page it starts and what follows from that are all finished first', async () => {
+      trackTurn(after(1_000, () => trackBackground(after(2_000, () => trackBackground(after(500))))));
+      const ended = run();
+      await vi.advanceTimersByTimeAsync(3_490);
+      expect(ended()).toBeNull();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(ended()).toBeGreaterThanOrEqual(3_500);
+      expect(h.owe).not.toHaveBeenCalled();
+    });
+
+    it('work that keeps coming does not hold the process beyond the limit; pages are written down before it', async () => {
+      let going = true;
+      const again = () => void (going && trackBackground(after(300, again)));
+      again();
+      const ended = run();
+      await vi.advanceTimersByTimeAsync(OWE_MS - 100);
+      expect(h.owe).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(h.owe).toHaveBeenCalledOnce();
+      expect(ended()).toBeNull();
+      await vi.advanceTimersByTimeAsync(EXIT_MS - OWE_MS);
+      expect(ended()).toBeLessThanOrEqual(EXIT_MS + 10);
+      going = false;
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+
+    it('a second signal does not end a process that is finishing', async () => {
+      const exit = vi.spyOn(process, 'exit').mockReturnValue(undefined as never);
+      const before = process.listeners('SIGTERM');
+      installSidebandHandover();
+      try {
+        trackBackground(after(1_000));
+        process.emit('SIGTERM');
+        await vi.advanceTimersByTimeAsync(30);
+        // Still listened to: without a listener the signal's default ends the process.
+        expect(process.listenerCount('SIGTERM')).toBe(before.length + 1);
+        process.emit('SIGTERM');
+        await vi.advanceTimersByTimeAsync(900);
+        expect(exit).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(300);
+        expect(exit).toHaveBeenCalledWith(0);
+      } finally {
+        await vi.advanceTimersByTimeAsync(EXIT_MS);
+        for (const l of process.listeners('SIGTERM')) if (!before.includes(l)) process.removeListener('SIGTERM', l);
+        exit.mockRestore();
+      }
+    });
   });
 });

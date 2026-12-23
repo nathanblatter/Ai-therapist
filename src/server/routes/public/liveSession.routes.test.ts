@@ -32,6 +32,8 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../db/index.js', () => dbMocks);
+const stopping = vi.hoisted(() => vi.fn(() => false));
+vi.mock('../../services/sidebandHandover.service.js', () => ({ isHandingOver: stopping }));
 vi.mock('../../config/secrets.js', () => ({ getOpenAIKey: async () => 'test-key' }));
 vi.mock('../../utils/sessionHelpers.js', () => ({
   checkSessionLimits: async () => ({ allowed: true, limits: null }),
@@ -278,6 +280,18 @@ describe('POST /api/live/session sideband delegation mode', () => {
     mocks.upstreamFetch.mockResolvedValue(healthy());
     await start().expect(201);
     expect(mocks.connectAndWait.mock.calls[0][3]).toMatchObject({ delegationMode: 'responses' });
+  });
+
+  it('a container that is stopping starts no ordinary call, but does start a crisis recovery', async () => {
+    mocks.upstreamFetch.mockResolvedValue(healthy());
+    stopping.mockReturnValue(true);
+    try {
+      await start().expect(503);
+      expect(mocks.upstreamFetch).not.toHaveBeenCalled();
+      await request(makeApp()).post('/api/live/session').send({ sdp: 'v=0 offer', recovery: true }).expect(201);
+    } finally {
+      stopping.mockReturnValue(false);
+    }
   });
 
   it('attaches a recovery session as client-delegated', async () => {
