@@ -311,6 +311,14 @@ describe.skipIf(!LIVE)('missing adverse-event drafts in Postgres', () => {
     h.redact.mockRejectedValue(new Error('down'));
     await flag(s);
     await settle();
+    // The message and the flag in the same instant, with microseconds that a
+    // Date does not keep: the message still belongs to the excerpt.
+    for (const table of ['messages', 'crisis_events']) {
+      await q(
+        `UPDATE ${table} SET created_at = date_trunc('second', now()) + interval '700 microseconds' WHERE session_id = $1`,
+        [s],
+      );
+    }
     await age(s, 10);
     await sweepMissingAdverseEventDrafts();
     expect(await reports(s)).toHaveLength(0);

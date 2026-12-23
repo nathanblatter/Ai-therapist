@@ -137,7 +137,8 @@ export const BOOKKEEPING_MESSAGE_TYPES = [
 export async function getRecentSessionMessages(
   sessionId: string,
   limit = 10,
-  /** Only messages up to this moment (a late adverse-event draft quotes what led to the flag, not what came after). */
+  /** Only messages up to this moment (a late adverse-event draft quotes what led to the flag, not what came after).
+   *  To the end of its millisecond: a Date read from the database has lost the microseconds. */
   upTo: Date | null = null,
 ): Promise<RecentSessionMessage[]> {
   const result = await pool.query<RecentSessionMessage>(
@@ -145,7 +146,7 @@ export async function getRecentSessionMessages(
      WHERE session_id = $1
        AND role IN ('user', 'assistant')
        AND message_type <> ALL($3::text[])
-       AND ${notUnverifiedSpeechSql()}${upTo ? '\n       AND created_at <= $4::timestamptz' : ''}
+       AND ${notUnverifiedSpeechSql()}${upTo ? "\n       AND created_at < $4::timestamptz + interval '1 millisecond'" : ''}
      ORDER BY created_at DESC
      LIMIT $2`,
     [sessionId, limit, BOOKKEEPING_MESSAGE_TYPES, ...(upTo ? [upTo] : [])],
