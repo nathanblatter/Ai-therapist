@@ -17,6 +17,7 @@
 // services/unmonitoredEnding.service: never more pages than one per trigger,
 // and no correction page.
 import { pool } from '../config/db.js';
+import { INSTANCE } from '../utils/instanceId.js';
 import { harnessStateKnownMissing, logHarnessStateMissing, notParticipantSql } from './harnessState.queries.js';
 
 const MISSING_BACKOFF_MS = 10 * 60 * 1000;
@@ -302,6 +303,31 @@ export async function sidebandOpenedWithin(sessionId: string, withinMs: number):
     return result.rows[0]?.back === true;
   } catch (err) {
     noteFailure('whether a sideband has opened again could not be read', err);
+    return false;
+  }
+}
+
+/** A heartbeat older than this says nothing about who has the call now (three beats). */
+const BEAT_RECENT_MS = 30_000;
+
+/**
+ * Has ANOTHER instance beaten for this session within the last `withinMs`
+ * (BEAT_RECENT_MS at most)? Then it has the call, whether or not an incident
+ * was ever written. This instance's own beats do not count: one that landed
+ * late would be of the connection it has lost. False when it cannot be read.
+ */
+export async function beatenElsewhereWithin(sessionId: string, withinMs: number): Promise<boolean> {
+  if (harnessStateKnownMissing()) return false;
+  try {
+    const result = await pool.query(
+      `SELECT 1 FROM sideband_watch
+        WHERE session_id = $1 AND seen_by IS NOT NULL AND seen_by <> $3
+          AND seen_at > now() - make_interval(secs => $2::double precision / 1000)`,
+      [sessionId, Math.min(withinMs, BEAT_RECENT_MS), INSTANCE.slice(0, 80)],
+    );
+    return result.rows.length > 0;
+  } catch (err) {
+    noteFailure('whether another instance has the call could not be read', err);
     return false;
   }
 }

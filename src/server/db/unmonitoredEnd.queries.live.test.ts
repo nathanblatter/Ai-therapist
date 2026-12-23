@@ -439,6 +439,17 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
     expect(await uq.sidebandOpenedWithin(s, 60_000)).toBe(false);
   });
 
+  it('whether another instance has beaten for the call: recently, and not this one', async () => {
+    const { INSTANCE } = await import('../utils/instanceId.js');
+    const s = await lostCall(20);
+    expect(await uq.beatenElsewhereWithin(s, 60_000)).toBe(true);
+    expect(await uq.beatenElsewhereWithin(s, 10_000)).toBe(false);
+    await q(`UPDATE sideband_watch SET seen_at = now() - interval '40 seconds' WHERE session_id = $1`, [s]);
+    expect(await uq.beatenElsewhereWithin(s, 60 * 60_000)).toBe(false);
+    await hs.beatSidebandWatch([s], INSTANCE, { attach: true });
+    expect(await uq.beatenElsewhereWithin(s, 60_000)).toBe(false);
+  });
+
   it('the migration can be applied twice, rolled back and applied again, keeping every other kind', async () => {
     const client = await pool.connect();
     const strip = (sql: string) => sql.replace(/^(BEGIN|COMMIT);$/gm, '');
