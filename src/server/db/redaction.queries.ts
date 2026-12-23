@@ -56,7 +56,8 @@ export async function getRandomRedactedMessages(
     `SELECT message_id, content_redacted, role, message_type, created_at,
            ${REDACTED_TEXT_SHA256_SQL} AS redacted_sha256,
            metadata->'redaction_check' AS redaction_check,
-           COALESCE((metadata->>'redaction_passthrough')::boolean, false) AS redaction_passthrough
+           COALESCE((metadata->>'redaction_passthrough')::boolean, false) AS redaction_passthrough,
+           COALESCE((metadata->>'redaction_prescreened')::boolean, false) AS redaction_prescreened
     FROM messages
     WHERE content_redacted IS NOT NULL AND ${REDACTABLE_ROWS_SQL}
       AND ${sessionOrgScopeSql('$1')}${liveClause}

@@ -33,6 +33,9 @@ interface RedactMessage {
   /** Stored as written: the redaction model refused it and the identifier
    *  check found nothing to redact (ai-therapist-409). */
   redaction_passthrough?: boolean;
+  /** Stored as written: the pre-screen found nothing to redact, so the
+   *  redaction model never saw it (REDACTION_PRESCREEN). */
+  redaction_prescreened?: boolean;
 }
 
 /** Reviewer wording for the leak check's kinds (identifierCheck.ts). */
@@ -232,6 +235,14 @@ export default function RedactionReview() {
                         title="The redaction model refused this message. A separate check found no identifier in it, so it was stored exactly as written."
                       >
                         Stored as written
+                      </span>
+                    )}
+                    {message.redaction_prescreened && (
+                      <span
+                        className="flex items-center gap-1 px-2 py-1 rounded text-xs font-medium bg-gray-200 text-gray-700"
+                        title="The check before redaction found no identifier in this message, so it was stored exactly as written without being sent to the redaction model."
+                      >
+                        Nothing to redact
                       </span>
                     )}
                     {leakCheckErrored(message.redaction_check) && !message.redaction_check?.reviewed && (

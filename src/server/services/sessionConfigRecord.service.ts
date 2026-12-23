@@ -221,6 +221,11 @@ async function loadCodeFactsFromCode(): Promise<CodeFacts> {
         text: redactionText,
       },
       {
+        id: 'redaction_prescreen',
+        label: redaction ? `REDACTION_PRESCREEN ${redaction.prescreenEnabled() ? 'on' : 'off'}` : null,
+        text: redaction?.PRESCREEN_PROMPT ?? null,
+      },
+      {
         id: 'code_prompts',
         label: irb ? `IRB verbatim prompts attachment, prepared ${irb.prepared}` : null,
         text: irb?.text ?? null,

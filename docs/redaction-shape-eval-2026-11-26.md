@@ -712,3 +712,53 @@ OpenAI costs API, organisation month to date: $178.9154 at 2026-11-27
 the API lags, so the difference is not this addendum's cost; no narrower
 figure exists. Volume: about 5,800 Decisions requests and roughly 7M input tokens, no output
 tokens.
+
+---
+
+# Addendum 6 (2026-12-22): the pre-screen, built behind a switch
+
+The owner decided to build a pre-screen (addendum 5) to make redaction faster.
+With `REDACTION_PRESCREEN=on` (`redaction.service.ts`, `prescreen`), the
+redaction model (`gpt-6.2-sol`, low effort, `store: false`) is asked twice, in
+parallel, which messages of the session hold an identifier. A message that
+neither answer lists and no hard rule objects to is stored as it was said and
+marked `redaction_prescreened`. Every other message goes through the two
+rewrite passes as before, and so does the whole chunk if either answer fails or
+is unusable. The leak check still runs on every message. Therapist edits are
+never pre-screened. On for stage in `docker-compose.yml`; off everywhere else.
+
+**Why not the Decisions API, as addendum 5 measured.** On 175 invented
+spoken-style messages whose names are also ordinary words, `gpt-6-luna` with
+the adopted questions scored 26 under the 0.1 cutoff ("i work nights at the
+ranch": 0.01). The best of three rewordings still left 13. The redaction model
+missed none of them. It also has `store: false`, and leaves the leak check
+independent of the pre-screen.
+
+**Wording, chosen by A/B.** All text invented; sessions of 30 with 5
+identifiers; "missed" means by both parallel answers.
+
+| Prompt | Tuning set, missed | Listed needlessly | Final set, missed | Listed needlessly |
+| --- | --- | --- | --- | --- |
+| first wording | 6 of 160 | 1 of 800 | 6 of 240 | 0 of 1,200 |
+| **with the title rule (adopted)** | **0 of 160** | **4 of 800** | **0 of 240** | **1 of 1,200** |
+| the full redaction prompt | 7 of 160 | 36 of 800 | not run | |
+| title rule plus "check each noun" | 0 of 160 | 9 of 800 | not run | |
+
+The final set was scored once and nothing was changed after it. Before that
+round, a comparison against the rewrite showed the first wording let a month on
+its own ("since october") through; the date rule now covers it.
+
+**Whole fixture** (`scripts/redaction-prescreen-eval.mjs`, single answer, no
+hard rules): 0 of 696 messages with an identifier missed, 3 of 3,944 without
+one listed. The fixture includes the examples the wording was tuned on.
+
+**Speed.** One 40-message session, 3 runs each: 13.7 to 13.9 s without the
+pre-screen, 4.5 to 5.4 s with it (measured with one answer rather than two;
+the second runs in parallel). A second comparison with 30 messages and
+both answers: median 10.5 s against 4.3 s.
+
+Limits: the text is invented and English; real participants will say things
+these sets do not hold. The rewrite still leaves some flagged messages
+unchanged ("they put me on leave at the foundry", 4 of 4 runs, with and without
+the pre-screen). The IRB application describes two redaction passes over every
+message; it has to be updated before this is turned on in prod.

@@ -21,11 +21,13 @@ vi.mock('../config/secrets.js', () => ({ getOpenAIKey: async () => 'test-key' })
 import redactPHI, {
   MAX_SINGLE_MESSAGE_CALLS,
   PASSTHROUGH_MAX_P,
+  PRESCREEN_PROMPT,
   REDACTION_BATCH_INSTRUCTIONS,
   REDACTION_BATCH_INSTRUCTIONS_V2,
   REDACTION_PROMPT,
   RedactionRejectedError,
   _resetRedactionStateForTests,
+  blockedFromPrescreen,
   redactPHIBatch,
 } from './redaction.service.js';
 
@@ -687,5 +689,137 @@ describe('a refused message with nothing to redact', () => {
     expect(out.has(5)).toBe(false);
     expect(rejected.has(5)).toBe(true);
     expect(decisionsMock).not.toHaveBeenCalled();
+  });
+});
+
+// Pre-screen: with REDACTION_PRESCREEN=on the model first lists the messages
+// that hold an identifier; the others are stored as said and never rewritten.
+// Any doubt means the message is rewritten.
+describe('pre-screen before the rewrite', () => {
+  let flag: (texts: string[]) => Promise<unknown>;
+  const run = async (contents: Array<string | null>, withSink = true) => {
+    const prescreened = new Set<number>();
+    const usage: Array<{ model: string }> = [];
+    const out = await redactPHIBatch(
+      contents.map((content, id) => ({ id, content })),
+      { rejected: new Map(), usage: usage as never, ...(withSink ? { prescreened } : {}) },
+    );
+    return { out, prescreened, usage };
+  };
+  const calls = (screen: boolean) =>
+    createMock.mock.calls.map((c) => c[0]).filter((c) => (c.instructions === PRESCREEN_PROMPT) === screen);
+  /** Every message sent to be rewritten, over all calls. */
+  const rewritten = () => new Set(calls(false).flatMap((c) => (JSON.parse(c.input) as Item[]).map((i) => i.text)));
+
+  beforeEach(() => {
+    vi.stubEnv('REDACTION_PRESCREEN', 'on');
+    flag = async () => ({ output_text: '{"flagged":[]}' });
+    createMock.mockImplementation((opts: { input: string; instructions: string }) =>
+      opts.instructions === PRESCREEN_PROMPT
+        ? flag((JSON.parse(opts.input) as Item[]).map((i) => i.text ?? ''))
+        : echo(opts),
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('rewrites only the listed messages and those a hard rule holds; the rest are stored as said', async () => {
+    flag = async () => ({ output_text: '{"flagged":[1]}', usage: { input_tokens: 9, output_tokens: 3 } });
+    const { out, prescreened, usage } = await run(['i feel sad', 'i work at the ranch', 'My name is John Smith']);
+    expect([...prescreened]).toEqual([0]);
+    expect(rewritten()).toEqual(new Set(['i work at the ranch', 'My name is John Smith']));
+    expect(out.get(0)).toBe('i feel sad');
+    expect(out.size).toBe(3);
+    expect(usage).toContainEqual({ model: 'gpt-6.2-sol', tokensIn: 9, tokensOut: 3 });
+    expect(calls(true)).toHaveLength(2);
+    expect(calls(true)[0]).toMatchObject({ model: 'gpt-6.2-sol', store: false });
+  });
+
+  it('nothing to redact in the whole session: the two pre-screen calls, no rewrite', async () => {
+    const { out } = await run(['i feel sad', 'okay thanks']);
+    expect(calls(true)).toHaveLength(2);
+    expect(calls(false)).toHaveLength(0);
+    expect([...out.values()]).toEqual(['i feel sad', 'okay thanks']);
+  });
+
+  it('a message only one of the two answers lists is rewritten; one failed answer rewrites everything', async () => {
+    let n = 0;
+    flag = async () => ({ output_text: n++ === 0 ? '{"flagged":[]}' : '{"flagged":[1]}' });
+    expect([...(await run(['i feel sad', 'i miss the grove'])).prescreened]).toEqual([0]);
+    n = 0;
+    flag = async () => {
+      if (n++ === 0) throw new Error('down');
+      return { output_text: '{"flagged":[]}' };
+    };
+    expect((await run(['i feel sad', 'i miss the grove'])).prescreened.size).toBe(0);
+  });
+
+  it.each(['off', '', 'true', '1'])('REDACTION_PRESCREEN=%j: every message is rewritten, no pre-screen', async (v) => {
+    vi.stubEnv('REDACTION_PRESCREEN', v);
+    const { prescreened } = await run(['i feel sad']);
+    expect(prescreened.size).toBe(0);
+    expect(calls(true)).toHaveLength(0);
+    expect(rewritten()).toEqual(new Set(['i feel sad']));
+  });
+
+  it('a caller without the sink, and the therapist edit, are never pre-screened', async () => {
+    await run(['i feel sad'], false);
+    await redactPHI('i feel sad');
+    expect(calls(true)).toHaveLength(0);
+    expect(createMock).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([
+    ['an error', () => Promise.reject(new Error('down'))],
+    ['a refusal', async () => TYPED_REFUSAL],
+    ['prose', async () => REFUSAL],
+    ['a position that does not exist', async () => ({ output_text: '{"flagged":[2]}' })],
+    ['a negative position', async () => ({ output_text: '{"flagged":[-1]}' })],
+    ['no list', async () => ({ output_text: '{}' })],
+    ['null', async () => ({ output_text: 'null' })],
+  ])('%s from the pre-screen: every message is rewritten', async (_name, reply) => {
+    flag = reply;
+    const { out, prescreened } = await run(['i feel sad', 'okay thanks']);
+    expect(prescreened.size).toBe(0);
+    expect(out.size).toBe(2);
+    expect(rewritten()).toEqual(new Set(['i feel sad', 'okay thanks']));
+  });
+
+  it('positions map to the right message past the first chunk, and one failed chunk leaves the other alone', async () => {
+    const texts = Array.from({ length: 60 }, (_, i) => `i feel ${'very '.repeat(i)}sad`);
+    flag = async (sent) => {
+      if (sent.length === 50) throw new Error('down');
+      return { output_text: '{"flagged":[3]}' };
+    };
+    const { out, prescreened } = await run(texts);
+    expect([...prescreened].sort((a, b) => a - b)).toEqual([50, 51, 52, 54, 55, 56, 57, 58, 59]);
+    expect(rewritten().has(texts[53])).toBe(true);
+    expect(out.size).toBe(60);
+  });
+
+  it('the hard rules win over a model that lists nothing', async () => {
+    const held = [
+      'call 5551212',
+      'i saw Marcus there',
+      'my grandpa is ninety three',
+      'she is a hundred and one',
+      'my number is five five five one two one two',
+      'im sad girl underscore on instagram',
+    ];
+    const { prescreened } = await run(held);
+    expect(prescreened.size).toBe(0);
+    expect(rewritten()).toEqual(new Set(held));
+  });
+
+  it('blockedFromPrescreen: spoken ages, number runs and handles, not ordinary counting', () => {
+    expect(blockedFromPrescreen('great grandma turned ninety')).toBe('spelled_age');
+    expect(blockedFromPrescreen('eight oh one five five five')).toBe('spelled_number');
+    expect(blockedFromPrescreen('three hundred and twenty two')).toBe('spelled_age');
+    expect(blockedFromPrescreen('im sad girl hours underscore on instagram')).toBe('spoken_contact');
+    expect(blockedFromPrescreen('my site is jared dot com')).toBe('spoken_contact');
+    expect(blockedFromPrescreen('i can see five things')).toBeNull();
+    expect(blockedFromPrescreen('one or two times')).toBeNull();
+    expect(blockedFromPrescreen('someone alone often')).toBeNull();
   });
 });

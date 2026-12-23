@@ -48,6 +48,8 @@ services:
       COGNITO_DOMAIN: ${COGNITO_DOMAIN:-}
       # Key pair for the Cognito pool only (scripts/cognito/iam-app-policy.json).
       REDACTION_REFUSAL_PASSTHROUGH: ${REDACTION_REFUSAL_PASSTHROUGH:-}
+      # Stage only: messages with nothing to redact skip the rewrite model.
+      REDACTION_PRESCREEN: 'on'
       LIVE_FILTERED_REPLY_HANDOFF: ${LIVE_FILTERED_REPLY_HANDOFF:-}
       COGNITO_AWS_ACCESS_KEY_ID: ${COGNITO_AWS_ACCESS_KEY_ID:-}
       COGNITO_AWS_SECRET_ACCESS_KEY: ${COGNITO_AWS_SECRET_ACCESS_KEY:-}
