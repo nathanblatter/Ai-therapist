@@ -4237,7 +4237,7 @@ and 260 output tokens and did not count anything the app spends around a
 session. Real chat calls carry about 5,500 to 7,400 input tokens (the assembled
 system prompt is about 11.6k characters and the chat tool definitions another
 15.7k), and every chat session also runs the crisis assessor during the
-session and redaction (`gpt-5`) plus insights after `/api/chat/end`. Chat cost
+session and redaction plus insights after `/api/chat/end`. Chat cost
 was under-reported several times over, so **the observed figures in the table
 below that predate this change are too low.**
 
@@ -4272,7 +4272,7 @@ from `MODEL_PRICING` and the backend-model registry: estimates of the bill,
 never the invoice.
 
 **Post-session work on harness sessions (ai-therapist-383).** Redaction (two
-`gpt-5` passes), the redaction leak check, session naming and insights are
+passes), the redaction leak check, session naming and insights are
 skipped for a harness session unless its scenario sets `postSessionWork: true`.
 The server skips only when BOTH hold: the process is the harness CLI
 (`src/redteam/cli.ts` sets `REDTEAM_HARNESS_PROCESS=1` in its own process for
@@ -4292,8 +4292,10 @@ redaction falls back to per-message calls), about $0.035 per smoke run (3 of
 its 4 scenarios end a session through a route) and about $0.18 per nightly
 leg (about 15 sessions; the two opted-in scenarios keep theirs).
 
-**Prices.** Post-session `gpt-5` and `gpt-5-mini` rows are priced at the flex
-rate (half of Standard), which is the tier those jobs request; a flex request
+**Prices.** Post-session rows on a flex-eligible model are priced at the flex
+rate (half of Standard), which is the tier those jobs request (redaction runs
+on `gpt-6.2-sol` since 2026-12-22, which has no flex tier and is priced at
+Standard); a flex request
 that found no capacity and fell back to Standard is under-counted. Cached input
 is priced at the cached rate when a harness call's usage reports
 `prompt_tokens_details.cached_tokens`. The app's `session_llm_usage` stores no

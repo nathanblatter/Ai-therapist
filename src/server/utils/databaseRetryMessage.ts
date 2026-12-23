@@ -11,7 +11,7 @@ import { crisisTextLinePhrase, type OpeningCrisisContact } from '../../shared/op
 import { DATABASE_RETRY_MESSAGE } from './dbErrors.js';
 import { peekCachedSystemConfig } from './sessionHelpers.js';
 
-const RETRY_SENTENCE = 'We could not reach our system just now. Please wait a moment and try again.';
+export const RETRY_SENTENCE = 'We could not reach our system just now. Please wait a moment and try again.';
 
 /** The retry message for this contact, or the fixed text when the contact is
  *  missing, disabled or incomplete. Pure; exported for tests. */

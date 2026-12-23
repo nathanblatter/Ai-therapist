@@ -337,7 +337,7 @@ model version updates are logged and summarised at continuing review.
 | Typed chat conversation | OpenAI | `gpt-5.2` | `gpt-6.1-terra`, approved by the owner 2026-11-18 pending evaluation |
 | Crisis risk assessment (selectable in configuration), minor-disclosure confirmation, session naming | OpenAI | `gpt-4o-mini` | none |
 | Moderation screen (supplementary crisis signal) | OpenAI | `omni-moderation-latest` | none |
-| Transcript redaction (two passes) | OpenAI | `gpt-5` | none |
+| Transcript redaction (two passes) | OpenAI | `gpt-6.2-sol` | none |
 | Session summaries, notes and case profile | OpenAI | `gpt-4o-mini` | none |
 | Text embeddings (memory retrieval; redacted text only) | OpenAI | `text-embedding-3-small` | none |
 | Voice, alternative backend (not used in the study; item 2) | xAI | `grok-voice-3.0` | n/a |

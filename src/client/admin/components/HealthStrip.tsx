@@ -206,7 +206,11 @@ export function explain(pill: ComponentHealth): string {
         return `Safety switches cannot be read from the database. Each keeps the last value that was read, or its default if it was never read.${notes.length ? ` ${notes.join(' ')}` : ''}${cls}`;
       }
       if (status === 'unknown') return 'The safety switches have not been loaded by this server.';
-      return 'Every safety switch has been read from the database within its time limit.';
+      return `Every safety switch has been read from the database within its time limit.${
+        detail?.includes('refuse_until_read_off')
+          ? ' If this server restarts and cannot read them, it will still accept participants (REFUSE_UNTIL_SWITCHES_READ is off).'
+          : ''
+      }`;
     case 'safety_writes':
       if (status === 'degraded') {
         return `Background safety records could not be written in the last hour${cls}. What they would have recorded is missing.`;
