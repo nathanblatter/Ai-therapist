@@ -6,7 +6,7 @@ const {
   getRiskCheckStepsMock,
   getSessionInterventionActionsMock,
   getSessionAeSnapshotMock,
-  getRecentSessionMessagesMock,
+  getAeExcerptMessagesMock,
   insertAdverseEventDraftMock,
   isSandboxAccountSessionMock,
   getSessionCrisisEventsMock,
@@ -16,7 +16,7 @@ const {
   getRiskCheckStepsMock: vi.fn(),
   getSessionInterventionActionsMock: vi.fn(),
   getSessionAeSnapshotMock: vi.fn(),
-  getRecentSessionMessagesMock: vi.fn(),
+  getAeExcerptMessagesMock: vi.fn(),
   insertAdverseEventDraftMock: vi.fn(),
   isSandboxAccountSessionMock: vi.fn(),
   getSessionCrisisEventsMock: vi.fn(),
@@ -28,11 +28,15 @@ vi.mock('../db/index.js', () => ({
   getRiskCheckSteps: getRiskCheckStepsMock,
   getSessionInterventionActions: getSessionInterventionActionsMock,
   getSessionAeSnapshot: getSessionAeSnapshotMock,
-  getRecentSessionMessages: getRecentSessionMessagesMock,
+  getAeExcerptMessages: getAeExcerptMessagesMock,
   insertAdverseEventDraft: insertAdverseEventDraftMock,
   isSandboxAccountSession: isSandboxAccountSessionMock,
 }));
-vi.mock('./crisisDetection.service.js', () => ({ getSessionCrisisEvents: getSessionCrisisEventsMock }));
+vi.mock('./crisisDetection.service.js', () => ({
+  getSessionCrisisEvents: getSessionCrisisEventsMock,
+  THIRD_PARTY_FACTOR: 'third party at risk (reported by participant)',
+  HARM_TO_OTHERS_FACTOR: 'risk to others (thoughts of harming another person)',
+}));
 vi.mock('./redaction.service.js', () => ({ redactPHIBatch: redactPHIBatchMock }));
 
 const { draftAdverseEventFromCrisis, draftAdverseEventFromEligibility } = await import('./adverseEvent.service.js');
@@ -65,7 +69,7 @@ beforeEach(() => {
       risk_score: 88,
     },
   ]);
-  getRecentSessionMessagesMock.mockResolvedValue([
+  getAeExcerptMessagesMock.mockResolvedValue([
     { role: 'user', content: 'RAW PHI my name is John', content_redacted: 'my name is [REDACTED: NAME]' },
     { role: 'assistant', content: 'RAW how can I help', content_redacted: null },
   ]);
@@ -189,6 +193,123 @@ describe('draftAdverseEventFromCrisis', () => {
     getSessionAeSnapshotMock.mockResolvedValueOnce(null);
     expect(await draftAdverseEventFromCrisis('missing')).toBeNull();
     expect(insertAdverseEventDraftMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('which flag a draft is for (ai-therapist-513)', () => {
+  const at = (minute: number) => new Date(`2026-07-31T12:${String(minute).padStart(2, '0')}:00Z`);
+  // Newest first, ids as text: what getSessionCrisisEvents returns.
+  const own = { event_id: '5', created_at: at(5), event_type: 'flagged', severity: 'high', risk_score: 91 };
+  const about = {
+    event_id: '3',
+    created_at: at(3),
+    event_type: 'flagged',
+    severity: 'high',
+    risk_score: 70,
+    message_id: '41',
+    risk_factors: ['third party at risk (reported by participant)', 'x'],
+  };
+  const unflag = { event_id: '6', created_at: at(6), event_type: 'unflagged' };
+  const stamp = {
+    event_id: '7',
+    created_at: at(7),
+    event_type: 'flagged',
+    severity: 'high',
+    risk_factors: ['recovery_continuation'],
+  };
+  const drafted = () => insertAdverseEventDraftMock.mock.calls[0][0];
+
+  const late = { excerptTimeoutMs: 60_000, allowMissingExcerpt: false };
+
+  it('a first attempt files the time, score and severity of the flag it names, and the excerpt it always had', async () => {
+    getSessionAeSnapshotMock.mockResolvedValue({
+      session_id: 'sess-1',
+      user_id: 42,
+      crisis_severity: 'medium',
+      crisis_risk_score: 50,
+      crisis_flagged_at: at(9),
+      is_demo: false,
+    });
+    getSessionCrisisEventsMock.mockResolvedValue([stamp, unflag, own, about]);
+    await draftAdverseEventFromCrisis('sess-1', { crisisEventId: 3, subject: 'third_party' });
+    expect(getLatestCrisisEventIdMock).not.toHaveBeenCalled();
+    expect(drafted()).toMatchObject({ crisisEventId: 3, occurredAt: at(3), severity: 'high' });
+    expect(drafted().dueAt).toEqual(new Date(at(3).getTime() + 7 * 24 * 60 * 60_000));
+    expect(drafted().summary).toMatch(/^SUBJECT: THIRD PARTY AT RISK\..*at 2026-07-31T12:03:00\.000Z, risk score 70\./);
+    expect(getAeExcerptMessagesMock).toHaveBeenCalledWith('sess-1', 10);
+  });
+
+  it('a first attempt whose event cannot be found files with the facts of the session row', async () => {
+    getSessionCrisisEventsMock.mockResolvedValue([]);
+    expect(await draftAdverseEventFromCrisis('sess-1', { crisisEventId: 3 })).toBe(101);
+    expect(drafted()).toMatchObject({ crisisEventId: 3, occurredAt: OCCURRED, severity: 'high' });
+  });
+
+  it('a late draft takes subject, time, score and excerpt from its own flag', async () => {
+    getSessionCrisisEventsMock.mockResolvedValue([own, about]);
+    await draftAdverseEventFromCrisis('sess-1', { crisisEventId: 3, late });
+    expect(getLatestCrisisEventIdMock).not.toHaveBeenCalled();
+    expect(drafted()).toMatchObject({ crisisEventId: 3, occurredAt: at(3), severity: 'high' });
+    expect(drafted().summary).toMatch(/^SUBJECT: THIRD PARTY AT RISK\..*at 2026-07-31T12:03:00\.000Z, risk score 70\./);
+    expect(getAeExcerptMessagesMock).toHaveBeenCalledWith(
+      'sess-1',
+      10,
+      expect.objectContaining({ at: at(3), messageId: 41 }),
+    );
+  });
+
+  it('a late draft is refused for an event that is not a high flag of the session', async () => {
+    getSessionCrisisEventsMock.mockResolvedValue([stamp, unflag, own]);
+    for (const crisisEventId of [6, 7, 99]) {
+      expect(await draftAdverseEventFromCrisis('sess-1', { crisisEventId, late })).toBeNull();
+    }
+    expect(insertAdverseEventDraftMock).not.toHaveBeenCalled();
+  });
+
+  it('files without the excerpt only when told to, and never with raw text', async () => {
+    getSessionCrisisEventsMock.mockResolvedValue([own]);
+    redactPHIBatchMock.mockRejectedValue(new Error('redactor down'));
+    expect(await draftAdverseEventFromCrisis('sess-1')).toBeNull();
+    expect(await draftAdverseEventFromCrisis('sess-1', { crisisEventId: 5, late })).toBeNull();
+    expect(insertAdverseEventDraftMock).not.toHaveBeenCalled();
+    expect(
+      await draftAdverseEventFromCrisis('sess-1', { crisisEventId: 5, late: { ...late, allowMissingExcerpt: true } }),
+    ).toBe(101);
+    expect(drafted().transcriptExcerpt).toBeNull();
+    expect(JSON.stringify(drafted())).not.toContain('RAW');
+  });
+
+  it('a redactor that never answers does not hold a late draft', async () => {
+    getSessionCrisisEventsMock.mockResolvedValue([own]);
+    redactPHIBatchMock.mockReturnValue(new Promise(() => undefined));
+    const opts = { crisisEventId: 5, late: { excerptTimeoutMs: 10, allowMissingExcerpt: true } };
+    expect(await draftAdverseEventFromCrisis('sess-1', opts)).toBe(101);
+  });
+});
+
+describe('a line the leak check holds is left out of every draft (ai-therapist-513)', () => {
+  const held = [
+    { role: 'user', content: 'RAW Ann', content_redacted: 'LEFT IN Ann', hold: 'leak_flagged' },
+    { role: 'assistant', content: 'RAW Bo', content_redacted: 'LEFT IN Bo', hold: 'leak_check_errored' },
+    { role: 'user', content: 'RAW Cy', content_redacted: null, hold: 'leak_flagged' },
+    { role: 'user', content: 'RAW ok', content_redacted: 'fine', hold: null },
+  ];
+  it.each([
+    ['a first attempt', () => draftAdverseEventFromCrisis('sess-1', { crisisEventId: 7 })],
+    ['an eligibility draft', () => draftAdverseEventFromEligibility('sess-1', { statedAge: 15 })],
+    ['a manual draft', () => draftAdverseEventFromCrisis('sess-1', { triggerSource: 'manual', createdBy: 'r' })],
+  ])('%s', async (_what, draft) => {
+    getAeExcerptMessagesMock.mockResolvedValue(held);
+    expect(await draft()).toBe(101);
+    expect(insertAdverseEventDraftMock.mock.calls[0][0].transcriptExcerpt).toBe(
+      [
+        'Participant: [Pending verification: the leak check flagged this message for review]',
+        'Assistant: [Pending verification: the leak check could not run]',
+        'Participant: [Pending verification: the leak check flagged this message for review]',
+        'Participant: fine',
+      ].join('\n'),
+    );
+    expect(redactPHIBatchMock).not.toHaveBeenCalled();
   });
 });
 

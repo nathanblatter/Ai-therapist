@@ -35,6 +35,7 @@ describe('sweep liveness', () => {
   it('covers every sweep the task names, and the limits are 3 intervals and 3 failed passes', () => {
     expect([...SWEEPS].sort()).toEqual(
       [
+        'adverse_event_draft_sweep',
         'card_delivery_sweep',
         'message_safety_scan',
         'owed_response_backstop',

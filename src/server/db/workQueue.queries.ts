@@ -168,6 +168,28 @@ export async function refreshOpenWorkItem(input: {
   return result.rows[0] ?? null;
 }
 
+/** The items of one producer whose source ids share a prefix, in any status. */
+export async function listWorkItemsBySourcePrefix(
+  itemType: WorkItemType,
+  sourceTable: string,
+  sourceIdPrefix: string,
+): Promise<WorkItemRow[]> {
+  const result = await pool.query<WorkItemRow>(
+    `SELECT ${ITEM_COLUMNS} FROM work_items
+      WHERE item_type = $1 AND source_table = $2 AND starts_with(source_id, $3)
+      ORDER BY item_id`,
+    [itemType, sourceTable, sourceIdPrefix],
+  );
+  return result.rows;
+}
+
+/** Expire an OPEN or ACKED item whose condition no longer holds. */
+export async function expireWorkItem(itemId: number): Promise<void> {
+  await pool.query(`UPDATE work_items SET status = 'expired' WHERE item_id = $1 AND status IN ('open', 'acked')`, [
+    itemId,
+  ]);
+}
+
 /** Is there an item with this source key, in any status? */
 export async function workItemExists(itemType: WorkItemType, sourceTable: string, sourceId: string): Promise<boolean> {
   const result = await pool.query(

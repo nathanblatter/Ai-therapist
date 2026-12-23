@@ -27,6 +27,11 @@ import {
   maskConfigChangeForAudit,
   maskConfigValueForAudit,
 } from '../../utils/configAuditMask.js';
+import {
+  AE_DRAFT_RETRY_CONFIG_ERROR,
+  AE_DRAFT_RETRY_CONFIG_KEY,
+  isValidAeDraftRetryConfig,
+} from '../../utils/aeDraftRetryConfig.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('adminConfigRoutes');
@@ -74,6 +79,7 @@ export const UPSERTABLE_CONFIG_KEYS: Readonly<Record<string, string>> = {
   coping_strategies: 'Per-category overrides for the built-in coping technique library',
   grok_voice: 'Grok Voice turn-taking and latency knobs forwarded to session.update',
   grok_refusal_guard: 'Grok Voice refusal-loop breaker',
+  adverse_event_draft_retry: 'Late adverse-event drafts for high flags that got none (default off)',
 };
 
 /** Largest value an audit row carries whole; beyond it, its size and hash. */
@@ -294,6 +300,10 @@ export default function adminConfigRoutes(): Router {
     }
     if (key === 'features' && (typeof value !== 'object' || Array.isArray(value))) {
       return res.status(400).json({ error: 'features must be an object' });
+    }
+
+    if (key === AE_DRAFT_RETRY_CONFIG_KEY && !isValidAeDraftRetryConfig(value)) {
+      return res.status(400).json({ error: AE_DRAFT_RETRY_CONFIG_ERROR });
     }
 
     try {

@@ -242,6 +242,8 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   'note:signed': allows(NONE, 'note_id', 'note_type', 'shared', 'client_id'),
   'escalation:created': allows(NONE, 'escalation_id', 'client_id', 'assigned_to', 'raised_by'),
   'escalation:updated': allows(NONE, 'escalation_id', 'client_id', 'assigned_to', 'raised_by'),
+  // shared/aeDraftsMissing.ts: how many adverse-event drafts are missing. A count.
+  'adverse-event:drafts-missing': allows(NONE, 'missing'),
   // An organisation-unknown alert withdrawn (adminBroadcast.ts): ids only.
   'staff:alert-retracted': codes(allows(NONE, 'alertId'), 'event', 'reason'),
   // System alerts (broadcastSystemAlert): no participant data by contract, and
