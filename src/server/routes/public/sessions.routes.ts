@@ -592,7 +592,9 @@ export default function sessionsRoutes(): Router {
       const { sessionId } = req.params;
       // Before the database is asked anything: the end may be slow or fail, and
       // the voice sideband may ask meanwhile (sidebandCloseStatus.ts).
-      if (req.session?.ownedSessions?.includes(sessionId)) noteEndRequested(sessionId);
+      if (req.session?.ownedSessions?.includes(sessionId)) {
+        noteEndRequested(sessionId, (req.body as { cause?: unknown } | undefined)?.cause);
+      }
       const session = await getSession(sessionId);
       if (!session) {
         return res.status(404).json({ error: 'Session not found' });

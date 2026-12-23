@@ -105,7 +105,7 @@
 // needs one instance to be cut off from it for 30 seconds while the other is
 // not.
 import { beginSweepTick, sweepStarted, sweepStopped } from '../utils/sweepLiveness.js';
-import os from 'node:os';
+import { INSTANCE } from '../utils/instanceId.js';
 import { createLogger } from '../utils/logger.js';
 import { emitHarnessStateNotice } from './harnessStateNotice.js';
 import type { HarnessStateStatus } from '../../shared/harnessStateNotice.js';
@@ -178,8 +178,6 @@ export const ENFORCEMENT_DEFER_MAX_MS = SIDEBAND_UNMONITORED_AFTER_MS + RESTART_
 /** The write that a call finished is retried after 1 s, 2 s, 4 s ... at most every 30 s. */
 export const CLOSE_RETRY_BASE_MS = 1_000;
 export const CLOSE_RETRY_MAX_MS = 30_000;
-
-const INSTANCE = `${os.hostname()}:${process.pid}`;
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let startedAt = 0;

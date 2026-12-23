@@ -209,20 +209,42 @@ describe("the sideband's own callers (attach rejected, reconnect exhausted)", ()
 
   it('it keeps failing: tried with a growing backoff, then given up, and staff are told it stopped trying', async () => {
     vi.useFakeTimers();
+    m.serverEndSession.mockRejectedValue(new Error('update failed'));
+    await failClosed();
+    for (let i = 1; i < UNMONITORED_END_MAX_ATTEMPTS; i++) {
+      await vi.advanceTimersByTimeAsync(unmonitoredEndBackoffMs(i) + 5);
+    }
+    expect(m.serverEndSession).toHaveBeenCalledTimes(UNMONITORED_END_MAX_ATTEMPTS);
+    expect(events()).toHaveLength(UNMONITORED_END_MAX_ATTEMPTS);
+    expect(events().at(-1)!.detail).toMatchObject({ attempts: UNMONITORED_END_MAX_ATTEMPTS, retry_in_s: null });
+    expect(notices().at(-1)!.message).toMatch(/This server instance has stopped trying/);
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60 * 1000);
+    expect(m.serverEndSession).toHaveBeenCalledTimes(UNMONITORED_END_MAX_ATTEMPTS);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('the status can never be read: it goes on at the longest interval for two hours, pages nobody, then says it stopped', async () => {
+    vi.useFakeTimers();
     m.getSessionAccessInfo.mockRejectedValue(new Error('db down'));
     await failClosed();
     for (let i = 1; i < UNMONITORED_END_MAX_ATTEMPTS; i++) {
       await vi.advanceTimersByTimeAsync(unmonitoredEndBackoffMs(i) + 5);
     }
     expect(m.getSessionAccessInfo).toHaveBeenCalledTimes(UNMONITORED_END_MAX_ATTEMPTS);
-    expect(events()).toHaveLength(UNMONITORED_END_MAX_ATTEMPTS);
-    expect(events().at(-1)!.detail).toMatchObject({ attempts: UNMONITORED_END_MAX_ATTEMPTS, retry_in_s: null });
+    expect(events().at(-1)!.detail).toMatchObject({ attempts: UNMONITORED_END_MAX_ATTEMPTS, retry_in_s: 300 });
+    expect(notices().at(-1)!.message).toMatch(/The server tries again in 300 s/);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000);
+    const attempts = m.getSessionAccessInfo.mock.calls.length;
+    expect(attempts).toBeGreaterThan(25);
+    expect(events().at(-1)!.detail).toMatchObject({ retry_in_s: null });
     expect(notices().at(-1)!.message).toMatch(/This server instance has stopped trying/);
     // No page was ever delivered (the status could not be read), so there is nothing to correct.
     expect(m.sendCrisisAlert).not.toHaveBeenCalled();
     expect(notices().at(-1)!.message).toMatch(/The on-call page was NOT delivered/);
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(m.getSessionAccessInfo).toHaveBeenCalledTimes(UNMONITORED_END_MAX_ATTEMPTS);
+    expect(m.getSessionAccessInfo).toHaveBeenCalledTimes(attempts);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('monitoring came back before the retry: the session is NOT ended for a gap that is over', async () => {

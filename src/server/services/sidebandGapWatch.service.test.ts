@@ -29,6 +29,7 @@ const m = vi.hoisted(() => ({
     claimEndCorrection: vi.fn(),
     claimEndAttempt: vi.fn(async () => ({ claim: 'unavailable' })),
     sidebandOpenedWithin: vi.fn(async () => false),
+    beatenElsewhereWithin: vi.fn(async () => false),
     readEndedBy: vi.fn(async () => null),
     END_PAGE_CLAIM_MS: 30_000,
     readRecoveredEnding: vi.fn(),
@@ -607,6 +608,7 @@ describe('switch ON: the session is treated as unmonitored', () => {
     });
 
     it('nothing ever comes back: seven attempts, then staff read that this instance stopped', async () => {
+      m.sideband.endUnmonitoredSession.mockResolvedValue({ ...failed, page: 'delivered', failure: 'end_failed' });
       await declareUnmonitored(candidate(), sideband);
       await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
       expect(m.sideband.endUnmonitoredSession).toHaveBeenCalledTimes(7);

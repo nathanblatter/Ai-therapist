@@ -64,9 +64,11 @@ import {
   endIsShown,
   endQuietlyIfOver,
   endRequested,
+  finishRequestedEnd,
   markSidebandDisconnected,
   OPEN_STEPS_MS,
   readStatusAtClose,
+  REJECT_BODY_MS,
   SIDEBAND_HANDSHAKE_MS,
   STATUS_SLOW_MS,
   within,
@@ -467,13 +469,26 @@ export class SidebandManager {
       noteVendorFailure('sideband', 'socket_error');
       void this.handleError(sessionId, err);
     });
-    ws.on('close', (code, reason) => void this.handleClose(sessionId, code, reason));
+    // Set once the vendor has refused the attach, which decides what follows:
+    // a close that comes first carries the refusal out, and finds no session
+    // left to reconnect. Both run in one go, without an await between them.
+    let refused: (() => void) | null = null;
+    ws.on('close', (code, reason) => {
+      refused?.();
+      void this.handleClose(sessionId, code, reason);
+    });
     ws.on('unexpected-response', (_req, res) => {
       let body = '';
       res.on('data', (chunk: Buffer) => {
         body += chunk.toString();
       });
-      res.on('end', () => {
+      let handled = false;
+      const rejected = () => {
+        if (handled) return;
+        handled = true;
+        clearTimeout(limit);
+        // Given up, closed or replaced meanwhile: whoever did that owns it.
+        if (this.sessions.get(sessionId) !== state) return;
         const detail = `Live sideband upgrade rejected: HTTP ${res.statusCode} for ${liveSessionId} — ${body || '(empty body)'}`;
         noteVendorFailure('sideband', `http_${res.statusCode}`);
         console.error(`[Live] ${detail}`);
@@ -519,13 +534,25 @@ export class SidebandManager {
             // to show costs none, and a page now could be about a session that
             // ended normally.
             void endIsShown(sessionId, () => this.endedSessions.has(sessionId))
-              .then((over) => (over ? this.disconnect(sessionId) : failClosed()))
+              .then((over) => {
+                // Monitored again meanwhile: nothing here is about that call.
+                if (this.isConnected(sessionId)) return;
+                if (!over) return failClosed();
+                if (endRequested(sessionId)) finishRequestedEnd(sessionId, () => this.isConnected(sessionId));
+                return this.disconnect(sessionId);
+              })
               .catch((err) => console.error('[Live] After the rejected attach:', err));
           } else {
             void failClosed();
           }
         }
-      });
+      };
+      // The answer is known from the status line. Its body is only for the
+      // log, and may never end: whatever comes first, once.
+      const limit = setTimeout(rejected, REJECT_BODY_MS);
+      limit.unref?.();
+      refused = rejected;
+      for (const event of ['end', 'aborted', 'close', 'error']) res.on(event, rejected);
     });
 
     return ws;

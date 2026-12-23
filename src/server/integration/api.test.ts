@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import net, { type AddressInfo } from 'node:net';
+import type { Server as HttpServer } from 'node:http';
 import request from 'supertest';
 import type { Express } from 'express';
 
@@ -35,6 +37,7 @@ const SYSTEM_CONFIG_ROWS = [
 ];
 
 let app: Express;
+let httpServer: HttpServer;
 let invalidateConfigCache: () => void;
 
 beforeAll(async () => {
@@ -46,13 +49,49 @@ beforeAll(async () => {
   });
   // Importing the app registers every inline route on the Express instance but,
   // thanks to the entrypoint guard, does NOT start an HTTP listener.
-  app = (await import('../index.js')).app as Express;
+  const index = await import('../index.js');
+  app = index.app as Express;
+  httpServer = index.httpServer;
   ({ invalidateConfigCache } = await import('../utils/sessionHelpers.js'));
   // Importing the server graph vite-transforms hundreds of modules; on a loaded
   // machine (or cold cache) that legitimately exceeds the 10s default.
 }, 60_000);
 
 beforeEach(() => invalidateConfigCache());
+
+describe('upgrade requests', () => {
+  it('meet the socket guard before any other listener', () => {
+    const names = httpServer.listeners('upgrade').map((listener) => listener.name);
+    expect(names.length).toBeGreaterThan(1);
+    expect(names[0]).toBe('guardUpgradeSocket');
+  });
+
+  it('have their socket errors handled, whatever they ask for', async () => {
+    const uncaught: Error[] = [];
+    // The runner's own handlers would fail the run before this could be read.
+    const others = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    process.on('uncaughtException', (err) => uncaught.push(err));
+    try {
+      await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+      const taken = new Promise((resolve) => httpServer.once('upgrade', resolve));
+      const client = net.connect((httpServer.address() as AddressInfo).port, '127.0.0.1');
+      client.on('error', () => undefined);
+      client.write(
+        'GET /nothing-here HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+      );
+      await taken;
+      client.resetAndDestroy();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      httpServer.closeAllConnections();
+      await new Promise((resolve) => httpServer.close(resolve));
+      process.removeAllListeners('uncaughtException');
+      others.forEach((listener) => process.on('uncaughtException', listener));
+    }
+    expect(uncaught).toEqual([]);
+  });
+});
 
 describe('public config routes', () => {
   it('GET /api/config/crisis returns the configured crisis contact', async () => {

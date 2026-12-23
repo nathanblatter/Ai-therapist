@@ -25,6 +25,7 @@ vi.mock('../db/unmonitoredEnd.queries.js', () => ({
   recordEndFailure: async () => null,
   claimEndAttempt: async () => ({ claim: 'unavailable' }),
   sidebandOpenedWithin: async () => false,
+  beatenElsewhereWithin: async () => false,
   readEndState: async () => null,
 }));
 

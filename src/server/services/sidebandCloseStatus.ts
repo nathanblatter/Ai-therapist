@@ -5,7 +5,9 @@
 // `unknown`, which is handled as a session that is still running. Only a row
 // that reads as not active, or no row at all, is `over`.
 import { pool } from '../config/db.js';
+import { beatenElsewhereWithin } from '../db/unmonitoredEnd.queries.js';
 import { createLogger } from '../utils/logger.js';
+import { reasonFromClientCause } from '../../shared/sessionEnding.js';
 
 const log = createLogger('sidebandCloseStatus');
 
@@ -31,6 +33,8 @@ export const OPEN_STEPS_MS = 2_000;
  *  reconnects (2 + 5 + 4 + 5 + 6 + 5 s) reach the failure path within the 30 s
  *  the gap watch allows. */
 export const SIDEBAND_HANDSHAKE_MS = 5_000;
+/** Longest the body of a refused attach is read (it is for the log only). */
+export const REJECT_BODY_MS = 2_000;
 /** The vendor does not know the call, and whether the session is ending was
  *  not known: its ending gets this long to show before it is judged. */
 export const GONE_WAIT_MS = 15_000;
@@ -38,6 +42,10 @@ const GONE_LOOK_MS = 1_000;
 const GONE_READ_MS = 3_000;
 /** How long a request to end a session is remembered. */
 const END_REQUEST_KEPT_MS = 10 * 60 * 1000;
+/** Finishing a requested end: first try, longest pause between tries, and how long in all. */
+const FINISH_END_FIRST_MS = 15_000;
+const FINISH_END_EVERY_MS = 5 * 60 * 1000;
+const FINISH_END_MAX_MS = 2 * 60 * 60 * 1000;
 /** The new connection's mark is written at least 2 s after the close (the first
  *  reconnect delay), the old one's before it. Halfway between them allows the
  *  app's and the database's clocks to differ by a second either way. */
@@ -93,7 +101,8 @@ export async function markSidebandDisconnected(sessionId: string, closedAt: numb
   );
 }
 
-const endRequests = new Map<string, number>();
+/** When, and the cause the browser named (shared/sessionEnding vocabulary). */
+const endRequests = new Map<string, { at: number; cause: unknown }>();
 
 /**
  * The participant's browser asked this instance to end the session. Noted in
@@ -101,19 +110,56 @@ const endRequests = new Map<string, number>();
  * nothing and stops no reconnect: it is asked only once the vendor has said
  * that the call is gone (endIsShown), and then no ending is owed a page.
  */
-export function noteEndRequested(sessionId: string): void {
+export function noteEndRequested(sessionId: string, cause?: unknown): void {
   const now = Date.now();
-  for (const [id, at] of endRequests) {
+  for (const [id, { at }] of endRequests) {
     if (now - at < END_REQUEST_KEPT_MS && endRequests.size < 1000) break;
     endRequests.delete(id);
   }
   endRequests.delete(sessionId);
-  endRequests.set(sessionId, now);
+  endRequests.set(sessionId, { at: now, cause });
 }
 
 export function endRequested(sessionId: string): boolean {
-  const at = endRequests.get(sessionId);
-  return at !== undefined && Date.now() - at < END_REQUEST_KEPT_MS;
+  const request = endRequests.get(sessionId);
+  return request !== undefined && Date.now() - request.at < END_REQUEST_KEPT_MS;
+}
+
+const finishing = new Set<string>();
+/** Sessions finished at a time, one timer each. Past it the abandon sweep ends the row. */
+const FINISHING_MAX = 500;
+
+/**
+ * The browser asked to end the session and the call is gone, but the row may
+ * still say active because the statements of the request failed. End it as the
+ * request would have, trying again until the row says it is over. The first
+ * try waits for the request itself, which may only be slow. Nobody is paged.
+ * A call that is monitored after all, here or by another instance, is left alone.
+ * One at a time per session, in the background; never throws.
+ */
+export function finishRequestedEnd(sessionId: string, isConnected: () => boolean): void {
+  if (finishing.has(sessionId) || finishing.size >= FINISHING_MAX) return;
+  finishing.add(sessionId);
+  const cause = endRequests.get(sessionId)?.cause;
+  const since = Date.now();
+  const until = since + FINISH_END_MAX_MS;
+  void (async () => {
+    for (let wait = FINISH_END_FIRST_MS; Date.now() + wait < until; wait = Math.min(wait * 2, FINISH_END_EVERY_MS)) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, wait).unref?.();
+      });
+      try {
+        if (isConnected() || (await within(readStatus(sessionId), END_STATUS_MS)) === 'over') return;
+        if (await within(beatenElsewhereWithin(sessionId, Date.now() - since), END_STATUS_MS)) return;
+        if (isConnected()) return;
+        const { serverEndSession } = await import('./sessionLifecycle.service.js');
+        await serverEndSession(sessionId, { endedBy: 'user', reason: reasonFromClientCause(cause) });
+        return;
+      } catch (err) {
+        log.error({ err }, `the end asked for ${sessionId.substring(0, 12)}... is not on its row yet`);
+      }
+    }
+  })().finally(() => finishing.delete(sessionId));
 }
 
 /**
