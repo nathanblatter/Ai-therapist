@@ -1050,7 +1050,9 @@ a session nobody ends does not keep the pill degraded.
   sent by another instance right now: this one goes on to end the session, tells staff
   "Another server instance is sending the on-call page", looks every 5 s, and sends the page
   itself when it was refused, never answered, or (after 60 s) cannot be read. Two instances
-  that both die inside those 30 s leave it to the next trigger. Each pass of the gap watch
+  that both die inside those 30 s leave it to the next trigger. While the row cannot be read,
+  a delivered page this process remembers (it sent it, or read it from the row) covers a new
+  trigger for **10 seconds** only (`PAGE_REMEMBERED_MS`): the trigger may be about another gap. Each pass of the gap watch
   ends the waiting gaps first, before the records of calm gaps.
 
   | One incident | First pages | Corrections |
@@ -1061,7 +1063,7 @@ a session nobody ends does not keep the pill degraded.
   | The claimant dies before it sends, another trigger comes | 1, about 30 s after the claim | as above |
   | Two instances at the same moment | 1 | as above |
   | A demo, sandbox or red-team session | 1 per incident and process, as before | 0 |
-  | Migration 154 or 159 not applied | 1 per incident and process; never more than one per trigger, as before | 0 |
+  | The row cannot be read (the database refusing, or migration 154 or 159 not applied) | At most 1 delivered per process in any 10 s, and never more than one per trigger; a retry of the ending sends none | 0 |
 
 - **What ends the retries.** An attempt that works; somebody else having ended the session
   (`serverEndSession` answered that it ended nothing, or the session is no longer active:

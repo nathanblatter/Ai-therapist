@@ -39,7 +39,11 @@
 //     nobody a second time.
 // Where the row is not available (migration 154 or 159 not applied, the
 // database refusing): the same first-page rule from this process's memory, and
-// NO correction, because "once" could not be kept.
+// NO correction, because "once" could not be kept. That memory covers a new
+// trigger for PAGE_REMEMBERED_MS only: monitoring may have come back on another
+// instance and been lost again, and nothing readable would say so. So in an
+// outage one gap can be paged again, at most once per trigger and once per
+// PAGE_REMEMBERED_MS in each process.
 //
 // WHOSE SESSION. A demo, sandbox or red-team session: the first page as it
 // always was, no correction, no notice, no integrity event. Decided without
@@ -124,6 +128,10 @@ const ROW_TIMEOUT_MS = 2_000;
 /** How often a page another instance is sending is looked at, and for how long. */
 const FOLLOW_PAGE_EVERY_MS = 5_000;
 const FOLLOW_PAGE_MAX_MS = 2 * END_PAGE_CLAIM_MS;
+/** Where the row cannot be read, a delivered page this process remembers covers
+ *  a new trigger for this long. Shorter than a lost connection usually takes to run out
+ *  of reconnects (about 12 s) or to be declared by the gap watch (30 s). */
+const PAGE_REMEMBERED_MS = 10_000;
 
 export function unmonitoredEndBackoffMs(attempts: number): number {
   return Math.min(UNMONITORED_END_RETRY_MAX_MS, UNMONITORED_END_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
@@ -166,6 +174,9 @@ interface EndingMemory {
   page: Exclude<UnmonitoredEndOutcome['page'], 'in_progress'>;
   /** When this process sent it. */
   sentAt: number | null;
+  /** When this process last read from the row that the page of the gap then
+   *  current was delivered, whoever sent it. */
+  readAt: number | null;
   /** An attempt of this process got as far as ending the session and failed:
    *  its write may have landed all the same. */
   tried: boolean;
@@ -189,6 +200,7 @@ function memoryOf(sessionId: string): EndingMemory {
       nextAt: 0,
       page: 'not_attempted',
       sentAt: null,
+      readAt: null,
       tried: false,
       watchFailedAt: null,
       sending: null,
@@ -363,7 +375,7 @@ export async function pageUnmonitoredOnce(
       continue;
     }
     if (claim.claim === 'delivered') {
-      m.page = 'delivered';
+      Object.assign(m, { page: 'delivered', readAt: Date.now() });
       return 'delivered';
     }
     if (claim.claim === 'refused') {
@@ -379,23 +391,30 @@ export async function pageUnmonitoredOnce(
     }
     // What this process sent and the row does not know (it could not be
     // written). Not when a heartbeat came after it: that was another gap.
-    const mine =
-      claim.claim === 'taken'
-        ? m.sentAt !== null && (claim.seenAgoMs === null || Date.now() - m.sentAt < claim.seenAgoMs)
-        : // The row cannot say. A sideband that opened since then ended that gap.
-          m.sentAt === null ||
-          !(await bounded(() => sidebandOpenedWithin(sessionId, Date.now() - (m.sentAt ?? 0)), false));
+    let mine: boolean;
+    // When the page was last known to be the one of the current gap.
+    const knownAt = m.sentAt === null && m.readAt === null ? null : Math.max(m.sentAt ?? 0, m.readAt ?? 0);
+    if (claim.claim === 'taken') {
+      mine = m.sentAt !== null && (claim.seenAgoMs === null || Date.now() - m.sentAt < claim.seenAgoMs);
+    } else if (participant && !retry && (knownAt === null || Date.now() - knownAt >= PAGE_REMEMBERED_MS)) {
+      // The row cannot say, and this may be another gap by now. The question
+      // below fails in the same outage, and a failure reads as "no".
+      mine = false;
+    } else {
+      // The row cannot say. A sideband that opened since then ended that gap.
+      mine = knownAt === null || !(await bounded(() => sidebandOpenedWithin(sessionId, Date.now() - knownAt), false));
+    }
     // Another trigger began to send while that was read: its answer first.
     if (claim.claim !== 'taken' && m.sending) continue;
     if (mine && (m.page === 'delivered' || (m.page === 'not_delivered' && retry))) {
-      const { page, sentAt } = m;
+      const { page } = m;
       if (participant) {
         await bounded(
           () =>
             recordEndPage(
               sessionId,
               page === 'delivered',
-              'incident' in claim ? { incident: claim.incident } : { sentMs: Date.now() - (sentAt ?? Date.now()) },
+              'incident' in claim ? { incident: claim.incident } : { sentMs: Date.now() - (knownAt ?? Date.now()) },
             ),
           false,
         );
