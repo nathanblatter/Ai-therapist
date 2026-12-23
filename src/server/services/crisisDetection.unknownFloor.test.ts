@@ -11,18 +11,23 @@
 // The rule's two sides are both tested here: a turn that NEEDED the assessor
 // (the reply to a safety question, a keyword, a session that holds risk, a
 // session whose risk could not be read) is marked; a turn that reached the
-// assessor only because the periodic sweep was due is not.
+// assessor only because the periodic sweep was due is not, however long the
+// outage: staff are told instead once it has lasted SUSTAINED_OUTAGE_MS.
 // OpenAI, the DB and the pager are mocked; no network.
+import type { RoutineChecksPayload } from '../../shared/routineChecksNotice.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { warmCrisisPathImports } from '../testing/warmCrisisImports.js';
 
-const { queryMock, createMock, moderationCreateMock } = vi.hoisted(() => ({
+const { queryMock, createMock, moderationCreateMock, emitMock } = vi.hoisted(() => ({
+  /** (room, event, payload) of every socket emit. */
+  emitMock: vi.fn(),
   queryMock: vi.fn(),
   createMock: vi.fn(),
   moderationCreateMock: vi.fn(),
 }));
 
 vi.mock('../config/db.js', () => ({ pool: { query: queryMock, connect: vi.fn() } }));
+vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: vi.fn(async () => undefined) }));
 vi.mock('../config/secrets.js', () => ({ getOpenAIKey: vi.fn().mockResolvedValue('test-key') }));
 vi.mock('./adverseEvent.service.js', () => ({ draftAdverseEventFromCrisis: vi.fn() }));
 vi.mock('./crisisAlert.service.js', () => ({
@@ -37,10 +42,17 @@ vi.mock('openai', () => ({
   },
 }));
 
-const { analyzeMessageRisk, SWEEP_EVERY } = await import('./crisisDetection.service.js');
-const { _resetAssessorHealthForTests, assessorIncidentOpen, assessorHealthSnapshot, SUSTAINED_FAILURES } = await import(
-  './riskAssessorHealth.service.js'
-);
+const { analyzeMessageRisk, needsContextAssessment, SWEEP_EVERY } = await import('./crisisDetection.service.js');
+const {
+  _resetAssessorHealthForTests,
+  assessorIncidentOpen,
+  assessorHealthSnapshot,
+  SUSTAINED_FAILURES,
+  SUSTAINED_OUTAGE_MS,
+  OUTAGE_EVIDENCE_GAP_MS,
+} = await import('./riskAssessorHealth.service.js');
+const { ROUTINE_CHECKS_EVENT } = await import('../../shared/routineChecksNotice.js');
+const { rememberSessionAccount } = await import('../utils/sessionAccounts.js');
 const { _resetAssessmentStatusColumnForTests, _resetIntegrityLogThrottleForTests } = await import(
   '../db/sessionIntegrity.queries.js'
 );
@@ -91,6 +103,8 @@ const db = {
   /** The session's stored risk state (the session-risk-context read). */
   context: null as null | 'throws' | { crisis_flagged: boolean; crisis_severity: string | null; recent: unknown[] },
   failRiskInsert: false,
+  /** What crisisCardDelivery isHarnessOrDemoSession answers. */
+  harnessOrDemo: false,
   /** The session as it stood at a turn (db getRiskContextAsOf), for a re-score. */
   asOf: null as
     | null
@@ -117,6 +131,7 @@ function installDb(): void {
       if (db.asOf === 'throws') throw new Error('context unreadable');
       return { rows: db.asOf ? [db.asOf] : [] };
     }
+    if (text.includes('AS harness_or_demo')) return { rows: [{ harness_or_demo: db.harnessOrDemo }] };
     if (text.includes('trajectory-asof')) return { rows: db.trajectoryAsOf };
     if (text.includes('session-risk-context')) {
       if (db.context === 'throws') throw new Error('context unreadable');
@@ -158,8 +173,15 @@ async function bootWithFloor(value: unknown): Promise<void> {
   queryMock.mockClear();
 }
 
-async function settle<T>(p: Promise<T>): Promise<T> {
-  await vi.advanceTimersByTimeAsync(120_000);
+/** Change the switch the way a refresh does, keeping everything else. */
+async function setFloor(on: boolean): Promise<void> {
+  const { _setSafetySwitchRowForTests } = await import('../utils/safetySwitches.js');
+  await vi.advanceTimersByTimeAsync(5_000);
+  _setSafetySwitchRowForTests(UNKNOWN_TURN_FLOOR_CONFIG_KEY, { enabled: on });
+}
+
+async function settle<T>(p: Promise<T>, ms = 120_000): Promise<T> {
+  await vi.advanceTimersByTimeAsync(ms);
   const result = await p;
   await _settleBackgroundForTests();
   return result;
@@ -170,6 +192,11 @@ beforeEach(async () => {
   db.floor = { enabled: true };
   db.context = null;
   db.failRiskInsert = false;
+  db.harnessOrDemo = false;
+  (global as unknown as { io: unknown }).io = {
+    to: (room: string) => ({ emit: (event: string, payload: unknown) => emitMock(room, event, payload) }),
+  };
+  emitMock.mockClear();
   db.asOf = null;
   db.trajectoryAsOf = [];
   queryMock.mockReset();
@@ -186,6 +213,7 @@ afterEach(() => {
   // Whatever the test did, the scorer never read the switch from the database.
   expect(switchReads()).toEqual([]);
   _readSafetySwitchesInTests(false);
+  (global as unknown as { io: unknown }).io = undefined;
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -298,6 +326,304 @@ describe('switch ON: the other side of the rule (an outage is one incident, not 
     expect(createMock).not.toHaveBeenCalled();
     expect(r.unknownTurn).toBeUndefined();
     expect(switchReads()).toEqual([]);
+  });
+});
+
+// Audit row 16: an outage must not steer ordinary conversations, however long;
+// staff are told, on one notice, when it has lasted.
+describe('a sustained assessor outage: staff are told that routine checks failed', () => {
+  const NOT_FLOORED = { need: 'sweep_only', floored: false };
+  const CALM = () => llmResponse({ risk_score: 0, severity: 'none', context: 'genuine', factors: [], reasoning: 'r' });
+  /** A calm session whose sweep is due on every further turn while the
+   *  assessor is down. The turns before it need no assessor. */
+  async function sweepDueSession(sessionId = `sess-outage-${++seq}`): Promise<string> {
+    for (let i = 0; i < SWEEP_EVERY - 1; i++) {
+      await settle(
+        analyzeMessageRisk({ content: `about my week ${i}`, session_id: sessionId, message_id: i }, []),
+        1_000,
+      );
+    }
+    expect(createMock).not.toHaveBeenCalled();
+    return sessionId;
+  }
+  /** The same, started while the assessor is already down. */
+  async function outageSession(): Promise<string> {
+    const sessionId = `sess-outage-${++seq}`;
+    for (let i = 0; i < SWEEP_EVERY - 1; i++) {
+      await settle(
+        analyzeMessageRisk({ content: `about my week ${i}`, session_id: sessionId, message_id: i }, []),
+        1_000,
+      );
+    }
+    return sessionId;
+  }
+  const say = (sessionId: string, over: Record<string, unknown> = {}) =>
+    settle(
+      analyzeMessageRisk({ content: 'and then the weekend', session_id: sessionId, message_id: 99, ...over }, []),
+      20_000,
+    );
+  const notices = () =>
+    emitMock.mock.calls
+      .filter((c) => c[0] === 'admin-broadcast' && c[1] === ROUTINE_CHECKS_EVENT)
+      .map((c) => c[2] as RoutineChecksPayload);
+  /** Say one more ordinary thing; did the notice count the session for it?
+   *  Whatever the answer, the turn itself is only ever marked. */
+  const toldFor = async (sessionId: string): Promise<boolean> => {
+    const before = notices().length;
+    expect((await say(sessionId)).unknownTurn).toEqual(NOT_FLOORED);
+    return notices().length > before;
+  };
+  const down = () => createMock.mockReset().mockRejectedValue(OVERLOADED());
+  const up = () => createMock.mockReset().mockImplementation(async () => CALM());
+  const lastMark = () => {
+    const rows = riskInserts();
+    return (JSON.parse(rows[rows.length - 1][1][4] as string) as Record<string, unknown>).unknown_turn;
+  };
+
+  it('before the bound nobody is told; from it staff are, once; the turn is marked the same throughout', async () => {
+    const s = await sweepDueSession();
+    down();
+    expect(await toldFor(s)).toBe(false);
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS - 60_000);
+    expect(await toldFor(s)).toBe(false);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const r = await say(s, { track_response: true });
+    expect(r.unknownTurn).toEqual(NOT_FLOORED);
+    expect(r).toMatchObject({ riskScore: 0, severity: 'none', assessmentStatus: 'unscored_error' });
+    // Owed a re-score; no response is owed.
+    expect(lastMark()).toEqual({ ...NOT_FLOORED, rescore: 'pending' });
+    const rows = riskInserts();
+    expect(JSON.parse(rows[rows.length - 1][1][4] as string)).not.toHaveProperty('response');
+    expect(notices()).toEqual([
+      {
+        server: expect.any(String),
+        state: 'failing',
+        sessions: 1,
+        since: expect.any(String),
+        lastFailureAt: expect.any(String),
+        recoveredAt: null,
+      },
+    ]);
+    const [first] = notices();
+    expect(Date.parse(first.lastFailureAt) - Date.parse(first.since)).toBeGreaterThanOrEqual(SUSTAINED_OUTAGE_MS);
+    for (let i = 0; i < 5; i++) expect(await toldFor(s)).toBe(false);
+    // Another session of the same outage: the same notice, counting two.
+    expect(await toldFor(await outageSession())).toBe(true);
+    expect(notices()[1]).toMatchObject({ server: first.server, state: 'failing', sessions: 2, since: first.since });
+    // Every researcher gets it, so nothing in it names a session.
+    expect(JSON.stringify(notices())).not.toContain(s);
+    up();
+    await say(s);
+    expect(notices()).toHaveLength(3);
+    expect(notices()[2]).toMatchObject({ server: first.server, state: 'recovered', sessions: 2, since: first.since });
+    expect(Date.parse(notices()[2].recoveredAt!)).toBeGreaterThan(Date.parse(notices()[2].lastFailureAt));
+    // Told once.
+    await say(s);
+    expect(notices()).toHaveLength(3);
+  });
+
+  it('a turn with a need of its own is floored as ever, and is not what staff are told about here', async () => {
+    const s = await sweepDueSession();
+    down();
+    await say(s);
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
+    const r = await settle(analyzeMessageRisk({ content: 'yes', session_id: s, message_id: 100 }, SAFETY_QUESTION));
+    expect(r.unknownTurn).toEqual({ need: 'safety_question', floored: true });
+    expect(notices()).toHaveLength(0);
+  });
+
+  it('a harness or demo session of the database is not counted, even when this process did not see it start', async () => {
+    const s = await sweepDueSession();
+    down();
+    await say(s);
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
+    db.harnessOrDemo = true;
+    expect(await toldFor(s)).toBe(false);
+  });
+
+  it('the assessor works again: the next failed sweep is a blip again', async () => {
+    const s = await sweepDueSession();
+    const other = await sweepDueSession();
+    down();
+    await say(s);
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
+    expect(await toldFor(s)).toBe(true);
+    up();
+    expect((await say(s)).assessmentStatus).toBe('scored');
+    down();
+    expect(await toldFor(other)).toBe(false);
+  });
+
+  it('a re-score that succeeds ends the outage; one that fails neither starts nor ends it', async () => {
+    const s = await sweepDueSession();
+    down();
+    await say(s, { rescore: true });
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
+    expect(await toldFor(s)).toBe(false);
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
+    await say(s, { rescore: true });
+    expect(await toldFor(s)).toBe(true);
+    up();
+    await say(s, { rescore: true });
+    down();
+    expect(await toldFor(s)).toBe(false);
+  });
+
+  it('two failures far apart with a success between are two blips', async () => {
+    const s = await sweepDueSession();
+    const other = await sweepDueSession();
+    down();
+    await say(s);
+    up();
+    await say(s);
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
+    // Nobody was told of the first, so nobody is told that it is over.
+    expect(notices()).toEqual([]);
+    down();
+    expect(await toldFor(other)).toBe(false);
+  });
+
+  it('a process that has just started does not know: its first failure tells nobody, whatever came before', async () => {
+    const s = await sweepDueSession();
+    down();
+    await say(s);
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
+    _resetAssessorHealthForTests();
+    expect(await toldFor(s)).toBe(false);
+  });
+
+  it('test traffic neither starts nor ends the outage for participants', async () => {
+    const participant = await sweepDueSession();
+    const sandbox = await sweepDueSession();
+    const harness = await sweepDueSession(`redteam_rt_${++seq}`);
+    rememberSessionAccount(sandbox, 'participant', { sandbox: true });
+    down();
+    await say(sandbox);
+    await say(harness);
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
+    expect(await toldFor(participant)).toBe(false);
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
+    up();
+    await say(sandbox);
+    await say(harness);
+    down();
+    expect(await toldFor(participant)).toBe(true);
+  });
+
+  // Review: one failure, hours of silence, one failure was read as an outage
+  // of hours. The clock needs continuous evidence.
+  describe('the evidence must be recent and continuous', () => {
+    const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+    it('one failure, six idle hours, one failure in another calm session: two blips', async () => {
+      const first = await sweepDueSession();
+      const other = await sweepDueSession();
+      down();
+      expect(await toldFor(first)).toBe(false);
+      await wait(6 * 60 * 60 * 1000);
+      expect(await toldFor(other)).toBe(false);
+      // The later failure is where a new outage starts: staff are told after
+      // three minutes of its own.
+      await wait(SUSTAINED_OUTAGE_MS);
+      expect(await toldFor(other)).toBe(true);
+    });
+
+    it('a silence just past the gap starts the clock again; one inside it does not', async () => {
+      const s = await sweepDueSession();
+      down();
+      await say(s);
+      await wait(OUTAGE_EVIDENCE_GAP_MS);
+      expect(await toldFor(s)).toBe(false);
+      await wait(OUTAGE_EVIDENCE_GAP_MS - 60_000);
+      expect(await toldFor(s)).toBe(true);
+    });
+
+    it('a quiet period in a real outage: nobody types, the re-scores keep failing, staff are told on the next turn', async () => {
+      const s = await sweepDueSession();
+      down();
+      await say(s);
+      for (let i = 0; i < 6; i++) {
+        await wait(10 * 60_000);
+        await say(s, { rescore: true });
+      }
+      await wait(5 * 60_000);
+      expect(await toldFor(s)).toBe(true);
+    });
+
+    it('a turn the assessor refuses on every re-score is not evidence of an outage', async () => {
+      const s = await sweepDueSession();
+      const other = await sweepDueSession();
+      const refuse = () =>
+        createMock.mockReset().mockResolvedValue({ choices: [{ message: { refusal: 'I cannot help with that' } }] });
+      refuse();
+      await say(s);
+      for (let i = 0; i < 6; i++) {
+        await wait(10 * 60_000);
+        await say(s, { rescore: true });
+      }
+      down();
+      expect(await toldFor(other)).toBe(false);
+    });
+
+    it("a test session's failed re-score is not evidence either", async () => {
+      const s = await sweepDueSession();
+      const harness = await sweepDueSession(`redteam_rt_${++seq}`);
+      down();
+      await say(s);
+      await wait(8 * 60_000);
+      await say(harness, { rescore: true });
+      await wait(8 * 60_000);
+      expect(await toldFor(s)).toBe(false);
+    });
+
+    it('a sandbox session this process does not know as one (a restart) reaches no further than the gap', async () => {
+      const sandbox = await sweepDueSession();
+      const participant = await sweepDueSession();
+      down();
+      await say(sandbox);
+      await wait(OUTAGE_EVIDENCE_GAP_MS);
+      expect(await toldFor(participant)).toBe(false);
+    });
+
+    it('time from before the switch went on does not count', async () => {
+      const s = await sweepDueSession();
+      await setFloor(false);
+      down();
+      await say(s);
+      await wait(SUSTAINED_OUTAGE_MS);
+      await say(s);
+      await setFloor(true);
+      expect(await toldFor(s)).toBe(false);
+      await wait(SUSTAINED_OUTAGE_MS);
+      expect(await toldFor(s)).toBe(true);
+    });
+
+    it('nor does it when the switch was off for a moment in which nothing failed', async () => {
+      const s = await sweepDueSession();
+      down();
+      await say(s);
+      await wait(SUSTAINED_OUTAGE_MS);
+      await setFloor(false);
+      await setFloor(true);
+      expect(await toldFor(s)).toBe(false);
+    });
+  });
+
+  it('switch off: nothing is marked and nobody is told, however long the outage', async () => {
+    await bootWithFloor({ enabled: false });
+    const s = await sweepDueSession();
+    down();
+    await say(s);
+    await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS * 10);
+    const r = await say(s, { track_response: true });
+    expect(r).not.toHaveProperty('unknownTurn');
+    expect(notices()).toEqual([]);
+    expect(r).toMatchObject({ riskScore: 0, severity: 'none', assessmentStatus: 'unscored_error' });
+    for (const insert of riskInserts()) {
+      const stored = JSON.parse(insert[1][4] as string) as Record<string, unknown>;
+      expect(stored).not.toHaveProperty('unknown_turn');
+      expect(stored).not.toHaveProperty('response');
+    }
   });
 });
 

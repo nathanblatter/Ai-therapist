@@ -224,6 +224,26 @@ describe('a pass', () => {
     expect(m.finishRescoreAct).not.toHaveBeenCalled();
   });
 
+  it('a failed periodic sweep, never floored: none ends it quietly, a late medium or high is acted on', async () => {
+    m.claimUnknownTurnRescores.mockResolvedValue([claim({ need: 'sweep_only', floored: false })]);
+    m.analyzeMessageRisk.mockResolvedValue(answered(0, 'none'));
+    expect(await sweepUnknownTurnRescores()).toEqual({ rescored: 1, actedOn: 0, stillUnknown: 0, ended: 0 });
+    expect(m.recordRescoreResult).toHaveBeenCalledTimes(1);
+    expect(m.runCrisisPipeline).not.toHaveBeenCalled();
+    for (const [score, severity] of [
+      [55, 'medium'],
+      [85, 'high'],
+    ] as const) {
+      m.runCrisisPipeline.mockClear();
+      m.finishRescoreAct.mockClear();
+      m.claimUnknownTurnRescores.mockResolvedValue([claim({ need: 'sweep_only', floored: false })]);
+      m.analyzeMessageRisk.mockResolvedValue(answered(score, severity));
+      expect(await sweepUnknownTurnRescores()).toEqual({ rescored: 1, actedOn: 1, stillUnknown: 0, ended: 0 });
+      expect(m.runCrisisPipeline).toHaveBeenCalledTimes(1);
+      expect(m.finishRescoreAct).toHaveBeenCalledWith(11);
+    }
+  });
+
   it.each([
     [55, 'medium'],
     [85, 'high'],

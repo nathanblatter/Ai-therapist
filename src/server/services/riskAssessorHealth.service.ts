@@ -32,14 +32,55 @@
 // incident and the next two failures report it again, which is the safe
 // direction. Nothing here throws, and nothing here is awaited on a path that
 // produces a participant's score except the one small per-session insert.
+import { randomUUID } from 'crypto';
 import { createLogger } from '../utils/logger.js';
 import type { OpenAIErrorInfo } from '../utils/openaiErrors.js';
 import { broadcastSystemAlert } from '../utils/researcherRooms.js';
+import { safetySwitchOnSince } from '../utils/safetySwitches.js';
+import { knownTestSession } from '../utils/sessionAccounts.js';
+import { readWithin } from '../utils/readDeadline.js';
+import { trackBackground } from '../utils/backgroundWork.js';
+import { ROUTINE_CHECKS_EVENT, type RoutineChecksPayload } from '../../shared/routineChecksNotice.js';
 
 const log = createLogger('riskAssessorHealth');
 
 /** Failed assessments in a row that make an incident. */
 export const SUSTAINED_FAILURES = 2;
+
+/**
+ * How long the assessor must have been failing for participants before staff
+ * are told that calm sessions' routine risk checks failed
+ * (noteRoutineCheckFailed; only with unknown_turn_floor on).
+ *
+ * Three minutes, because everything that ends a blip has had its chance by
+ * then: one call's own patient retries are over (three 10 s attempts and at
+ * most 120 s of waiting, CRISIS_PATIENT_RETRY_POLICY), and so are the first
+ * two re-scores of the first failed turn (made within about a minute of it),
+ * either of which would have ended the outage by succeeding. Not every failed
+ * turn can be re-scored (no stored words, a lost row, test traffic this
+ * process does not know as such), so the clock does not rely on that alone:
+ * OUTAGE_EVIDENCE_GAP_MS. Much longer than three minutes would leave staff
+ * not knowing for a good part of a session.
+ */
+export const SUSTAINED_OUTAGE_MS = 3 * 60 * 1000;
+
+/**
+ * The longest silence between two failures that still counts as ONE outage.
+ * After a longer one nobody knows what the assessor did meanwhile, so the next
+ * failure is a first failure again.
+ *
+ * Twelve minutes: in a quiet period the only evidence is the re-score of the
+ * failed turns, whose slowest step is ten minutes
+ * (unknownTurnRescore RESCORE_RETRY_SLOW_MS), plus the call's own retries. A
+ * shorter gap would restart the clock in the middle of a real outage that
+ * nobody is typing in; a longer one would join unrelated failures.
+ */
+export const OUTAGE_EVIDENCE_GAP_MS = 12 * 60 * 1000;
+
+/** The switch the outage clock serves (unknownTurnFloor
+ *  UNKNOWN_TURN_FLOOR_CONFIG_KEY; that module is not imported here so that
+ *  this one stays a leaf). */
+const FLOOR_SWITCH_KEY = 'unknown_turn_floor';
 
 /** intervention_actions.action_type has a CHECK constraint (migration 118); a
  *  degraded-assessor row rides the existing 'external_api_called' type with a
@@ -59,6 +100,33 @@ let lastError: { kind: OpenAIErrorInfo['kind']; status: number | null; code: str
 let lastSuccessAt: number | null = null;
 let okSince: number | null = null;
 const startedAt = Date.now();
+// The clock of a sustained outage AS PARTICIPANTS SEE IT: the first failed
+// assessment of a participant's session turn since one last succeeded, or
+// null. Separate from the incident above, which counts every caller, because
+// this one decides whether staff hear about participants' sessions:
+//   - a session known to be test traffic (demo, sandbox, harness) neither
+//     starts nor ends it (utils/sessionAccounts knownTestSession; a session
+//     this process knows nothing about counts as a participant's);
+//   - nor does an assessment with no session (a scanned thread message);
+//   - a failed re-score does not start it, and a successful one ends it. One
+//     that fails the way an outage fails (noteRescoreFailure) says that an
+//     outage already being timed goes on.
+//   - it needs CONTINUOUS evidence: a failure more than
+//     OUTAGE_EVIDENCE_GAP_MS after the last sign of the outage starts it again;
+//   - it runs only while the floor is on, and never counts time from before
+//     the switch went on (nothing is re-scored while it is off, so nothing
+//     would have ended an old blip).
+// null is "no outage seen by THIS process", not "the assessor works": a
+// process that has just started, or has seen no call, does not know.
+let participantOutageSince: number | null = null;
+/** The latest sign that the outage above goes on. */
+let participantOutageSeenAt: number | null = null;
+/** The outage above as staff were told of it (noteRoutineCheckFailed):
+ *  `asked`, the sessions looked at; `sessions`, how many the notice counts. */
+let routineOutage: { asked: Set<string>; sessions: number } | null = null;
+/** Names this process on the notice, so that two servers do not overwrite
+ *  each other's. */
+const SERVER_ID = randomUUID();
 // Sessions already marked during the current run of failures.
 const markedSessions = new Set<string>();
 const MARKED_SESSIONS_MAX = 2000;
@@ -81,8 +149,127 @@ export function assessorIncidentOpen(): boolean {
   return consecutiveFailures >= SUSTAINED_FAILURES;
 }
 
+const isParticipantTurn = (sessionId: string | null | undefined): boolean =>
+  typeof sessionId === 'string' && sessionId !== '' && !knownTestSession(sessionId);
+
+/**
+ * Has the assessor been failing for participants, with no success between, for
+ * at least SUSTAINED_OUTAGE_MS? Synchronous, from this process's memory.
+ * False also means "not known": see participantOutageSince. Asked right after
+ * a turn's own failure was noted, so a single failure is never an outage (its
+ * clock reads zero).
+ */
+export function assessorOutageSustained(now: number = Date.now()): boolean {
+  return (
+    participantOutageSince !== null && outageStillCurrent(now) && now - participantOutageSince >= SUSTAINED_OUTAGE_MS
+  );
+}
+
+/** Is the outage being timed one that may still be going on: seen recently
+ *  enough, and all of it since the floor was switched on? */
+function outageStillCurrent(now: number): boolean {
+  const floorOnSince = safetySwitchOnSince(FLOOR_SWITCH_KEY);
+  return (
+    participantOutageSince !== null &&
+    participantOutageSeenAt !== null &&
+    floorOnSince !== null &&
+    participantOutageSince >= floorOnSince &&
+    now - participantOutageSeenAt <= OUTAGE_EVIDENCE_GAP_MS
+  );
+}
+
+/** A participant's turn could not be assessed: the outage goes on, or a new
+ *  one starts here. */
+function noteParticipantOutage(now: number): void {
+  if (!outageStillCurrent(now)) {
+    participantOutageSince = now;
+    routineOutage = null;
+  }
+  participantOutageSeenAt = now;
+}
+
+/**
+ * A re-score of a participant's turn failed. Never counted as a failed
+ * assessment (that turn already was), and never the start of an outage. It
+ * only says that one already being timed goes on, and only when the failure is
+ * the service's (busy, unreachable, timed out, over quota): a turn the
+ * assessor refuses fails every time it is asked, outage or not.
+ * Synchronous; never throws.
+ */
+export function noteRescoreFailure(sessionId: string | null, info: OpenAIErrorInfo): void {
+  const now = Date.now();
+  if (info.kind === 'other' || !isParticipantTurn(sessionId) || !outageStillCurrent(now)) return;
+  participantOutageSeenAt = now;
+}
+
+/**
+ * A turn that ONLY the periodic sweep sent to the assessor could not be
+ * assessed (services/unknownTurnFloor SWEEP_ONLY_NEED; the caller has the
+ * floor on). In a sustained outage staff are told on ONE dashboard notice for
+ * the whole outage, which counts the sessions and says when an assessment
+ * completed again (shared/routineChecksNotice.ts). Nothing reaches the
+ * participant or the model, and nobody is paged or flagged: the turn carried
+ * no sign of risk, and the outage has its own page. Test traffic is not
+ * counted; a session that cannot be identified counts as a participant's.
+ *
+ * Decides synchronously, sends in the background, never throws.
+ */
+export function noteRoutineCheckFailed(sessionId: string): void {
+  if (!isParticipantTurn(sessionId) || !assessorOutageSustained()) return;
+  const outage = (routineOutage ??= { asked: new Set(), sessions: 0 });
+  if (outage.asked.has(sessionId)) return;
+  outage.asked.add(sessionId);
+  trackBackground(
+    (async () => {
+      // The memory above does not know a session started before a restart.
+      const testSession = await readWithin(
+        import('../db/crisisCardDelivery.queries.js').then((m) => m.isHarnessOrDemoSession(sessionId)),
+        null,
+        'audience read',
+      ).catch((err: unknown) => {
+        log.warn({ err }, '[risk] could not read whose session this is; counting it as a participant session');
+        return null;
+      });
+      // Over, or another one, by now: this outage is not news any more.
+      if (testSession === true || routineOutage !== outage) return;
+      outage.sessions += 1;
+      sendRoutineChecks('failing', outage.sessions, null);
+    })().catch((err: unknown) => log.error({ err }, '[risk] the failing routine checks could not be told to staff')),
+  );
+}
+
+/** Update the one notice. Counts and times only: every researcher gets it. */
+function sendRoutineChecks(state: RoutineChecksPayload['state'], sessions: number, recoveredAt: number | null): void {
+  if (!global.io || participantOutageSince === null || participantOutageSeenAt === null) return;
+  const payload: RoutineChecksPayload = {
+    server: SERVER_ID,
+    state,
+    sessions,
+    since: new Date(participantOutageSince).toISOString(),
+    lastFailureAt: new Date(participantOutageSeenAt).toISOString(),
+    recoveredAt: recoveredAt === null ? null : new Date(recoveredAt).toISOString(),
+  };
+  broadcastSystemAlert(global.io, ROUTINE_CHECKS_EVENT, payload);
+}
+
+/** A participant's turn was assessed: the outage is over, and staff who were
+ *  told of it are told that too. */
+function endParticipantOutage(now: number): void {
+  const told = routineOutage?.sessions ?? 0;
+  try {
+    if (told > 0) sendRoutineChecks('recovered', told, now);
+  } catch (err) {
+    log.error({ err }, '[risk] the end of the failing routine checks could not be told to staff');
+  }
+  participantOutageSince = null;
+  routineOutage = null;
+}
+
 /** Test hook: forget all state. */
 export function _resetAssessorHealthForTests(): void {
+  participantOutageSince = null;
+  participantOutageSeenAt = null;
+  routineOutage = null;
   consecutiveFailures = 0;
   firstFailureAt = null;
   incidentReported = false;
@@ -120,10 +307,13 @@ export function assessorHealthSnapshot(): AssessorHealthSnapshot {
   return { status: 'unknown', since: new Date(startedAt).toISOString(), ...base };
 }
 
-/** An assessment succeeded: any open incident is over. Never throws. */
-export function noteAssessorSuccess(): void {
+/** An assessment succeeded: any open incident is over. `sessionId`: the
+ *  session whose turn it was (a re-score included); absent for an assessment
+ *  with no session. Never throws. */
+export function noteAssessorSuccess(sessionId: string | null = null): void {
   try {
     const now = Date.now();
+    if (isParticipantTurn(sessionId)) endParticipantOutage(now);
     lastSuccessAt = now;
     if (okSince === null) okSince = now;
     if (consecutiveFailures === 0) return;
@@ -165,6 +355,9 @@ export async function noteAssessorFailure(sessionId: string | null, info: OpenAI
   try {
     consecutiveFailures += 1;
     firstFailureAt ??= Date.now();
+    // Before anything is awaited: the scorer calls noteRoutineCheckFailed()
+    // in the same tick.
+    if (isParticipantTurn(sessionId)) noteParticipantOutage(Date.now());
     lastError = { kind: info.kind, status: info.status, code: info.code };
 
     if (sessionId && !markedSessions.has(sessionId)) {

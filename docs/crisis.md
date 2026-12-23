@@ -620,6 +620,53 @@ flooring those would flag every session and steer every participant at once. The
 **one incident** (one page, the health strip, each affected session marked `assessor_degraded`
 / `unscored_turn` for researchers, as above), not a medium flag per benign turn.
 
+**A sustained outage (audit row 16).** That holds however long the outage lasts. Flooring failed
+sweeps after 3 minutes was built and measured: in a 30-minute outage the assistant was told to
+ask a calm participant about their safety on 13 of 30 messages. So a failed sweep changes
+nothing for the participant or the model: no steer, ladder requirement, card, flag or page, and
+no effect on how later turns are scored (`crisisPipeline.calmOutage.test.ts` counts 0 of 30).
+What a sustained outage adds is for staff, only with `unknown_turn_floor` on: once the assessor
+has been failing for participants for **3 minutes** (`SUSTAINED_OUTAGE_MS`, a constant, in
+`riskAssessorHealth.service`), a failed routine check puts **one notice** on Live Monitoring
+(`system:routine-checks`, `shared/routineChecksNotice.ts`, sent by `noteRoutineCheckFailed`).
+
+- *What this leaves.* A disclosure that none of the screens catch during an outage is **not
+  steered live**. The word list, the context signals, the reply to a safety question, the
+  moderation screen and risk already on the session still floor a turn at once. Any other turn
+  waits for the assessor: a turn whose check failed is re-scored for up to 2 hours and a medium
+  or high late score is acted on then, and one that was never due for a check is not re-scored.
+- *One notice for the whole outage*, per app instance, updated in place: it counts the sessions
+  whose routine check failed and says between which times nothing was assessed, and it is marked
+  recovered when a participant's turn is assessed again. It has its own place on the dashboard,
+  so it never pushes out a notice about a session. Every researcher gets it, so it holds counts
+  and times only, no session id. It is not stored: staff who open the dashboard later have the
+  health strip and the sessions' `assessor_degraded` / `unscored_turn` marks. Recovery does not
+  bring back a notice that was dismissed.
+- *Why 3 minutes.* What ends a blip has had its chance: one call's own patient retries (three
+  10 s attempts, at most 120 s of waiting) and, for a turn that can be re-scored, its first two
+  re-scores (within about a minute of it).
+- *Start and end of the clock.* The clock (`assessorOutageSustained()`, synchronous, from
+  memory) starts at the first failed assessment of a participant's session turn since one last
+  succeeded; the first success on a participant's session turn, a re-score included, stops it.
+- *The evidence must be continuous.* A failure more than **12 minutes**
+  (`OUTAGE_EVIDENCE_GAP_MS`) after the last sign of the outage starts the clock again: two
+  failures hours apart are two blips. Twelve, because in a quiet period the only sign is the
+  re-score of a failed turn, whose slowest step is 10 minutes. A failed re-score never starts
+  the clock; it keeps a running one going, and only when the service failed (busy, unreachable,
+  timed out, over quota), not when the assessor refused that turn's words.
+- *The switch.* The clock runs only while `unknown_turn_floor` is on, and never counts time from
+  before it was turned on.
+- *Partial outages.* With some calls succeeding, each success starts the 3 minutes again, so
+  staff may get no notice, or one that reads recovered and then failed again.
+- *Test traffic.* A session known to be a demo, sandbox or harness one neither starts nor stops
+  the clock (`knownTestSession`, from the request that started the session), nor does the scan
+  of a thread message. A session that cannot be identified (this process did not see it start)
+  is treated as real: it can start or stop the clock. The notice's count also asks the database
+  whether it is a demo or harness session,
+  and counts the session when that cannot be read.
+- *Not knowing.* "Not sustained" means "not seen here", never "the assessor works": an instance
+  that has just started sends no notice until its own 3 minutes have passed.
+
 **Not floored, but not read as assessed either (2026-12-22, audit row 16 path b).** Such a
 turn is marked `unknown_turn = { need: 'sweep_only', floored: false, rescore: 'pending' }`.
 It still gets no flag, steer, card or page of its own. What the mark does:
@@ -1520,7 +1567,7 @@ path, what code now enforces for it, and what stays open. `floor` is
 | --- | --- | --- | --- | --- |
 | 1 | The assessor fails on a turn that needed it (keyword, safety-question reply, context signal, moderation, a session holding risk) and the screens leave it below medium | Stored as score 0 with `unscored_*` status; `unscored_turn` integrity flag; health strip; counted in the end record. No response | Floored at medium (steer, ladder, flag, card, at most one page), re-scored for 2 hours, late score acted on | **Only with the switch on.** Off, it is recorded and staff-visible but nothing acts on the turn. That is the owner's switch decision |
 | 2 | The scorer or the pipeline throws before the turn has a score | `turn_unscored` event (staff-visible). No response | A risk row marked unknown, floored, re-scored | Same as 1 |
-| 3 | The assessor fails on a turn only the periodic sweep sent to it (path b) | As 1: recorded, staff-visible, counted in the end record | Marked `sweep_only`: no per-turn response; the session reads unknown at a hand-off, a vendor cut and the return to voice; re-scored for 2 hours | Per-turn response is not given **by design** (an outage would flag every calm session). The session-level read is closed with the switch on |
+| 3 | The assessor fails on a turn only the periodic sweep sent to it (path b) | As 1: recorded, staff-visible, counted in the end record | Marked `sweep_only`: no per-turn response; the session reads unknown at a hand-off, a vendor cut and the return to voice; re-scored for 2 hours. After 3 minutes of outage, one dashboard notice for all such sessions | Per-turn response is not given **by design**, however long the outage (it would steer every calm session). The session-level read is closed with the switch on |
 | 4 | The unknown turn's own row cannot be written (path c) | (the row is only written with the switch on; the `turn_unscored` event write is retried by its own layer or lost with a log line) | Kept in the memory of the process: hand-off and paging there read the session as unknown; the write is retried at 2 s, 10 s, 30 s, 2 min, 5 min; each failure is counted and logged `LOST SAFETY WRITE` | **Partly.** Another app instance does not see the turn until the row lands, and a restart loses the memory. A turn whose row never lands is never re-scored. Closing this fully needs a store that works when Postgres does not |
 | 5 | The re-score window (2 hours) closes on a turn still unscored, or its words are not stored (path d) | (no marks, so nothing to expire; path 1's record stands) | One `turn_never_assessed` integrity event per turn, and **one** urgent care-team work item per **session** saying how many of its turns were never risk-assessed (updated in place while open, reopened with the new count if more expire after a person closed it); counted in the end record | Closed: a person is asked to read the session. The event needs migration 152; the work item does not |
 | 6 | The turn was scored medium or high and the response to it did not complete (path a) | Finished by the backstop, exactly once per risk row; abandoned responses get an event and a work item | Same; with the switch on a turn floored by a scorer or pipeline exception carries the same debt | Closed, unconditionally, **for the failures the pipeline can see** (the table "What a step failed covers" above): throws, a flag write, a lost `auto_flag` row, a high-risk response that did not complete, a stopped process. **Not** closed here: a voice steer or ladder requirement that was not delivered, a card that was not shown, a work item that was not filed. Not an unscored turn, listed because it was the fourth "reads as clean" path of the audit row |
@@ -3129,6 +3176,11 @@ assessor outage: `{ sessionId, component: 'risk_assessor', reason, message, at }
 The durable record is the intervention row and the page. The system-wide pair now also
 refreshes the health strip (next section); the per-session event is still not rendered.
 
+**`system:routine-checks`** → every researcher, one per session newly counted in a sustained
+outage and one when it ends: `{ server, state: 'failing' | 'recovered', sessions, since,
+lastFailureAt, recoveredAt }`. The dashboard keeps one notice per `server` (see "A sustained
+outage" above).
+
 **`system:health-degraded`** / **`system:health-restored`** → `admin-broadcast`, once per
 incident per component (`paging` or `vendor`): `{ component, since, detail, message }`. See
 the health strip below.
@@ -3252,9 +3304,15 @@ the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts
   is needed. Always answered: `/health`,
   `/health/deep` and CSP reports. Let through to their ordinary handlers:
   `GET /admin/api/health`, static assets, `/tutorial`, `GET /api/config/crisis` and the two
-  crisis-card delivery routes. Those sit behind the session middleware, which reads the
-  database, so while the database is down a request that carries a session cookie gets a 500
-  from them, as it does with the variable off. A page load gets a small page with the crisis lines that reloads itself; other
+  crisis-card delivery routes. The static assets, `/tutorial` and the crisis contact are served
+  ahead of the session middleware (`src/server/middleware/aheadOfSession.ts`), so they answer
+  while the database is down whether or not the browser is signed in; the crisis contact is then
+  the last one this process read, or the built-in default. A request from an address the US-only
+  gate would check goes through the session as before. The health reading and the card delivery
+  routes take their authentication and ownership from the session, so with a session cookie they
+  answer 500 until the database is back, as they do with the variable off; the browser asks for an
+  owed card again until it is answered. A page load gets a small page with the crisis lines that
+  reloads itself; other
   callers get `{ error: "database_unavailable", reason: "safety_switches_not_read", message }`,
   which the chat already shows as a notice without ending the session. Refused on purpose: the
   Qualtrics webhook (it retries on 503, and the scheduled sync catches the rest), sign-in

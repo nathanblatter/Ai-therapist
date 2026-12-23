@@ -30,7 +30,13 @@ import {
   CRISIS_PATIENT_RETRY_POLICY,
   type OpenAIErrorInfo,
 } from '../utils/openaiErrors.js';
-import { assessorIncidentOpen, noteAssessorSuccess, noteAssessorFailure } from './riskAssessorHealth.service.js';
+import {
+  assessorIncidentOpen,
+  noteAssessorSuccess,
+  noteAssessorFailure,
+  noteRescoreFailure,
+  noteRoutineCheckFailed,
+} from './riskAssessorHealth.service.js';
 import { RISK_BANDS, riskSeverityForScore } from '../../shared/riskBands.js';
 
 const log = createLogger('crisisDetection');
@@ -1649,7 +1655,8 @@ async function recordAssessorFailure(
   // 'degraded' row, and on a slow database that write would hold the
   // fallback verdict, and the page after it, for a pool timeout. The failure
   // counter is updated synchronously when this is called.
-  if (!isRescore) trackBackground(noteAssessorFailure(sessionId, info));
+  if (isRescore) noteRescoreFailure(sessionId, info);
+  else trackBackground(noteAssessorFailure(sessionId, info));
   return info;
 }
 
@@ -2562,7 +2569,7 @@ export async function analyzeMessageRisk(
           },
           assessorSetup,
         );
-        noteAssessorSuccess();
+        noteAssessorSuccess(message.session_id);
         // A context wake does not reset the periodic sweep: the sweep stays an
         // independent every-8-quiet-turns check with its own audit label.
         if (!isContextWake && !isRescore) resetSweep(message.session_id);
@@ -2638,6 +2645,10 @@ export async function analyzeMessageRisk(
               // floored, but marked, so the turn is owed a re-score and the
               // session reads as not assessed at a hand-off or a vendor cut.
             }) ?? SWEEP_ONLY_NEED;
+          // In a sustained outage staff are told, on one notice; the
+          // conversation is left alone. Decided from memory, not awaited.
+          // This turn's own failure was noted just above.
+          if (unknownNeed === SWEEP_ONLY_NEED) noteRoutineCheckFailed(message.session_id);
         }
         log.error(
           { err, kind: failure.kind },
