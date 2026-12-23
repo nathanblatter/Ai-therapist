@@ -777,15 +777,18 @@ export class SidebandManager {
   private async failClosedOrRetry(sessionId: string, reason: string): Promise<void> {
     try {
       const outcome = await this.failClosedUnmonitored(sessionId, reason);
+      // Only an attempt after one that got as far as the page is a retry.
+      let pageTried = outcome?.page !== 'not_attempted';
       const { handleSidebandEnding } = await import('./unmonitoredEnding.service.js');
-      await handleSidebandEnding({ sessionId, reason, outcome }, async () =>
+      await handleSidebandEnding({ sessionId, reason, outcome }, async () => {
         // Monitoring came back here between attempts: the session is not
         // ended for a gap that is over. (Another instance's is read from the
         // watch row before this is called.)
-        this.isConnected(sessionId)
-          ? { result: 'not_active', page: 'not_attempted', why: 'monitoring_back' }
-          : this.failClosedUnmonitored(sessionId, reason, { retry: true }),
-      );
+        if (this.isConnected(sessionId)) return { result: 'not_active', page: 'not_attempted', why: 'monitoring_back' };
+        const next = await this.failClosedUnmonitored(sessionId, reason, { retry: pageTried });
+        pageTried ||= next.page !== 'not_attempted';
+        return next;
+      });
     } catch (err) {
       console.error(`[Live] could not handle the failed ending of ${sessionId.substring(0, 12)}...:`, err);
     }

@@ -99,7 +99,7 @@ vi.mock('./sidebandGapWatch.service.js', () => ({
 }));
 
 import { sidebandManager } from './sidebandManager.service.js';
-import { _resetUnmonitoredEndingsForTests } from './unmonitoredEnding.service.js';
+import { _resetUnmonitoredEndingsForTests, pageUnmonitoredOnce } from './unmonitoredEnding.service.js';
 
 interface Socket extends EventEmitter {
   readyState: number;
@@ -315,5 +315,27 @@ describe('ending an unmonitored session', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
     expect(h.serverEndSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('an attempt that never got as far as the page is not a retry: the page of an earlier gap does not cover it', async () => {
+    await pageUnmonitoredOnce(ID, 'an earlier gap');
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    say('fails');
+    await failClosed();
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
+    say('active');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.serverEndSession).toHaveBeenCalledTimes(1);
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(2);
+  });
+
+  it('an attempt after one that did page is a retry: no second page', async () => {
+    h.serverEndSession.mockRejectedValue(new Error('update failed'));
+    say('fails');
+    await failClosed();
+    say('active');
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(h.serverEndSession.mock.calls.length).toBeGreaterThan(2);
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
   });
 });

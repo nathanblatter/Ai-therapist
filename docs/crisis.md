@@ -1052,7 +1052,9 @@ a session nobody ends does not keep the pill degraded.
   nothing. A claim is not an answer. No answer 30 s after it (the claimant died): it can be
   taken again. Refused by every channel: the next TRIGGER sends it again (a rejected attach,
   a reconnect that ran out, a restarted process, the gap watch's first ending of the gap
-  after the sideband's own failed), a retry of the same ending does not. Being
+  after the sideband's own failed), a retry of the same ending does not. An attempt is a
+  retry only when an earlier one got as far as the page: one that could not read the status
+  sent nothing, so the next one is a first trigger. Being
   sent by another instance right now: this one goes on to end the session, tells staff
   "Another server instance is sending the on-call page", looks every 5 s, and sends the page
   itself when it was refused, never answered, or (after 60 s) cannot be read. Two instances

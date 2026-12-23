@@ -180,8 +180,8 @@ interface EndingMemory {
   /** An attempt of this process got as far as ending the session and failed:
    *  its write may have landed all the same. */
   tried: boolean;
-  /** When an attempt of the GAP WATCH here last failed. The sideband's own
-   *  attempts are other triggers and are not counted. */
+  /** When an attempt of the GAP WATCH here that got as far as the page last
+   *  failed. The sideband's own attempts are other triggers and are not counted. */
   watchFailedAt: number | null;
   /** The first page while this process is sending it. */
   sending: Promise<unknown> | null;
@@ -252,7 +252,8 @@ function forgetAttempts(sessionId: string): void {
 
 /**
  * Did the gap watch of this process already try to end the session in THIS
- * gap (it began `gapMs` ago) and fail? Only then is its next attempt a retry.
+ * gap (it began `gapMs` ago), get as far as the page, and fail? Only then is
+ * its next attempt a retry: one that never got there has sent nothing.
  * After a failure of the sideband's own ending, the gap watch is a trigger of
  * its own, and sends again a page that every channel refused.
  */
@@ -351,7 +352,8 @@ function followPage(sessionId: string, message: string, incident: string): Promi
 /**
  * The first on-call page of this incident: sent unless a channel has accepted
  * it already, and what became of it either way. `retry`: another attempt at an
- * ending that failed, which does not send again a page every channel refused.
+ * ending that failed after it had got here, which does not send again a page
+ * every channel refused.
  * Never throws.
  */
 export async function pageUnmonitoredOnce(
@@ -499,6 +501,8 @@ export async function settleUnmonitoredEnd(input: {
     const participant = await isParticipant(sessionId);
     const row = participant ? await bounded(() => readEndState(sessionId), null) : null;
     const m = memoryOf(sessionId);
+    // Before the page is filled in from what other attempts did.
+    const triedToPage = outcome.page !== 'not_attempted';
     const failedBefore = Math.max(row?.attempts ?? 0, m.attempts);
     settled.attempts = failedBefore + 1;
     const page: UnmonitoredEndOutcome['page'] =
@@ -514,7 +518,7 @@ export async function settleUnmonitoredEnd(input: {
     outcome.page = page;
     if (page !== 'in_progress') m.page = page;
     if (outcome.failure === 'end_failed') m.tried = true;
-    if (outcome.result === 'failed' && source === 'gap_watch') m.watchFailedAt = Date.now();
+    if (outcome.result === 'failed' && source === 'gap_watch' && triedToPage) m.watchFailedAt = Date.now();
     const event = (reason: string, more: Record<string, string | number | boolean | null> = {}): void => {
       const detail = { ...input.detail, source, attempts: settled.attempts, page, ...more };
       // The gap watch measured its gap; the sideband's own callers guess that
