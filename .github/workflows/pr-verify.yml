@@ -41,6 +41,7 @@ name: PR verify
 #     src/server/db/randomUserIds.live.test.ts                USER_IDS_SQL_DATABASE_URL
 #     src/server/db/deviationScope.live.test.ts               DEVIATION_SCOPE_SQL_DATABASE_URL
 #     src/server/utils/staffFeedGate.cluster.live.test.ts     FEED_CLUSTER_SQL_DATABASE_URL
+#     src/server/middleware/sessionStoreDown.live.test.ts     SESSION_DOWN_SQL_DATABASE_URL
 #   To add another file that follows the same pattern (skipped unless its
 #   *_DATABASE_URL variable names a throwaway database, no model call): add
 #   its variable to the step's env and the file to SQL_TEST_FILES. The step
@@ -205,6 +206,7 @@ jobs:
           STAFF_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           USER_IDS_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           DEVIATION_SCOPE_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
+          SESSION_DOWN_SQL_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/rt_sql_tests
           # Two server processes joined by the Postgres socket adapter. It
           # COMMITS its own rows and removes them (two processes cannot share
           # a transaction), so it stays last in the list.
@@ -243,6 +245,7 @@ jobs:
             src/server/db/staffScope.live.test.ts
             src/server/db/randomUserIds.live.test.ts
             src/server/db/deviationScope.live.test.ts
+            src/server/middleware/sessionStoreDown.live.test.ts
             src/server/utils/staffFeedGate.cluster.live.test.ts
         run: |
           set -o pipefail

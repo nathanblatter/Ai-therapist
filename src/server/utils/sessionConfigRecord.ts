@@ -108,6 +108,7 @@ export const ENV_SWITCHES: readonly EnvSwitch[] = [
   },
   { name: 'REDACTION_PROMPT_VERSION', mode: 'value', what: 'redaction request wording (legacy unless exactly v2)' },
   { name: 'REDACTION_REFUSAL_PASSTHROUGH', mode: 'value', what: 'off = a refused redaction is never passed through' },
+  { name: 'REDACTION_PRESCREEN', mode: 'value', what: 'on = messages with nothing to redact skip the rewrite' },
   { name: 'QUIET_HOURS_ENABLED', mode: 'value', what: 'overnight session starts refused for participants' },
   { name: 'QUIET_HOURS_START_HOUR', mode: 'value', what: 'quiet hours start (local hour)' },
   { name: 'QUIET_HOURS_END_HOUR', mode: 'value', what: 'quiet hours end (local hour)' },
@@ -453,6 +454,7 @@ export const SAFETY_PROMPT_IDS = [
   'steer.harm_to_others',
   'steer.crisis_wind_down',
   'redaction',
+  'redaction_prescreen',
   'code_prompts',
 ] as const;
 export type SafetyPromptId = (typeof SAFETY_PROMPT_IDS)[number];
