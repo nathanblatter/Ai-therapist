@@ -12,6 +12,7 @@
 // (infra secrets, not something an admin should be able to repoint at will).
 // A missing/absent config row (e.g. pre-migration-033 environments) falls back
 // to the legacy CRISIS_ALERT_PHONE env var, enabled by default.
+import { trackBackground } from '../utils/backgroundWork.js';
 import { createLogger } from '../utils/logger.js';
 import { broadcastSystemAlert } from '../utils/researcherRooms.js';
 import { splitForSms, splitPageForSms, toE164 } from '../utils/smsText.js';
@@ -371,7 +372,14 @@ function reportChannelFailures(delivery: AlertDelivery): void {
  * structured page so that part 1 carries the headline, who is at risk, what
  * changed, the Why line and the link.
  */
-export async function sendCrisisAlertDetailed(message: string | PageMessage): Promise<AlertDelivery> {
+export function sendCrisisAlertDetailed(message: string | PageMessage): Promise<AlertDelivery> {
+  const work = sendOnEveryChannel(message);
+  // Whoever asked for it: a server that is told to stop lets it finish.
+  trackBackground(work);
+  return work;
+}
+
+async function sendOnEveryChannel(message: string | PageMessage): Promise<AlertDelivery> {
   try {
     const { enabled, phone } = await resolveAlertTarget();
     if (!enabled) {

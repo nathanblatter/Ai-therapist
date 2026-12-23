@@ -322,6 +322,8 @@ export async function beatenElsewhereWithin(sessionId: string, withinMs: number)
     const result = await pool.query(
       `SELECT 1 FROM sideband_watch
         WHERE session_id = $1 AND seen_by IS NOT NULL AND seen_by <> $3
+          -- An offer or a claim (sidebandHandover.queries.ts) is not a beat.
+          AND seen_by NOT LIKE 'released:%' AND seen_by NOT LIKE 'reattach:%'
           AND seen_at > now() - make_interval(secs => $2::double precision / 1000)`,
       [sessionId, Math.min(withinMs, BEAT_RECENT_MS), INSTANCE.slice(0, 80)],
     );

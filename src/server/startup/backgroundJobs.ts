@@ -20,6 +20,8 @@ import { startMessageEmbeddingScheduler } from '../services/messageEmbedding.ser
 import { startSurveyReminderScheduler } from '../services/qualtricsReminders.service.js';
 import { startMessageScanSweeper } from '../services/messageSafety.service.js';
 import { startAbandonedSessionSweeper } from '../services/sessionLifecycle.service.js';
+import { installSidebandHandover, isHandingOver } from '../services/sidebandHandover.service.js';
+import { harnessStateKnownMissing } from '../db/harnessState.queries.js';
 import { createLogger } from '../utils/logger.js';
 import { requireSweeps } from '../utils/sweepLiveness.js';
 import { startupReattachDone, startupReattachPending } from '../utils/startupReattach.js';
@@ -178,6 +180,18 @@ export async function startBackgroundJobs(): Promise<void> {
       .catch((err) => log.error({ err }, 'Failed to start the sideband gap watch'));
   }
 
+  startSidebandReattach();
+}
+
+/** How often this instance looks for calls that a stopping instance has offered. */
+const TAKEOVER_LOOK_MS = 2_000;
+
+/** Exported for the test with real processes. */
+export function startSidebandReattach(): void {
+  if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+    installSidebandHandover();
+    takeOverOfferedCalls();
+  }
   // Re-attach sidebands orphaned by a blue-green cutover: the old container
   // dies with every in-memory sideband WS, which silently kills tool
   // execution + crisis steering for sessions that stay live through the
@@ -188,6 +202,8 @@ export async function startBackgroundJobs(): Promise<void> {
   const bootedAt = Date.now();
   startupReattachPending(bootedAt);
   const reattach = async (attempt: number): Promise<void> => {
+    // Its calls are being handed over: none is taken back.
+    if (isHandingOver()) return;
     try {
       const { getOpenAIKey } = await import('../config/secrets.js');
       const { sidebandManager } = await import('../services/sidebandManager.service.js');
@@ -208,4 +224,28 @@ export async function startBackgroundJobs(): Promise<void> {
     }
   };
   setTimeout(() => void reattach(1), REATTACH_DELAY_MS);
+}
+
+/** Calls that a stopping instance offers (services/sidebandHandover.service.ts). A look that fails is made again. */
+function takeOverOfferedCalls(): void {
+  let looking = false;
+  let failing = false;
+  const timer = setInterval(() => {
+    if (looking || isHandingOver() || harnessStateKnownMissing()) return;
+    looking = true;
+    void (async () => {
+      const { getOpenAIKey } = await import('../config/secrets.js');
+      const { sidebandManager } = await import('../services/sidebandManager.service.js');
+      await sidebandManager.takeOverReleased(await getOpenAIKey());
+      failing = false;
+    })()
+      .catch((err: unknown) => {
+        if (!failing) log.error({ err }, '[Sideband] the look for offered voice calls failed; it is made again');
+        failing = true;
+      })
+      .finally(() => {
+        looking = false;
+      });
+  }, TAKEOVER_LOOK_MS);
+  timer.unref?.();
 }
