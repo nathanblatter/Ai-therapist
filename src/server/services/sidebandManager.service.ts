@@ -469,7 +469,14 @@ export class SidebandManager {
       noteVendorFailure('sideband', 'socket_error');
       void this.handleError(sessionId, err);
     });
-    ws.on('close', (code, reason) => void this.handleClose(sessionId, code, reason));
+    // Set once the vendor has refused the attach, which decides what follows:
+    // a close that comes first carries the refusal out, and finds no session
+    // left to reconnect. Both run in one go, without an await between them.
+    let refused: (() => void) | null = null;
+    ws.on('close', (code, reason) => {
+      refused?.();
+      void this.handleClose(sessionId, code, reason);
+    });
     ws.on('unexpected-response', (_req, res) => {
       let body = '';
       res.on('data', (chunk: Buffer) => {
@@ -528,8 +535,10 @@ export class SidebandManager {
             // ended normally.
             void endIsShown(sessionId, () => this.endedSessions.has(sessionId))
               .then((over) => {
+                // Monitored again meanwhile: nothing here is about that call.
+                if (this.isConnected(sessionId)) return;
                 if (!over) return failClosed();
-                if (endRequested(sessionId)) finishRequestedEnd(sessionId);
+                if (endRequested(sessionId)) finishRequestedEnd(sessionId, () => this.isConnected(sessionId));
                 return this.disconnect(sessionId);
               })
               .catch((err) => console.error('[Live] After the rejected attach:', err));
@@ -542,6 +551,7 @@ export class SidebandManager {
       // log, and may never end: whatever comes first, once.
       const limit = setTimeout(rejected, REJECT_BODY_MS);
       limit.unref?.();
+      refused = rejected;
       for (const event of ['end', 'aborted', 'close', 'error']) res.on(event, rejected);
     });
 

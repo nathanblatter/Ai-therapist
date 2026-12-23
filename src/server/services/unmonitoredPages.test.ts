@@ -163,6 +163,7 @@ vi.mock('../db/unmonitoredEnd.queries.js', () => {
       return { claim: 'go' };
     },
     sidebandOpenedWithin: async () => h.openedElsewhere.value,
+    beatenElsewhereWithin: async (_id: string, ms: number) => r.exists && Date.now() - r.seenAt < Math.min(ms, 30_000),
     readEndState: async () =>
       !usable()
         ? null
@@ -684,6 +685,25 @@ describe('the row is not available (migration 154 or 159 not applied)', () => {
     h.openedElsewhere.value = true;
     await run(60_000);
     expect(h.serverEndSession).toHaveBeenCalledTimes(1);
+    expect(notices().at(-1)).toMatchObject({ status: 'monitoring_back' });
+  });
+
+  it('the incident was never written and another instance has beaten for the call since: it is not ended', async () => {
+    h.store.available = false;
+    h.session.statusReadable = false;
+    const a = await instance();
+    await a.trigger();
+    await run(60 * 60_000);
+    expect(h.serverEndSession).not.toHaveBeenCalled();
+    // The database is back, and the other instance beats every 10 s.
+    h.store.available = true;
+    h.session.statusReadable = true;
+    for (let i = 0; i < 60; i++) {
+      beat();
+      await run(10_000);
+    }
+    expect(h.serverEndSession).not.toHaveBeenCalled();
+    expect(pages()).toEqual([0, 0]);
     expect(notices().at(-1)).toMatchObject({ status: 'monitoring_back' });
   });
 });

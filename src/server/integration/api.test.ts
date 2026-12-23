@@ -60,6 +60,12 @@ beforeAll(async () => {
 beforeEach(() => invalidateConfigCache());
 
 describe('upgrade requests', () => {
+  it('meet the socket guard before any other listener', () => {
+    const names = httpServer.listeners('upgrade').map((listener) => listener.name);
+    expect(names.length).toBeGreaterThan(1);
+    expect(names[0]).toBe('guardUpgradeSocket');
+  });
+
   it('have their socket errors handled, whatever they ask for', async () => {
     const uncaught: Error[] = [];
     // The runner's own handlers would fail the run before this could be read.

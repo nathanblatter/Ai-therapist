@@ -14,7 +14,7 @@ export const UPGRADE_ANSWER_MS = 30_000;
 
 /** Call before any other 'upgrade' listener is added. It answers nothing itself. */
 export function guardUpgradeSockets(httpServer: HttpServer, answerMs: number = UPGRADE_ANSWER_MS): void {
-  httpServer.on('upgrade', (_req: IncomingMessage, stream) => {
+  httpServer.on('upgrade', function guardUpgradeSocket(_req: IncomingMessage, stream) {
     const socket = stream as Socket;
     socket.on('error', (err) => log.debug({ err }, 'upgrade socket error'));
     // A kept-alive connection may have carried answers before.

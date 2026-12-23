@@ -71,6 +71,7 @@ import {
   reclaimEndPage,
   recordEndFailure,
   recordEndPage,
+  beatenElsewhereWithin,
   sidebandOpenedWithin,
 } from '../db/unmonitoredEnd.queries.js';
 import { ACCOUNT_CHANGED_END_REASON } from '../../shared/accountSignedOut.js';
@@ -747,7 +748,8 @@ export function retryEndingHere(retry: EndingRetry, firstInMs: number | null): v
       const back =
         turn.claim === 'back' ||
         (turn.claim === 'unavailable' &&
-          (await bounded(() => sidebandOpenedWithin(sessionId, Date.now() - loopStartedAt), false)));
+          ((await bounded(() => sidebandOpenedWithin(sessionId, Date.now() - loopStartedAt), false)) ||
+            (await bounded(() => beatenElsewhereWithin(sessionId, Date.now() - loopStartedAt), false))));
       if (back) {
         outcome = { result: 'not_active', page: 'not_attempted', why: 'monitoring_back' };
       } else {

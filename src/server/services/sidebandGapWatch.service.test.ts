@@ -29,6 +29,7 @@ const m = vi.hoisted(() => ({
     claimEndCorrection: vi.fn(),
     claimEndAttempt: vi.fn(async () => ({ claim: 'unavailable' })),
     sidebandOpenedWithin: vi.fn(async () => false),
+    beatenElsewhereWithin: vi.fn(async () => false),
     readEndedBy: vi.fn(async () => null),
     END_PAGE_CLAIM_MS: 30_000,
     readRecoveredEnding: vi.fn(),

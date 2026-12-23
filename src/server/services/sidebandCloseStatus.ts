@@ -5,6 +5,7 @@
 // `unknown`, which is handled as a session that is still running. Only a row
 // that reads as not active, or no row at all, is `over`.
 import { pool } from '../config/db.js';
+import { beatenElsewhereWithin } from '../db/unmonitoredEnd.queries.js';
 import { createLogger } from '../utils/logger.js';
 import { reasonFromClientCause } from '../../shared/sessionEnding.js';
 
@@ -133,20 +134,24 @@ const FINISHING_MAX = 500;
  * still say active because the statements of the request failed. End it as the
  * request would have, trying again until the row says it is over. The first
  * try waits for the request itself, which may only be slow. Nobody is paged.
+ * A call that is monitored after all, here or by another instance, is left alone.
  * One at a time per session, in the background; never throws.
  */
-export function finishRequestedEnd(sessionId: string): void {
+export function finishRequestedEnd(sessionId: string, isConnected: () => boolean): void {
   if (finishing.has(sessionId) || finishing.size >= FINISHING_MAX) return;
   finishing.add(sessionId);
   const cause = endRequests.get(sessionId)?.cause;
-  const until = Date.now() + FINISH_END_MAX_MS;
+  const since = Date.now();
+  const until = since + FINISH_END_MAX_MS;
   void (async () => {
     for (let wait = FINISH_END_FIRST_MS; Date.now() + wait < until; wait = Math.min(wait * 2, FINISH_END_EVERY_MS)) {
       await new Promise<void>((resolve) => {
         setTimeout(resolve, wait).unref?.();
       });
       try {
-        if ((await within(readStatus(sessionId), END_STATUS_MS)) === 'over') return;
+        if (isConnected() || (await within(readStatus(sessionId), END_STATUS_MS)) === 'over') return;
+        if (await within(beatenElsewhereWithin(sessionId, Date.now() - since), END_STATUS_MS)) return;
+        if (isConnected()) return;
         const { serverEndSession } = await import('./sessionLifecycle.service.js');
         await serverEndSession(sessionId, { endedBy: 'user', reason: reasonFromClientCause(cause) });
         return;
