@@ -116,6 +116,7 @@ import {
   forgetEarlierUnmonitoredEnd,
   forgetUnmonitoredEnd,
   gapWatchEndingFailed,
+  readUnmonitoredEndOutcome,
   noteMonitoringBackHere,
   retryEndingHere,
   settleUnmonitoredEnd,
@@ -245,7 +246,7 @@ async function endDeclaredGap(
     what: string;
     gapMs: number;
     basis: string | null;
-    /** The gap watch's own ending of this gap failed before (a re-queued gap). */
+    /** The gap watch's own ending of this gap got as far as the page and failed (a re-queued gap). */
     retry: boolean;
   },
 ): Promise<boolean> {
@@ -254,10 +255,15 @@ async function endDeclaredGap(
   // What this process remembers of an EARLIER gap (another instance saw it
   // end) says nothing about this one: neither its page nor its backoff.
   forgetEarlierUnmonitoredEnd(sessionId, input.gapMs);
-  const end = (retry: boolean): Promise<UnmonitoredEndOutcome> =>
-    sideband.endUnmonitoredSession(sessionId, input.reason, { retry });
+  // Only an attempt after one that got as far as the page is a retry.
+  let pageTried = input.retry;
+  const end = async (): Promise<UnmonitoredEndOutcome> => {
+    const made = await sideband.endUnmonitoredSession(sessionId, input.reason, { retry: pageTried });
+    pageTried ||= readUnmonitoredEndOutcome(made).page !== 'not_attempted';
+    return made;
+  };
   try {
-    outcome = await end(input.retry);
+    outcome = await end();
   } catch (err) {
     // Written never to throw; an outcome that is not known is not "ended".
     log.error({ err }, `[gap-watch] ending ${sessionId.substring(0, 12)}... as unmonitored threw`);
@@ -288,7 +294,7 @@ async function endDeclaredGap(
         end: async () =>
           sideband.isConnected(sessionId)
             ? { result: 'not_active', page: 'not_attempted', why: 'monitoring_back' }
-            : end(true),
+            : end(),
         handOver: async () => !sidebandGapEnforcementOn() || (await requeueEnforcement(sessionId)) !== 'failed',
         onEnded: () => settleEnforcement(sessionId, true),
       },
