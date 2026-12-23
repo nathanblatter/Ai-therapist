@@ -17,8 +17,8 @@
 //   2. the system_config switch `video_input_prototype` is a literal
 //      {"enabled": true} (migration 150 seeds it off; absent, malformed and
 //      unreadable are off);
-//   3. the account is signed in and is a demo or sandbox account, never a
-//      study participant.
+//   3. the account is signed in and is a demo, sandbox or researcher account,
+//      never a study participant.
 // The browser is told the outcome and never decides alone: it adds the video
 // line to its call offer only after the server said the prototype is open,
 // the server checks the three locks again when it creates the call, and again
