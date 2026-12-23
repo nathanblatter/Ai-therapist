@@ -32,6 +32,18 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../db/index.js', () => dbMocks);
+const handover = vi.hoisted(() => {
+  const start = {
+    sessionId: null as string | null,
+    end: vi.fn(),
+    unlessStopping: vi.fn((work: () => Promise<void>) => work()),
+  };
+  return { stopping: vi.fn(() => false), start, begin: vi.fn((): typeof start | null => start) };
+});
+vi.mock('../../services/sidebandHandover.service.js', () => ({
+  isHandingOver: handover.stopping,
+  beginVoiceStart: handover.begin,
+}));
 vi.mock('../../config/secrets.js', () => ({ getOpenAIKey: async () => 'test-key' }));
 vi.mock('../../utils/sessionHelpers.js', () => ({
   checkSessionLimits: async () => ({ allowed: true, limits: null }),
@@ -83,7 +95,11 @@ vi.mock('../../utils/liveSessionConfig.js', async (importOriginal) => ({
   isLiveModel: () => true,
 }));
 vi.mock('../../services/sidebandManager.service.js', () => ({
-  sidebandManager: { connectAndWait: mocks.connectAndWait, tryInject: vi.fn(), disconnect: vi.fn() },
+  sidebandManager: {
+    connectAndWait: mocks.connectAndWait,
+    tryInject: vi.fn(),
+    disconnect: vi.fn(async () => undefined),
+  },
 }));
 vi.mock('../../services/toolRegistry.service.js', () => ({
   toolRegistry: { getEnabledToolDefinitions: async () => [] },
@@ -278,6 +294,51 @@ describe('POST /api/live/session sideband delegation mode', () => {
     mocks.upstreamFetch.mockResolvedValue(healthy());
     await start().expect(201);
     expect(mocks.connectAndWait.mock.calls[0][3]).toMatchObject({ delegationMode: 'responses' });
+  });
+
+  describe('a container that is told to stop', () => {
+    beforeEach(() => handover.start.end.mockReset());
+    afterEach(() => {
+      handover.stopping.mockReturnValue(false);
+      handover.begin.mockReturnValue(handover.start);
+      handover.start.unlessStopping.mockImplementation((work) => work());
+    });
+
+    it('starts no call, a crisis recovery included', async () => {
+      handover.stopping.mockReturnValue(true);
+      await start().expect(503, PROVIDER_UNAVAILABLE_BODY);
+      const recovery = { sdp: 'v=0 offer', recovery: true };
+      await request(makeApp()).post('/api/live/session').send(recovery).expect(503, PROVIDER_UNAVAILABLE_BODY);
+      expect(mocks.upstreamFetch).not.toHaveBeenCalled();
+    });
+
+    it('told so after the first look: the vendor is not asked', async () => {
+      handover.begin.mockReturnValue(null);
+      await start().expect(503, PROVIDER_UNAVAILABLE_BODY);
+      expect(mocks.upstreamFetch).not.toHaveBeenCalled();
+    });
+
+    it.each(['before the attach is done', 'after it, before the browser has its answer'])(
+      'told so %s: the call is ended and the start refused',
+      async (when) => {
+        mocks.upstreamFetch.mockImplementation(async () => healthy());
+        if (when.startsWith('before')) handover.start.unlessStopping.mockRejectedValue(new Error('stopping'));
+        else mocks.connectAndWait.mockImplementation(async () => void handover.stopping.mockReturnValue(true));
+        await start().expect(503);
+        expect(handover.start.sessionId).toBe('sess_live_2');
+        expect(String(mocks.upstreamFetch.mock.calls.at(-1)?.[0])).toMatch(/sess_live_2\/hangup$/);
+        expect(dbMocks.updateSessionStatus).toHaveBeenCalledExactlyOnceWith('sess_live_2', 'ended', 'system');
+        expect(handover.start.end).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('a start is over for the handover when it has been answered, however it went', async () => {
+      mocks.upstreamFetch.mockResolvedValue(healthy());
+      await start().expect(201);
+      mocks.upstreamFetch.mockResolvedValue(upstream(500, 'no'));
+      await start();
+      expect(handover.start.end).toHaveBeenCalledTimes(2);
+    });
   });
 
   it('attaches a recovery session as client-delegated', async () => {

@@ -3239,7 +3239,7 @@ export async function flagSessionCrisis(
   // affect the crisis pipeline; the assembler is idempotent per crisis_event_id.
   // Dynamic import matches the crisisAlert pattern and keeps test mocking easy.
   if (severity === 'high') {
-    import('./adverseEvent.service.js')
+    const draft = import('./adverseEvent.service.js')
       .then((m) => {
         // The label the flag carries, so the draft says whom it was about, and
         // the flag's own event: by the time the draft is assembled the
@@ -3254,6 +3254,7 @@ export async function flagSessionCrisis(
           : m.draftAdverseEventFromCrisis(sessionId, { crisisEventId });
       })
       .catch((err) => console.error('AE auto-draft failed:', err));
+    trackBackground(draft);
   }
   return 'written';
 }

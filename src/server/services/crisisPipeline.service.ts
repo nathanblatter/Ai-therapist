@@ -49,7 +49,7 @@ import {
 import { sessionSuppressesSafetyPipeline } from './suppression.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import { enqueueWorkItem } from './workQueue.service.js';
-import { trackBackground } from '../utils/backgroundWork.js';
+import { trackBackground, trackTurn } from '../utils/backgroundWork.js';
 import { withReadDeadline } from '../utils/readDeadline.js';
 import { noteCrisisRaised } from '../utils/modelEndAuthorization.js';
 import { knownDemoAccountSession } from '../utils/sessionAccounts.js';
@@ -512,10 +512,21 @@ const SEVERITY_RANK: Record<string, number> = { none: 0, low: 1, medium: 2, high
  * identical. Never throws (analyzeMessageRisk already error-swallows; the rest
  * is wrapped here) — a crisis-pipeline failure must never break either route.
  */
-export async function runCrisisPipeline(
+export function runCrisisPipeline(
   turn: ParticipantTurn,
   channel: 'realtime' | 'chat',
   options: CrisisPipelineOptions = {},
+): Promise<CrisisPipelineResult> {
+  const work = respondToTurn(turn, channel, options);
+  // A server that is told to stop waits for it (utils/backgroundWork).
+  trackTurn(work);
+  return work;
+}
+
+async function respondToTurn(
+  turn: ParticipantTurn,
+  channel: 'realtime' | 'chat',
+  options: CrisisPipelineOptions,
 ): Promise<CrisisPipelineResult> {
   const rescored = options.rescored ?? null;
   const completing = options.completing ?? null;

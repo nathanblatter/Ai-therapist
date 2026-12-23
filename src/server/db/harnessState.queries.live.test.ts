@@ -35,6 +35,7 @@ vi.mock('../config/db.js', () => ({
 }));
 
 const hs = await import('./harnessState.queries.js');
+const ho = await import('./sidebandHandover.queries.js');
 const { getSessionIntegrityFlags, integrityFilterSql } = await import('./sessionIntegrity.queries.js');
 const { judgeLadder } = await import('../utils/riskLadder.js');
 const { checkLadder } = await import('../utils/ladderAnswer.js');
@@ -1446,6 +1447,81 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
   });
 
   // Review of PR 197, bound (h): a socket that closed normally with no word.
+  describe('handing a call to another instance (sidebandHandover.queries)', () => {
+    const liveCall = async (opts: Parameters<typeof session>[0] = {}) => {
+      const s = await session(opts);
+      await q(`UPDATE therapy_sessions SET openai_live_session_id = 'live_' || session_id WHERE session_id = $1`, [s]);
+      await hs.beatSidebandWatch([s], 'old', { attach: true });
+      return s;
+    };
+    const offer = (s: string) => ho.releaseSidebands({ held: [s], lost: [] }, 'old', 15_000);
+    const claim = async (instance: string, skip: string[] = []) =>
+      (await ho.claimReleasedSidebands(instance, skip)).filter((r) => sessions.includes(r.session_id));
+    const by = async (s: string) => (await ho.readSidebandHolders([s]))[0]?.seen_by;
+
+    it('a call that was not offered is never taken, however old its last beat is', async () => {
+      const s = await liveCall();
+      await lastSeen(s, 600);
+      expect(await claim('new')).toEqual([]);
+      expect(await by(s)).toBe('old');
+    });
+
+    it('three instances ask at once: one gets it; put back, or not attached for 30 s, it can be taken again', async () => {
+      const s = await liveCall();
+      await offer(s);
+      const got = (await Promise.all([claim('a'), claim('b'), claim('c')])).flat();
+      expect(got).toHaveLength(1);
+      expect(got[0]).toMatchObject({ session_id: s, openai_live_session_id: `live_${s}`, recovery: false });
+      expect(got[0].gap_ms).toBeLessThan(5_000);
+      expect(await claim('b')).toEqual([]);
+      const holder = (await by(s))!.split(':')[2];
+      await ho.putBackSideband(s, 'somebody-else');
+      expect(await claim('b')).toEqual([]);
+      await ho.putBackSideband(s, holder);
+      expect(await claim('b', [s])).toEqual([]);
+      expect(await claim('b')).toHaveLength(1);
+      await q(
+        `UPDATE sideband_watch SET seen_by = 'reattach:' || (floor(extract(epoch FROM now()))::bigint - 31) || ':b'
+          WHERE session_id = $1`,
+        [s],
+      );
+      expect(await claim('c')).toHaveLength(1);
+      // The attach beat ends the hand-over; the old one cannot offer it again.
+      await hs.beatSidebandWatch([s], 'c', { attach: true });
+      await offer(s);
+      expect(await by(s)).toBe('c');
+      expect(await claim('a')).toEqual([]);
+    });
+
+    it('an offer does not write over a claim, and a lost call keeps the time of its last beat', async () => {
+      const s = await liveCall();
+      await offer(s);
+      await claim('new');
+      await offer(s);
+      expect(await by(s)).toMatch(/^reattach:/);
+      const lost = await liveCall();
+      await lastSeen(lost, 12);
+      await ho.releaseSidebands({ held: [], lost: [lost] }, 'old', 15_000);
+      expect((await claim('new'))[0].gap_ms).toBeGreaterThanOrEqual(12_000);
+    });
+
+    it('never one that is over, finished, of unknown state, a typed chat or a Grok call', async () => {
+      const ended = await liveCall({ status: 'ended' });
+      const chat = await liveCall({ type: 'chat' });
+      const finished = await liveCall();
+      const unknown = await liveCall();
+      const grok = await liveCall();
+      const old = await liveCall();
+      const all = [ended, chat, finished, unknown, grok, old];
+      await ho.releaseSidebands({ held: all, lost: [] }, 'old', 15_000);
+      await hs.closeSidebandWatch(finished, 'vendor_closed', { finishedMsAgo: 0, correct: false });
+      await q(`UPDATE sideband_watch SET closed_reason = 'state_unknown' WHERE session_id = $1`, [unknown]);
+      await q('UPDATE therapy_sessions SET openai_live_session_id = NULL WHERE session_id = $1', [grok]);
+      await q(`UPDATE therapy_sessions SET created_at = now() - interval '3 hours' WHERE session_id = $1`, [old]);
+      expect(await claim('new')).toEqual([]);
+    });
+  });
+
   describe('a call whose state is not known', () => {
     const silentCall = async () => {
       const s = await session();

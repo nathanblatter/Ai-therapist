@@ -1404,6 +1404,54 @@ last 2 hours, and only when `ai_model` is a Live model, so the Realtime and Live
 namespaces never cross). A dropped socket retries up to 3 times with linear
 backoff, but never for a session already ended — the live session id is gone.
 
+**A container that stops hands its calls over** (`services/sidebandHandover.service.ts`).
+The start-up look is made once, 5 s after boot, and the old container of a
+deploy takes calls until it is stopped. On SIGTERM it starts no new voice call
+(503, the ordinary "temporarily unavailable" answer), a crisis recovery included,
+and offers the ones whose browser has its answer on their `sideband_watch` rows
+(`seen_by = 'released:<instance>'`). Every other instance looks for offers every 2 s, claims a call (`reattach:<time>:<instance>`,
+void after 30 s) and attaches. The old one goes on monitoring until the new one
+has beaten for the call, or for 5 s, then stores and scores what it has heard of
+an unfinished turn and closes its socket. The process ends when that is done, at
+the latest 8.8 s after the signal: `docker stop` kills it at 10 s.
+
+With or without a voice call, the process first finishes the participant turns it
+is scoring and what they started: pages to the on-call, flags, adverse-event
+drafts (`utils/backgroundWork.ts`). A page that has no answer after 8 s is written
+down as not delivered with its retry owed, so that another instance sends it
+(docs/crisis.md). With nothing under way the process ends at once.
+
+A voice start that is still in progress when the signal comes (the browser has no
+answer yet) is refused, not handed over: the vendor is not asked, or its call is hung
+up and the session ended as in any start whose monitoring did not attach. The process
+waits for that within the same limits. A call the vendor creates after the process
+has ended has no browser in it.
+
+- Only the holder can offer a call. An old heartbeat is never taken to mean that
+  nobody has it: an instance that is slow, paused or cut off from the database
+  keeps its calls.
+- An attach to an offered call that fails, whatever the vendor answers, ends and
+  pages nothing. The call is offered again and tried again after 2 s, doubling to
+  30 s, and until somebody has it the gap watch judges it like any other gap.
+  Dials are 100 to 200 ms apart.
+- Around the change both hear the call for a moment, and the vendor replays the
+  last 3 s to the new one, so words from then can be stored and scored twice
+  (the rows carry the same `start_ms` and `end_ms`). None are dropped for being
+  doubles.
+- For analysts: a sentence that was being spoken at the change can be on record as
+  two messages, the first with what the old container had heard and the second
+  with the rest or, because of the replay, with some of the same words again. Each
+  part is stored and scored on its own. Join them by `start_ms` and `end_ms`
+  before counting turns or words.
+- Not handed over: a session that is over, a call that finished or whose state is
+  not known, a typed chat, a Grok call (it is proxied, and ends with its
+  container), and a session with no watch row (demo, sandbox, red-team). Nor a
+  call whose container died without a SIGTERM: the gap watch judges that one.
+- The signal has to reach the process. `npm start` runs its command in a shell
+  that does not pass it on, so the `start` script says `exec`. It runs
+  `node --import tsx`, not the `tsx` command: that one puts a second process in
+  between, which kills the server when it is slow to notice the signal.
+
 Errors are surfaced three ways: `therapy_sessions.sideband_error`, the
 `sideband:error` / `sideband:status-update` admin broadcasts, and server logs.
 An HTTP upgrade rejection is captured with its status code and body, because a

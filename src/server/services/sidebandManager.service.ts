@@ -57,6 +57,8 @@ import { buildRecoverySpeakFirstNudge, type RecoveryCrisisContact } from '../../
 import { noteVoiceHeadsUpSpeech, voiceHeadsUpPending } from './voiceHeadsUp.service.js';
 import { noteParticipantSpeechForQuietCheckIn, stopQuietCheckIn } from './liveQuietCheckIn.service.js';
 import { noteVendorFailure, noteVendorSuccess } from './vendorHealth.service.js';
+import { claimReleasedSidebands, putBackSideband, type ReleasedCall } from '../db/sidebandHandover.queries.js';
+import { INSTANCE } from '../utils/instanceId.js';
 import {
   CLOSE_STATUS_MS,
   CLOSE_WRITES_MS,
@@ -140,6 +142,14 @@ export {
   VENDOR_CUT_RECORD_REUSE_MS,
 } from './sideband/vendorCut.js';
 
+/** Between two dials of calls taken from another instance, plus as much again at random. */
+const TAKEOVER_SPREAD_MS = 100;
+/** One attempt to attach to such a call. */
+const TAKEOVER_ATTEMPT_MS = 6_000;
+/** Wait after a refused attempt: doubled each time up to the limit, give or take a quarter. */
+const TAKEOVER_RETRY_MS = 2_000;
+const TAKEOVER_RETRY_MAX_MS = 30_000;
+
 export class SidebandManager {
   private sessions = new Map<string, LiveSessionState>();
   private delegates: VoiceSidebandDelegate[] = [];
@@ -172,6 +182,8 @@ export class SidebandManager {
    * Absent after a process restart: the gap is then unknown.
    */
   private sidebandClosedAt = new Map<string, number>();
+  /** Offered calls this instance could not attach to: failed attempts, and when the next is due. */
+  private takeoverRetries = new Map<string, { failed: number; due: number }>();
   /**
    * Sessions this process has attached to, kept after their state is gone
    * (bounded). The text hand-off asks, so that "nothing pending" from a
@@ -382,6 +394,8 @@ export class SidebandManager {
       initialAttach?: boolean;
       /** A reconnect made although the session may have been ending. */
       statusUnsure?: boolean;
+      /** A call offered by another instance (takeOverReleased). */
+      takeover?: boolean;
     },
   ): Promise<WebSocket> {
     const initialAttach = opts.initialAttach === true;
@@ -445,7 +459,8 @@ export class SidebandManager {
       lastUserDeltaAt: 0,
       userTurnFirstDeltaAt: 0,
       steerResumeTimers: [],
-      openingAttach: initialAttach,
+      // A taken-over call is under way: only its failures are an opening's.
+      openingAttach: initialAttach && !opts.takeover,
       speakFirstTimers: [],
       regrounding: null,
       toolChoiceReset: null,
@@ -523,6 +538,7 @@ export class SidebandManager {
         // and the route already ends the session and tells the participant if
         // the retries run out. Firing here too would kill a session mid-retry
         // and page the on-call about a conversation that never started.
+        if (opts.takeover && (res.statusCode === 404 || res.statusCode === 410)) this.noteCallStateUnknown(sessionId);
         if (!initialAttach) {
           // The vendor does not know this call: it has probably ended, and
           // nothing may record that it ran on unmonitored.
@@ -650,7 +666,7 @@ export class SidebandManager {
     sessionId: string,
     liveSessionId: string,
     apiKey: string,
-    opts: { model: string; backendModel: string; delegationMode?: LiveDelegationMode },
+    opts: { model: string; backendModel: string; delegationMode?: LiveDelegationMode; takeover?: boolean },
     timeoutMs: number,
   ): Promise<void> {
     const ws = await this.connect(sessionId, liveSessionId, apiKey, { ...opts, initialAttach: true });
@@ -2062,6 +2078,105 @@ export class SidebandManager {
       }
     }
     return { attempted: result.rows.length };
+  }
+
+  /**
+   * Attach to the calls another instance has offered (sidebandHandover.service).
+   * One that cannot be attached to is never ended or paged from here, whatever
+   * the vendor answers: it is offered again and tried again, and until somebody
+   * has it the gap watch judges it like any other gap. Throws when the
+   * database cannot be asked.
+   */
+  async takeOverReleased(apiKey: string): Promise<void> {
+    const now = Date.now();
+    for (const [id, r] of this.takeoverRetries) if (now - r.due > 60_000) this.takeoverRetries.delete(id);
+    const waiting = [...this.takeoverRetries].filter(([, r]) => r.due > now).map(([id]) => id);
+    const attaching = [...this.sessions.keys()].filter((id) => !this.isConnected(id));
+    const calls = await claimReleasedSidebands(INSTANCE, [
+      ...waiting,
+      ...attaching,
+      ...this.endedSessions,
+      ...this.finishedCalls.keys(),
+    ]);
+    const { isLiveModel, LIVE_DEFAULT_BACKEND_MODEL } = await import('../utils/liveSessionConfig.js');
+    let wait = 0;
+    for (const call of calls) {
+      // Attached since the start-up look: the beat says so to the one that offers it.
+      if (this.isConnected(call.session_id)) {
+        void import('../db/harnessState.queries.js').then((m) => m.beatSidebandWatch([call.session_id], INSTANCE));
+        continue;
+      }
+      if (!isLiveModel(call.ai_model)) continue;
+      setTimeout(
+        () => void this.takeOver(call, apiKey, call.live_backend_model ?? LIVE_DEFAULT_BACKEND_MODEL),
+        wait,
+      ).unref?.();
+      wait += TAKEOVER_SPREAD_MS * (1 + Math.random());
+    }
+  }
+
+  private async takeOver(call: ReleasedCall, apiKey: string, backendModel: string): Promise<void> {
+    const id = call.session_id;
+    if (this.sessions.has(id)) return;
+    console.log(`[Live] Taking over ${id.substring(0, 12)}... from another instance`);
+    try {
+      this.sidebandClosedAt.set(id, Date.now() - call.gap_ms);
+      await this.attachOnce(
+        id,
+        call.openai_live_session_id,
+        apiKey,
+        {
+          model: call.ai_model as string,
+          backendModel,
+          delegationMode: call.recovery ? 'client' : 'responses',
+          takeover: true,
+        },
+        TAKEOVER_ATTEMPT_MS,
+      );
+      this.takeoverRetries.delete(id);
+    } catch (err) {
+      this.sidebandClosedAt.delete(id);
+      const failed = (this.takeoverRetries.get(id)?.failed ?? 0) + 1;
+      const delay = Math.min(TAKEOVER_RETRY_MAX_MS, TAKEOVER_RETRY_MS * 2 ** (failed - 1)) * (0.75 + Math.random() / 2);
+      this.takeoverRetries.set(id, { failed, due: Date.now() + delay });
+      console.warn(
+        `[Live] Could not take over ${id.substring(0, 12)}... (attempt ${failed}); tried again:`,
+        err instanceof Error ? err.message : err,
+      );
+      // Not written: the claim runs out by itself.
+      await putBackSideband(id, INSTANCE).catch(() => undefined);
+    }
+  }
+
+  /** What this instance holds, as it is about to stop: monitored calls, lost ones, and whether one is opening. */
+  callsToHandOver(): { held: string[]; lost: string[]; opening: boolean } {
+    const held = [...this.sessions.keys()].filter((id) => this.isConnected(id));
+    return {
+      held,
+      lost: [...this.sidebandClosedAt.keys()].filter((id) => !held.includes(id)),
+      opening: [...this.sessions.values()].some((s) => s.initialAttach && s.ws.readyState === WebSocket.CONNECTING),
+    };
+  }
+
+  /**
+   * Stop monitoring a call here because this instance is stopping. The vendor
+   * call goes on: nothing is ended. What has been heard of an unfinished turn
+   * is stored and scored first. The instance that takes the call hears the
+   * vendor's replay of the last 3 s, so words from around the change can be on
+   * record twice, with the same start_ms and end_ms; they are never missing.
+   */
+  letGo(sessionId: string): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    state.userTranscript.flush();
+    state.assistantTranscript.flush();
+    stopQuietCheckIn(sessionId);
+    this.abandonAttach(sessionId, state.ws);
+  }
+
+  /** Every participant turn heard so far is stored and scored. */
+  async turnsSettled(): Promise<void> {
+    await Promise.allSettled([...this.userTurnWork.values()].flatMap((work) => [...work]));
   }
 
   private async logConnectionError(sessionId: string, error: unknown): Promise<void> {

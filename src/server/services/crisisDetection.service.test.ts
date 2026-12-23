@@ -39,7 +39,7 @@ const {
   getActiveCrisisSessions,
   _sweepCounterSizeForTests,
 } = await import('./crisisDetection.service.js');
-const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
+const { _settleBackgroundForTests, settleBackground } = await import('../utils/backgroundWork.js');
 
 // A failed assessment records the session as degraded in the background
 // (ai-therapist-369: it no longer holds the verdict). Let that write land in
@@ -503,6 +503,18 @@ describe('flagSessionCrisis → adverse-event auto-draft hook', () => {
     // The draft is fire-and-forget after COMMIT; let the microtask run.
     await new Promise((r) => setTimeout(r, 0));
     expect(draftAeMock).toHaveBeenCalledWith('sess-hi', { crisisEventId: 1 });
+  });
+
+  it('a server that is told to stop waits for the draft', async () => {
+    let drafted: (v: number) => void = () => undefined;
+    draftAeMock.mockReturnValue(new Promise((resolve) => (drafted = resolve)));
+    await flagSessionCrisis('sess-stop', 'high', 90, 'system', 'auto', 1, ['plan'], null);
+    let settled = false;
+    const waiting = settleBackground(Date.now() + 5_000).then(() => (settled = true));
+    await new Promise((r) => setTimeout(r, 150));
+    expect(settled).toBe(false);
+    drafted(1);
+    await waiting;
   });
 
   it('passes on whom the flag was about, so the draft is labelled', async () => {

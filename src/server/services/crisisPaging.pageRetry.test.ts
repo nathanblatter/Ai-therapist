@@ -226,6 +226,7 @@ vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: br
 import {
   pageHighRisk,
   pageVendorTermination,
+  owePagesInFlight,
   runVendorCutSilenceCheck,
   runStoredPageRetry,
   sweepPageRetries,
@@ -316,6 +317,55 @@ afterEach(() => {
   _resetPagingStateForTests();
   delete (global as { io?: unknown }).io;
   vi.useRealTimers();
+});
+
+describe('a page that has no answer when its process ends (ai-therapist-510)', () => {
+  it('is written down as owed and delivered once by whoever sweeps next', async () => {
+    pager.mockReturnValueOnce(new Promise(() => undefined));
+    void pageHighRisk(session('s1'), 75, { severity: 'high' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(db.rows).toHaveLength(0);
+    await owePagesInFlight();
+    expect(db.rows).toHaveLength(1);
+    expect(pagingOf(db.rows[0])).toMatchObject({ decision: 'not_delivered', kind: 'risk', level: PAGE_LEVEL.high });
+    expect(pagingOf(db.rows[0])).toMatchObject({ riskScore: 75, severity: 'high', retry: { state: 'pending' } });
+    restart();
+    await vi.advanceTimersByTimeAsync(31 * SEC);
+    await sweepPageRetries();
+    await sweepPageRetries();
+    await vi.advanceTimersByTimeAsync(10 * MIN);
+    expect(pager).toHaveBeenCalledTimes(2);
+    expect(texts()[1]).toMatch(/^DELAYED /);
+    expect(retryOf(db.rows[0])?.['state']).toBe('delivered');
+  });
+
+  it('a page that has its answer owes nothing more, delivered or not; nor does a harness process', async () => {
+    await pageHighRisk(session('s1', 1), 75);
+    await undeliveredHigh(session('s2', 2));
+    await owePagesInFlight();
+    expect(db.rows).toHaveLength(2);
+    pager.mockReturnValueOnce(new Promise(() => undefined));
+    void pageHighRisk(session('s3', 3), 75);
+    await vi.advanceTimersByTimeAsync(100);
+    process.env.REDTEAM_HARNESS_PROCESS = '1';
+    await owePagesInFlight();
+    expect(db.rows).toHaveLength(2);
+  });
+
+  it('an answer that comes after all does not lead to a second page', async () => {
+    let answer: (v: boolean) => void = () => undefined;
+    pager.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    void pageHighRisk(session('s1'), 75);
+    await vi.advanceTimersByTimeAsync(100);
+    await owePagesInFlight();
+    answer(true);
+    await vi.advanceTimersByTimeAsync(100);
+    restart();
+    await vi.advanceTimersByTimeAsync(31 * SEC);
+    await sweepPageRetries();
+    await vi.advanceTimersByTimeAsync(10 * MIN);
+    expect(pager).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('an undelivered page owes a retry', () => {

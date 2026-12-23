@@ -1169,7 +1169,9 @@ a session nobody ends does not keep the pill degraded.
 - **After a restart.** The start-up re-attach is retried (5 s, 10 s, 20 s, then every 30 s,
   for up to two hours) until it has run once, because Postgres can come up later than the
   app. Calm gaps are not recorded until it has run and its attaches have had 30 s (at most
-  15 minutes; `utils/startupReattach.ts`). Gaps on risk sessions do not wait for it.
+  15 minutes; `utils/startupReattach.ts`). Gaps on risk sessions do not wait for it. A
+  container that is told to stop hands its live calls to another one (docs/gpt-live.md,
+  "Reconnects").
 - **A gap as an unknown turn (switch on).** With `sideband_gap_enforcement` on, a gap in
   which speech could have been missed (declared or recorded, or MEASURED longer than the
   vendor's 3-second replay: a reconnect's `away_ms`, the age of the heartbeat at a
@@ -1870,7 +1872,10 @@ Responses are tiered by severity/score:
     claim is over 60 s stale) **and due**, so a restart, a deploy or the weekly reboot changes
     only the timing and two app instances never both send. No migration: the state is JSON on a
     row that already exists, and rows written before this carry no `retry` and are never picked
-    up. Before every attempt the retry checks that the page is still owed, and stops (state on
+    up. A process that is told to stop waits for the pages it is sending; for one that has no
+    answer 8 s after the signal it writes such a row before it ends (`owePagesInFlight`,
+    docs/gpt-live.md under Reconnects). If the channel had taken that page after all, the
+    on-call gets a second text, marked `DELAYED`. Before every attempt the retry checks that the page is still owed, and stops (state on
     the row, with a `reason`) when:
     - `suppressed`: a red-team harness session (below), a demo session
       (`therapy_sessions.is_demo`) or a sandbox account. Sandbox pages are suppressed before

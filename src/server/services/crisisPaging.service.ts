@@ -48,6 +48,7 @@
 // written". Two events one second apart (22:29:32 and 22:29:33 in the stage
 // test) would otherwise both find an empty table.
 import { beginSweepTick } from '../utils/sweepLiveness.js';
+import { trackBackground } from '../utils/backgroundWork.js';
 import { createLogger } from '../utils/logger.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
 import os from 'node:os';
@@ -465,6 +466,7 @@ const pageRetryTimers = new Map<number, ReturnType<typeof setTimeout>>();
 /** Test hook. Also what a restart does to this process's memory: the ledger
  *  and every armed timer are gone, and only the stored rows remain. */
 export function _resetPagingStateForTests(): void {
+  pagesInFlight.clear();
   ledger.clear();
   for (const timer of silenceTimers.values()) clearTimeout(timer);
   silenceTimers.clear();
@@ -1308,7 +1310,59 @@ function notifyAdmins(request: PageRequest, decision: PageDecision, summary: str
 /**
  * Apply the rules to one event and send, fold or record it. Never throws.
  */
-async function dispatchPage(request: PageRequest): Promise<PageDecision> {
+/** Pages asked for here that no channel has answered for yet. */
+const pagesInFlight = new Set<PageRequest>();
+
+function dispatchPage(request: PageRequest): Promise<PageDecision> {
+  pagesInFlight.add(request);
+  const work = decidePage(request).finally(() => pagesInFlight.delete(request));
+  trackBackground(work);
+  return work;
+}
+
+/**
+ * This server is about to end and these pages have no answer yet: each is
+ * written down as not delivered, with its retry owed, so that the page-retry
+ * sweep of any instance sends it. Nothing is written for a page that gets its
+ * answer in time, which is every page of a server that keeps running. One that
+ * a channel accepted without the answer reaching us is sent again, saying that
+ * it is late: twice is better than never. Never throws.
+ */
+export async function owePagesInFlight(): Promise<void> {
+  // As in `send`: a harness process owes none, and a silence check owes its own.
+  if (isPagerBlankedHarnessProcess()) return;
+  const owed = [...pagesInFlight].filter((r) => r.facts['trigger'] !== 'participant_silent_after_cut');
+  await Promise.all(
+    owed.map((request) => {
+      log.error(`[paging] stopping with a page in flight for ${request.sessionId.substring(0, 12)}...; it is owed`);
+      return record(
+        request.sessionId,
+        'crisis_sms_alert',
+        {
+          riskScore: request.riskScore,
+          paging: {
+            decision: 'not_delivered',
+            kind: request.kind,
+            level: request.level,
+            kinds: [request.kind],
+            delivered: false,
+            riskScore: request.riskScore,
+            ...subjectAndStage(request),
+            ...request.facts,
+            channels: [],
+            channelsSkipped: null,
+            requestSummary: request.summary,
+            retry: { state: 'pending', attempts: 0 },
+            summary: `Page attempted, not delivered: ${request.summary}`,
+          },
+        },
+        request.riskScore,
+      );
+    }),
+  );
+}
+
+async function decidePage(request: PageRequest): Promise<PageDecision> {
   const { sessionId, kind, level } = request;
   const short = sessionId.substring(0, 12);
 
@@ -1505,6 +1559,8 @@ async function send(
         : ` Every paging channel failed: ${failed.map((c) => `${c.channel} (${c.error ?? 'error'})`).join(', ')}.`;
   entry.settled = true;
   entry.delivered = ok;
+  // From here its own row says what happened.
+  pagesInFlight.delete(request);
   // An undelivered page absorbs nothing: hand the claim back.
   if (!ok) dropLedgerEntry(key, entry);
   resolveDelivery(ok);
