@@ -9,7 +9,7 @@
 // with controls.
 //
 // What runs, all through the ACTUAL production functions and defaults:
-//   1. redactPHIBatch (gpt-5, flex tier, reasoning effort low, double pass,
+//   1. redactPHIBatch (the production model and tier, reasoning effort low, double pass,
 //      validation, call caps, legacy wording) over the fixture in session-like
 //      batches of --batch messages. The messages are shuffled per run (seeded),
 //      so each batch mixes classes and the batches differ between runs.

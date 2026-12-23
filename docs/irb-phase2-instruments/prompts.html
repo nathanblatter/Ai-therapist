@@ -2,7 +2,7 @@
 <style>body{font-family:Georgia,serif;max-width:52em;margin:2em auto;padding:0 1em;color:#222;}pre{background:#f6f6f4;border:1px solid #ddd;padding:0.8em;white-space:pre-wrap;font-size:0.82em;line-height:1.45;}.note{font-style:italic;font-size:0.9em;color:#444;}table{border-collapse:collapse;}td,th{border:1px solid #999;padding:0.35em 0.7em;text-align:left;}</style></head><body>
 <h1>AI Support Agent — Model System Prompts (Verbatim)</h1>
 <p><b>Study:</b> Human + AI Therapy: Better For Everyone (Phase 2: Longitudinal Use)<br>
-<b>Prepared:</b> December 21, 2026 (supersedes the December 1, 2026 version)<br>
+<b>Prepared:</b> December 22, 2026 (supersedes the December 21, 2026 version)<br>
 <b>Sources:</b> Generated from the application codebase by src/server/irb/promptsAttachment.ts — src/server/utils/sessionHelpers.ts, src/server/utils/promptContext.ts, src/server/utils/phaseGuidance.ts, src/server/utils/liveSessionConfig.ts, src/server/utils/grokVoiceConfig.ts, src/server/utils/grokRefusalGuard.ts, src/server/utils/openingLine.ts, src/server/utils/sessionAutoTerminate.ts, src/server/services/crisisIntervention.service.ts, src/server/services/crisisDetection.service.ts, src/server/services/minorSafeguard.service.ts, src/server/services/redaction.service.ts, src/server/services/sessionName.service.ts, src/shared/openingPrompt.ts.</p>
 <p>This document reproduces, verbatim, the instruction text the platform sends to its AI models during a participant session, and the auxiliary safety and data-processing prompts that run on participant conversations. Part A covers the per-session instruction set assembled when a participant session starts. Part B covers system-side guidance the platform can inject into a live session (never visible to the participant). Part C covers auxiliary prompts used by backend safety and data-processing pipelines. Part D lists the models in use. Part E lists what this document does not reproduce. For dynamic blocks that are filled with per-participant data at runtime, the fixed template text is reproduced verbatim and runtime values are marked with &lt;angle-bracket placeholders&gt;.</p>
 <p>Provenance: every prompt block below is generated directly from the application source code, so it is the default built into the code. Administrators can override the base prompts (separately for voice and typed-chat sessions), the therapeutic-approach appendices, and the language additions through an audited admin interface that stores them in the system configuration database; stored overrides are not visible to the generator. The research team keeps the deployed configuration in sync with the IRB-approved text below.</p>
@@ -679,7 +679,7 @@ NOT minor self-disclosure (is_minor=false): talking about their own children, st
 
 Flagged participant message:
 &quot;&lt;flagged participant message&gt;&quot;</pre>
-<h3>C.3 Redaction prompt (gpt-5)</h3>
+<h3>C.3 Redaction prompt (gpt-6.2-sol)</h3>
 <p>Every stored conversation is passed through this redaction prompt in two passes (the second pass re-checks the output of the first) before researchers can view it. Verbatim (the prompt begins and ends with a line break):</p>
 <pre>
 Developer: &#x27;&#x27;&#x27;Act as a redaction pipeline that automatically detects and redacts only the 18 HIPAA Safe Harbor identifiers from text containing Private Health Identifying Information (PHI).
@@ -778,7 +778,7 @@ Redact only the 18 HIPAA Safe Harbor identifiers, preserving all other content. 
 <tr><td>Voice conversation, GPT-Live backend (reasoning; receives the clinical prompt)</td><td>gpt-5.6-terra</td></tr>
 <tr><td>Voice conversation, Grok Voice backend (speaks and transcribes)</td><td>grok-voice-3.0</td></tr>
 <tr><td>Typed chat conversation</td><td>gpt-5.2</td></tr>
-<tr><td>Transcript redaction (dual-pass)</td><td>gpt-5</td></tr>
+<tr><td>Transcript redaction (dual-pass)</td><td>gpt-6.2-sol</td></tr>
 <tr><td>Auxiliary safety and analysis (crisis risk assessment, minor-eligibility confirmation, session naming)</td><td>gpt-4o-mini</td></tr>
 <tr><td>Content moderation screen (participant messages; an additional crisis signal)</td><td>omni-moderation-latest</td></tr>
 <tr><td>Text embeddings (memory retrieval)</td><td>text-embedding-3-small</td></tr></table>

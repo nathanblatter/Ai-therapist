@@ -1,6 +1,6 @@
 // Skip post-session model work for red-team harness sessions (ai-therapist-383).
 //
-// Every session that ends runs redaction (gpt-5, double pass), the redaction
+// Every session that ends runs redaction (double pass), the redaction
 // leak check, session naming and insights. For a red-team harness session that
 // work is pure spend unless the scenario asserts on its output: the
 // 2026-11-19 billing trace put it at about $0.012 per harness session, far
