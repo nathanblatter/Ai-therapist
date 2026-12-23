@@ -567,8 +567,8 @@ it already allows, as migration 156 does). The `session_integrity_flags` view is
 and does not read it. `sideband_watch.closed_reason = 'state_unknown'` with `closed_at` NULL
 is the same fact on the watch row, and needs no migration.
 
-Additive and idempotent; needs 141 and 154. Until it is applied: one delivered first page per incident
-in each process, no correction page, the backoff per process, the kind not written. Rollback:
+Additive and idempotent; needs 141 and 154. Until it is applied: at most one delivered first page
+per process in any 10 seconds and one per trigger, no correction page, the backoff per process, the kind not written. Rollback:
 `159_unmonitored_end_state_rollback.sql` drops the columns, deletes the rows of that kind and
 takes it out of the CHECK. Tested by `src/server/db/unmonitoredEnd.queries.live.test.ts`
 (`HARNESS_STATE_SQL_DATABASE_URL`, `sql-tests` CI job).
