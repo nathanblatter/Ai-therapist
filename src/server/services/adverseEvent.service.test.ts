@@ -221,13 +221,28 @@ describe('which flag a draft is for (ai-therapist-513)', () => {
 
   const late = { excerptTimeoutMs: 60_000, allowMissingExcerpt: false };
 
-  it('a first attempt files on the flag it names, with the time, score and excerpt it always had', async () => {
+  it('a first attempt files the time, score and severity of the flag it names, and the excerpt it always had', async () => {
+    getSessionAeSnapshotMock.mockResolvedValue({
+      session_id: 'sess-1',
+      user_id: 42,
+      crisis_severity: 'medium',
+      crisis_risk_score: 50,
+      crisis_flagged_at: at(9),
+      is_demo: false,
+    });
     getSessionCrisisEventsMock.mockResolvedValue([stamp, unflag, own, about]);
     await draftAdverseEventFromCrisis('sess-1', { crisisEventId: 3, subject: 'third_party' });
     expect(getLatestCrisisEventIdMock).not.toHaveBeenCalled();
-    expect(drafted()).toMatchObject({ crisisEventId: 3, occurredAt: OCCURRED });
-    expect(drafted().summary).toMatch(/^SUBJECT: THIRD PARTY AT RISK\..*at 2026-07-31T12:00:00\.000Z, risk score 88\./);
+    expect(drafted()).toMatchObject({ crisisEventId: 3, occurredAt: at(3), severity: 'high' });
+    expect(drafted().dueAt).toEqual(new Date(at(3).getTime() + 7 * 24 * 60 * 60_000));
+    expect(drafted().summary).toMatch(/^SUBJECT: THIRD PARTY AT RISK\..*at 2026-07-31T12:03:00\.000Z, risk score 70\./);
     expect(getAeExcerptMessagesMock).toHaveBeenCalledWith('sess-1', 10);
+  });
+
+  it('a first attempt whose event cannot be found files with the facts of the session row', async () => {
+    getSessionCrisisEventsMock.mockResolvedValue([]);
+    expect(await draftAdverseEventFromCrisis('sess-1', { crisisEventId: 3 })).toBe(101);
+    expect(drafted()).toMatchObject({ crisisEventId: 3, occurredAt: OCCURRED, severity: 'high' });
   });
 
   it('a late draft takes subject, time, score and excerpt from its own flag', async () => {

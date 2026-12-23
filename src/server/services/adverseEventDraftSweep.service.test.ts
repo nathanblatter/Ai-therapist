@@ -12,6 +12,10 @@ const m = vi.hoisted(() => ({
   refresh: vi.fn(),
   expire: vi.fn(),
   notice: vi.fn(),
+  logWarn: vi.fn(),
+}));
+vi.mock('../utils/logger.js', () => ({
+  createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: m.logWarn, error: vi.fn() }),
 }));
 vi.mock('../db/index.js', () => ({
   getAeDraftRetryConfig: m.config,
@@ -178,9 +182,23 @@ describe('a pass', () => {
     );
   });
 
+  it('names a flag covered by a report filed by hand once in the log, with the count, and tells nobody', async () => {
+    m.missing.mockImplementation(async (input: { filedByHand?: boolean }) =>
+      input.filedByHand ? [flag(8, 60), flag(9, 60)] : [],
+    );
+    for (let pass = 0; pass < 3; pass++) await sweepMissingAdverseEventDrafts();
+    expect(m.logWarn.mock.calls).toEqual([
+      [{ crisisEventIds: [8, 9] }, 'high flags left alone: a report was filed by hand after the flag'],
+      [{ drafted: 0, leftAloneFiledByHand: 2 }, 'checked for missing adverse-event drafts'],
+    ]);
+    for (const fn of [m.draft, m.enqueue, m.notice]) expect(fn).not.toHaveBeenCalled();
+  });
+
   it('a backlog: a draft that was not tried yet is not called missing', async () => {
-    m.missing.mockResolvedValueOnce(Array.from({ length: 12 }, (_, i) => flag(i + 1, 600)));
-    m.missing.mockResolvedValueOnce(Array.from({ length: 7 }, (_, i) => flag(i + 6, 600)));
+    const backlog = Array.from({ length: 12 }, (_, i) => flag(i + 1, 600));
+    m.missing.mockImplementation(async (input: { filedByHand?: boolean }) =>
+      input.filedByHand ? [] : backlog.slice(m.draft.mock.calls.length),
+    );
     expect(await sweepMissingAdverseEventDrafts()).toBe(AE_DRAFTS_PER_PASS);
     expect(m.enqueue).not.toHaveBeenCalled();
     expect(m.notice).not.toHaveBeenCalled();

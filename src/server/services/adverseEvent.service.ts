@@ -33,7 +33,8 @@ function toIso(v: unknown): string | null {
  *  flag, for a late draft). Uses content_redacted when present; redacts the
  *  rest via redactPHIBatch. Raw content is never returned, and a message the
  *  leak check flagged (or could not check) and nobody reviewed is left out,
- *  with the reason in its place: a report outlives the review. */
+ *  with the reason in its place. A later review does not change a report that
+ *  is already filed. */
 async function buildRedactedExcerpt(
   sessionId: string,
   upTo?: { at: Date; messageId: number | null },
@@ -68,12 +69,13 @@ interface DraftOptions {
    *  decides whether it is a reportable event for this participant); its
    *  summary says so, so it is not read as the participant's own crisis. */
   subject?: 'third_party' | 'harm_to_others' | null;
-  /** The high flag this draft is for. Without it the draft names the session's
-   *  latest event, whatever that is. */
+  /** The high flag this draft is for: its time, score and severity come from
+   *  that event, because the session row may have moved on. Without it the draft
+   *  names the session's latest event, whatever that is. */
   crisisEventId?: number;
   /** The draft is made after the fact (adverseEventDraftSweep), for the flag
-   *  `crisisEventId`: time, score, subject and excerpt come from that event,
-   *  because the session row may have moved on. */
+   *  `crisisEventId`: the subject comes from that event too, and the excerpt
+   *  ends at it. */
   late?: {
     /** Give the excerpt this long. */
     excerptTimeoutMs: number;
@@ -188,17 +190,19 @@ export async function draftAdverseEventFromCrisis(sessionId: string, opts: Draft
       getSessionInterventionActions(sessionId),
     ]);
 
-    // A late draft reads its facts from the flag's own event.
-    const flag = opts.late
-      ? ((crisisEvents as Array<Record<string, unknown>>)
-          .map(asHighFlag)
-          .find((e) => e !== null && e.id === Number(crisisEventId)) ?? null)
-      : null;
+    // The facts of the flag's own event. A first attempt that cannot find it
+    // files with the session row's, rather than not at all.
+    const flag =
+      opts.crisisEventId !== undefined
+        ? ((crisisEvents as Array<Record<string, unknown>>)
+            .map(asHighFlag)
+            .find((e) => e !== null && e.id === Number(crisisEventId)) ?? null)
+        : null;
     if (opts.late && !flag) {
       log.warn({ sessionId, crisisEventId }, 'AE draft skipped: not a high flag of this session');
       return null;
     }
-    const subject = flag ? flag.subject : opts.subject;
+    const subject = opts.late && flag ? flag.subject : opts.subject;
 
     // Timeline: crisis events + risk-check ladder bands (NOT raw answers) +
     // intervention actions, sorted chronologically.

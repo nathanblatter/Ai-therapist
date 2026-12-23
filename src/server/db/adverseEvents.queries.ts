@@ -156,8 +156,9 @@ const draftableFlagSql = (ce: string): string =>
 /**
  * High flags raised at or after `since`, and more than `graceSeconds` ago,
  * that have no adverse-event report. Oldest first, at most `limit`. Never a
- * demo, sandbox or red-team harness session, and not a flag that a report
- * filed BY HAND covers: one for the same session, filed after the flag.
+ * demo, sandbox or red-team harness session. A flag that a report filed BY
+ * HAND covers (one for the same session, filed after the flag) is listed only
+ * with `filedByHand`, and then only those are. `eventIds` limits it to them.
  *
  * A flag has its report when one names its event. Before ai-therapist-513 a
  * draft named the session's latest event of ANY kind, so one that names a
@@ -168,6 +169,8 @@ export async function getMissingCrisisDrafts(input: {
   since: Date;
   graceSeconds: number;
   limit: number;
+  filedByHand?: boolean;
+  eventIds?: number[];
 }): Promise<MissingCrisisDraft[]> {
   const result = await pool.query<{
     event_id: string | number;
@@ -192,7 +195,8 @@ export async function getMissingCrisisDrafts(input: {
         AND u.role IS DISTINCT FROM 'demo'
         AND NOT ${harnessSessionSql('ts')}
         AND NOT EXISTS (SELECT 1 FROM adverse_event_reports r WHERE r.crisis_event_id = ce.event_id)
-        AND NOT EXISTS (SELECT 1 FROM adverse_event_reports r
+        AND ($5::bigint[] IS NULL OR ce.event_id = ANY($5))
+        AND $4 = EXISTS (SELECT 1 FROM adverse_event_reports r
                          WHERE r.session_id = ce.session_id AND r.trigger_source = 'manual'
                            AND r.created_at >= ce.created_at)
         AND NOT EXISTS (
@@ -208,7 +212,7 @@ export async function getMissingCrisisDrafts(input: {
                                 AND ${draftableFlagSql('mid')}))
       ORDER BY ce.event_id
       LIMIT $3`,
-    [input.since, input.graceSeconds, input.limit],
+    [input.since, input.graceSeconds, input.limit, input.filedByHand ?? false, input.eventIds ?? null],
   );
   return result.rows.map((row) => ({
     eventId: Number(row.event_id),

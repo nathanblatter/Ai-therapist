@@ -2889,7 +2889,8 @@ older than 5 minutes that have no report and drafts them through the same assemb
   the automatic stamp on a session that continues a cut one (`recovery_continuation`), and
   except a disclosure in such a session when its incident already had a report. Never a demo,
   sandbox or red-team harness session. Not a flag that a report **filed by hand** covers: any
-  manual report of the same session filed after the flag. The count below lists those, so
+  manual report of the same session filed after the flag. The server log names each such flag
+  once, and the count below lists them, so
   somebody can check that the report by hand was about that flag.
 - **Withdrawn and deleted participants.** Their flags are included: a report is owed for what
   happened while they took part. It is made from redacted text only, and from whatever of it
@@ -2897,8 +2898,8 @@ older than 5 minutes that have no report and drafts them through the same assemb
   organization.
 - **One report per flag.** Each draft names its flag's own event, and the unique index on
   `crisis_event_id` allows one. A first attempt that is only slow loses to it, or the other
-  way round. For a late draft, subject (third party, risk to others), time and score come from
-  the event, and the excerpt ends at the flag's own message (at the flag's time when the flag
+  way round. Time, score and severity come from the event. For a late draft the subject (third
+  party, risk to others) does too, and the excerpt ends at the flag's own message (at the flag's time when the flag
   has no message row).
 - **Excerpt.** When redaction fails as a whole (the service is down or does not answer in
   60 s), the draft is not filed and is tried again; once the flag is 30 minutes old it is filed
@@ -2912,7 +2913,8 @@ older than 5 minutes that have no report and drafts them through the same assemb
     draft was not announced before.
   - One item per organization on the researchers' Work Queue (`adverse_event`, source
     `missing_drafts:<org>`), whose title carries the count. It follows the count while it is
-    open and expires when no draft is missing. Closed by a person, it opens again only for a
+    open and expires when none of the drafts it names is missing any more. A draft it names
+    stays on it when the switch is saved again with a later start, but is not tried again. Closed by a person, it opens again only for a
     draft it did not name. It names no participant, so it is on no therapist's or caseworker's
     queue, and nobody is e-mailed.
 - **Where it starts.** `{"enabled": true}` covers flags raised after the row was last saved.
@@ -2926,11 +2928,12 @@ older than 5 minutes that have no report and drafts them through the same assemb
   work item leaves the report without the item. The report is on the Adverse Events page as a
   draft with its due date. The eligibility draft (a disclosed minor) is not retried.
 
-Two parts apply with the switch off as well. A first attempt files on its own flag's event, so
-two flags close together get a report each. And **every** draft, first attempts, eligibility
+Two parts apply with the switch off as well. A first attempt files on its own flag's event,
+with that event's time, score and severity, so two flags close together get a report each. And **every** draft, first attempts, eligibility
 drafts and drafts started by hand included, leaves out a message whose redacted text the leak
-check flagged, or could not check, until somebody has reviewed it
-(`leakCheckNeedsReviewSql`). Its line reads "[Pending verification: the leak check flagged
+check flagged, or could not check, and nobody had reviewed when the draft was written
+(`leakCheckNeedsReviewSql`). Reviewing the message later does not change a report that is
+already filed: read the message in the session. Its line reads "[Pending verification: the leak check flagged
 this message for review]" or "[Pending verification: the leak check could not run]".
 
 To count what an earlier date would draft, and what it would leave alone because a report was

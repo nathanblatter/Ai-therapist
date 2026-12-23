@@ -57,15 +57,15 @@ export const AE_DRAFT_OVERDUE_RETRY_MS = 60 * 60_000;
 export const AE_DRAFT_NOTICE_EVERY_MS = 60 * 60_000;
 export const AE_DRAFTS_PER_PASS = 5;
 const EXCERPT_TIMEOUT_MS = 60_000;
-const LIST_LIMIT = 200;
+const LIST = { graceSeconds: AE_DRAFT_GRACE_MS / 1000, limit: 200 };
 
 const ITEM = { itemType: 'adverse_event', sourceTable: 'adverse_event_reports' } as const;
 const ITEM_PREFIX = 'missing_drafts:';
 
 /** Flags owed a draft. A disclosure in a recovery session is not, when its
  *  incident already had a report (the rule of the first attempt). */
-async function listMissing(since: Date): Promise<MissingCrisisDraft[]> {
-  const found = await getMissingCrisisDrafts({ since, graceSeconds: AE_DRAFT_GRACE_MS / 1000, limit: LIST_LIMIT });
+async function listMissing(since: Date, eventIds?: number[]): Promise<MissingCrisisDraft[]> {
+  const found = await getMissingCrisisDrafts({ ...LIST, since, eventIds });
   const owed: MissingCrisisDraft[] = [];
   for (const flag of found) {
     if (!flag.recoveryDisclosure || !(await reportedInIncident(flag))) owed.push(flag);
@@ -82,6 +82,8 @@ const overdue = (flag: MissingCrisisDraft): boolean => Date.now() - flag.flagged
 const lastTried = new Map<number, number>();
 /** Drafts this process tried that did not result in a report. */
 const triedAndFailed = new Set<number>();
+/** Flags left alone because of a report filed by hand, already logged. */
+const loggedFiledByHand = new Set<number>();
 
 async function draftMissing(since: Date): Promise<number> {
   const missing = await listMissing(since);
@@ -104,7 +106,15 @@ async function draftMissing(since: Date): Promise<number> {
     if (reportId !== null) drafted += 1;
     else triedAndFailed.add(flag.eventId);
   }
-  if (drafted > 0) log.warn({ drafted }, 'drafted adverse-event reports that were missing');
+  const filedByHand = await getMissingCrisisDrafts({ ...LIST, since, filedByHand: true });
+  const newlySeen = filedByHand.map((flag) => flag.eventId).filter((id) => !loggedFiledByHand.has(id));
+  if (newlySeen.length > 0) {
+    for (const id of newlySeen) loggedFiledByHand.add(id);
+    log.warn({ crisisEventIds: newlySeen }, 'high flags left alone: a report was filed by hand after the flag');
+  }
+  if (drafted > 0 || newlySeen.length > 0) {
+    log.warn({ drafted, leftAloneFiledByHand: filedByHand.length }, 'checked for missing adverse-event drafts');
+  }
 
   await tellStaff(due.length > 0 ? await listMissing(since) : missing);
   return drafted;
@@ -136,8 +146,15 @@ function readDetail(detail: unknown): ItemDetail {
  * when its report exists; an item with none left expires. An item a person
  * closed is opened again only for a draft it did not name.
  */
-async function tellStaff(missing: MissingCrisisDraft[]): Promise<void> {
+async function tellStaff(inPeriod: MissingCrisisDraft[]): Promise<void> {
   const items = await listWorkItemsBySourcePrefix(ITEM.itemType, ITEM.sourceTable, ITEM_PREFIX);
+  // The covered period can have moved past a draft an open item names (the
+  // switch saved again without `since`): it is still missing.
+  const outside = items
+    .filter((item) => item.status === 'open' || item.status === 'acked')
+    .flatMap((item) => readDetail(item.detail).crisis_event_ids)
+    .filter((id) => !inPeriod.some((flag) => flag.eventId === id));
+  const missing = [...(outside.length > 0 ? await listMissing(new Date(0), outside) : []), ...inPeriod];
   if (missing.length === 0 && items.length === 0) return;
   const studyOrg = await getIrbStudyOrgId();
   const orgOf = (flag: MissingCrisisDraft): number | null => flag.organizationId ?? studyOrg;
@@ -242,4 +259,5 @@ export function _resetAdverseEventDraftSweepForTests(): void {
   running = false;
   lastTried.clear();
   triedAndFailed.clear();
+  loggedFiledByHand.clear();
 }

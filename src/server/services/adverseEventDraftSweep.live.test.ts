@@ -377,7 +377,40 @@ describe.skipIf(!LIVE)('missing adverse-event drafts in Postgres', () => {
     expect(found.map((r) => r.summary.startsWith('SUBJECT: THIRD PARTY'))).toEqual([true, false]);
   });
 
-  it('text the leak check flagged or could not check stays out, first attempts included, until it is reviewed', async () => {
+  it('switch off: a first attempt overtaken by another flag reports the facts of its own', async () => {
+    await q(`DELETE FROM system_config WHERE config_key = $1`, [KEY]);
+    const facts = async (s: string) =>
+      (await reports(s)).map((r) => [r.severity, Number(/risk score (\d+)/.exec(r.summary)![1])]);
+    const overtaken = async (first: () => Promise<unknown>, then: () => Promise<unknown>) => {
+      h.holdOn = /crisis_flagged_at,[\s\S]*FROM therapy_sessions WHERE session_id = \$1$/;
+      h.held = [];
+      await first();
+      await then();
+      await settle();
+      h.holdOn = null;
+      for (const go of h.held) go();
+      await settle();
+    };
+    const two = await session(participant);
+    await overtaken(
+      () => flag(two, [THIRD_PARTY_FACTOR, 'x'], 71),
+      () => flag(two, ['x'], 95),
+    );
+    expect(await facts(two)).toEqual([
+      ['high', 71],
+      ['high', 95],
+    ]);
+    const lowered = await session(participant);
+    await overtaken(
+      () => flag(lowered, ['x'], 90),
+      () => flagSessionCrisis(lowered, 'medium', 50, 'system', 'auto', null, ['x'], null),
+    );
+    expect(await facts(lowered)).toEqual([['high', 90]]);
+    const times = (await q(`SELECT created_at FROM crisis_events WHERE session_id = $1 ORDER BY event_id`, [two])).rows;
+    expect((await reports(two)).map((r) => r.occurred_at)).toEqual(times.map((r) => r.created_at));
+  });
+
+  it('text the leak check flagged or could not check stays out unless it was reviewed, first attempts included', async () => {
     const s = await session(participant);
     const say = (redacted: string, check: object) =>
       q(
@@ -494,6 +527,12 @@ describe.skipIf(!LIVE)('missing adverse-event drafts in Postgres', () => {
     });
     expect(item.detail).toMatchObject({ missing: 2, session_ids: [a, b] });
     expect(sent).toEqual([['admin-broadcast', 'adverse-event:drafts-missing', { missing: 2, at: expect.any(String) }]]);
+
+    // The switch saved again without a start: the two are outside its period and still missing.
+    await setSwitch({ enabled: true });
+    await sweepMissingAdverseEventDrafts();
+    expect((await items())[0]).toMatchObject({ status: 'open', detail: { missing: 2, session_ids: [a, b] } });
+    await setSwitch({ enabled: true, since: new Date(Date.now() - 24 * 60 * 60_000).toISOString() });
 
     // Another one while the item is open: on the item at once, announced when the hour is over.
     h.failOn = null;
