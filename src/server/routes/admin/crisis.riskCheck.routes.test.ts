@@ -194,7 +194,7 @@ describe('GET /admin/api/crisis/events?sessionId (researcher org scope)', () => 
 
 describe('a ladder logged as complete: does the record confirm it? (ladder_completion_enforced)', () => {
   const NO = { ...LADDER, steps: [{ ...LADDER.steps[0], risk_band: 'none' }], ladder_complete_by_code: true };
-  const RECORD = { firstLoggedAt: 0, lastLoggedAt: 0, readAt: 90_000, turns: [], requirements: [] };
+  const RECORD = { lastLoggedAt: 0, readAt: 90_000, turns: [], requirements: [] };
   const one = async () => (await request(appAs('caseworker')).get('/admin/api/sessions/sess_1/risk-check')).body.ladder;
   const all = async () => (await request(appAs('therapist')).get('/admin/api/users/42/risk-checks')).body.ladders;
   beforeEach(() => {

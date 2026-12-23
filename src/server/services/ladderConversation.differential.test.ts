@@ -95,7 +95,6 @@ vi.mock('../db/harnessState.queries.js', () => ({
     firstRequiredAt: null,
   }),
   insertIntegrityEventOnce: async () => true,
-  insertIntegrityEventOnceOutcome: async () => 'written',
 }));
 vi.mock('../db/ladderAnswer.queries.js', () => ({
   getLadderRecord: () => {
@@ -383,8 +382,9 @@ describe('the conversation is what it was before the check existed', () => {
       if (RECORD_TO) {
         recorded[key] = seen;
         writeFileSync(RECORD_TO, `${JSON.stringify(recorded)}\n`);
-      } else if (enforced) expect(w.recordReads).toBeGreaterThan(20);
-      else expect(w.recordReads).toBe(0);
+      }
+      // The check has no part in a conversation: it is never even asked.
+      expect(w.recordReads).toBe(0);
     },
     60_000,
   );

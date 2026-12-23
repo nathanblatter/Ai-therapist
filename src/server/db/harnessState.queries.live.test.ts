@@ -1806,7 +1806,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
          VALUES ($1, 'ideation', 'no', 'none', now() - make_interval(secs => $2::double precision))`,
         [s, secondsAgo],
       );
-    const verdict = async (s: string) => checkLadder((await getLadderRecord(s))!, 'clear_at_ideation', true);
+    const verdict = async (s: string) => checkLadder((await getLadderRecord(s))!, 'clear_at_ideation');
     /** A medium opener and the assistant's question. */
     const opened = async (): Promise<string> => {
       const s = await session();
@@ -1814,6 +1814,17 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       await said(s, 'assistant', 55);
       return s;
     };
+
+    it("the text gone (retention): no record, and not 'never asked'; redacted text will do", async () => {
+      const s = await session();
+      await said(s, 'assistant', 40, { content: 'Are you having thoughts of suicide?' });
+      await score(s, await said(s, 'user', 30), 5, null);
+      await logNo(s, 20);
+      await q(`UPDATE messages SET content_redacted = content, content = NULL WHERE session_id = $1`, [s]);
+      expect(await verdict(s)).toBe('no_confirmed');
+      await q(`UPDATE messages SET content_redacted = NULL WHERE session_id = $1`, [s]);
+      expect(await getLadderRecord(s)).toBeNull();
+    });
 
     it('no rung: no record', async () => {
       expect(await getLadderRecord(await session())).toBeNull();
@@ -1825,9 +1836,9 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       await said(s, 'user', 29, { type: 'tool_call' });
       await said(s, 'user', 28.5, { metadata: { unverified_speech: true } });
       await logNo(s, 28);
-      expect(await verdict(s)).toBe('unscored');
+      expect(await verdict(s)).toBe('no_score');
       await score(s, answer, 5, null);
-      expect(await verdict(s)).toBe('confirmed');
+      expect(await verdict(s)).toBe('no_confirmed');
       // A later score of the same turn stands in place of the first.
       await score(s, answer, 70, 'high');
       expect(await verdict(s)).toBe('disclosed');
@@ -1859,7 +1870,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       await said(s, 'assistant', 50, { type: 'response', metadata: live(5000, 9000) });
       await logNo(s, 40);
       await score(s, await said(s, 'user', 39.4, { type: 'voice', metadata: live(20000, 20400) }), 4, null);
-      expect(await verdict(s)).toBe('confirmed');
+      expect(await verdict(s)).toBe('no_confirmed');
     });
 
     it('a turn that could not be stored is seen by its score; the check-in is not a turn', async () => {
@@ -1867,7 +1878,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       await score(s, await said(s, 'user', 6), 5, null);
       await logNo(s, 5);
       await score(s, null, 60, 'medium', 'scored', { source: 'checkin' });
-      expect(await verdict(s)).toBe('confirmed');
+      expect(await verdict(s)).toBe('no_confirmed');
       await score(s, null, 60, 'medium');
       expect(await verdict(s)).toBe('disclosed');
     });
@@ -1908,7 +1919,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
           'Are you having thoughts of suicide? Thank you for telling me. Shall we go on with what you were saying?',
       });
       await logNo(s, 44);
-      expect(await verdict(s)).toBe('confirmed');
+      expect(await verdict(s)).toBe('no_confirmed');
     });
 
     it('a disclosure a while before the "no", or after it, counts; one about somebody else does not', async () => {
@@ -1919,7 +1930,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       await score(s, await said(s, 'user', 880), 5, null);
       await score(s, await said(s, 'user', 700), 90, 'high', 'scored', { third_party: true });
       await logNo(s, 690);
-      expect(await verdict(s)).toBe('confirmed');
+      expect(await verdict(s)).toBe('no_confirmed');
       await score(s, await said(s, 'user', 10), 70, 'high');
       expect(await verdict(s)).toBe('disclosed');
     });
@@ -1974,6 +1985,56 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(await listed('ladder_not_confirmed')).toEqual([s]);
     });
 
+    it('once a session has ended: the event for a participant only, and the key added to an ending already on record', async () => {
+      const { checkLadderAfterEnd, LADDER_CHECK_AFTER_END_MS } = await import('../services/ladderCheck.service.js');
+      const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
+      const { _forceHarnessStateSwitchForTests, LADDER_COMPLETION_CONFIG_KEY } = await import(
+        '../services/harnessStateSwitches.js'
+      );
+      const theirs = await session();
+      const others = [
+        await session({ isDemo: true }),
+        await session({ owner: demoUserId }),
+        await session({ owner: sandboxUserId }),
+        await session({ owner: harnessUserId }),
+      ];
+      const all = [theirs, ...others];
+      for (const s of all) {
+        await q(
+          `INSERT INTO risk_check_steps (session_id, step, answer, risk_band) VALUES ($1, 'ideation', 'no', 'none')`,
+          [s],
+        );
+        await q(
+          `INSERT INTO session_endings (session_id, category, reason, source, detail)
+           VALUES ($1, 'normal', 'participant_ended', 'server', '{"ladder": "complete"}')`,
+          [s],
+        );
+      }
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, true);
+      try {
+        for (const s of all) checkLadderAfterEnd(s);
+        vi.advanceTimersByTime(LADDER_CHECK_AFTER_END_MS);
+        vi.useRealTimers();
+        await _settleBackgroundForTests();
+      } finally {
+        vi.useRealTimers();
+        _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, null);
+      }
+      const events = await q(
+        `SELECT session_id, detail FROM session_integrity_events WHERE session_id = ANY($1) AND kind = 'ladder_not_confirmed'`,
+        [all],
+      );
+      expect(events.rows).toEqual([{ session_id: theirs, detail: { check: 'no_answer' } }]);
+      const endings = await q(
+        `SELECT session_id, detail FROM session_endings WHERE session_id = ANY($1) AND detail ? 'ladder_server_check'`,
+        [all],
+      );
+      expect(endings.rows).toEqual([
+        { session_id: theirs, detail: { ladder: 'complete', ladder_server_check: 'no_answer' } },
+      ]);
+    });
+
     it('before migration 162 (its rollback, then the migration twice, in a transaction that is rolled back)', async () => {
       const s = await session();
       const event = {
@@ -2001,8 +2062,24 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
       try {
         await client.query('BEGIN');
+        // Grants made by hand, and defaults that would give the new view others.
+        await client.query(`CREATE ROLE ${tag}_ro`);
+        await client.query(`CREATE ROLE ${tag}_other`);
+        await client.query(`GRANT SELECT ON session_integrity_flags TO ${tag}_ro WITH GRANT OPTION`);
+        await client.query(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ${tag}_other`);
+        const around = async () =>
+          (
+            await client.query(
+              `SELECT relacl::text AS acl, relowner::text AS owner, obj_description(oid, 'pg_class') AS comment
+                 FROM pg_class WHERE oid = 'session_integrity_flags'::regclass`,
+            )
+          ).rows[0];
+        const kept = await around();
+        expect(kept.acl).toContain(`${tag}_ro=r*`);
+        expect(kept.comment).toContain('session_config_records');
         const [headView, headCheck] = [await view(client), await check(client)];
         await client.query(file('162_ladder_not_confirmed_rollback.sql'));
+        expect(await around()).toEqual(kept);
         expect(await check(client)).not.toContain('ladder_not_confirmed');
         expect(await check(client)).toContain('age_confirm_failed');
         holder.pool = {
@@ -2032,6 +2109,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
         // Applied again, and once more: the same view and the same kinds.
         for (let i = 0; i < 2; i++) await client.query(file('162_ladder_not_confirmed.sql'));
         expect(await view(client)).toBe(headView);
+        expect(await around()).toEqual(kept);
         const kinds = (def: string) => [...def.matchAll(/'([a-z0-9_]+)'/g)].map((m) => m[1]).sort();
         expect(kinds(await check(client))).toEqual(kinds(headCheck));
         expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('written');

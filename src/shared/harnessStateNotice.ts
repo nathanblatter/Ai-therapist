@@ -136,7 +136,7 @@ export const HARNESS_STATE_STATUSES = {
   ladder_not_confirmed: {
     topic: 'ladder',
     alarming: true,
-    line: 'The structured risk check was logged as complete, but the server could not confirm it. On-call NOT paged. Review the session.',
+    line: 'The structured risk check was logged as complete, but the server could not confirm it. This notice does not page the on-call. Review the session.',
   },
   // A safety alert of this session did not reach the participant's care team
   // (utils/adminBroadcast.ts): the caseload lookup kept failing, or the

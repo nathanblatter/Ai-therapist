@@ -34,7 +34,6 @@ import {
 } from './crisisIntervention.service.js';
 import { highRiskResponseMade } from './highRiskResponseRecord.js';
 import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
-import { checkLadderInBackground } from './ladderCheck.service.js';
 import { OWED_STEER_MAX_AGE_MS } from './owedSteers.service.js';
 import {
   getRecentSessionMessages,
@@ -1685,9 +1684,6 @@ export async function runCrisisPipeline(
       verdict: respondingTo,
       tracked: !late,
     });
-    // For staff only, after everything above and never waited for: does the
-    // record confirm a ladder the model logged as complete? (Off: nothing.)
-    checkLadderInBackground(turn.sessionId);
     return {
       riskScore: risk.riskScore,
       severity,

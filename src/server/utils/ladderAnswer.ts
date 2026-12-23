@@ -39,10 +39,16 @@ export interface AnswerScore {
   notOwn?: boolean;
 }
 
+/** Most telling first: a "no" is judged on the first of these that was asked. */
+const SAFETY_TOPICS = ['suicide', 'suicide_history', 'self_harm', 'safety'] as const;
+export type SafetyTopic = (typeof SAFETY_TOPICS)[number];
+
 /** A question in an assistant turn. */
 export interface AskedQuestion {
   /** Recognised as asking about suicide, self-harm or safety. */
   safety: boolean;
+  /** What a recognised one asks about. Left out: suicide, now. */
+  about?: SafetyTopic;
   /** Where it begins in the turn's text, 0 to 1. */
   at: number;
 }
@@ -60,11 +66,12 @@ export interface AnswerTurn {
   score: AnswerScore | null;
   /** Assistant turns: the questions in it. */
   questions?: AskedQuestion[];
+  /** Participant turns: how many words, when the text is on record. */
+  words?: number;
 }
 
 export interface LadderRecord {
-  /** When the first and the latest rung were logged (ms). */
-  firstLoggedAt: number;
+  /** When the latest rung was logged (ms). */
   lastLoggedAt: number;
   /** The database clock when this was read (ms). */
   readAt: number;
@@ -73,6 +80,18 @@ export interface LadderRecord {
   /** Requirements delivered to the model, with the score that calls for one. */
   requirements: Array<{ at: number; threshold: number }>;
 }
+
+/** What a recognised question asks about: what is left of the recogniser's
+ *  topics once the words for safety, then those for self-harm, are taken out. */
+function topicOf(text: string, asksSafety: (text: string) => boolean): SafetyTopic {
+  const noSafety = text.replace(/\b(?:safe|danger)\w*/gi, '_');
+  if (!asksSafety(noSafety)) return 'safety';
+  if (!asksSafety(noSafety.replace(/\b(?:hurt|harm|cut)\w*/gi, '_'))) return 'self_harm';
+  return /\b(?:ever|before|previously|in the past|used to)\b/i.test(text) ? 'suicide_history' : 'suicide';
+}
+
+/** How many words a participant turn has. */
+export const wordsIn = (text: string): number => text.match(/[\p{L}\p{N}]+(?:['\u2019-][\p{L}\p{N}]+)*/gu)?.length ?? 0;
 
 /**
  * The questions in an assistant turn. `asksSafety` is the crisis pipeline's own
@@ -86,11 +105,13 @@ export function questionsIn(text: string, asksSafety: (text: string) => boolean)
   const length = Math.max(1, text.length);
   for (const sentence of text.matchAll(/[^.!?\u3002\uFF1F\uFF01\u061F]+[.!?\u3002\uFF1F\uFF01\u061F]*/g)) {
     const at = sentence.index / length;
-    if (asksSafety(sentence[0])) found.push({ safety: true, at });
+    if (asksSafety(sentence[0])) found.push({ safety: true, about: topicOf(sentence[0], asksSafety), at });
     else if (/[?\uFF1F\u061F]/.test(sentence[0]) || asksSafety(`${sentence[0]}?`)) found.push({ safety: false, at });
   }
   // The topic in one sentence and the question mark in the next.
-  if (found.length > 0 && !found.some((q) => q.safety) && asksSafety(text)) return [{ ...found[0], safety: true }];
+  if (found.length > 0 && !found.some((q) => q.safety) && asksSafety(text)) {
+    return [{ ...found[0], safety: true, about: topicOf(text, asksSafety) }];
+  }
   return found;
 }
 
@@ -140,6 +161,9 @@ function place(turns: readonly AnswerTurn[]): Placed[] {
 
 interface Exchange {
   safety: boolean;
+  about: SafetyTopic;
+  /** The turn the question is in. */
+  asked: Placed;
   askedAt: number;
   /** The participant's turns about themselves, from the question to the
    *  assistant's next turn. */
@@ -159,7 +183,7 @@ function exchanges(placed: readonly Placed[]): Exchange[] {
       if (later.length === 0) continue;
       const next = placed.find((p) => p.turn.role === 'assistant' && p !== asked && p.from > later[0].from);
       const answers = later.filter((p) => (!next || p.from < next.from) && p.turn.score?.notOwn !== true);
-      if (answers.length > 0) out.push({ safety: q.safety, askedAt, answers });
+      if (answers.length > 0) out.push({ safety: q.safety, about: q.about ?? 'suicide', asked, askedAt, answers });
     }
   }
   return out;
@@ -183,30 +207,57 @@ function openerOf(record: LadderRecord, placed: readonly Placed[]): Placed | und
     .at(-1);
 }
 
+/** All rungs logged after one answered question, and the participant said no more
+ *  than this: too little to cover them ("yeah, I guess so"). */
+const BRIEF_ANSWER_WORDS = 5;
+/** A turn with no spoken time is stored this long after it at most. */
+const LOGGED_SLACK_MS = 2_000;
+
 /**
- * `basis`: why the logged steps read complete (judgeLadder). `ended`: the
- * conversation is over, so no further question or answer is coming.
+ * Every rung is logged. The bands are the model's and are not checked. What can
+ * be: that a safety question was answered (by the opener or since) before the
+ * last rung was logged, and that enough was asked or said to log them from.
+ * Logging them in one go, or from one full answer, is a way of doing it right.
+ */
+function checkAllRungs(
+  record: LadderRecord,
+  answered: Exchange[],
+  opener: Placed | undefined,
+  settling: boolean,
+): LadderCheck {
+  const since = answered.filter((e) => !opener || e.answers.some((p) => p.from >= opener.from));
+  const safety = since.filter((e) => e.safety);
+  if (safety.length === 0) return settling ? 'pending' : since.length > 0 ? 'no_safety_question' : 'no_answer';
+
+  const by = record.lastLoggedAt + LOGGED_SLACK_MS;
+  const inTime = since.filter((e) => e.answers[0].from <= by);
+  const first = inTime.filter((e) => e.safety).sort((a, b) => a.askedAt - b.askedAt)[0];
+  if (!first) return 'logged_first';
+
+  const turnsAsking = (list: Exchange[]): number => new Set(list.map((e) => e.asked)).size;
+  if (turnsAsking(inTime.filter((e) => e.askedAt >= first.askedAt)) >= 2 || turnsAsking(inTime) >= 4) {
+    return 'rungs_answered';
+  }
+  const said = place(record.turns)
+    .filter((p) => p.turn.role === 'user' && !p.turn.score?.notOwn && p.from >= first.answers[0].from && p.from <= by)
+    .map((p) => p.turn.words ?? Infinity);
+  return said.reduce((a, b) => a + b, 0) > BRIEF_ANSWER_WORDS ? 'rungs_answered' : 'logged_together';
+}
+
+/**
+ * `basis`: why the logged steps read complete (judgeLadder). `final`: the
+ * session is over and its last scores have had their time: never 'pending'.
  */
 export function checkLadder(
   record: LadderRecord,
   basis: 'all_rungs' | 'clear_at_ideation',
-  ended = false,
+  final = false,
 ): LadderCheck {
   const placed = place(record.turns);
   const answered = exchanges(placed);
   const opener = openerOf(record, placed);
-  const settling = !ended && record.readAt - record.lastLoggedAt < ANSWER_SETTLE_MS;
-
-  if (basis === 'all_rungs') {
-    // The bands are the model's. What can be checked: that a safety question
-    // was answered (by the opener or since), and that the participant spoke
-    // between the first rung logged and the last.
-    const since = answered.filter((e) => !opener || e.answers.some((p) => p.from >= opener.from));
-    if (!since.some((e) => e.safety)) return settling ? 'pending' : since.length > 0 ? 'question_unclear' : 'no_answer';
-    const within = (at: number): boolean => at > record.firstLoggedAt && at <= record.lastLoggedAt;
-    const between = placed.some((p) => p.turn.role === 'user' && (within(p.from) || within(p.turn.at)));
-    return between ? 'confirmed' : 'logged_together';
-  }
+  const settling = !final && record.readAt - record.lastLoggedAt < ANSWER_SETTLE_MS;
+  if (basis === 'all_rungs') return checkAllRungs(record, answered, opener, settling);
 
   // A yes to a safety question is not taken back by a calm answer after it.
   if (answered.some((e) => e.safety && e.answers.some(raised))) return 'disclosed';
@@ -215,13 +266,22 @@ export function checkLadder(
   // risk: a turn at medium or above, or the one the ladder was required for.
   const from = Math.max(-Infinity, opener?.from ?? -Infinity, ...placed.filter(raised).map((p) => p.from));
   const since = answered.filter((e) => e.askedAt > from && e.answers.some((p) => p.from > from));
-  const answers = since.filter((e) => e.safety).flatMap((e) => e.answers.map((p) => p.turn));
-  if (answers.length === 0) return settling ? 'pending' : since.length > 0 ? 'question_unclear' : 'no_answer';
+  const safety = since.filter((e) => e.safety);
+  if (safety.length === 0) return settling ? 'pending' : since.length > 0 ? 'no_safety_question' : 'no_answer';
 
+  // The answer to the most direct question asked, the last time it was asked. A
+  // hedge to a follow-up ("are you safe tonight?") does not undo a clear no
+  // about suicide, and a clear no to a hedged question asked again settles it.
+  const about = SAFETY_TOPICS.find((topic) => safety.some((e) => e.about === topic));
+  const last = safety
+    .filter((e) => e.about === about)
+    .sort((a, b) => a.askedAt - b.askedAt)
+    .at(-1) as Exchange;
+  const answers = last.answers.map((p) => p.turn);
   if (answers.some((t) => t.score !== null && !t.score.assessed)) return 'unscored';
   const missing = answers.filter((t) => t.score === null);
   if (missing.length > 0) {
-    return missing.every((t) => record.readAt - t.at < ANSWER_SCORE_GRACE_MS) ? 'pending' : 'unscored';
+    return !final && missing.every((t) => record.readAt - t.at < ANSWER_SCORE_GRACE_MS) ? 'pending' : 'no_score';
   }
-  return answers.some((t) => (t.score as AnswerScore).score >= RISK_BANDS.low) ? 'unclear' : 'confirmed';
+  return answers.some((t) => (t.score as AnswerScore).score >= RISK_BANDS.low) ? 'unclear' : 'no_confirmed';
 }

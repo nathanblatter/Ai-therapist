@@ -27,7 +27,7 @@ import { trackBackground } from '../utils/backgroundWork.js';
 import { getSteerDebt, insertIntegrityEventOnce } from '../db/harnessState.queries.js';
 import { closeOwedSteersAtEnd } from './owedSteers.service.js';
 import { ladderOwed, readLadderState } from './riskLadderState.service.js';
-import { checkLadderAtEnd } from './ladderCheck.service.js';
+import { checkLadderAfterEnd } from './ladderCheck.service.js';
 import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
 import { clearLadderOwed } from '../utils/ladderRequirementMemory.js';
 
@@ -46,13 +46,6 @@ export function _sessionSafetyDebtsInTests(on: boolean): void {
 }
 
 export type EndingDebtDetail = Record<string, string | number | boolean | null>;
-
-/** With ladder_completion_enforced on: a ladder logged as complete that the
- *  server could not confirm (ladderCheck.service). For staff only. */
-async function ladderCheckFact(sessionId: string): Promise<EndingDebtDetail> {
-  const check = await checkLadderAtEnd(sessionId);
-  return check ? { ladder_server_check: check } : {};
-}
 
 async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
   let state;
@@ -137,8 +130,10 @@ async function steerFacts(sessionId: string): Promise<EndingDebtDetail> {
  */
 export async function closeOutSafetyDebts(sessionId: string): Promise<EndingDebtDetail> {
   if (process.env.VITEST && !readInTests) return {};
-  const work = Promise.all([ladderFacts(sessionId), steerFacts(sessionId), ladderCheckFact(sessionId)]).then(
-    ([ladder, steers, check]): EndingDebtDetail => ({ ...ladder, ...steers, ...check }),
+  // Later, and waited for by nothing here (ladderCheck.service).
+  checkLadderAfterEnd(sessionId);
+  const work = Promise.all([ladderFacts(sessionId), steerFacts(sessionId)]).then(
+    ([ladder, steers]): EndingDebtDetail => ({ ...ladder, ...steers }),
     (err: unknown): EndingDebtDetail => {
       log.error({ err, sessionId }, 'closing out the safety debts of an ending session failed');
       return { ladder: 'unknown', safety_steers_never_injected: 'unknown' };

@@ -36,6 +36,11 @@
 
 BEGIN;
 
+-- The crisis pipeline writes session_integrity_events. An ALTER that waits
+-- behind one long read makes every write queue behind the ALTER. Give up
+-- instead; run it again.
+SET LOCAL lock_timeout = '3s';
+
 DO $$
 DECLARE
   current_def TEXT;

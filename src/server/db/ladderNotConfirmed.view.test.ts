@@ -34,6 +34,10 @@ describe('migration 162', () => {
     expect(anyFlag(view)).not.toContain('ladder');
   });
 
+  it('gives up a lock it cannot get, in both directions', () => {
+    for (const sql of [forward, rollback]) expect(sql).toMatch(/\nBEGIN;\n\n(--.*\n)+SET LOCAL lock_timeout = '3s';\n/);
+  });
+
   it('adds exactly its own kind, to the constraint as it stands', () => {
     expect(forward).toContain("wanted TEXT[] := ARRAY['ladder_not_confirmed'];");
     expect([...INTEGRITY_EVENT_KINDS_162]).toEqual(['ladder_not_confirmed']);

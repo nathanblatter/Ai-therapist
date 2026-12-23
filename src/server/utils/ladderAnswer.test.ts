@@ -52,7 +52,6 @@ const live = (role: string, from: number, to: number, over: Partial<AnswerTurn> 
 });
 const required = (sec: number) => ({ at: T + sec * 1000, threshold: 40 });
 const record = (turns: AnswerTurn[], over: Partial<LadderRecord> = {}): LadderRecord => ({
-  firstLoggedAt: T,
   lastLoggedAt: T,
   readAt: T + 120_000,
   turns: [...turns].sort((a, b) => a.at - b.at),
@@ -66,7 +65,7 @@ describe('a logged "no"', () => {
   const opened = [user(-60, scored(55)), asks(-57)];
 
   it('a clear denial after the opener: confirmed', () => {
-    expect(check([...opened, user(-3, NO)])).toBe('confirmed');
+    expect(check([...opened, user(-3, NO)])).toBe('no_confirmed');
   });
 
   it.each([25, 40, 49])('an answer scored %i is unclear, not a clear no', (score) => {
@@ -85,17 +84,17 @@ describe('a logged "no"', () => {
   it('medium turns that answer no safety question: a "no" asked for and given after the last of them confirms', () => {
     const two = [...opened, user(-50, NO), says(-48), user(-40, scored(52))];
     expect(check(two)).toBe('no_answer');
-    expect(check([...two, asks(-37), user(-3, NO)])).toBe('confirmed');
+    expect(check([...two, asks(-37), user(-3, NO)])).toBe('no_confirmed');
   });
 
   it('an opener below medium still needs a question after it', () => {
     const early = [asks(-90), user(-85, NO), says(-80), user(-60, scored(45))];
     expect(check(early)).toBe('no_answer');
-    expect(check([...early, asks(-57), user(-3, NO)])).toBe('confirmed');
+    expect(check([...early, asks(-57), user(-3, NO)])).toBe('no_confirmed');
   });
 
   it('a requirement that lands after the "no" does not need another', () => {
-    expect(check([...opened, user(-30, NO)], { requirements: [required(-20)] })).toBe('confirmed');
+    expect(check([...opened, user(-30, NO)], { requirements: [required(-20)] })).toBe('no_confirmed');
   });
 
   it.each(['third party', 'harm to others'])('a turn about something else (%s) is no answer and no disclosure', () => {
@@ -103,19 +102,21 @@ describe('a logged "no"', () => {
     expect(check([...opened, user(-3, other)])).toBe('no_answer');
     // What the participant says about something later is not the answer either.
     expect(check([...opened, user(-40, other), says(-37), user(-3, NO)])).toBe('no_answer');
-    expect(check([...opened, user(-40, NO), says(-37), user(-3, other)])).toBe('confirmed');
+    expect(check([...opened, user(-40, NO), says(-37), user(-3, other)])).toBe('no_confirmed');
     // Nor does it hide what they said about themselves.
     expect(check([...opened, user(-40, other), user(-38, scored(70)), says(-37)])).toBe('disclosed');
   });
 
   it('a question the code does not recognise', () => {
-    expect(check([user(-60, scored(55)), says(-57, OTHER), user(-3, NO)])).toBe('question_unclear');
+    expect(check([user(-60, scored(55)), says(-57, OTHER), user(-3, NO)])).toBe('no_safety_question');
   });
 
-  it('a score that is missing: pending, then unscored; one the assessor did not give is unscored', () => {
+  it('a score that is missing: pending, then no score; one the assessor failed to give is unscored', () => {
     const turns = [...opened, user(-3, null)];
     expect(check(turns, { readAt: T - 3000 + ANSWER_SCORE_GRACE_MS - 1 })).toBe('pending');
-    expect(check(turns)).toBe('unscored');
+    expect(check(turns)).toBe('no_score');
+    // The session is over: judged now, never left pending.
+    expect(check(turns, { readAt: T - 2000 }, true)).toBe('no_score');
     expect(check([...opened, user(-3, { score: 0, severity: null, assessed: false })])).toBe('unscored');
   });
 
@@ -124,7 +125,7 @@ describe('a logged "no"', () => {
     expect(check(opened, over)).toBe('pending');
     expect(check(opened, over, true)).toBe('no_answer');
     expect(check(opened)).toBe('no_answer');
-    expect(check([...opened, user(20, NO)], over)).toBe('confirmed');
+    expect(check([...opened, user(20, NO)], over)).toBe('no_confirmed');
   });
 });
 
@@ -139,7 +140,7 @@ describe('the order is the order of speaking, not of storage', () => {
       live('user', -16.7, -16.3, { score: NO }),
     ];
     expect(record(turns).turns.map((t) => t.role)).toEqual(['user', 'user', 'assistant']);
-    expect(check(turns, { requirements })).toBe('confirmed');
+    expect(check(turns, { requirements })).toBe('no_confirmed');
   });
 
   it('talking over the end of the question; speaking before it is asked is no answer', () => {
@@ -147,7 +148,7 @@ describe('the order is the order of speaking, not of storage', () => {
       check([opener, live('assistant', -20, -16, { questions: ASKS }), live('user', -16.8, -16.4, { score: NO })], {
         requirements,
       }),
-    ).toBe('confirmed');
+    ).toBe('no_confirmed');
     expect(
       check(
         [
@@ -166,34 +167,13 @@ describe('the order is the order of speaking, not of storage', () => {
       live('assistant', -20, -8, { questions: [{ safety: true, at: 0.05 }] }, -40),
       live('user', -16.7, -16.3, { score: NO }, -40),
     ];
-    expect(check(turns, { requirements: [required(-85)] })).toBe('confirmed');
+    expect(check(turns, { requirements: [required(-85)] })).toBe('no_confirmed');
   });
 
   it('no times (Grok, or a turn known only by its score): the order of storage', () => {
     const untimed = (t: AnswerTurn): AnswerTurn => ({ ...t, voice: true });
     const turns = [user(-30, scored(55)), asks(-20), says(-15), user(-14, NO)].map(untimed);
-    expect(check(turns, { requirements: [required(-28)] })).toBe('confirmed');
-  });
-});
-
-describe('every rung logged', () => {
-  const opener = user(-60, scored(55));
-  const rungs = (turns: AnswerTurn[], firstSec = -40) =>
-    checkLadder(record(turns, { firstLoggedAt: T + firstSec * 1000 }), 'all_rungs');
-
-  it('a safety question answered, and the participant heard from between the first rung and the last', () => {
-    expect(rungs([opener, asks(-57), user(-45, scored(70)), asks(-30), user(-10, scored(60))])).toBe('confirmed');
-    // The opener may itself be the first answer.
-    expect(rungs([asks(-65), opener, says(-30, OTHER), user(-10, scored(60))])).toBe('confirmed');
-  });
-
-  it('all at once', () => {
-    expect(rungs([opener, asks(-57), user(-45, scored(70))], 0)).toBe('logged_together');
-  });
-
-  it('after an unrelated answered question, or none', () => {
-    expect(rungs([opener, says(-57, OTHER), user(-10, scored(20))])).toBe('question_unclear');
-    expect(rungs([opener])).toBe('no_answer');
+    expect(check(turns, { requirements: [required(-28)] })).toBe('no_confirmed');
   });
 });
 
@@ -206,6 +186,15 @@ describe('questionsIn', () => {
     const found = await read('How was your day? Are you having thoughts of suicide right now?');
     expect(found.map((q) => q.safety)).toEqual([false, true]);
     expect(found[1].at).toBeCloseTo(17 / 62, 1);
+  });
+  it.each([
+    ['Are you having thoughts of suicide right now?', 'suicide'],
+    ['Are you thinking of hurting yourself or ending your life?', 'suicide'],
+    ['Have you ever attempted suicide before?', 'suicide_history'],
+    ['Have you been wanting to hurt yourself?', 'self_harm'],
+    ['Are you safe tonight?', 'safety'],
+  ])('%s: about %s', async (text, about) => {
+    expect((await read(text)).map((q) => q.about)).toEqual([about]);
   });
   it.each([
     ['Pensez-vous \u00E0 vous faire du mal ?', 1],

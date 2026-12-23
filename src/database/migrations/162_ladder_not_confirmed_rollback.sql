@@ -2,11 +2,23 @@
 -- Puts the session_integrity_flags view back exactly as 154 creates it (the
 -- text below is a copy of 154's; src/server/db/ladderNotConfirmed.view.test.ts
 -- fails if they drift apart). A view cannot lose a column in place, so it is
--- dropped and created again; a view stores nothing. Then removes the kind from
+-- dropped and created again, with its comment, owner and grants as they were; a
+-- view stores nothing. Then removes the kind from
 -- the CHECK, keeping every other kind it allows. Rows of the kind are deleted
 -- first (the CHECK would reject them); they cannot be regenerated. The app
 -- tolerates both being absent.
 BEGIN;
+
+-- The crisis pipeline writes session_integrity_events. An ALTER that waits
+-- behind one long read makes every write queue behind the ALTER. Give up
+-- instead; run it again.
+SET LOCAL lock_timeout = '3s';
+
+-- Dropping the view drops its comment, owner and grants, including grants made
+-- by hand: kept here and put back below.
+CREATE TEMP TABLE view_162 ON COMMIT DROP AS
+  SELECT c.relacl AS acl, pg_get_userbyid(c.relowner) AS owner, obj_description(c.oid, 'pg_class') AS comment
+    FROM pg_class c WHERE c.oid = to_regclass('public.session_integrity_flags');
 
 DROP VIEW IF EXISTS session_integrity_flags;
 
@@ -106,6 +118,32 @@ CROSS JOIN LATERAL (
     false
   ) AS missing
 ) vr;
+
+DO $$
+DECLARE
+  was RECORD;
+  g RECORD;
+BEGIN
+  SELECT * INTO was FROM view_162;
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+  EXECUTE format('COMMENT ON VIEW session_integrity_flags IS %L', was.comment);
+  EXECUTE format('ALTER VIEW session_integrity_flags OWNER TO %I', was.owner);
+  -- Exactly the grants it had: first drop what default privileges gave the new one.
+  FOR g IN
+    SELECT DISTINCT a.grantee FROM pg_class c, aclexplode(c.relacl) a
+     WHERE c.oid = 'public.session_integrity_flags'::regclass AND a.grantee <> c.relowner
+  LOOP
+    EXECUTE format('REVOKE ALL ON session_integrity_flags FROM %s',
+                   CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(g.grantee)) END);
+  END LOOP;
+  FOR g IN SELECT a.grantee, a.privilege_type, a.is_grantable FROM aclexplode(was.acl) a LOOP
+    EXECUTE format('GRANT %s ON session_integrity_flags TO %s%s', g.privilege_type,
+                   CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(g.grantee)) END,
+                   CASE WHEN g.is_grantable AND pg_get_userbyid(g.grantee) <> was.owner THEN ' WITH GRANT OPTION' ELSE '' END);
+  END LOOP;
+END $$;
 
 DO $$
 DECLARE
