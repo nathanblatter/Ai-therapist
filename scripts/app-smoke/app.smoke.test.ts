@@ -643,6 +643,93 @@ describe('GPT-Live', () => {
     expectClean();
   }, 60_000);
 
+  it('gives up on a call that never starts, and lets everything go', async () => {
+    await vendor.neverStart(true);
+    await start();
+    const id = await sessionStartId();
+    await page.getByText('Session complete').first().waitFor({ timeout: 30_000 });
+    expect(stub.to('POST', '/api/client-events').map((r) => r.body)).toContainEqual(
+      expect.objectContaining({
+        kind: 'webrtc_failed',
+        sessionId: id,
+        detail: { stage: 'no_session_started', recovery: false, connectionState: 'connected', iceState: 'connected' },
+      }),
+    );
+    await until(() =>
+      expect(stub.to('POST', `/api/sessions/${id}/end`).map((r) => r.body)).toMatchObject([{ cause: 'start_failed' }]),
+    );
+    // Nothing was asked to close: the vendor never said the call was up.
+    expect((await vendor.state(id)).received).toEqual([]);
+    await expectReleased(1);
+    expectClean();
+  }, 60_000);
+
+  it('does not give up on a call that did start', async () => {
+    await start();
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await new Promise((resolve) => setTimeout(resolve, 21_000)); // past the wait for a start (LIVE_START_TIMEOUT_MS)
+    expect(await page.evaluate('window.opened.calls[0].connectionState')).toBe('connected');
+    expect(stub.to('POST', `/api/sessions/${id}/end`)).toEqual([]);
+    expect(await disconnectButton().count()).toBe(1);
+    expectClean();
+  }, 60_000);
+
+  it('silences the microphone at the time limit, and ends even if the vendor never confirms the close', async () => {
+    await vendor.ignoreClose();
+    await start({ liveAnswer: { session_limits: { max_duration_minutes: 0.1 } } });
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await micOn();
+    const enabled = () => page.evaluate('window.opened.tracks.map((t) => [t.readyState, t.enabled])');
+    await until(async () => expect(await enabled()).toEqual([['live', true]]));
+    await until(async () => expect(await enabled()).toEqual([['live', false]]));
+    expect((await vendor.state(id)).received).toEqual([]); // the server ends it, not the page
+
+    await disconnectButton().click();
+    await until(async () =>
+      expect((await vendor.state(id)).received).toEqual([
+        { type: 'session.close', event_id: expect.stringMatching(/^close_\d+$/) },
+      ]),
+    );
+    // The call stays up while it waits for the answer.
+    expect(await page.evaluate('window.opened.calls[0].signalingState')).toBe('stable');
+    expect(stub.to('POST', `/api/sessions/${id}/end`)).toEqual([]);
+    await page.getByText('Session complete').first().waitFor({ timeout: 25_000 });
+    expect(stub.to('POST', '/api/client-events').map((r) => r.body)).toContainEqual(
+      expect.objectContaining({ kind: 'data_channel_error', sessionId: id, detail: { stage: 'no_session_closed' } }),
+    );
+    await expectReleased(1);
+    expectClean();
+  }, 60_000);
+
+  it('reports an events channel that closes before the vendor has finished, and only then', async () => {
+    await start();
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    const early = () =>
+      stub
+        .to('POST', '/api/client-events')
+        .filter((r) => JSON.stringify(r.body).includes('closed_before_finalize'))
+        .map((r) => r.body.sessionId);
+    await vendor.dropChannel(id);
+    await until(() => expect(early()).toEqual([id]));
+    expect(await disconnectButton().count()).toBe(1); // reported, not ended
+    await disconnectButton().click(); // nothing left to say goodbye on: no wait
+    await page.getByText('Session complete').first().waitFor({ timeout: 8_000 });
+    await expectReleased(1);
+
+    await page.reload();
+    await start();
+    await disconnectButton().waitFor();
+    await sessionStartId();
+    await disconnectButton().click();
+    await text('Session complete');
+    await expectReleased(1);
+    expect(early()).toEqual([]);
+    expectClean();
+  });
+
   it('starts the assistant’s sound on the next touch when the browser refuses to start it', async () => {
     await page.addInitScript(`
       window.plays = 0;

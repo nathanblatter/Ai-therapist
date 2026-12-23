@@ -147,8 +147,6 @@ export interface GrokHandlers {
    * server is re-dialling xAI. A brief banner, no teardown.
    */
   onLink: (state: 'reconnecting' | 'restored') => void;
-  /** The server said the session is over, whoever ended it. Comes before onEnd. */
-  onFinalized: () => void;
   /** The link is finished with: nothing is reconnecting any more. */
   onLinkGone: () => void;
   /** A teardown is already running: the call's end is then not news. */
@@ -177,7 +175,6 @@ export function routeGrokMessage(msg: GrokServerMessage, on: GrokHandlers): void
     case 'closed':
       // The server ended the session: participant end, time limit, model
       // end_session, admin, or an upstream loss.
-      on.onFinalized();
       on.onLinkGone();
       if (!on.isTearingDown()) {
         on.onEnd(

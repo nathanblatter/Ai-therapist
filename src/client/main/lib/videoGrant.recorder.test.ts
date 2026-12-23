@@ -187,8 +187,8 @@ describe('the camera code cannot reach a recorder, an upload or storage', () => 
     // the remote stream, in both voice backends, and from nothing else.
     const starts = (app.match(/\brecording\.start\([^)]*\)/g) ?? []).map((t) => t.replace(/\s+/g, ''));
     expect(starts.sort()).toEqual([
+      'recording.start(newSessionId,ms,assistant)',
       'recording.start(newSessionId,ms,client.remoteStream)',
-      'recording.start(newSessionId,ms,e.streams[0])',
     ]);
     // Under that one name only: no alias, no second recording, no tee or
     // uploader of App's own.
@@ -209,14 +209,23 @@ describe('the camera code cannot reach a recorder, an upload or storage', () => 
       expect(stripComments(read(file)), file).not.toMatch(/startMixedTee\(|startAudioTee\(/);
     }
 
+    // For GPT-Live those are the call's own microphone and remote stream.
+    const call = stripComments(read(join(here, 'liveCall.ts')));
+    expect(app).toMatch(/const ms = await call\.openMicrophone\(\);/);
+    expect(app).toMatch(/call\.onAssistantAudio\(\(track, assistant\) => \{/);
+    expect(call).toMatch(/pc\.ontrack = \(e\) => on\(e\.track, e\.streams\[0\]\);/);
+
     // The microphone stream is built from an audio-only request.
-    for (const call of app.match(/getUserMedia\(\s*\{[\s\S]{0,300}?\}\s*\)/g) ?? []) {
-      expect(call).not.toMatch(/\bvideo\s*:/);
+    expect(app).not.toMatch(/getUserMedia/);
+    expect(call.match(/getUserMedia\(/g)?.length).toBe(1);
+    for (const request of call.match(/getUserMedia\(\s*\{[\s\S]{0,300}?\}\s*\)/g) ?? []) {
+      expect(request).not.toMatch(/\bvideo\s*:/);
     }
     // The camera track is never added to a stream or to the connection as a
     // track of its own: it only ever sits on the video transceiver's sender.
-    expect(app.match(/\.addTrack\(/g)?.length).toBe(1);
-    expect(app).toMatch(/pc\.addTrack\(ms\.getTracks\(\)\[0\], ms\);/);
+    expect(app).not.toMatch(/\.addTrack\(/);
+    expect(call.match(/\.addTrack\(/g)?.length).toBe(1);
+    expect(call).toMatch(/pc\.addTrack\(mic\.getTracks\(\)\[0\], mic\);/);
     expect(app).not.toMatch(/setLocalStream\([^)]*(video|camera|grant)/i);
   });
 });

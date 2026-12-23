@@ -148,7 +148,6 @@ function recorder(tearingDown = false) {
     onApiError: note('apiError'),
     onSocketError: note('socketError'),
     onLink: note('link'),
-    onFinalized: note('finalized'),
     onLinkGone: note('linkGone'),
     isTearingDown: () => tearingDown,
     onEnd: note('end'),
@@ -173,14 +172,14 @@ describe('routeGrokMessage', () => {
   it('a session the server ended runs the end flow with nothing said about the connection', () => {
     const { on, seen, names } = recorder();
     routeGrokMessage({ type: 'closed', reason: 'ended' }, on);
-    expect(names()).toEqual(['finalized', 'linkGone', 'end', 'notice']);
-    expect(seen[2][1]).toEqual({ cause: 'server_ended', lost: null });
+    expect(names()).toEqual(['linkGone', 'end', 'notice']);
+    expect(seen[1][1]).toEqual({ cause: 'server_ended', lost: null });
   });
 
   it('any other reason is a lost connection', () => {
     const { on, seen } = recorder();
     routeGrokMessage({ type: 'closed', reason: 'upstream_lost' }, on);
-    expect(seen[2][1]).toMatchObject({
+    expect(seen[1][1]).toMatchObject({
       cause: 'connection_lost',
       lost: { detail: { stage: 'grok_closed', reason: 'upstream_lost' } },
     });
@@ -189,7 +188,7 @@ describe('routeGrokMessage', () => {
   it('does not end a session that is already ending', () => {
     const { on, names } = recorder(true);
     routeGrokMessage({ type: 'closed', reason: 'ended' }, on);
-    expect(names()).toEqual(['finalized', 'linkGone', 'notice']);
+    expect(names()).toEqual(['linkGone', 'notice']);
   });
 });
 
