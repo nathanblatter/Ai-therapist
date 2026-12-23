@@ -179,7 +179,7 @@ describe('the camera: one place, behind the server and the participant', () => {
     expect(count('addTransceiver(')).toBe(0);
     expect(count('negotiateVideo(')).toBe(1);
     expect(code).toMatch(
-      /const videoTransceiver = negotiateVideo\(pc, \{\s*serverSaidOpen: videoPrototypeRef\.current,\s*perceptionIndicator: surfacesRef\.current\.perceptionIndicator,\s*recovery,\s*resumeFromChat: resumeFromChat !== null,\s*withoutVideo,\s*\}\);/,
+      /const videoTransceiver = negotiateVideo\(call\.pc, \{\s*serverSaidOpen: videoPrototypeRef\.current,\s*perceptionIndicator: surfacesRef\.current\.perceptionIndicator,\s*recovery,\s*resumeFromChat: resumeFromChat !== null,\s*withoutVideo,\s*\}\);/,
     );
     for (const file of sources(mainDir)) {
       const uses = strip(readFileSync(file, 'utf8')).match(/addTransceiver\(/g) ?? [];
@@ -272,7 +272,7 @@ describe('the camera: one place, behind the server and the participant', () => {
       ['page going away', /const onPageHide = \(\) => videoGrantRef\.current\?\.release\('tab_hidden'\);/],
       [
         'reconnect',
-        /pc\.addEventListener\('connectionstatechange', \(\) => \{\s*if \(peerConnection\.current === pc\) videoGrantRef\.current\?\.connectionChanged\(pc\.connectionState\);/,
+        /call\.pc\.addEventListener\('connectionstatechange', \(\) => \{\s*if \(liveCallRef\.current === call\) videoGrantRef\.current\?\.connectionChanged\(call\.pc\.connectionState\);/,
       ],
     ];
     for (const [name, pattern] of wired) expect(code, name).toMatch(pattern);
@@ -285,7 +285,7 @@ describe('the camera: one place, behind the server and the participant', () => {
     // arrives and before anything else (liveEvents.test.ts).
     expect(code).toMatch(/onApiError: \(err\) => \{\s*videoGrantRef/);
     expect(code).toMatch(/onClosed: \(\{ reason, usage \}\) => \{\s*videoGrantRef/);
-    expect(code).toMatch(/dc\.addEventListener\('message', \(e\) => onEvent\(e\.data as string\)\);/);
+    expect(code).toMatch(/message: createLiveEventRouter\(liveHandlers\(call, recovery, resumeFromChat\)\),/);
   });
 
   it('a vendor cut puts the crisis screen up in the same tick: nothing is awaited on the way', () => {

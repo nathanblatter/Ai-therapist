@@ -38,6 +38,8 @@ export interface Scenario {
   voiceBackend: 'live' | 'grok';
   features: Json;
   consentAccepted: boolean;
+  /** Added to the answer that starts a GPT-Live call. */
+  liveAnswer?: Json;
   /** Overrides, keyed "METHOD /path"; return undefined for the default answer. */
   replies: Record<string, (req: SeenRequest) => Reply | undefined>;
 }
@@ -281,7 +283,7 @@ export class StubServer {
       case 'POST /api/live/session': {
         const sessionId = `smoke_live_${++this.counter}`;
         const sdp = loopbackOnly(await this.answerOffer(sessionId, loopbackOnly(String(req.body.sdp))));
-        return { json: { session_id: sessionId, sdp, data_channel_locked: true } };
+        return { json: { session_id: sessionId, sdp, data_channel_locked: true, ...this.scenario.liveAnswer } };
       }
       case 'POST /api/grok/session': {
         const sessionId = `smoke_grok_${++this.counter}`;
@@ -315,6 +317,9 @@ const VENDOR_SCRIPT = `
   window.vendor = {
     mute: false,
     neverStart(on) { window.vendor.mute = on; },
+    deaf: false,
+    ignoreClose() { window.vendor.deaf = true; },
+    dropChannel(id) { calls[id].channel.close(); },
     async answer(id, sdp) {
       const ctx = new AudioContext();
       const voice = ctx.createMediaStreamDestination();
@@ -330,7 +335,7 @@ const VENDOR_SCRIPT = `
         e.channel.onmessage = (m) => {
           const event = JSON.parse(m.data);
           call.received.push(event);
-          if (event.type === 'session.close') window.vendor.send(id, { type: 'session.closed', reason: 'client', usage: { seconds: 5 } });
+          if (event.type === 'session.close' && !window.vendor.deaf) window.vendor.send(id, { type: 'session.closed', reason: 'client', usage: { seconds: 5 } });
         };
         const started = () => window.vendor.mute || window.vendor.send(id, { type: 'session.started', session: { id } });
         if (e.channel.readyState === 'open') started(); else e.channel.onopen = started;
@@ -389,6 +394,10 @@ export class Vendor {
   send = (sessionId: string, event: Json) => this.call<void>('send', sessionId, event);
   /** Answer calls from now on without ever saying they started. */
   neverStart = (on: boolean) => this.call<void>('neverStart', on);
+  /** Never answer session.close from now on. */
+  ignoreClose = () => this.call<void>('ignoreClose');
+  /** Close the events channel and leave the audio up. */
+  dropChannel = (sessionId: string) => this.call<void>('dropChannel', sessionId);
   /** Gone without a word: no session.closed, the connection just stops. */
   hangUp = (sessionId: string) => this.call<void>('hangUp', sessionId);
   state = (sessionId: string) => this.call<VendorState>('state', sessionId);

@@ -85,7 +85,8 @@ import OpeningContractScreen, { HowThisWorksLink } from './OpeningContractScreen
 import SessionEndingHeader, { StartFailedNotice } from './SessionEndingScreen';
 import { createParticipantSocket } from '../lib/participantSocket';
 import { createLiveEventRouter, type LiveHandlers, type LiveToolCall } from '../lib/liveEvents';
-import { playAssistantAudio, watchConnection, type ConnectionWatch } from '../lib/liveConnection';
+import { createLiveCall, LIVE_START_TIMEOUT_MS, type LiveCall } from '../lib/liveCall';
+import { playAssistantAudio } from '../lib/liveConnection';
 import { createCallOffer, requestLiveSession } from '../lib/liveStart';
 import {
   mayReturnToVoice,
@@ -193,13 +194,9 @@ function truncateForAppend(content: string): string {
   return content.slice(0, MAX_APPEND_CHARS);
 }
 
-/** How long to wait for `session.closed` after asking the session to finish. */
-const LIVE_CLOSE_TIMEOUT_MS = 15_000;
 // What page hide may spend on beacons: the browser's 64 KiB keepalive budget
 // less a margin for anything already in flight (ai-therapist-372).
 const PAGEHIDE_BEACON_BUDGET_BYTES = 60 * 1024;
-/** How long to wait for `session.started` after the SDP answer is applied. */
-const LIVE_START_TIMEOUT_MS = 20_000;
 /** How long a delegation may run before the "thinking" hint gives up on itself. */
 const LIVE_THINKING_TIMEOUT_MS = 20_000;
 /**
@@ -232,8 +229,8 @@ export default function App() {
   const [assistantStream, setAssistantStream] = useState('');
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
-  const dataChannelRef = useRef<RTCDataChannel | null>(null);
-  const peerConnection = useRef<RTCPeerConnection | null>(null);
+  /** The GPT-Live call in progress, if any (lib/liveCall.ts). */
+  const liveCallRef = useRef<LiveCall | null>(null);
   const audioElement = useRef<HTMLAudioElement | null>(null);
   // Batched transcript logger (lib/logBatch.ts). One batcher for the life of
   // the page; these four functions belong to it, not to a render, so handlers
@@ -276,8 +273,6 @@ export default function App() {
   // liveSessionId  — the id the SERVER returned; authoritative before the
   //                  sessionId state update has landed.
   // liveStarted    — `session.started` seen. Nothing may be sent before this.
-  // liveFinalized  — `session.closed` seen. Only this confirms finalization and
-  //                  final usage; a transport close on its own does not.
   const liveSessionIdRef = useRef<string | null>(null);
   // features.lead_conversation_enabled as resolved by POST /api/live/session:
   // decides how the opening ends (shared/openingPrompt.ts).
@@ -287,9 +282,6 @@ export default function App() {
   // POST /api/live/session response): the API refuses instruction appends from
   // the browser, so every steer is server-side and none may be attempted here.
   const liveChannelLockedRef = useRef(false);
-  const liveFinalizedRef = useRef(false);
-  const liveClosedWaiterRef = useRef<(() => void) | null>(null);
-  const liveStartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isTearingDownRef = useRef(false);
   // Tool calls arrive on the data channel AND on the server's sideband. Ours is
   // UI-only, but a redelivered envelope must not re-open an overlay.
@@ -644,8 +636,6 @@ export default function App() {
     limited: false,
     resetsAt: null,
   });
-  // The current GPT-Live call's watch for a lost connection (lib/liveConnection.ts).
-  const connectionWatchRef = useRef<ConnectionWatch | null>(null);
   // Quiet hours (ai-therapist-152): when the server reports the overnight
   // window active for this participant, a blocking screen with crisis
   // resources replaces session start. Re-polled so it lifts at 6:00 AM
@@ -886,9 +876,7 @@ export default function App() {
         // so no new participant turns start, and let the wrap-up land.
         toast.warning("Time's up — the session is wrapping up and will close in a moment.");
         setMicLocked(true);
-        peerConnection.current?.getSenders().forEach((sender) => {
-          if (sender.track) sender.track.enabled = false;
-        });
+        liveCallRef.current?.silenceMicrophone();
         grokCall.client()?.muteMic();
         // Failsafe: if neither the model's end_session nor the server's hard
         // end ever reaches us, close locally rather than hanging forever.
@@ -1009,17 +997,8 @@ export default function App() {
       socketRef.current.disconnect();
       socketRef.current = null;
     }
-    if (dataChannelRef.current) {
-      dataChannelRef.current.close();
-      dataChannelRef.current = null;
-    }
-    if (peerConnection.current) {
-      peerConnection.current.getSenders().forEach((sender) => {
-        if (sender.track) sender.track.stop();
-      });
-      peerConnection.current.close();
-      peerConnection.current = null;
-    }
+    liveCallRef.current?.release();
+    liveCallRef.current = null;
     setLocalStream(null);
     setSessionId(null);
     setSessionType(null);
@@ -1381,10 +1360,6 @@ export default function App() {
         },
         abandonVoice: () => {
           voiceReturnPendingRef.current = null;
-          if (liveStartTimeoutRef.current) {
-            clearTimeout(liveStartTimeoutRef.current);
-            liveStartTimeoutRef.current = null;
-          }
           liveSessionIdRef.current = null;
           // Releases the peer connection, the microphone, the call's socket and
           // its server-side session; it also clears the session state, which
@@ -1768,15 +1743,12 @@ export default function App() {
    * Page side of one GPT-Live call: what each vendor event does (what each one
    * means is lib/liveEvents.ts). Captured by the render that starts the call.
    */
-  function liveHandlers(recovery: boolean, resumeFromChat: string | null): LiveHandlers {
+  function liveHandlers(call: LiveCall, recovery: boolean, resumeFromChat: string | null): LiveHandlers {
     return {
       onStarted: (startedId) => {
         console.log('[Live] Session started:', startedId);
         liveStartedRef.current = true;
-        if (liveStartTimeoutRef.current) {
-          clearTimeout(liveStartTimeoutRef.current);
-          liveStartTimeoutRef.current = null;
-        }
+        call.stopExpectingStart();
         pendingStartSessionRef.current = null; // start succeeded — nothing to release
         setIsConnecting(false);
         // Video prototype: the call is up and the server said video was
@@ -1853,7 +1825,9 @@ export default function App() {
       onClosed: ({ reason, usage }) => {
         videoGrantRef.current?.release(reason === 'content' ? 'vendor_cut' : 'call_end');
         console.log(`[Live] Session closed: reason=${String(reason)} seconds=${String(usage?.seconds)}`);
-        liveFinalizedRef.current = true;
+        // True when stopSession() asked for this close and is holding the call
+        // open for it: it finishes the teardown.
+        const wasAskedFor = call.finished();
         markBackendThinking(false);
         logConversation({
           sessionId: liveSessionIdRef.current,
@@ -1862,13 +1836,6 @@ export default function App() {
           message: 'Live session closed',
           extras: { reason: reason ?? null, usage: usage ?? null },
         });
-        const waiter = liveClosedWaiterRef.current;
-        if (waiter) {
-          // stopSession() asked for this close and is holding the transport
-          // open for it — let it finish the teardown.
-          liveClosedWaiterRef.current = null;
-          waiter();
-        }
 
         // reason 'content' means OpenAI's own safety filter ended the call.
         // On 2026-09-11 that happened to a participant the moment they
@@ -1887,7 +1854,7 @@ export default function App() {
         // crisis screen does not wait for, or depend on, any server event.
         if (closeDisposition(reason, crisisActiveRef.current) === 'recover') {
           void moderationHandlerRef.current(liveSessionIdRef.current, reason);
-        } else if (!waiter && !isTearingDownRef.current) {
+        } else if (!wasAskedFor && !isTearingDownRef.current) {
           // The session ended on its own (duration limit, safety filter,
           // upstream drop). Run the normal teardown through the latest-ref so
           // the POST /end, the session_end log and the post-session snapshot
@@ -1984,8 +1951,6 @@ export default function App() {
     liveSessionIdRef.current = null;
     liveStartedRef.current = false;
     liveChannelLockedRef.current = false;
-    liveFinalizedRef.current = false;
-    liveClosedWaiterRef.current = null;
     // The previous session's teardown left this true so that its own late
     // `session.closed` could not start anything; this is a real new session, and
     // leaving it set would make its data-channel and socket handlers treat every
@@ -2010,11 +1975,11 @@ export default function App() {
       mutedAtCutRef.current = false;
     }
 
-    // Create a peer connection. Assigned to the ref immediately so a failure
-    // later in the start path (mic permission, SDP exchange) can be torn down
-    // from startSession()'s catch block.
-    const pc = new RTCPeerConnection();
-    peerConnection.current = pc;
+    // Assigned to the ref immediately so a failure later in the start path (mic
+    // permission, SDP exchange) can be torn down from startSession()'s catch
+    // block.
+    const call = createLiveCall();
+    liveCallRef.current = call;
 
     // A return to voice that has not come up yet: the hand-off chat is still
     // the participant's session, so a failure here is reported to
@@ -2028,7 +1993,7 @@ export default function App() {
     };
     // A lost connection ends the session with an explanation and the
     // post-session screen, instead of a frozen orb (ai-therapist-117).
-    connectionWatchRef.current = watchConnection(pc, {
+    call.watch({
       intercept: failPendingVoiceReturn,
       lost: (loss) => {
         legacyEndToast(
@@ -2067,14 +2032,8 @@ export default function App() {
     // before the server call also means a denied-permission start never creates
     // a session — and GPT-Live bills 15 seconds of voice duration at session
     // initialization, so an abandoned session costs real money.
-    //
-    // Enable the browser's built-in mic DSP so steady background noise (fans,
-    // hum, room tone) is suppressed before audio ever reaches the model.
-    const ms = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
+    const ms = await call.openMicrophone();
     setLocalStream(ms);
-    pc.addTrack(ms.getTracks()[0], ms);
 
     // Video input prototype (stage only). The vendor takes the request for
     // video from the offer: a send-only video line, added before
@@ -2082,7 +2041,7 @@ export default function App() {
     // permission is asked; nothing is sent on the line until a grant puts a
     // track on its sender. Outside the prototype this is null and the offer is
     // the audio-only one it always was.
-    const videoTransceiver = negotiateVideo(pc, {
+    const videoTransceiver = negotiateVideo(call.pc, {
       serverSaidOpen: videoPrototypeRef.current,
       perceptionIndicator: surfacesRef.current.perceptionIndicator,
       recovery,
@@ -2090,49 +2049,35 @@ export default function App() {
       withoutVideo,
     });
     if (videoTransceiver) {
-      pc.addEventListener('connectionstatechange', () => {
+      call.pc.addEventListener('connectionstatechange', () => {
         // Only the current call's connection speaks for the current grant.
-        if (peerConnection.current === pc) videoGrantRef.current?.connectionChanged(pc.connectionState);
+        if (liveCallRef.current === call) videoGrantRef.current?.connectionChanged(call.pc.connectionState);
       });
     }
 
-    // The data channel and every one of its listeners must exist BEFORE
-    // createOffer(): the channel is negotiated in the SDP, and `session.started`
-    // can arrive the moment the answer is applied.
-    const dc = pc.createDataChannel('oai-events');
-    dataChannelRef.current = dc;
-
-    dc.addEventListener('error', (e) => {
-      console.error('[DataChannel] error:', e);
-      reportClientEvent('data_channel_error', { stage: 'oai-events' }, liveSessionIdRef.current);
-    });
-
-    dc.addEventListener('close', () => {
-      // A transport close is not finalization. If it happens before
-      // `session.closed`, the final usage for this session is unconfirmed —
-      // worth reporting, because our own teardown closes the channel only after
-      // that event (or after giving up on it).
-      if (!liveFinalizedRef.current && !isTearingDownRef.current) {
+    call.openChannel({
+      message: createLiveEventRouter(liveHandlers(call, recovery, resumeFromChat)),
+      error: (e) => {
+        console.error('[DataChannel] error:', e);
+        reportClientEvent('data_channel_error', { stage: 'oai-events' }, liveSessionIdRef.current);
+      },
+      // Our own teardown closes the channel only once the session has finished
+      // (or after giving up on that).
+      closed: (finished) => {
+        if (finished || isTearingDownRef.current) return;
         console.warn('[Live] Data channel closed before session.closed; final usage is unconfirmed.');
         reportClientEvent('data_channel_error', { stage: 'closed_before_finalize' }, liveSessionIdRef.current);
-      }
+      },
     });
 
-    const onEvent = createLiveEventRouter(liveHandlers(recovery, resumeFromChat));
-    dc.addEventListener('message', (e) => onEvent(e.data as string));
-
-    const localSdp = await createCallOffer(pc);
+    const localSdp = await createCallOffer(call.pc);
 
     // Every early return below happens with the microphone already open (the
     // offer needs the track), so each one has to hand the mic back.
     const abortStart = (keepConnecting = false) => {
       pendingVideoRef.current = null;
-      dataChannelRef.current = null;
-      dc.close();
-      connectionWatchRef.current?.stop();
-      pc.getSenders().forEach((sender) => sender.track?.stop());
-      pc.close();
-      peerConnection.current = null;
+      call.release();
+      liveCallRef.current = null;
       setLocalStream(null);
       if (!keepConnecting) setIsConnecting(false);
     };
@@ -2234,10 +2179,10 @@ export default function App() {
 
     // Assistant audio arrives on a media track. Registered before the answer is
     // applied so no track event can land before we are listening.
-    pc.ontrack = (e) => {
-      audioEl.srcObject = e.streams[0];
-      setRemoteStream(e.streams[0]);
-      playAssistantAudio(audioEl, e.track, {
+    call.onAssistantAudio((track, assistant) => {
+      audioEl.srcObject = assistant;
+      setRemoteStream(assistant);
+      playAssistantAudio(audioEl, track, {
         isCurrent: () => audioElement.current === audioEl,
         onRefused: (name) => reportClientEvent('audio_play_refused', { name, recovery }, newSessionId),
       });
@@ -2248,8 +2193,8 @@ export default function App() {
       // Gated on the features.session_recording_enabled flag (also shown in the
       // consent screen the participant just accepted) — when it's off, capture
       // never starts and nothing is uploaded.
-      if (features.session_recording_enabled) recording.start(newSessionId, ms, e.streams[0]);
-    };
+      if (features.session_recording_enabled) recording.start(newSessionId, ms, assistant);
+    });
 
     // Apply the answer. The HTTP request already started the session — there is
     // deliberately no `session.start` on the data channel.
@@ -2258,7 +2203,7 @@ export default function App() {
     // picked up by the new session's microphone or talk over the assistant.
     if (recovery) stopInterimSpeechRef.current();
     try {
-      await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+      await call.applyAnswer(answer.sdp);
     } catch (err) {
       // Video prototype: an answer the browser cannot apply to an offer that
       // carried video. This start fails as any failed start does; the page
@@ -2267,11 +2212,8 @@ export default function App() {
       throw err;
     }
 
-    // If the answer applies but `session.started` never lands, the participant
-    // would sit on "Connecting..." forever with a session that is already
-    // billing. Fail loudly instead.
-    liveStartTimeoutRef.current = setTimeout(() => {
-      liveStartTimeoutRef.current = null;
+    // Fail loudly rather than leave the participant on "Connecting...".
+    call.expectStart(() => {
       if (liveStartedRef.current) return;
       if (failPendingVoiceReturn()) return;
       console.error('[Live] No session.started within the timeout; abandoning this connection.');
@@ -2280,8 +2222,8 @@ export default function App() {
         {
           stage: 'no_session_started',
           recovery,
-          connectionState: pc.connectionState,
-          iceState: pc.iceConnectionState,
+          connectionState: call.pc.connectionState,
+          iceState: call.pc.iceConnectionState,
         },
         newSessionId,
       );
@@ -2296,7 +2238,7 @@ export default function App() {
       }
       endCauseRef.current.note('start_failed');
       void stopSessionRef.current();
-    }, LIVE_START_TIMEOUT_MS);
+    });
 
     return SESSION_START_OK;
   }
@@ -2355,9 +2297,6 @@ export default function App() {
         setVoiceReconnecting(state === 'reconnecting');
         reportClientEvent('webrtc_disconnected', { stage: `grok_link_${state}` }, liveSessionIdRef.current);
       },
-      onFinalized: () => {
-        liveFinalizedRef.current = true;
-      },
       onLinkGone: () => setVoiceReconnecting(false),
       isTearingDown: () => isTearingDownRef.current,
       onEnd: ({ cause, lost }) => {
@@ -2380,8 +2319,6 @@ export default function App() {
     liveSessionIdRef.current = null;
     liveStartedRef.current = false;
     liveChannelLockedRef.current = false;
-    liveFinalizedRef.current = false;
-    liveClosedWaiterRef.current = null;
     isTearingDownRef.current = false;
     handledToolCallsRef.current = new Set();
     voiceOverlayGateRef.current?.reset();
@@ -2561,7 +2498,7 @@ export default function App() {
     // remote-termination notices and live crisis messages.
     const socket = createParticipantSocket(newSessionId, 'realtime');
 
-    // Audio capture is started in pc.ontrack below (once both the mic and the
+    // Audio capture is started in onAssistantAudio below (once both the mic and the
     // assistant track exist) and runs for the whole session so the server can
     // record it and relay it live to any admin who chooses to listen.
 
@@ -2747,7 +2684,7 @@ export default function App() {
     // Listen for crisis intervention messages
     socket.on('messages:new', (data) => {
       console.log('[Crisis] Received messages:new event:', data);
-      console.log('[Crisis] DataChannel state:', dataChannelRef.current ? dataChannelRef.current.readyState : 'null');
+      console.log('[Crisis] DataChannel state:', liveCallRef.current?.channelState() ?? 'null');
 
       // Handle both array and single object formats
       const messages = Array.isArray(data) ? data : [data];
@@ -2781,11 +2718,11 @@ export default function App() {
               // sideband path is primary; this relay is the GPT-Live fallback).
               return;
             }
-            if (dataChannelRef.current && dataChannelRef.current.readyState === 'open' && liveStartedRef.current) {
+            if (liveCallRef.current?.channelState() === 'open' && liveStartedRef.current) {
               console.log('[Crisis] Session is live, steering the model');
               sendInvisiblePrompt(promptToSpeak);
             } else if (attempt < maxAttempts) {
-              const state = dataChannelRef.current ? dataChannelRef.current.readyState : 'null';
+              const state = liveCallRef.current?.channelState() ?? 'null';
               console.log(
                 `[Crisis] Session not ready (channel=${state}, started=${liveStartedRef.current}), retry ${attempt + 1}/${maxAttempts} in 500ms`,
               );
@@ -2935,15 +2872,12 @@ export default function App() {
     setMicLocked(false);
     setIsConnecting(false);
     markBackendThinking(false);
-    if (liveStartTimeoutRef.current) {
-      clearTimeout(liveStartTimeoutRef.current);
-      liveStartTimeoutRef.current = null;
-    }
+    liveCallRef.current?.stopExpectingStart();
     if (wrapUpFailsafeRef.current) {
       clearTimeout(wrapUpFailsafeRef.current);
       wrapUpFailsafeRef.current = null;
     }
-    connectionWatchRef.current?.stop();
+    liveCallRef.current?.stopWatching();
 
     // Snapshot what the participant chose to keep/share before clearing
     // per-session state, so the post-session screen (recap + safety plan +
@@ -3020,40 +2954,16 @@ export default function App() {
     // new mic capture.
     voiceTeardownInFlightRef.current = true;
 
-    // Graceful close. Ask the session to finish, then keep the peer connection,
-    // the data channel and the microphone tracks ALIVE until `session.closed`
-    // arrives: that event is the only thing that confirms finalization and
-    // carries the final usage seconds, and closing the transport straight after
-    // sending the command is documented to prevent it from ever being
-    // delivered. The `session.closed` listener is the data-channel handler
-    // installed at session start, so it is registered long before this command.
-    const liveChannel = dataChannelRef.current;
-    if (liveChannel && liveChannel.readyState === 'open' && liveStartedRef.current && !liveFinalizedRef.current) {
-      await new Promise<void>((resolve) => {
-        let settled = false;
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(closeTimer);
-          liveClosedWaiterRef.current = null;
-          resolve();
-        };
-        liveClosedWaiterRef.current = done;
-        const closeTimer = setTimeout(() => {
+    // Ask the session to finish, and keep the whole call alive until it says so.
+    const finishing = liveStartedRef.current
+      ? liveCallRef.current?.finish(() => {
           // Incomplete finalization: report it and release the resources rather
           // than holding a dead call open forever.
           console.warn('[Live] No session.closed within the timeout; final usage is unconfirmed.');
           reportClientEvent('data_channel_error', { stage: 'no_session_closed' }, liveSessionIdRef.current);
-          done();
-        }, LIVE_CLOSE_TIMEOUT_MS);
-        try {
-          liveChannel.send(JSON.stringify({ type: 'session.close', event_id: `close_${Date.now()}` }));
-        } catch (error) {
-          console.error('[Live] Failed to send session.close:', error);
-          done();
-        }
-      });
-    }
+        })
+      : null;
+    if (finishing) await finishing;
     reportSpeakerTimeline(sessionId);
 
     logConversation({ sessionId: sessionId, role: 'system', type: 'session_end', message: 'Session ended' });
@@ -3114,34 +3024,21 @@ export default function App() {
       socketRef.current = null;
     }
 
-    if (dataChannelRef.current) {
-      dataChannelRef.current.close();
-    }
-
-    if (peerConnection.current) {
-      peerConnection.current.getSenders().forEach((sender) => {
-        if (sender.track) {
-          sender.track.stop();
-        }
-      });
-      peerConnection.current.close();
-    }
+    liveCallRef.current?.release();
+    liveCallRef.current = null;
 
     setIsSessionActive(false);
-    dataChannelRef.current = null;
     setLocalStream(null);
     setRemoteStream(null);
     setSessionId(null);
     setSessionType(null);
     setSessionEndTime(null);
     setTimeRemaining(null);
-    peerConnection.current = null;
     // Live state: liveSessionId and the caption rows are left for the
     // post-session screen's lifetime and reset by the next start.
     // isTearingDownRef deliberately stays true, so a session.closed that lands
     // after teardown cannot start a second one.
     liveStartedRef.current = false;
-    liveClosedWaiterRef.current = null;
     // The old call is fully dead: transport closed, mic tracks stopped,
     // uploaders flushed, POST /end sent. A content-filter recovery waiting on
     // this can now safely open its own.
@@ -3214,12 +3111,12 @@ export default function App() {
   // `session.started` as well as the channel state: the HTTP request starts the
   // session, but commands sent before that event are not accepted.
   function sendClientEvent(message: Record<string, unknown>) {
-    if (dataChannelRef.current && dataChannelRef.current.readyState === 'open' && liveStartedRef.current) {
+    if (liveCallRef.current?.channelState() === 'open' && liveStartedRef.current) {
       message.event_id = (message.event_id as string | undefined) || crypto.randomUUID();
-      dataChannelRef.current.send(JSON.stringify(message));
+      liveCallRef.current.send(message);
       setEvents((prev) => [{ ...message, timestamp: new Date().toLocaleTimeString() }, ...prev].slice(0, 200));
     } else {
-      const state = dataChannelRef.current ? dataChannelRef.current.readyState : 'null';
+      const state = liveCallRef.current?.channelState() ?? 'null';
       console.error(
         `Failed to send message - session not ready (channel: ${state}, started: ${liveStartedRef.current})`,
         message,
@@ -3717,7 +3614,7 @@ export default function App() {
     getConnection: () =>
       voiceBackendRef.current === 'grok'
         ? (grokCall.client()?.linkState ?? 'unknown')
-        : connectionFromPeerState(peerConnection.current?.connectionState),
+        : connectionFromPeerState(liveCallRef.current?.pc.connectionState),
     // Video prototype only: undefined (no camera state at all) unless this
     // call had video negotiated; then the grant's real track, or null.
     cameraTrack: videoGrant?.attached ? videoGrant.track : undefined,
