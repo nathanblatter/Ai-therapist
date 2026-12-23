@@ -16,49 +16,83 @@ const h = vi.hoisted(() => ({
   dialFails: false,
   sendCrisisAlert: vi.fn(),
   serverEndSession: vi.fn(),
+  /** How long every statement takes, in ms. */
+  latency: 0,
+  noteIntegrityEvent: vi.fn(),
+  noteSidebandAttached: vi.fn(),
+  nudges: vi.fn(),
+  /** therapy_sessions.sideband_connected and when it was set. */
+  mark: { connected: false, at: null as number | null },
 }));
-const answer = async <T>(value: T | null): Promise<T | null> => {
+/** The status as the row had it when the statement was done. */
+const answer = async (): Promise<{ status: string } | null> => {
+  if (h.latency > 0) await new Promise((resolve) => setTimeout(resolve, h.latency));
   if (h.status === 'fails') throw new Error('db down');
   if (h.status === 'hangs') return new Promise<never>(() => undefined);
-  return h.status === 'missing' ? null : value;
+  return h.status === 'missing' ? null : { status: h.status };
 };
 const written = async () => {
+  if (h.latency > 0) await new Promise((resolve) => setTimeout(resolve, h.latency));
   if (h.writes === 'fails') throw new Error('db down');
   if (h.writes === 'hangs') return new Promise<never>(() => undefined);
   return { rows: [], rowCount: 1 };
 };
 
 vi.mock('ws', () => {
-  const ctor = vi.fn(function () {
+  const ctor = vi.fn(function (_url: string, opts: { handshakeTimeout?: number } = {}) {
     h.dialledAt.push(Date.now());
     if (h.dialFails) throw new Error('cannot dial');
-    const ws = Object.assign(new EventEmitter(), {
+    const ws: EventEmitter & { readyState: number } = Object.assign(new EventEmitter(), {
       readyState: 0,
       send: vi.fn(),
       ping: vi.fn(),
       close: vi.fn(),
-      terminate: vi.fn(),
+      terminate: vi.fn(() => {
+        ws.readyState = 3;
+      }),
     });
     h.sockets.push(ws);
+    // As the ws library does: an unanswered handshake errors, then closes.
+    if (opts.handshakeTimeout) {
+      setTimeout(() => {
+        if (ws.readyState !== 0) return;
+        ws.readyState = 3;
+        ws.emit('error', new Error('Opening handshake has timed out'));
+        ws.emit('close', 1006, Buffer.from(''));
+      }, opts.handshakeTimeout);
+    }
     return ws;
   });
   return { default: Object.assign(ctor, { OPEN: 1, CONNECTING: 0 }) };
 });
 vi.mock('../config/db.js', () => ({
   pool: {
-    query: vi.fn(async (sql: string) => {
+    query: vi.fn(async (sql: string, params: unknown[] = []) => {
       if (/^SELECT status FROM therapy_sessions/.test(sql)) {
-        const row = await answer({ status: h.status });
+        const row = await answer();
         return { rows: row ? [row] : [] };
       }
-      if (/sideband_connected = FALSE/.test(sql)) return written();
+      if (/sideband_connected = FALSE/.test(sql)) {
+        await written();
+        // The condition the statement carries, on the row it finds when it lands.
+        const before = params[1] as Date | undefined;
+        if (/sideband_connected_at < \$2/.test(sql) && h.mark.at !== null && !(h.mark.at < before!.getTime())) {
+          return { rows: [], rowCount: 0 };
+        }
+        h.mark.connected = false;
+        return { rows: [], rowCount: 1 };
+      }
+      if (/sideband_connected = TRUE/.test(sql)) {
+        await written();
+        Object.assign(h.mark, { connected: true, at: Date.now() });
+      }
       return { rows: [], rowCount: 0 };
     }),
   },
 }));
 vi.mock('../db/index.js', () => ({
   getSessionOfferedToolNames: vi.fn(async () => null),
-  getSessionAccessInfo: () => answer({ status: h.status }),
+  getSessionAccessInfo: () => answer(),
 }));
 vi.mock('../db/liveUsage.queries.js', () => ({ recordLiveUsage: vi.fn(() => written()) }));
 vi.mock('./crisisPipeline.service.js', () => ({ runCrisisPipeline: vi.fn() }));
@@ -68,6 +102,7 @@ vi.mock('./toolRegistry.service.js', () => ({
 vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: vi.fn(async () => undefined) }));
 vi.mock('../utils/safetyIdentifier.js', () => ({ safetyIdentifierForSession: vi.fn() }));
 vi.mock('../utils/sessionHelpers.js', () => ({ getSystemConfig: vi.fn(async () => ({})), getActiveModality: vi.fn() }));
+vi.mock('../utils/phaseGuidance.js', () => ({ buildPhaseNudgeSchedule: h.nudges }));
 vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess: () => false }));
 vi.mock('../db/harnessState.queries.js', () => ({
   sessionParticipation: async () => 'participant',
@@ -89,19 +124,21 @@ vi.mock('../db/unmonitoredEnd.queries.js', () => ({
 vi.mock('./crisisDetection.service.js', () => ({ logInterventionAction: vi.fn(async () => undefined) }));
 vi.mock('./crisisAlert.service.js', () => ({ sendCrisisAlert: h.sendCrisisAlert }));
 vi.mock('./crisisPaging.service.js', () => ({ pageVendorTermination: vi.fn() }));
-vi.mock('./sessionIntegrity.service.js', () => ({ noteIntegrityEvent: vi.fn() }));
+vi.mock('./sessionIntegrity.service.js', () => ({ noteIntegrityEvent: h.noteIntegrityEvent }));
 vi.mock('./sessionLifecycle.service.js', () => ({ serverEndSession: h.serverEndSession }));
 vi.mock('./crisisIntervention.service.js', () => ({ deliverPendingSteer: vi.fn(async () => false) }));
 vi.mock('./sidebandGapWatch.service.js', () => ({
-  noteSidebandAttached: vi.fn(),
+  noteSidebandAttached: h.noteSidebandAttached,
   noteSidebandCallOver: vi.fn(),
   noteSidebandStateUnknown: vi.fn(),
 }));
 
+import { noteEndRequested, SIDEBAND_HANDSHAKE_MS } from './sidebandCloseStatus.js';
 import { sidebandManager } from './sidebandManager.service.js';
 import { _resetUnmonitoredEndingsForTests, pageUnmonitoredOnce } from './unmonitoredEnding.service.js';
 
 interface Socket extends EventEmitter {
+  ping: ReturnType<typeof vi.fn>;
   readyState: number;
   send: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
@@ -143,6 +180,8 @@ beforeEach(() => {
   _resetUnmonitoredEndingsForTests();
   ID = `sess_close_status_${++n}`;
   Object.assign(h, { status: 'active', writes: 'ok', sockets: [], dialledAt: [], dialFails: false });
+  Object.assign(h, { latency: 0, mark: { connected: false, at: null } });
+  h.nudges.mockResolvedValue([]);
   h.sendCrisisAlert.mockResolvedValue(true);
   h.serverEndSession.mockResolvedValue(true);
   for (const level of ['log', 'warn', 'error'] as const) vi.spyOn(console, level).mockImplementation(() => undefined);
@@ -336,6 +375,157 @@ describe('ending an unmonitored session', () => {
     say('active');
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(h.serverEndSession.mock.calls.length).toBeGreaterThan(2);
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a reconnect whose handshake is never answered', () => {
+  it('uses up an attempt; when all three do, the session is ended and paged as unmonitored', async () => {
+    const ws = await call();
+    const at = Date.now();
+    await drop(ws);
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    const silent = SIDEBAND_HANDSHAKE_MS;
+    expect(dials(at)).toEqual([2_000, 6_000 + silent, 12_000 + 2 * silent]);
+    expect(h.serverEndSession).toHaveBeenCalledTimes(1);
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
+  });
+
+  it("the opening attach keeps its own schedule: its limit comes before the handshake's", async () => {
+    const at = Date.now();
+    const opening = sidebandManager
+      .connectAndWait(ID, 'live_1', 'sk-test', { model: 'gpt-live-1.2', backendModel: 'm' })
+      .catch((err: Error) => err);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await opening).toBeInstanceOf(Error);
+    expect(dials(at)).toEqual([0, 4_400, 9_600]);
+    expect(h.sendCrisisAlert).not.toHaveBeenCalled();
+  });
+});
+
+describe('the steps after a sideband opens', () => {
+  it.each(['fails', 'hangs'] as const)(
+    'the first write %s: keepalive, the gap record, the phase nudges and the heartbeat still follow',
+    async (writes) => {
+      const ws = await call();
+      await drop(ws);
+      await vi.advanceTimersByTimeAsync(2_000);
+      vi.clearAllMocks();
+      h.nudges.mockResolvedValue([]);
+      say('active', writes);
+      await vi.advanceTimersByTimeAsync(4_000);
+      await open(sockets()[1]);
+      expect(h.noteIntegrityEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'sideband_gap', reason: 'reconnect' }),
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(h.nudges).toHaveBeenCalledTimes(1);
+      expect(h.noteSidebandAttached).toHaveBeenCalledWith(ID);
+      await vi.advanceTimersByTimeAsync(18_000);
+      expect(sockets()[1].ping).toHaveBeenCalled();
+    },
+  );
+
+  it('a later step fails: the ones after it still follow', async () => {
+    h.nudges.mockRejectedValue(new Error('config unreadable'));
+    await call();
+    expect(h.noteSidebandAttached).toHaveBeenCalledWith(ID);
+  });
+
+  it('it closed again before they were done: no heartbeat for a socket that is gone', async () => {
+    const ws = await call();
+    await drop(ws);
+    await vi.advanceTimersByTimeAsync(2_000);
+    h.noteSidebandAttached.mockClear();
+    say('active', 'hangs');
+    await open(sockets()[1]);
+    await drop(sockets()[1]);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(h.noteSidebandAttached).not.toHaveBeenCalled();
+  });
+
+  it('the disconnected mark of the old connection lands late: the new one still reads as connected', async () => {
+    const ws = await call();
+    h.latency = 6_000;
+    await drop(ws);
+    await vi.advanceTimersByTimeAsync(2_000);
+    h.latency = 0;
+    await open(sockets()[1]);
+    expect(h.mark.connected).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.mark.connected).toBe(true);
+    // Its own close is marked.
+    await drop(sockets()[1]);
+    expect(h.mark.connected).toBe(false);
+  });
+});
+
+describe('the vendor does not know the call on a reconnect (404, 410)', () => {
+  const noPage = () => {
+    expect(h.sendCrisisAlert).not.toHaveBeenCalled();
+    expect(h.serverEndSession).not.toHaveBeenCalled();
+  };
+
+  it.each([404, 410])('HTTP %i, a slow database and an ending under way: no page once it shows', async (code) => {
+    const ws = await call();
+    h.latency = 1_200;
+    await drop(ws);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await reject(sockets()[1], code);
+    await vi.advanceTimersByTimeAsync(4_000);
+    h.status = 'ended';
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(h.dialledAt).toHaveLength(1);
+    noPage();
+  });
+
+  it('the end was asked for here and the database fails: no page, also when the row still says active later', async () => {
+    const ws = await call();
+    say('fails', 'fails');
+    noteEndRequested(ID);
+    await drop(ws);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await reject(sockets()[1], 404);
+    say('active');
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    noPage();
+  });
+
+  it('nothing shows that it ended: ended and paged after the wait', async () => {
+    const ws = await call();
+    h.latency = 1_200;
+    await drop(ws);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await reject(sockets()[1], 404);
+    await vi.advanceTimersByTimeAsync(14_000);
+    noPage();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
+    expect(h.serverEndSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['404, the status read as active without delay', 404, 0, false],
+    ['401 on a slow database', 401, 1_200, false],
+    ['401 although the end was asked for', 401, 0, true],
+  ])('%s: ended and paged at once, as before', async (_name, code, latency, asked) => {
+    const ws = await call();
+    h.latency = latency;
+    await drop(ws);
+    await vi.advanceTimersByTimeAsync(2_000);
+    h.latency = 0;
+    if (asked) noteEndRequested(ID);
+    await reject(sockets()[1], code);
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
+    expect(h.serverEndSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('a request to end does not stop a reconnect or the page of a call whose monitoring is lost', async () => {
+    const ws = await call();
+    noteEndRequested(ID);
+    await drop(ws);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.dialledAt).toHaveLength(3);
     expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
   });
 });
