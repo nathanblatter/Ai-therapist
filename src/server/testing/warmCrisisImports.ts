@@ -18,6 +18,7 @@ export async function warmCrisisPathImports(): Promise<void> {
     import('../utils/sessionHelpers.js'),
     import('../utils/adminBroadcast.js'),
     import('../db/index.js'),
+    import('../db/crisisCardDelivery.queries.js'),
     import('../services/crisisAlert.service.js'),
     import('../services/moderation.service.js'),
     import('../services/adverseEvent.service.js'),
