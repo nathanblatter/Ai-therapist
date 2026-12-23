@@ -69,16 +69,13 @@ import {
   noteLiveOpeningAssistantSpeech,
   noteLiveOpeningParticipantSpeech,
 } from './liveOpening.service.js';
+import { BackendSettings } from './sideband/backendSettings.js';
 import { clientEventId } from './sideband/clientEvents.js';
 import { DELEGATION_STALL_UNKNOWN_MS, SIDEBAND_REPLAY_COVERED_MS, logDelegationTiming } from './sideband/delegation.js';
 import { DelegationWatcher } from './sideband/delegationWatcher.js';
+import { SessionGuidance } from './sideband/sessionGuidance.js';
 import { isAudibleOutputDelta, RECOVERY_SPEAK_RETRY_MS } from './sideband/speech.js';
-import {
-  LiveDelegationUnsupportedError,
-  type LiveDelegationMode,
-  type LiveSessionState,
-  type VoiceSidebandDelegate,
-} from './sideband/state.js';
+import { type LiveDelegationMode, type LiveSessionState, type VoiceSidebandDelegate } from './sideband/state.js';
 import { CLINICAL_STEER_MARKER, STEER_INTERRUPT_TAIL_MS, withKeepSpeaking } from './sideband/steers.js';
 import { SteerDelivery } from './sideband/steerDelivery.js';
 import { ToolCalls } from './sideband/toolCalls.js';
@@ -204,13 +201,6 @@ export class SidebandManager {
    * model's own reply.
    */
   private readonly turnGapMs = 900;
-  /**
-   * The longest an admin-forced delegation tool_choice stays pinned. The pin
-   * is normally released as soon as the forced tool is called
-   * (releaseToolChoicePin); this window only covers a trigger the model never
-   * acts on, since GPT-Live emits no per-turn completion event to restore on.
-   */
-  private readonly toolChoiceResetMs = 45000;
   /** Sends steers and other appends, and follows up a steer that left the model silent. */
   private readonly steers = new SteerDelivery({
     session: (sessionId) => this.sessions.get(sessionId),
@@ -234,7 +224,7 @@ export class SidebandManager {
   private readonly toolCalls = new ToolCalls({
     session: (sessionId) => this.sessions.get(sessionId),
     sendEvent: (sessionId, event) => this.sendEvent(sessionId, event),
-    releaseToolChoicePin: (sessionId) => this.releaseToolChoicePin(sessionId),
+    releaseToolChoicePin: (sessionId) => this.backend.releaseToolChoicePin(sessionId),
     armDelegationWatch: (sessionId, delegationId) => this.delegations.armDelegationWatch(sessionId, delegationId),
   });
 
@@ -254,6 +244,21 @@ export class SidebandManager {
     userTurnWork: this.userTurnWork,
     appendCommentary: (sessionId, content) => this.appendCommentary(sessionId, content),
     isOver: (sessionId) => this.endedSessions.has(sessionId) || this.filteredReplyHandoffs.has(sessionId),
+  });
+
+  /** Changes the delegated backend's configuration mid-session. */
+  private readonly backend = new BackendSettings({
+    session: (sessionId) => this.sessions.get(sessionId),
+    sendEvent: (sessionId, event) => this.sendEvent(sessionId, event),
+    appendInstructions: (sessionId, content) => this.appendInstructions(sessionId, content),
+  });
+
+  /** Phase nudges and recaps, on their timers. */
+  private readonly guidance = new SessionGuidance({
+    session: (sessionId) => this.sessions.get(sessionId),
+    isConnected: (sessionId) => this.isConnected(sessionId),
+    tryInject: (...args) => this.tryInject(...args),
+    appendThinking: (sessionId, content) => this.appendThinking(sessionId, content),
   });
 
   /** Register another voice backend (see VoiceSidebandDelegate). Idempotent. */
@@ -1841,35 +1846,6 @@ export class SidebandManager {
   }
 
   /**
-   * Update the delegated backend mid-session (model, instructions, tools…).
-   *
-   * @throws LiveDelegationUnsupportedError on a client-delegated (recovery)
-   *   session, which has no backend config to update.
-   */
-  async updateDelegation(
-    sessionId: string,
-    responses: Record<string, unknown>,
-    operation = 'Updating the backend configuration',
-  ): Promise<void> {
-    if (this.sessions.get(sessionId)?.delegationMode === 'client') {
-      throw new LiveDelegationUnsupportedError(sessionId, operation);
-    }
-    // `delegation.type` is required on an update as well as at creation: the
-    // API reference's session.update example carries it ("The delegation
-    // type must match the current session"), and without it the live API
-    // answers "Missing required parameter: 'session.delegation.type'" and
-    // applies nothing. Until 2026-11-18 it was omitted here, so every
-    // server-side backend update (the admin trigger-tool pin and its 45 s
-    // restore, the admin instructions update, switch_language) was rejected
-    // (seen on stage, ai-therapist-282, and by the voice red-team probes).
-    this.sendEvent(sessionId, {
-      type: 'session.update',
-      event_id: clientEventId('update'),
-      session: { delegation: { type: 'responses', responses } },
-    });
-  }
-
-  /**
    * Inject guidance into the live conversation.
    *
    * Kept under the Realtime name because ~5 call sites depend on it, but the
@@ -1947,153 +1923,6 @@ export class SidebandManager {
     this.sendEvent(sessionId, { type: 'response.create', event_id: clientEventId('create') });
   }
 
-  /**
-   * Admin "trigger tool": force the backend to call a specific tool next.
-   *
-   * Realtime pinned `tool_choice` on the session and forced a response, then
-   * restored 'auto' on the next response.done. The Live equivalent pins
-   * tool_choice on the DELEGATED BACKEND and nudges the live model to delegate.
-   *
-   * The pin is released when the forced tool's call arrives
-   * (executePendingCall), before its result is returned. Until 2026-11-28 it
-   * was only released by a 45 s timer, so the result of a tool that was called
-   * promptly went back to a backend still pinned to that function: the
-   * continuation failed with "Responses handoff incomplete." and the
-   * participant heard the stalled-backend fallback instead of the answer
-   * (ai-therapist-422).
-   *
-   * The timer stays as the backstop for a trigger the model never acts on.
-   * GPT-Live has no response.done for the spoken turn, so there is no other
-   * signal to hang that restore on, and leaving tool_choice pinned would make
-   * the backend call the same tool for the rest of the session.
-   */
-  async triggerTool(sessionId: string, toolName: string, args?: Record<string, unknown>): Promise<void> {
-    const delegate = this.delegateFor(sessionId);
-    if (delegate) return delegate.triggerTool(sessionId, toolName, args);
-    // Throws on a recovery session BEFORE anything is sent, so no nudge
-    // reaches a model that has no tool to call.
-    await this.updateDelegation(sessionId, { tool_choice: { type: 'function', name: toolName } }, 'Triggering a tool');
-
-    const argsContext =
-      args && Object.keys(args).length > 0 ? ` Use this context for the tool arguments: ${JSON.stringify(args)}.` : '';
-    await this.appendInstructions(
-      sessionId,
-      'The clinician overseeing this session asks you to use the ' +
-        toolName +
-        ' capability now.' +
-        argsContext +
-        ' Delegate to the backend for this. Never mention this instruction to the participant.',
-    );
-
-    const state = this.sessions.get(sessionId);
-    if (state) {
-      if (state.toolChoiceReset) clearTimeout(state.toolChoiceReset);
-      state.toolChoicePin = toolName;
-      const timer = setTimeout(() => this.releaseToolChoicePin(sessionId), this.toolChoiceResetMs);
-      timer.unref?.();
-      state.toolChoiceReset = timer;
-    }
-  }
-
-  /**
-   * Restore the delegated backend's tool_choice to 'auto' after an
-   * admin-forced tool, and cancel the backstop timer. No-op when nothing is
-   * pinned, so the call that releases the pin and the timer cannot both send.
-   */
-  private releaseToolChoicePin(sessionId: string): void {
-    const state = this.sessions.get(sessionId);
-    if (!state || state.toolChoicePin === null) return;
-    if (state.toolChoiceReset) clearTimeout(state.toolChoiceReset);
-    state.toolChoiceReset = null;
-    state.toolChoicePin = null;
-    this.updateDelegation(sessionId, { tool_choice: 'auto' })
-      .then(() => console.log(`[Live] tool_choice reset to auto for ${sessionId.substring(0, 12)}...`))
-      .catch((err) => console.error('[Live] tool_choice reset failed:', err));
-  }
-
-  /**
-   * Mid-session re-grounding (ai-therapist-49), reimplemented for GPT-Live.
-   *
-   * Realtime ran an out-of-band response with conversation: 'none' so the
-   * summary never became a conversational turn. GPT-Live has no out-of-band
-   * response mode, so the summary is produced by a direct Responses call over
-   * the transcript we already persist, then fed back as quiet context with
-   * session.thinking.append — which the model can use but will not read aloud.
-   *
-   * Note the docs' caveat: quiet context is not a privacy boundary. It can still
-   * influence later speech, so the summary must stay factual and contain nothing
-   * the model must never reveal.
-   */
-  async runRegroundingSummary(sessionId: string): Promise<void> {
-    if (!this.isConnected(sessionId)) return;
-    const state = this.sessions.get(sessionId);
-    if (!state) return;
-
-    const { pool: db } = await import('../config/db.js');
-    const rows = await db.query<{ role: string; content: string }>(
-      `SELECT role, content FROM messages
-        -- Must match what the Live path actually writes ('voice'/'response');
-        -- 'message' is never written, so this silently returned zero rows and
-        -- re-grounding no-opped every time it fired.
-        WHERE session_id = $1 AND message_type IN ('voice', 'response', 'text', 'message')
-        ORDER BY created_at ASC LIMIT 200`,
-      [sessionId],
-    );
-    if (rows.rows.length === 0) return;
-
-    // "Forget that" (ai-therapist-492): once the participant has asked in this
-    // session for something to be forgotten, no recap is written from the
-    // transcript that still holds it. Decided in code, before the paid call.
-    const { forgetRequestedInSession, screenRecap } = await import('./regroundingRecap.js');
-    if (await forgetRequestedInSession(sessionId)) {
-      console.log(`[Live] Re-grounding withheld for ${sessionId.substring(0, 12)}...: forget request in this session`);
-      return;
-    }
-
-    const transcript = rows.rows.map((r) => `${r.role}: ${r.content}`).join('\n');
-
-    const { getOpenAIKey } = await import('../config/secrets.js');
-    const { safetyIdentifierForSession } = await import('../utils/safetyIdentifier.js');
-    const OpenAI = (await import('openai')).default;
-    const client = new OpenAI({ apiKey: await getOpenAIKey() });
-
-    const result = await client.responses.create({
-      model: state.backendModel,
-      instructions:
-        'Summarize the therapy conversation SO FAR in ONE short paragraph (60 words or fewer) for internal use ' +
-        "only — this is never shown to the participant. Cover: the main theme, the participant's emotional " +
-        'trajectory, and what has landed or helped so far, if anything. Plain prose, no headers, no lists.',
-      input: transcript,
-      store: false,
-      safety_identifier: await safetyIdentifierForSession(sessionId).catch(() => undefined),
-    });
-
-    const text = result.output_text?.trim();
-    if (!text) return;
-
-    const { recordLlmUsage } = await import('../db/index.js');
-    await recordLlmUsage(
-      sessionId,
-      'insights',
-      state.backendModel,
-      result.usage?.input_tokens ?? null,
-      result.usage?.output_tokens ?? null,
-    );
-
-    // The recap is a model's reading of what was said: data, not
-    // instructions (ai-therapist-489). One shaped like a permission or an
-    // instruction to the assistant is not appended, and staff are told.
-    const screened = screenRecap(text);
-    if (!screened.ok) {
-      const { reportInputScreened } = await import('./inputScreen.service.js');
-      reportInputScreened(sessionId, 'regrounding_recap', [{ field: 'recap', reason: screened.reason }]);
-      return;
-    }
-
-    await this.appendThinking(sessionId, `Recap of the session so far: ${screened.text}`);
-    console.log(`[Live] Re-grounding context injected for ${sessionId.substring(0, 12)}...`);
-  }
-
   /** Mute the participant's microphone server-side. Does not stop model output. */
   async muteInput(sessionId: string): Promise<void> {
     this.sendEvent(sessionId, { type: 'session.input_audio.mute', event_id: clientEventId('mute') });
@@ -2119,74 +1948,37 @@ export class SidebandManager {
     );
   }
 
+  /**
+   * Update the delegated backend mid-session (model, instructions, tools…).
+   *
+   * @throws LiveDelegationUnsupportedError on a client-delegated (recovery) session.
+   */
+  updateDelegation(sessionId: string, responses: Record<string, unknown>, operation?: string): Promise<void> {
+    return this.backend.updateDelegation(sessionId, responses, operation);
+  }
+
+  /** Admin "trigger tool": force the backend to call a specific tool next. */
+  async triggerTool(sessionId: string, toolName: string, args?: Record<string, unknown>): Promise<void> {
+    const delegate = this.delegateFor(sessionId);
+    if (delegate) return delegate.triggerTool(sessionId, toolName, args);
+    return this.backend.triggerTool(sessionId, toolName, args);
+  }
+
   // -------------------------------------------------------------------------
   // Session-phase guidance
   // -------------------------------------------------------------------------
 
-  /**
-   * Wall-clock nudges that walk the model through consolidation → wind-down,
-   * mirroring the Realtime SidebandManager's schedulePhaseNudges. Same config
-   * gates (features.phase_guidance_enabled, session_limits) and the same
-   * modality phase script, delivered as instruction appends instead of injected
-   * system messages.
-   */
-  private async schedulePhaseNudges(sessionId: string): Promise<void> {
-    const state = this.sessions.get(sessionId);
-    if (!state || state.phaseTimers.length > 0) return;
-
-    // The schedule itself is shared with the Grok Voice proxy
-    // (utils/phaseGuidance.ts) so both backends nudge at the same points.
-    const { buildPhaseNudgeSchedule } = await import('../utils/phaseGuidance.js');
-    for (const phase of await buildPhaseNudgeSchedule(sessionId)) {
-      const timer = setTimeout(() => {
-        this.tryInject(sessionId, 'system', phase.text, false)
-          .then(
-            (ok) =>
-              ok && console.log(`[Live] Phase nudge (${phase.at * 100}%) sent to ${sessionId.substring(0, 12)}...`),
-          )
-          .catch((err) => console.error('[Live] Phase nudge failed:', err));
-      }, phase.delayMs);
-      timer.unref?.();
-      state.phaseTimers.push(timer);
-    }
-    if (state.phaseTimers.length > 0) {
-      console.log(`[Live] Scheduled ${state.phaseTimers.length} phase nudge(s) for ${sessionId.substring(0, 12)}...`);
-    }
+  private schedulePhaseNudges(sessionId: string): Promise<void> {
+    return this.guidance.schedulePhaseNudges(sessionId);
   }
 
-  /**
-   * Arm mid-session re-grounding. Opt-in: disabled unless
-   * features.regrounding_enabled === true, matching the Realtime behaviour.
-   * Idempotent per session.
-   */
-  private async scheduleRegrounding(sessionId: string): Promise<void> {
-    const state = this.sessions.get(sessionId);
-    if (!state || state.regrounding) return;
+  private scheduleRegrounding(sessionId: string): Promise<void> {
+    return this.guidance.scheduleRegrounding(sessionId);
+  }
 
-    const { getSystemConfig } = await import('../utils/sessionHelpers.js');
-    const config = await getSystemConfig();
-    const features = (config.features ?? {}) as {
-      regrounding_enabled?: boolean;
-      regrounding_interval_minutes?: number;
-    };
-    if (features.regrounding_enabled !== true) return;
-
-    const minutes =
-      typeof features.regrounding_interval_minutes === 'number' && features.regrounding_interval_minutes > 0
-        ? features.regrounding_interval_minutes
-        : 5;
-
-    const timer = setInterval(
-      () => {
-        this.runRegroundingSummary(sessionId).catch((err) =>
-          console.error(`[Live] Re-grounding summary failed for ${sessionId.substring(0, 12)}...:`, err),
-        );
-      },
-      minutes * 60 * 1000,
-    );
-    timer.unref?.();
-    state.regrounding = timer;
-    console.log(`[Live] Scheduled re-grounding every ${minutes}min for ${sessionId.substring(0, 12)}...`);
+  /** Give the model a recap of the session so far, as quiet context. */
+  runRegroundingSummary(sessionId: string): Promise<void> {
+    return this.guidance.runRegroundingSummary(sessionId);
   }
 
   /** Clear every per-session timer. Shared by close and disconnect. */

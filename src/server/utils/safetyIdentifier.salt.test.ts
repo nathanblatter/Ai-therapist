@@ -156,7 +156,8 @@ describe('every call site uses the one helper', () => {
     'routes/public/liveSession.routes.ts', // voice mint header
     'services/chatTherapy.service.ts', // chat reply
     'services/crisisDetection.service.ts', // crisis assessor
-    'services/sidebandManager.service.ts', // sideband attach header + mid-session summary
+    'services/sideband/sessionGuidance.ts', // mid-session summary
+    'services/sidebandManager.service.ts', // sideband attach header
   ];
 
   function sourceFiles(dir: string): string[] {
