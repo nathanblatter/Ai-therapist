@@ -54,6 +54,7 @@ const STAGE = { DEMO_SITE: 'true' } as NodeJS.ProcessEnv;
 const PROD = { NODE_ENV: 'production' } as NodeJS.ProcessEnv;
 const SANDBOX = { userId: 7, userRole: 'participant', isSandbox: true };
 const DEMO = { userId: 8, userRole: 'demo' };
+const RESEARCHER = { userId: 1, userRole: 'researcher', isSandbox: false };
 const PARTICIPANT = { userId: 9, userRole: 'participant', isSandbox: false };
 const SID = 'live_abc';
 
@@ -93,17 +94,19 @@ describe('lock 1: the deployment is stage', () => {
 });
 
 describe('lock 3: the account', () => {
-  it('a signed-in demo or sandbox account, and nobody else', () => {
+  it('a signed-in demo, sandbox or researcher account, and nobody else', () => {
     expect(isPrototypeAccount(SANDBOX)).toBe(true);
     expect(isPrototypeAccount(DEMO)).toBe(true);
+    expect(isPrototypeAccount(RESEARCHER)).toBe(true);
     expect(isPrototypeAccount(PARTICIPANT)).toBe(false);
     expect(isPrototypeAccount({ userId: 3, userRole: 'participant' })).toBe(false);
-    // Staff roles are not test accounts: staff test with a sandbox account.
-    for (const role of ['researcher', 'therapist', 'caseworker']) {
+    // The other staff roles test with a sandbox account.
+    for (const role of ['therapist', 'caseworker']) {
       expect(isPrototypeAccount({ userId: 4, userRole: role }), role).toBe(false);
     }
     // Anonymous: nothing says it is a test account.
     expect(isPrototypeAccount({ userRole: 'demo' })).toBe(false);
+    expect(isPrototypeAccount({ userRole: 'researcher' })).toBe(false);
     expect(isPrototypeAccount({ isSandbox: true })).toBe(false);
     expect(isPrototypeAccount({})).toBe(false);
     expect(isPrototypeAccount(null)).toBe(false);
@@ -150,6 +153,9 @@ describe('the three-lock matrix', () => {
   const cases = [
     { stage: true, on: true, account: SANDBOX, open: true, closedBy: null },
     { stage: true, on: true, account: DEMO, open: true, closedBy: null },
+    { stage: true, on: true, account: RESEARCHER, open: true, closedBy: null },
+    { stage: false, on: true, account: RESEARCHER, open: false, closedBy: 'stage' },
+    { stage: true, on: false, account: RESEARCHER, open: false, closedBy: 'switch' },
     { stage: false, on: true, account: SANDBOX, open: false, closedBy: 'stage' },
     { stage: true, on: false, account: SANDBOX, open: false, closedBy: 'switch' },
     { stage: true, on: true, account: PARTICIPANT, open: false, closedBy: 'account' },
