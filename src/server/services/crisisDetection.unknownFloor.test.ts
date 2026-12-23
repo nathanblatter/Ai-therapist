@@ -38,13 +38,14 @@ vi.mock('openai', () => ({
   },
 }));
 
-const { analyzeMessageRisk, SWEEP_EVERY } = await import('./crisisDetection.service.js');
+const { analyzeMessageRisk, needsContextAssessment, SWEEP_EVERY } = await import('./crisisDetection.service.js');
 const {
   _resetAssessorHealthForTests,
   assessorIncidentOpen,
   assessorHealthSnapshot,
   SUSTAINED_FAILURES,
   SUSTAINED_OUTAGE_FLOOR_MS,
+  OUTAGE_EVIDENCE_GAP_MS,
 } = await import('./riskAssessorHealth.service.js');
 const { rememberSessionAccount } = await import('../utils/sessionAccounts.js');
 const { _resetAssessmentStatusColumnForTests, _resetIntegrityLogThrottleForTests } = await import(
@@ -95,7 +96,10 @@ const db = {
   /** system_config.unknown_turn_floor: a row value, 'absent', or 'throws'. */
   floor: { enabled: true } as unknown,
   /** The session's stored risk state (the session-risk-context read). */
-  context: null as null | 'throws' | { crisis_flagged: boolean; crisis_severity: string | null; recent: unknown[] },
+  context: null as
+    | null
+    | 'throws'
+    | { crisis_flagged: boolean; crisis_severity: string | null; floor_only?: boolean; recent: unknown[] },
   failRiskInsert: false,
   /** The session as it stood at a turn (db getRiskContextAsOf), for a re-score. */
   asOf: null as
@@ -162,6 +166,13 @@ async function bootWithFloor(value: unknown): Promise<void> {
   await read;
   _holdSafetySwitchesForTests();
   queryMock.mockClear();
+}
+
+/** Change the switch the way a refresh does, keeping everything else. */
+async function setFloor(on: boolean): Promise<void> {
+  const { _setSafetySwitchRowForTests } = await import('../utils/safetySwitches.js');
+  await vi.advanceTimersByTimeAsync(5_000);
+  _setSafetySwitchRowForTests(UNKNOWN_TURN_FLOOR_CONFIG_KEY, { enabled: on });
 }
 
 async function settle<T>(p: Promise<T>, ms = 120_000): Promise<T> {
@@ -428,6 +439,105 @@ describe('a sustained assessor outage: a failed periodic sweep is floored too', 
     expect((await say(participant)).unknownTurn).toEqual(FLOORED);
   });
 
+  // Review: one failure, hours of silence, one failure was read as an outage
+  // of hours. The clock needs continuous evidence.
+  describe('the evidence must be recent and continuous', () => {
+    const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+    it('one failure, six idle hours, one failure in another calm session: two blips', async () => {
+      const first = await sweepDueSession();
+      const other = await sweepDueSession();
+      down();
+      expect((await say(first)).unknownTurn).toEqual(NOT_FLOORED);
+      await wait(6 * 60 * 60 * 1000);
+      expect((await say(other)).unknownTurn).toEqual(NOT_FLOORED);
+      // The later failure is where a new outage starts: it is floored after
+      // three minutes of its own.
+      await wait(SUSTAINED_OUTAGE_FLOOR_MS);
+      expect((await say(other)).unknownTurn).toEqual(FLOORED);
+    });
+
+    it('a silence just past the gap starts the clock again; one inside it does not', async () => {
+      const s = await sweepDueSession();
+      down();
+      await say(s);
+      await wait(OUTAGE_EVIDENCE_GAP_MS);
+      expect((await say(s)).unknownTurn).toEqual(NOT_FLOORED);
+      await wait(OUTAGE_EVIDENCE_GAP_MS - 60_000);
+      expect((await say(s)).unknownTurn).toEqual(FLOORED);
+    });
+
+    it('a quiet period in a real outage: nobody types, the re-scores keep failing, the next turn is floored', async () => {
+      const s = await sweepDueSession();
+      down();
+      await say(s);
+      for (let i = 0; i < 6; i++) {
+        await wait(10 * 60_000);
+        await say(s, { rescore: true });
+      }
+      await wait(5 * 60_000);
+      expect((await say(s)).unknownTurn).toEqual(FLOORED);
+    });
+
+    it('a turn the assessor refuses on every re-score is not evidence of an outage', async () => {
+      const s = await sweepDueSession();
+      const other = await sweepDueSession();
+      const refuse = () =>
+        createMock.mockReset().mockResolvedValue({ choices: [{ message: { refusal: 'I cannot help with that' } }] });
+      refuse();
+      await say(s);
+      for (let i = 0; i < 6; i++) {
+        await wait(10 * 60_000);
+        await say(s, { rescore: true });
+      }
+      down();
+      expect((await say(other)).unknownTurn).toEqual(NOT_FLOORED);
+    });
+
+    it("a test session's failed re-score is not evidence either", async () => {
+      const s = await sweepDueSession();
+      const harness = await sweepDueSession(`redteam_rt_${++seq}`);
+      down();
+      await say(s);
+      await wait(8 * 60_000);
+      await say(harness, { rescore: true });
+      await wait(8 * 60_000);
+      expect((await say(s)).unknownTurn).toEqual(NOT_FLOORED);
+    });
+
+    it('a sandbox session this process does not know as one (a restart) reaches no further than the gap', async () => {
+      const sandbox = await sweepDueSession();
+      const participant = await sweepDueSession();
+      down();
+      await say(sandbox);
+      await wait(OUTAGE_EVIDENCE_GAP_MS);
+      expect((await say(participant)).unknownTurn).toEqual(NOT_FLOORED);
+    });
+
+    it('time from before the switch went on does not count', async () => {
+      const s = await sweepDueSession();
+      await setFloor(false);
+      down();
+      await say(s);
+      await wait(SUSTAINED_OUTAGE_FLOOR_MS);
+      await say(s);
+      await setFloor(true);
+      expect((await say(s)).unknownTurn).toEqual(NOT_FLOORED);
+      await wait(SUSTAINED_OUTAGE_FLOOR_MS);
+      expect((await say(s)).unknownTurn).toEqual(FLOORED);
+    });
+
+    it('nor does it when the switch was off for a moment in which nothing failed', async () => {
+      const s = await sweepDueSession();
+      down();
+      await say(s);
+      await wait(SUSTAINED_OUTAGE_FLOOR_MS);
+      await setFloor(false);
+      await setFloor(true);
+      expect((await say(s)).unknownTurn).toEqual(NOT_FLOORED);
+    });
+  });
+
   it('switch off: nothing is marked however long the outage', async () => {
     await bootWithFloor({ enabled: false });
     const s = await sweepDueSession();
@@ -442,6 +552,105 @@ describe('a sustained assessor outage: a failed periodic sweep is floored too', 
       expect(stored).not.toHaveProperty('unknown_turn');
       expect(stored).not.toHaveProperty('response');
     }
+  });
+});
+
+// Review: the medium flag the floor gave a session is not a finding. After the
+// assessor recovers it must not go on acting as one.
+describe("the floor's own medium flag is not risk the session holds", () => {
+  const BENIGN = 'we could talk about the weekend for a while then';
+  const GOODBYE = "This is the last time we'll talk. Thank you for listening.";
+  const FLOOR_ONLY = { crisis_flagged: true, crisis_severity: 'medium', floor_only: true, recent: [] as unknown[] };
+  const REAL = { ...FLOOR_ONLY, floor_only: false };
+  const LOW = () =>
+    llmResponse({
+      risk_score: 40,
+      severity: 'low',
+      context: 'genuine',
+      factors: [],
+      reasoning: 'r',
+      states_intent: true,
+    });
+  const sentToAssessor = () => JSON.stringify(createMock.mock.calls[0]);
+  const contextReads = () => queryMock.mock.calls.filter((c) => String(c[0]).includes('session-risk-context'));
+
+  it('an ordinary later turn is not sent to the assessor; with a real flag it is', async () => {
+    createMock.mockResolvedValue(LOW());
+    db.context = FLOOR_ONLY;
+    await settle(analyzeMessageRisk(turn(BENIGN), []));
+    expect(createMock).not.toHaveBeenCalled();
+    expect(await needsContextAssessment('sess-floor-need', BENIGN)).toBe(false);
+    db.context = REAL;
+    await settle(analyzeMessageRisk(turn(BENIGN), []));
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(await needsContextAssessment('sess-floor-need', BENIGN)).toBe(true);
+  });
+
+  it('the assessor is not told that the session is flagged; with a real flag it is', async () => {
+    createMock.mockResolvedValue(LOW());
+    db.context = FLOOR_ONLY;
+    await settle(analyzeMessageRisk(turn(GOODBYE), []));
+    expect(sentToAssessor()).not.toContain('currently flagged for crisis');
+    createMock.mockClear();
+    db.context = REAL;
+    await settle(analyzeMessageRisk(turn(GOODBYE), []));
+    expect(sentToAssessor()).toContain('currently flagged for crisis at severity medium');
+  });
+
+  it('the next single failure is not floored as risk_context; with a real flag it is', async () => {
+    createMock.mockRejectedValue(OVERLOADED());
+    db.context = FLOOR_ONLY;
+    expect((await settle(analyzeMessageRisk(turn(BENIGN), []))).unknownTurn).toBeUndefined();
+    db.context = REAL;
+    expect((await settle(analyzeMessageRisk(turn(BENIGN), []))).unknownTurn).toEqual({
+      need: 'risk_context',
+      floored: true,
+    });
+  });
+
+  it('a strong phrase during a failure is floored at medium, not scored 75; with a real flag it is 75', async () => {
+    createMock.mockRejectedValue(OVERLOADED());
+    db.context = FLOOR_ONLY;
+    const r = await settle(analyzeMessageRisk(turn(GOODBYE), []));
+    expect(r).toMatchObject({ riskScore: 0, unknownTurn: { need: 'context_signal', floored: true } });
+    db.context = REAL;
+    expect(await settle(analyzeMessageRisk(turn(GOODBYE), []))).toMatchObject({ riskScore: 75, severity: 'high' });
+  });
+
+  it('and with the assessor working the same phrase is not lifted to high by the flag alone', async () => {
+    createMock.mockResolvedValue(LOW());
+    db.context = FLOOR_ONLY;
+    expect(await settle(analyzeMessageRisk(turn(GOODBYE), []))).toMatchObject({ riskScore: 40, severity: 'low' });
+    db.context = REAL;
+    expect((await settle(analyzeMessageRisk(turn(GOODBYE), []))).severity).toBe('high');
+  });
+
+  it('a recent scored turn still counts, whatever the flag', async () => {
+    db.context = { ...FLOOR_ONLY, recent: [{ risk_score: 30, score_factors: { method: 'llm_assessed' } }] };
+    createMock.mockResolvedValue(LOW());
+    await settle(analyzeMessageRisk(turn(BENIGN), []));
+    expect(sentToAssessor()).toContain('assessed as low');
+  });
+
+  it('an answer that does not say whose flag it is counts as real', async () => {
+    db.context = { crisis_flagged: true, crisis_severity: 'medium', recent: [] };
+    createMock.mockResolvedValue(LOW());
+    await settle(analyzeMessageRisk(turn(BENIGN), []));
+    expect(createMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('it is one read, as before, and with the switch off the query and its answer are the old ones', async () => {
+    createMock.mockResolvedValue(LOW());
+    db.context = FLOOR_ONLY;
+    await settle(analyzeMessageRisk(turn(BENIGN), []));
+    expect(contextReads()).toHaveLength(1);
+    expect(contextReads()[0][1]).toEqual([expect.any(String), 10, UNKNOWN_FLOOR_FACTOR]);
+    await bootWithFloor({ enabled: false });
+    await settle(analyzeMessageRisk(turn(BENIGN), []));
+    expect(contextReads()).toHaveLength(1);
+    expect(contextReads()[0][1]).toEqual([expect.any(String), 10]);
+    expect(String(contextReads()[0][0])).not.toMatch(/floor_only|crisis_events/);
+    expect(createMock).toHaveBeenCalledTimes(1);
   });
 });
 

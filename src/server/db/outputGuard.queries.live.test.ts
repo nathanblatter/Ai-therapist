@@ -291,6 +291,20 @@ describe.skipIf(!LIVE)('flagSessionAtLeastMedium in Postgres: one conditional UP
     expect(await flagEvents(s)).toEqual([]);
   });
 
+  it("the unknown-turn floor's own medium flag does not stand in for this one, when the caller says the floor is on", async () => {
+    const FLOOR = 'risk UNKNOWN: assessment failed (handled as medium, not a score)';
+    const s = await session();
+    expect(await flagSessionAtLeastMedium({ sessionId: s, riskScore: 50, factors: [FLOOR], notes: 'n' })).toBe(true);
+    // Floor off: as it always was.
+    expect(await flagSessionAtLeastMedium({ sessionId: s, ...FLAG })).toBe(false);
+    expect(await flagSessionAtLeastMedium({ sessionId: s, ...FLAG, floorFactor: FLOOR })).toBe(true);
+    // Now there is a real flag: once is enough.
+    expect(await flagSessionAtLeastMedium({ sessionId: s, ...FLAG, floorFactor: FLOOR })).toBe(false);
+    expect((await flagEvents(s)).map((e) => e.risk_factors)).toEqual([[FLOOR], FLAG.factors]);
+    await setFlag(s, true, 'high', 90);
+    expect(await flagSessionAtLeastMedium({ sessionId: s, ...FLAG, floorFactor: FLOOR })).toBe(false);
+  });
+
   it.each([
     ['flagged low', true, 'low', 20],
     ['flagged with no severity on record', true, null, null],

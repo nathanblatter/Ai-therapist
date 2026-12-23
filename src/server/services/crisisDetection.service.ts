@@ -9,6 +9,7 @@ import { readWithin } from '../utils/readDeadline.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { assessmentStatusFor, type AssessmentStatus } from '../../shared/sessionIntegrity.js';
 import { insertRiskScoreRow } from '../db/sessionIntegrity.queries.js';
+import { floorOnlyFlagSql } from '../db/floorOnlyFlagSql.js';
 import {
   assessorNeedFor,
   recordUnscoredTurn,
@@ -33,6 +34,7 @@ import {
   assessorOutageSustained,
   noteAssessorSuccess,
   noteAssessorFailure,
+  noteRescoreFailure,
 } from './riskAssessorHealth.service.js';
 import { RISK_BANDS, riskSeverityForScore } from '../../shared/riskBands.js';
 
@@ -925,7 +927,8 @@ export interface SessionRiskContext {
    *  context: the session is flagged, or a screen scored one of its last
    *  CONTEXT_WINDOW_TURNS turns at CONTEXT_MIN_SCORE or above. */
   elevated: boolean;
-  /** therapy_sessions.crisis_flagged. */
+  /** therapy_sessions.crisis_flagged, unless the flag is only the
+   *  unknown-turn floor's (getSessionRiskContext). */
   flagged: boolean;
   flaggedSeverity: string | null;
   /** Highest risk score among the last CONTEXT_WINDOW_TURNS scored turns. */
@@ -957,34 +960,52 @@ const CALM_CONTEXT: SessionRiskContext = {
   lookupFailed: false,
 };
 
-/** Session risk context for one session. Never throws. */
+/**
+ * Session risk context for one session. Never throws.
+ *
+ * With the unknown-turn floor on, a flag that is ONLY the floor's
+ * (db/floorOnlyFlagSql.ts) does not count, as in getSessionRiskContextAsOf: it
+ * says a turn could not be assessed, not that risk was found, and staff still
+ * see it. Read as a real one it would act on every later turn of the session:
+ * the assessor told "flagged at severity medium", the next failed call floored
+ * at once, a strong phrase during a failed call scored high. Rows from before
+ * a staff unflag stay uncounted too: the floor's flag does not bring them back.
+ * The question is part of the one read this path already makes. With the
+ * switch off the query is the one it always was.
+ */
 export async function getSessionRiskContext(sessionId: string): Promise<SessionRiskContext> {
   try {
+    const floorOn = unknownTurnFloorOn();
+    const flagCounts = floorOn ? '(ts.crisis_flagged IS TRUE AND NOT origin.floor_only)' : 'ts.crisis_flagged IS TRUE';
     const result = await pool.query<{
       crisis_flagged: boolean | null;
       crisis_severity: string | null;
+      floor_only?: boolean | null;
       recent: Array<{ risk_score: number; score_factors: unknown }> | null;
     }>(
-      `SELECT ts.crisis_flagged, ts.crisis_severity,
+      `SELECT ts.crisis_flagged, ts.crisis_severity,${floorOn ? ' origin.floor_only,' : ''}
               (SELECT COALESCE(json_agg(json_build_object('risk_score', h.risk_score, 'score_factors', h.score_factors)
                                         ORDER BY h.calculated_at DESC), '[]'::json)
                  FROM (SELECT risk_score, score_factors, calculated_at
                          FROM risk_score_history
                         WHERE session_id = $1
-                          AND (ts.crisis_flagged IS TRUE
+                          AND (${flagCounts}
                                OR ts.crisis_unflagged_at IS NULL
                                OR calculated_at > ts.crisis_unflagged_at)
                         ORDER BY calculated_at DESC
                         LIMIT $2) h) AS recent
-         FROM therapy_sessions ts
+         FROM therapy_sessions ts${
+           floorOn ? `\n        CROSS JOIN LATERAL (SELECT ${floorOnlyFlagSql('ts', '$3')} AS floor_only) origin` : ''
+         }
         WHERE ts.session_id = $1 /* session-risk-context */`,
-      [sessionId, CONTEXT_WINDOW_TURNS],
+      floorOn ? [sessionId, CONTEXT_WINDOW_TURNS, UNKNOWN_FLOOR_FACTOR] : [sessionId, CONTEXT_WINDOW_TURNS],
     );
     const row = result?.rows?.[0];
     if (!row) return CALM_CONTEXT;
 
     const recent = Array.isArray(row.recent) ? row.recent : [];
-    return riskContextFrom(row.crisis_flagged === true, row.crisis_severity ?? null, recent);
+    const flagged = row.crisis_flagged === true && !(floorOn && row.floor_only === true);
+    return riskContextFrom(flagged, row.crisis_severity ?? null, recent);
   } catch (err) {
     log.error({ err }, `[risk] session risk context lookup failed for ${sessionId}; assessing the turn anyway`);
     return { ...CALM_CONTEXT, elevated: true, lookupFailed: true };
@@ -1652,7 +1673,8 @@ async function recordAssessorFailure(
   // 'degraded' row, and on a slow database that write would hold the
   // fallback verdict, and the page after it, for a pool timeout. The failure
   // counter is updated synchronously when this is called.
-  if (!isRescore) trackBackground(noteAssessorFailure(sessionId, info));
+  if (isRescore) noteRescoreFailure(sessionId, info);
+  else trackBackground(noteAssessorFailure(sessionId, info));
   return info;
 }
 

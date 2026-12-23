@@ -773,6 +773,7 @@ export async function raiseAtLeastMedium(sessionId: string, channel: 'chat' | 'v
     // below lands (the pipeline's order).
     noteCrisisRaised(sessionId);
     const { flagSessionAtLeastMedium } = await import('../db/outputGuard.queries.js');
+    const { unknownTurnFloorOn, UNKNOWN_FLOOR_FACTOR } = await import('./unknownTurnFloor.js');
     flagged = await flagSessionAtLeastMedium({
       sessionId,
       riskScore: score,
@@ -780,6 +781,7 @@ export async function raiseAtLeastMedium(sessionId: string, channel: 'chat' | 'v
       notes:
         `Risk score: ${score} (the bottom of the medium band, not an assessment) - ${OUTPUT_GUARD_FACTOR} - ` +
         `Factors: ${OUTPUT_GUARD_FACTOR}`,
+      ...(unknownTurnFloorOn() ? { floorFactor: UNKNOWN_FLOOR_FACTOR } : {}),
     });
   } catch (err) {
     log.error({ err }, '[output-guard] the session could not be flagged medium');

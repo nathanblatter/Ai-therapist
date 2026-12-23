@@ -43,7 +43,9 @@
 // keyword-free turn, and "not assessed" must not go on meaning "no risk". The
 // response is the one below and nothing more: the steer keeps its shared
 // cooldown, the session is flagged once, and the page keeps its bound of one
-// per participant per incident. The first success ends it.
+// per participant per incident. The first success stops the clock (a sweep
+// that fails after it is a blip again); the flag and what was asked of the
+// participant before it stay as they are (docs/crisis.md "What remains").
 //
 // What flooring does is the existing medium behaviour, with existing
 // wordings (crisisPipeline.service lists each effect), plus one lowest-level

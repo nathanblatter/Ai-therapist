@@ -355,6 +355,9 @@ interface Held {
   readAt: number;
   /** 'read' by this process, or 'restored' from the last-known-good file. */
   origin: 'read' | 'restored';
+  /** When THIS process first held this value (ms); a re-read that finds the
+   *  same value does not move it. */
+  since: number;
 }
 
 export type SafetySwitchState = 'read' | 'stale' | 'unknown';
@@ -527,7 +530,12 @@ function applyRow(key: string, rowPresent: boolean, raw: unknown, now: number): 
       }
     }
     noteRowFault(spec, before, next, now);
-    held.set(spec.id, { ...next, readAt: now, origin: 'read' });
+    held.set(spec.id, {
+      ...next,
+      readAt: now,
+      origin: 'read',
+      since: before && sameValue(before.value, next.value) ? before.since : now,
+    });
   }
   return changed;
 }
@@ -708,6 +716,7 @@ function restoreLastKnownGood(): number {
       // A clock that went backwards must not make a restored value look fresh.
       readAt: Math.min(saved.readAt, now),
       origin: 'restored',
+      since: now,
     });
     count += 1;
   }
@@ -1018,6 +1027,15 @@ export function safetySwitch(id: string, now: number = Date.now()): SafetySwitch
  *  true is on. Synchronous, from memory. */
 export function safetySwitchOn(key: string): boolean {
   return safetySwitch(`${key}.enabled`).value === true;
+}
+
+/**
+ * Since when this process has held this switch as on (ms), or null when it is
+ * not on. For state collected in memory that must not outlive an off-to-on
+ * change. Synchronous, from memory.
+ */
+export function safetySwitchOnSince(key: string): number | null {
+  return safetySwitchOn(key) ? (held.get(`${key}.enabled`)?.since ?? null) : null;
 }
 
 /**

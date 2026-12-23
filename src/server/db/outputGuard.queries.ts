@@ -10,6 +10,7 @@
 // recorded", said loudly once a minute, never an exception into the caller.
 import { pool } from '../config/db.js';
 import { noteSafetyWriteLost } from '../utils/safetyWriteLoss.js';
+import { floorOnlyFlagSql } from './floorOnlyFlagSql.js';
 import { recordCrisisEvent } from './crisis.queries.js';
 import { harnessSessionSql } from './paging.queries.js';
 
@@ -174,6 +175,11 @@ export async function getOutputGuardAudience(sessionId: string): Promise<{ demoA
  * writer of that table, and carries no message id: the flag is about the
  * assistant's words, not a participant turn.
  *
+ * `floorFactor` (the unknown-turn floor is on): a session whose only flag is
+ * the floor's (db/floorOnlyFlagSql) is flagged here too. That flag means a
+ * turn could not be assessed and is not counted as risk, so leaving it in
+ * place would lose this one.
+ *
  * Resolves true when the flag was written, false when the session was
  * already at least medium (or does not exist). Throws on a database error.
  */
@@ -182,6 +188,7 @@ export async function flagSessionAtLeastMedium(input: {
   riskScore: number;
   factors: string[];
   notes: string;
+  floorFactor?: string | null;
 }): Promise<boolean> {
   const client = await pool.connect();
   try {
@@ -195,8 +202,10 @@ export async function flagSessionAtLeastMedium(input: {
               crisis_flagged_by = 'system',
               monitoring_frequency = 'high'
         WHERE session_id = $1
-          AND NOT (crisis_flagged IS TRUE AND COALESCE(crisis_severity, 'none') IN ('medium', 'high'))`,
-      [input.sessionId, input.riskScore],
+          AND NOT (crisis_flagged IS TRUE AND COALESCE(crisis_severity, 'none') IN ('medium', 'high')${
+            input.floorFactor ? `\n                   AND NOT ${floorOnlyFlagSql('therapy_sessions', '$3')}` : ''
+          })`,
+      input.floorFactor ? [input.sessionId, input.riskScore, input.floorFactor] : [input.sessionId, input.riskScore],
     );
     if ((updated.rowCount ?? 0) === 0) {
       await client.query('ROLLBACK');
