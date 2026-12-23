@@ -85,6 +85,13 @@ export async function requestGrokSession(body: {
     console.warn('Grok backend not active/configured:', refusal);
     return { kind: 'unavailable', message: refusal?.message };
   }
+  // The server's own words, crisis line included, as typed chat shows them.
+  if (response.status === 503) {
+    const refusal = await response.json().catch(() => null);
+    if (refusal?.error === 'database_unavailable' && typeof refusal.message === 'string') {
+      return { kind: 'unavailable', message: refusal.message };
+    }
+  }
   if (!response.ok) throw requestError(`Grok session request failed with status ${response.status}`);
 
   const data = await response.json();

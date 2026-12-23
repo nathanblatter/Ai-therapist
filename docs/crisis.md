@@ -3234,7 +3234,9 @@ the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts
   wrappers. None of them makes or waits for a database read. A change takes effect within about
   5 s per app instance (the camera prototype keeps its own 10 s cache on top: about 15 s).
 - **Read before traffic.** `index.ts` awaits `bootSafetySwitches()` (bounded at 5 s) before
-  `listen`. If that read fails the server still starts.
+  `listen`. If that read fails the server still starts. A refresh may take 1 s; until the
+  first good read it gets the boot limit of 5 s, so a slow database is still read. Nobody who
+  waits for a refresh waits longer for it.
 - **Last known good.** Each successful read is written to a small file (values of the
   registered fields only; a phone number is stored as "set", never the number) at
   `os.tmpdir()/ai-therapist/safety-switches-<hash of DATABASE_URL>.json`
@@ -3266,6 +3268,25 @@ the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts
   proxy (Caddy on prod, the tunnel on stage) does not consult the healthcheck, so this keeps
   a deploy from cutting over; it does not by itself stop a request reaching a not-ready
   replica while both exist.
+- **Refusing while not ready: `REFUSE_UNTIL_SWITCHES_READ=true` (default off).** Off, a
+  not-ready server still listens and serves participants with every gate at its default. On, it
+  answers 503 with `Retry-After` to every HTTP request, socket.io connection and Grok Voice
+  upgrade until its first successful read, then accepts by itself; a later failed read never
+  closes it again (`src/server/middleware/switchReadinessGate.ts`; it uses the same latched
+  readiness). It is an environment variable because a database switch could not be read when it
+  is needed. Always answered: `/health`,
+  `/health/deep` and CSP reports. Let through to their ordinary handlers:
+  `GET /admin/api/health`, static assets, `/tutorial`, `GET /api/config/crisis` and the two
+  crisis-card delivery routes. Those sit behind the session middleware, which reads the
+  database, so while the database is down a request that carries a session cookie gets a 500
+  from them, as it does with the variable off. A page load gets a small page with the crisis lines that reloads itself; other
+  callers get `{ error: "database_unavailable", reason: "safety_switches_not_read", message }`,
+  which the chat already shows as a notice without ending the session. Refused on purpose: the
+  Qualtrics webhook (it retries on 503, and the scheduled sync catches the rest), sign-in
+  callbacks (the page reloads the same address) and the red-team machine API. Staff pages and
+  APIs are refused too. The background jobs started after `listen` are not held back by it.
+  While it is off and a switch is on, the **Safety switches** pill says so in its description
+  (`refuse_until_read_off`); the pill's status does not change.
 - **The tool kill list has a limit: 10 minutes.** A list that was read and then not confirmed
   for `TOOL_KILL_LIST_MAX_AGE_MS` is no longer trusted to be complete. From then, until it is
   read again: a tool the last known list names stays refused; the safety tools

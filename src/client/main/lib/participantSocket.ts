@@ -35,6 +35,9 @@ import { reportClientEvent } from '../utils/telemetry';
 import { watchAccountSignedOut } from './accountSignedOut';
 import { CARD_ACK_CAPABILITY } from '../../../shared/crisisCardDelivery';
 
+/** How long after giving up on a server that said 503 the socket starts again. */
+export const NOT_READY_RECONNECT_MS = 5000;
+
 export function createParticipantSocket(sessionId: string, label: string): Socket {
   const socket = io({
     // Same-origin only; explicit for clarity and to fail fast/loud rather than
@@ -57,7 +60,11 @@ export function createParticipantSocket(sessionId: string, label: string): Socke
     socket.emit('session:join', { sessionId, cardAck: CARD_ACK_CAPABILITY });
   });
 
+  // The HTTP status of the last failed attempt (engine.io puts it on
+  // `description`), or null when there was no answer at all.
+  let lastStatus: unknown = null;
   socket.on('connect_error', (err) => {
+    lastStatus = (err as { description?: unknown }).description ?? null;
     console.error(`[socket:${label}] connect_error:`, err.message, err);
     reportClientEvent('socket_connect_error', { label, message: String(err.message ?? err).slice(0, 300) }, sessionId);
   });
@@ -80,6 +87,15 @@ export function createParticipantSocket(sessionId: string, label: string): Socke
   });
 
   socket.io.on('reconnect_failed', () => {
+    // 503 is a server that has just started and is not accepting participants
+    // yet (server/middleware/switchReadinessGate.ts). The session goes on, so
+    // its socket keeps trying; `active` is false once the page let go of it.
+    if (lastStatus === 503) {
+      setTimeout(() => {
+        if (socket.active && !socket.connected) socket.connect();
+      }, NOT_READY_RECONNECT_MS);
+      return;
+    }
     console.error(`[socket:${label}] reconnect_failed: giving up after max attempts`);
   });
 

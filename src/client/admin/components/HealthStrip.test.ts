@@ -137,7 +137,8 @@ describe('explain', () => {
       /cannot be read.*keeps the last value.*\(stale: unknown_turn_floor\.enabled\)/,
     );
     expect(at('unknown', 'not_started')).toMatch(/not been loaded/);
-    expect(at('ok', null)).toMatch(/read from the database within its time limit/);
+    expect(at('ok', null)).toMatch(/read from the database within its time limit\.$/);
+    expect(at('ok', 'refuse_until_read_off')).toMatch(/time limit\. .*will still accept participants/);
   });
 
   it('safety records: lost writes are counted, and an old loss is still shown when the last hour is clean', () => {

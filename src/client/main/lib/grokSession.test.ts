@@ -90,6 +90,7 @@ describe('requestGrokSession', () => {
     [403, { error: 'study_status', studyStatus: 'other' }, { kind: 'study_status', status: 'withdrawn' }],
     [409, { message: 'off' }, { kind: 'unavailable', message: 'off' }],
     [409, 'not json', { kind: 'unavailable', message: undefined }],
+    [503, { error: 'database_unavailable', message: 'call 988' }, { kind: 'unavailable', message: 'call 988' }],
     [200, { session: { exists: true }, message: 'one already' }, { kind: 'already_active', message: 'one already' }],
   ])('%i %j is a refusal, not a failure', async (status, body, answer) => {
     reply(status, body);

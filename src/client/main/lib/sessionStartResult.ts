@@ -65,6 +65,12 @@ export function classifySessionStartRefusal(
   // through to the "check your connection" toast. Other 503s (for example
   // monitoring_unavailable) keep throwing in the caller as before.
   if (status === 503 && body?.error === 'provider_unavailable') return 'provider_unavailable';
+  // The server cannot start any session now (its database did not answer, or it
+  // has not read its safety switches yet). Same handling: the page shows the
+  // server's own `message`, which carries the crisis line, as typed chat does.
+  if (status === 503 && body?.error === 'database_unavailable' && typeof body.message === 'string') {
+    return 'provider_unavailable';
+  }
   return null;
 }
 

@@ -108,9 +108,13 @@ const log = createLogger('safetySwitches');
 
 /** How often the background refresh reads the tracked rows. */
 export const SAFETY_SWITCH_REFRESH_MS = 5_000;
-/** Longest one refresh may take; a slower one counts as failed. */
+/** Longest one refresh may take; a slower one counts as failed. Until this
+ *  process has had its first good read a refresh gets
+ *  SAFETY_SWITCH_BOOT_TIMEOUT_MS instead (readLimitMs). */
 export const SAFETY_SWITCH_TIMEOUT_MS = 1_000;
-/** Longest the boot read may take (a cold pool has to connect first). */
+/** Longest the boot read may take (a cold pool has to connect first), and every
+ *  refresh after it until one has succeeded: a database that steadily needs
+ *  longer than SAFETY_SWITCH_TIMEOUT_MS would otherwise never be read. */
 export const SAFETY_SWITCH_BOOT_TIMEOUT_MS = 5_000;
 /** A value read by this process within this long is 'read'; older is 'stale'.
  *  Two refresh periods and one timeout: one missed refresh is not stale. */
@@ -424,6 +428,9 @@ let bootedAt: number | null = null;
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
 let refreshInFlight: Promise<boolean> | null = null;
 let refreshAgain = false;
+/** The read in flight was given the longer first-read limit on its own account
+ *  (no caller asked for it): what a caller waits is bounded separately. */
+let refreshExtended = false;
 let lastSuccessAt: number | null = null;
 /** Since when every switch has been within its maximum age; null while one is not. */
 let okSince: number | null = null;
@@ -816,27 +823,47 @@ function schedulePersist(changed: boolean): void {
 
 // ---- refresh ---------------------------------------------------------------
 
+/** How long one refresh may take now: the boot limit until the first good
+ *  read, SAFETY_SWITCH_TIMEOUT_MS ever after. */
+const readLimitMs = (): number =>
+  mode === 'production' && lastSuccessAt === null ? SAFETY_SWITCH_BOOT_TIMEOUT_MS : SAFETY_SWITCH_TIMEOUT_MS;
+
+/** `flight`, or false once `ms` have passed. The read itself goes on, and what
+ *  it finds is kept. */
+function waitAtMost(flight: Promise<boolean>, ms: number): Promise<boolean> {
+  return withTimeout(flight, ms, 'waiting for the safety switch read').catch(() => false);
+}
+
 /**
  * Read every tracked row now and remember it. One read in flight at a time: a
  * second caller gets the same promise, and when `afterChange` is set (the
  * caller has just changed a row) one more read follows the one in flight.
- * Never throws, never rejects. Nothing in front of a safety action awaits
+ * Never throws, never rejects. A caller never waits for the longer first-read
+ * limit: it gets false after SAFETY_SWITCH_TIMEOUT_MS (or its own `timeoutMs`)
+ * per read it waits for, while the read goes on. Nothing in front of a safety action awaits
  * this; background code that may wait (a sweep, a boot step) can.
  */
 export function refreshSafetySwitches(options: { afterChange?: boolean; timeoutMs?: number } = {}): Promise<boolean> {
   if (mode === 'unit') return Promise.resolve(false);
   if (refreshInFlight) {
     if (options.afterChange) refreshAgain = true;
-    return refreshInFlight;
+    if (!refreshExtended) return refreshInFlight;
+    // afterChange waits for two reads: the one in flight and the one after it.
+    const perRead = options.timeoutMs ?? SAFETY_SWITCH_TIMEOUT_MS;
+    return waitAtMost(refreshInFlight, options.afterChange ? 2 * perRead : perRead);
   }
   // Liveness (utils/sweepLiveness.ts): a refresh that did not read is a
   // failed pass of the 'switch_refresh' sweep.
   const tick = beginSweepTick('switch_refresh');
+  // The boot step names its own limit, and is waited for before the server
+  // listens: a read that follows inside its flight keeps the short limit.
+  const extended = options.timeoutMs === undefined && readLimitMs() > SAFETY_SWITCH_TIMEOUT_MS;
+  refreshExtended = extended;
   const flight: Promise<boolean> = (async () => {
-    let ok = await readAll(options.timeoutMs ?? SAFETY_SWITCH_TIMEOUT_MS);
+    let ok = await readAll(options.timeoutMs ?? readLimitMs());
     while (refreshAgain) {
       refreshAgain = false;
-      ok = await readAll(SAFETY_SWITCH_TIMEOUT_MS);
+      ok = await readAll(extended ? readLimitMs() : SAFETY_SWITCH_TIMEOUT_MS);
     }
     return ok;
   })()
@@ -856,7 +883,7 @@ export function refreshSafetySwitches(options: { afterChange?: boolean; timeoutM
       evaluateAlert();
     });
   refreshInFlight = flight;
-  return flight;
+  return extended ? waitAtMost(flight, SAFETY_SWITCH_TIMEOUT_MS) : flight;
 }
 
 function startTimer(): void {
@@ -1259,6 +1286,7 @@ function forgetEverything(): void {
   refreshTimer = null;
   refreshInFlight = null;
   refreshAgain = false;
+  refreshExtended = false;
   started = false;
   restored = false;
   restoredCount = 0;

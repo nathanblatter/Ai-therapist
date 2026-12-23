@@ -13,10 +13,11 @@
 //
 // No database, no model call, no pager: the environment is built here from
 // nothing (no key but a placeholder the code requires to load).
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -44,7 +45,7 @@ const freePort = (): Promise<number> =>
     });
   });
 
-async function start(stateFile: string): Promise<Server> {
+async function start(stateFile: string, extraEnv: Record<string, string> = {}): Promise<Server> {
   const port = await freePort();
   let out = '';
   const child = spawn(process.execPath, ['--import', 'tsx', ENTRY], {
@@ -60,6 +61,7 @@ async function start(stateFile: string): Promise<Server> {
       // Required to be set for the modules to load; never used: nothing here calls a model.
       OPENAI_API_KEY: 'sk-not-a-real-key',
       SAFETY_SWITCH_STATE_FILE: stateFile,
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -111,7 +113,7 @@ function writeStateFile(file: string, readAt: number): void {
 }
 
 let dir: string;
-const servers: Record<'none' | 'file' | 'old', Server> = {} as never;
+const servers: Record<'none' | 'file' | 'old' | 'refusing' | 'refusingFile', Server> = {} as never;
 const answers: Record<'none' | 'file' | 'old', { status: number; body: Record<string, unknown> }> = {} as never;
 
 beforeAll(async () => {
@@ -121,6 +123,12 @@ beforeAll(async () => {
   servers.none = await start(path.join(dir, 'none.json'));
   servers.file = await start(path.join(dir, 'file.json'));
   servers.old = await start(path.join(dir, 'old.json'));
+  // The same two starts with REFUSE_UNTIL_SWITCHES_READ on.
+  const refuse = { REFUSE_UNTIL_SWITCHES_READ: 'true' };
+  writeStateFile(path.join(dir, 'refusing-file.json'), Date.now() - 60_000);
+  servers.refusing = await start(path.join(dir, 'refusing-none.json'), refuse);
+  servers.refusingFile = await start(path.join(dir, 'refusing-file.json'), refuse);
+  await Promise.all([deepHealth(servers.refusing), deepHealth(servers.refusingFile)]);
   for (const name of ['none', 'file', 'old'] as const) answers[name] = await deepHealth(servers[name]);
 }, 120_000);
 
@@ -166,5 +174,84 @@ describe('a real server process, started while the database is unreachable', () 
     expect(body.readiness).toEqual({ ready: false, reason: 'safety_switches_not_read' });
     expect(servers.old.log()).toMatch(/older than 24 h: \d+ values NOT restored/);
     expect(servers.old.log()).not.toMatch(/restored \d+ safety switches from last known good/);
+  });
+});
+
+// ai-therapist-504: what such a process does with a participant.
+describe('REFUSE_UNTIL_SWITCHES_READ, in a real server process with no database', () => {
+  const url = (s: Server, p: string): string => `http://127.0.0.1:${s.port}${p}`;
+  const post = (s: Server, p: string) =>
+    fetch(url(s, p), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  const POLL = '/socket.io/?EIO=4&transport=polling';
+  /** The status line a WebSocket upgrade is answered with (101 = accepted). */
+  const upgrade = (s: Server, p: string): Promise<{ status: number; retryAfter?: string }> =>
+    new Promise((resolve, reject) => {
+      const req = http.get(url(s, p), {
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        },
+      });
+      req.on('upgrade', (res, socket) => {
+        socket.destroy();
+        resolve({ status: res.statusCode ?? 0 });
+      });
+      req.on('response', (res) => {
+        res.resume();
+        resolve({ status: res.statusCode ?? 0, retryAfter: res.headers['retry-after'] });
+      });
+      req.setTimeout(2_000, () => req.destroy(new Error('no answer to the upgrade')));
+      req.on('error', reject);
+    });
+  const GROK = '/api/grok/voice/grok_00000000-0000-4000-8000-000000000000';
+
+  it('on and not ready: session creation, a chat turn, sockets and pages are refused; health answers', async () => {
+    const s = servers.refusing;
+    for (const p of ['/api/chat/start', '/api/live/session', '/api/grok/session', '/api/chat/message', '/logs/batch']) {
+      const res = await post(s, p);
+      expect(res.status, p).toBe(503);
+      expect(res.headers.get('retry-after'), p).toBe('15');
+      expect(await res.json(), p).toMatchObject({
+        error: 'database_unavailable',
+        reason: 'safety_switches_not_read',
+        message: expect.stringContaining('988'),
+      });
+    }
+    const poll = await fetch(url(s, POLL));
+    expect(poll.status).toBe(503);
+    expect(poll.headers.get('retry-after')).toBe('15');
+    expect(await upgrade(s, '/socket.io/?EIO=4&transport=websocket')).toEqual({ status: 503, retryAfter: '15' });
+    // The voice proxy is wired just after start: until then nobody answers that path.
+    await vi.waitFor(async () => expect(await upgrade(s, GROK)).toEqual({ status: 503, retryAfter: '15' }), {
+      timeout: 15_000,
+      interval: 250,
+    });
+
+    const page = await fetch(url(s, '/'), { headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' } });
+    expect(page.status).toBe(503);
+    expect(page.headers.get('content-type')).toMatch(/text\/html/);
+    expect(await page.text()).toMatch(/http-equiv="refresh"[\s\S]*tel:988/);
+
+    expect((await fetch(url(s, '/health'))).status).toBe(200);
+    const deep = await deepHealth(s);
+    expect(deep.body.readiness).toEqual({ ready: false, reason: 'safety_switches_not_read' });
+  });
+
+  it('on and ready from the saved file: nothing is refused by it', async () => {
+    const s = servers.refusingFile;
+    expect((await fetch(url(s, POLL))).status).toBe(200);
+    const res = await post(s, '/api/chat/start');
+    expect(JSON.stringify(await res.json().catch(() => null))).not.toContain('safety_switches_not_read');
+  });
+
+  it('off (the default) and not ready: sockets and pages are served as before', async () => {
+    const s = servers.none;
+    expect((await fetch(url(s, POLL))).status).toBe(200);
+    expect((await upgrade(s, '/socket.io/?EIO=4&transport=websocket')).status).toBe(101);
+    const res = await post(s, '/api/chat/start');
+    expect(JSON.stringify(await res.json().catch(() => null))).not.toContain('safety_switches_not_read');
+    expect(s.log()).not.toMatch(/REFUSING PARTICIPANT TRAFFIC/);
   });
 });
