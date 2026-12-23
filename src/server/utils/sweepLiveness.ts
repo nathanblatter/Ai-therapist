@@ -37,6 +37,7 @@ export const SWEEPS = [
   'owed_steer_sweep',
   'card_delivery_sweep',
   'switch_refresh',
+  'adverse_event_draft_sweep',
 ] as const;
 export type SweepName = (typeof SWEEPS)[number];
 

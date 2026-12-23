@@ -15,7 +15,7 @@ import {
   type AdverseEventTimelineEntry,
   type AdverseEventActionEntry,
 } from '../db/index.js';
-import { getSessionCrisisEvents } from './crisisDetection.service.js';
+import { getSessionCrisisEvents, HARM_TO_OTHERS_FACTOR, THIRD_PARTY_FACTOR } from './crisisDetection.service.js';
 import { redactPHIBatch } from './redaction.service.js';
 import { enqueueWorkItem } from './workQueue.service.js';
 import { createLogger } from '../utils/logger.js';
@@ -31,8 +31,10 @@ function toIso(v: unknown): string | null {
 /** Build the REDACTED transcript excerpt from the last N messages. Uses
  *  content_redacted when present; redacts the rest via redactPHIBatch. Raw
  *  content is never returned. */
-async function buildRedactedExcerpt(sessionId: string): Promise<string | null> {
-  const messages = await getRecentSessionMessages(sessionId, 10);
+async function buildRedactedExcerpt(sessionId: string, upTo?: Date): Promise<string | null> {
+  const messages = upTo
+    ? await getRecentSessionMessages(sessionId, 10, upTo)
+    : await getRecentSessionMessages(sessionId, 10);
   if (messages.length === 0) return null;
 
   // Redact any messages that lack a stored redacted form.
@@ -60,6 +62,60 @@ interface DraftOptions {
    *  decides whether it is a reportable event for this participant); its
    *  summary says so, so it is not read as the participant's own crisis. */
   subject?: 'third_party' | 'harm_to_others' | null;
+  /** The high flag this draft is for (a late draft, adverseEventDraftSweep).
+   *  Time, score and subject then come from that event, not from the session
+   *  row, which may have moved on. Without it: the session's newest flag. */
+  crisisEventId?: number;
+  /** With `crisisEventId`: give the excerpt this long. */
+  excerptTimeoutMs?: number;
+  /** With `crisisEventId`: file without an excerpt when it cannot be built. */
+  allowMissingExcerpt?: boolean;
+}
+
+/** The fields of a crisis_events row the assembler reads (bigint ids arrive as text). */
+interface FlagEvent {
+  id: number;
+  at: Date;
+  score: number | null;
+  subject: 'third_party' | 'harm_to_others' | null;
+}
+
+/** The row as a high flag that is owed a draft, or null when it is not one
+ *  (the same rule as adverseEvents.queries draftableFlagSql). */
+function asHighFlag(raw: Record<string, unknown>): FlagEvent | null {
+  const id = Number(raw.event_id);
+  const factors = Array.isArray(raw.risk_factors) ? raw.risk_factors : [];
+  if (raw.event_id == null || !Number.isFinite(id)) return null;
+  if (raw.event_type !== 'flagged' || raw.severity !== 'high' || factors.includes('recovery_continuation')) return null;
+  return {
+    id,
+    at: new Date(raw.created_at as string | Date),
+    score: raw.risk_score == null ? null : Number(raw.risk_score),
+    subject: factors.includes(THIRD_PARTY_FACTOR)
+      ? 'third_party'
+      : factors.includes(HARM_TO_OTHERS_FACTOR)
+        ? 'harm_to_others'
+        : null,
+  };
+}
+
+/** The excerpt of a late draft: bounded in time, and only up to the flag. */
+async function lateExcerpt(sessionId: string, flaggedAt: Date, opts: DraftOptions): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      buildRedactedExcerpt(sessionId, flaggedAt),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('excerpt not ready in time')), opts.excerptTimeoutMs ?? 60_000);
+      }),
+    ]);
+  } catch (err) {
+    if (!opts.allowMissingExcerpt) throw err;
+    log.error({ err, sessionId }, 'AE draft: the redacted excerpt could not be built; filing without it');
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** First sentence of an auto-draft's summary when the flag was about someone else. */
@@ -107,13 +163,34 @@ export async function draftAdverseEventFromCrisis(sessionId: string, opts: Draft
 
     // Manual drafts are not tied to a specific crisis event (avoids colliding
     // with the auto per-event unique index).
-    const crisisEventId = triggerSource === 'manual' ? null : await getLatestCrisisEventId(sessionId);
+    const latestEventId =
+      triggerSource === 'manual' ? null : (opts.crisisEventId ?? (await getLatestCrisisEventId(sessionId)));
 
     const [crisisEvents, riskSteps, actions] = await Promise.all([
       getSessionCrisisEvents(sessionId),
       getRiskCheckSteps(sessionId),
       getSessionInterventionActions(sessionId),
     ]);
+
+    // The flag this draft is for. The latest event can be another kind (a score
+    // change, an unflag) by the time a slow attempt reads it, and the unique
+    // index only keeps one report per event if every attempt for a flag names
+    // the flag itself (ai-therapist-513).
+    const flag =
+      latestEventId === null
+        ? null
+        : ((crisisEvents as Array<Record<string, unknown>>)
+            .map(asHighFlag)
+            .filter((e): e is FlagEvent => e !== null && e.id <= Number(latestEventId))
+            .sort((a, b) => b.id - a.id)[0] ?? null);
+    const late = opts.crisisEventId !== undefined;
+    if (late && flag?.id !== opts.crisisEventId) {
+      log.warn({ sessionId, crisisEventId: opts.crisisEventId }, 'AE draft skipped: not a high flag of this session');
+      return null;
+    }
+    const crisisEventId = flag?.id ?? latestEventId;
+    // The flag's own label says whom it was about.
+    const subject = flag ? flag.subject : opts.subject;
 
     // Timeline: crisis events + risk-check ladder bands (NOT raw answers) +
     // intervention actions, sorted chronologically.
@@ -143,19 +220,23 @@ export async function draftAdverseEventFromCrisis(sessionId: string, opts: Draft
       by: a.performed_by,
     }));
 
-    const transcriptExcerpt = await buildRedactedExcerpt(sessionId);
+    const transcriptExcerpt =
+      late && flag ? await lateExcerpt(sessionId, flag.at, opts) : await buildRedactedExcerpt(sessionId);
 
-    const occurredAt = snapshot.crisis_flagged_at ? new Date(snapshot.crisis_flagged_at) : new Date();
+    const occurredAt =
+      late && flag ? flag.at : snapshot.crisis_flagged_at ? new Date(snapshot.crisis_flagged_at) : new Date();
+    const riskScore = late && flag ? flag.score : snapshot.crisis_risk_score;
     const dueAt = new Date(occurredAt.getTime() + 7 * 24 * 60 * 60 * 1000);
-    const severity = (['low', 'medium', 'high'] as const).includes(snapshot.crisis_severity as 'high')
-      ? (snapshot.crisis_severity as 'low' | 'medium' | 'high')
-      : 'high';
+    const severity =
+      !late && (['low', 'medium', 'high'] as const).includes(snapshot.crisis_severity as 'high')
+        ? (snapshot.crisis_severity as 'low' | 'medium' | 'high')
+        : 'high';
     const participantRef = snapshot.user_id != null ? `user ${snapshot.user_id}` : 'anonymous';
     const summary =
       triggerSource === 'manual'
         ? `Manually filed adverse-event report at ${new Date().toISOString()}. Review and complete.`
-        : (opts.subject ? `${AE_SUBJECT_NOTE[opts.subject]} ` : '') +
-          `Auto-drafted from high-severity crisis flag at ${occurredAt.toISOString()}, risk score ${snapshot.crisis_risk_score ?? 'n/a'}. Review and complete.`;
+        : (subject ? `${AE_SUBJECT_NOTE[subject]} ` : '') +
+          `Auto-drafted from high-severity crisis flag at ${occurredAt.toISOString()}, risk score ${riskScore ?? 'n/a'}. Review and complete.`;
 
     const reportId = await insertAdverseEventDraft({
       sessionId,

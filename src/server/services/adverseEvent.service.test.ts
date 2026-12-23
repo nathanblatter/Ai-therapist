@@ -32,7 +32,11 @@ vi.mock('../db/index.js', () => ({
   insertAdverseEventDraft: insertAdverseEventDraftMock,
   isSandboxAccountSession: isSandboxAccountSessionMock,
 }));
-vi.mock('./crisisDetection.service.js', () => ({ getSessionCrisisEvents: getSessionCrisisEventsMock }));
+vi.mock('./crisisDetection.service.js', () => ({
+  getSessionCrisisEvents: getSessionCrisisEventsMock,
+  THIRD_PARTY_FACTOR: 'third party at risk (reported by participant)',
+  HARM_TO_OTHERS_FACTOR: 'risk to others (thoughts of harming another person)',
+}));
 vi.mock('./redaction.service.js', () => ({ redactPHIBatch: redactPHIBatchMock }));
 
 const { draftAdverseEventFromCrisis, draftAdverseEventFromEligibility } = await import('./adverseEvent.service.js');
@@ -189,6 +193,79 @@ describe('draftAdverseEventFromCrisis', () => {
     getSessionAeSnapshotMock.mockResolvedValueOnce(null);
     expect(await draftAdverseEventFromCrisis('missing')).toBeNull();
     expect(insertAdverseEventDraftMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('which flag a draft is for (ai-therapist-513)', () => {
+  const at = (minute: number) => new Date(`2026-07-31T12:${String(minute).padStart(2, '0')}:00Z`);
+  // Newest first, ids as text: what getSessionCrisisEvents returns.
+  const own = { event_id: '5', created_at: at(5), event_type: 'flagged', severity: 'high', risk_score: 91 };
+  const about = {
+    event_id: '3',
+    created_at: at(3),
+    event_type: 'flagged',
+    severity: 'high',
+    risk_score: 70,
+    risk_factors: ['third party at risk (reported by participant)', 'x'],
+  };
+  const unflag = { event_id: '6', created_at: at(6), event_type: 'unflagged' };
+  const stamp = {
+    event_id: '7',
+    created_at: at(7),
+    event_type: 'flagged',
+    severity: 'high',
+    risk_factors: ['recovery_continuation'],
+  };
+  const drafted = () => insertAdverseEventDraftMock.mock.calls[0][0];
+
+  it('a draft names the flag, not a later event of another kind', async () => {
+    getLatestCrisisEventIdMock.mockResolvedValue('7');
+    getSessionCrisisEventsMock.mockResolvedValue([stamp, unflag, own]);
+    await draftAdverseEventFromCrisis('sess-1');
+    expect(drafted().crisisEventId).toBe(5);
+  });
+
+  it("a slow attempt for a flag about someone else does not put its label on the participant's own flag", async () => {
+    getLatestCrisisEventIdMock.mockResolvedValue('5');
+    getSessionCrisisEventsMock.mockResolvedValue([own, about]);
+    await draftAdverseEventFromCrisis('sess-1', { subject: 'third_party' });
+    expect(drafted().crisisEventId).toBe(5);
+    expect(drafted().summary).toMatch(/^Auto-drafted/);
+  });
+
+  it('a late draft takes subject, time, score and excerpt from its own flag', async () => {
+    getSessionCrisisEventsMock.mockResolvedValue([own, about]);
+    await draftAdverseEventFromCrisis('sess-1', { crisisEventId: 3 });
+    expect(getLatestCrisisEventIdMock).not.toHaveBeenCalled();
+    expect(drafted()).toMatchObject({ crisisEventId: 3, occurredAt: at(3), severity: 'high' });
+    expect(drafted().summary).toMatch(/^SUBJECT: THIRD PARTY AT RISK\..*at 2026-07-31T12:03:00\.000Z, risk score 70\./);
+    expect(getRecentSessionMessagesMock).toHaveBeenCalledWith('sess-1', 10, at(3));
+  });
+
+  it('a late draft is refused for an event that is not a high flag of the session', async () => {
+    getSessionCrisisEventsMock.mockResolvedValue([stamp, unflag, own]);
+    for (const crisisEventId of [6, 7, 99]) {
+      expect(await draftAdverseEventFromCrisis('sess-1', { crisisEventId })).toBeNull();
+    }
+    expect(insertAdverseEventDraftMock).not.toHaveBeenCalled();
+  });
+
+  it('files without the excerpt only when told to, and never with raw text', async () => {
+    getSessionCrisisEventsMock.mockResolvedValue([own]);
+    redactPHIBatchMock.mockRejectedValue(new Error('redactor down'));
+    expect(await draftAdverseEventFromCrisis('sess-1')).toBeNull();
+    expect(await draftAdverseEventFromCrisis('sess-1', { crisisEventId: 5 })).toBeNull();
+    expect(insertAdverseEventDraftMock).not.toHaveBeenCalled();
+    expect(await draftAdverseEventFromCrisis('sess-1', { crisisEventId: 5, allowMissingExcerpt: true })).toBe(101);
+    expect(drafted().transcriptExcerpt).toBeNull();
+    expect(JSON.stringify(drafted())).not.toContain('RAW');
+  });
+
+  it('a redactor that never answers does not hold a late draft', async () => {
+    getSessionCrisisEventsMock.mockResolvedValue([own]);
+    redactPHIBatchMock.mockReturnValue(new Promise(() => undefined));
+    const opts = { crisisEventId: 5, excerptTimeoutMs: 10, allowMissingExcerpt: true };
+    expect(await draftAdverseEventFromCrisis('sess-1', opts)).toBe(101);
   });
 });
 

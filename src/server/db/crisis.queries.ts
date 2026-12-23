@@ -134,16 +134,21 @@ export const BOOKKEEPING_MESSAGE_TYPES = [
  * vendor produced from a muted microphone) is left out: nobody said it, so it
  * must not be read as context for what the participant says next.
  */
-export async function getRecentSessionMessages(sessionId: string, limit = 10): Promise<RecentSessionMessage[]> {
+export async function getRecentSessionMessages(
+  sessionId: string,
+  limit = 10,
+  /** Only messages up to this moment (a late adverse-event draft quotes what led to the flag, not what came after). */
+  upTo: Date | null = null,
+): Promise<RecentSessionMessage[]> {
   const result = await pool.query<RecentSessionMessage>(
     `SELECT * FROM messages
      WHERE session_id = $1
        AND role IN ('user', 'assistant')
        AND message_type <> ALL($3::text[])
-       AND ${notUnverifiedSpeechSql()}
+       AND ${notUnverifiedSpeechSql()}${upTo ? '\n       AND created_at <= $4::timestamptz' : ''}
      ORDER BY created_at DESC
      LIMIT $2`,
-    [sessionId, limit, BOOKKEEPING_MESSAGE_TYPES],
+    [sessionId, limit, BOOKKEEPING_MESSAGE_TYPES, ...(upTo ? [upTo] : [])],
   );
   return result.rows.reverse();
 }
@@ -781,14 +786,24 @@ export async function recordRecoveryDisclosure(input: {
  * getIncidentChainSessionIds) already have an adverse-event report drafted
  * from a crisis flag? One incident, one report: it belongs to the session
  * where the participant was first flagged high.
+ *
+ * `asOf` asks the question late, about one crisis event (the check for missing
+ * drafts): only reports of EARLIER events count, and the chain is walked back
+ * from when that event happened.
  */
-export async function incidentHasCrisisAdverseEvent(sessionId: string): Promise<boolean> {
-  const chain = await getIncidentChainSessionIds(sessionId, new Date(Date.now() - INCIDENT_CHAIN_BACKSTOP_MS));
+export async function incidentHasCrisisAdverseEvent(
+  sessionId: string,
+  asOf?: { eventId: number; at: Date },
+): Promise<boolean> {
+  const from = asOf ? asOf.at.getTime() : Date.now();
+  const chain = await getIncidentChainSessionIds(sessionId, new Date(from - INCIDENT_CHAIN_BACKSTOP_MS));
   const result = await pool.query(
     `SELECT 1 FROM adverse_event_reports
-      WHERE session_id = ANY($1::text[]) AND trigger_source = 'auto_crisis_flag'
+      WHERE session_id = ANY($1::text[]) AND trigger_source = 'auto_crisis_flag'${
+        asOf ? ' AND crisis_event_id < $2::bigint' : ''
+      }
       LIMIT 1`,
-    [chain],
+    asOf ? [chain, asOf.eventId] : [chain],
   );
   return result.rows.length > 0;
 }

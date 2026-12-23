@@ -12,6 +12,7 @@ const m = vi.hoisted(() => ({
   surveyReminders: vi.fn(),
   workQueue: vi.fn(),
   messageScan: vi.fn(),
+  aeDrafts: vi.fn(),
   abandoned: vi.fn(),
   pagingHealth: vi.fn(),
   harness: vi.fn(),
@@ -32,6 +33,7 @@ vi.mock('../services/messageEmbedding.service.js', () => ({ startMessageEmbeddin
 vi.mock('../services/qualtricsReminders.service.js', () => ({ startSurveyReminderScheduler: m.surveyReminders }));
 vi.mock('../services/workQueue.service.js', () => ({ startWorkQueueScheduler: m.workQueue }));
 vi.mock('../services/messageSafety.service.js', () => ({ startMessageScanSweeper: m.messageScan }));
+vi.mock('../services/adverseEventDraftSweep.service.js', () => ({ startAdverseEventDraftSweeper: m.aeDrafts }));
 vi.mock('../services/sessionLifecycle.service.js', () => ({ startAbandonedSessionSweeper: m.abandoned }));
 vi.mock('../services/pagingHealth.service.js', () => ({ getPagingHealth: m.pagingHealth }));
 vi.mock('../services/harnessRunner.service.js', () => ({ startHarnessScheduler: m.harness }));
@@ -47,7 +49,7 @@ vi.mock('../utils/logger.js', () => ({
 import { startBackgroundJobs } from './backgroundJobs.js';
 
 /** Jobs that write to a shared database, spend money or contact a person. */
-const sharedDbJobs = [m.qualtricsSync, m.embeddings, m.surveyReminders, m.workQueue, m.messageScan];
+const sharedDbJobs = [m.qualtricsSync, m.embeddings, m.surveyReminders, m.workQueue, m.messageScan, m.aeDrafts];
 /** Jobs every booted server starts, harness child or not. */
 const alwaysJobs = [
   m.contentWipe,

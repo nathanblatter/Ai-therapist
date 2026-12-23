@@ -74,6 +74,7 @@ export const UPSERTABLE_CONFIG_KEYS: Readonly<Record<string, string>> = {
   coping_strategies: 'Per-category overrides for the built-in coping technique library',
   grok_voice: 'Grok Voice turn-taking and latency knobs forwarded to session.update',
   grok_refusal_guard: 'Grok Voice refusal-loop breaker',
+  adverse_event_draft_retry: 'Late adverse-event drafts for high flags that got none (default off)',
 };
 
 /** Largest value an audit row carries whole; beyond it, its size and hash. */

@@ -221,6 +221,7 @@ export const CONFIG_SWITCHES: readonly ConfigSwitch[] = [
 export const NOT_SAFETY_SWITCHES: Readonly<Record<string, string>> = {
   message_embeddings: 'embedding backfill for transcript search: after the session',
   alliance_markers: 'post-session alliance markers: analysis only',
+  adverse_event_draft_retry: 'late adverse-event drafts for high flags that got none: staff paperwork, after the turn',
   session_features: 'post-session structured features: analysis only',
   notification_email_recipients: 'care-team notification email gate: staff notification plumbing, not on-call paging',
   researcher_redaction_gate:

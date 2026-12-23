@@ -19,6 +19,7 @@ import { startWorkQueueScheduler } from '../services/workQueue.service.js';
 import { startMessageEmbeddingScheduler } from '../services/messageEmbedding.service.js';
 import { startSurveyReminderScheduler } from '../services/qualtricsReminders.service.js';
 import { startMessageScanSweeper } from '../services/messageSafety.service.js';
+import { startAdverseEventDraftSweeper } from '../services/adverseEventDraftSweep.service.js';
 import { startAbandonedSessionSweeper } from '../services/sessionLifecycle.service.js';
 import { createLogger } from '../utils/logger.js';
 import { requireSweeps } from '../utils/sweepLiveness.js';
@@ -53,6 +54,7 @@ export async function startBackgroundJobs(): Promise<void> {
       'owed_response_backstop',
       'sideband_gap_watch',
       'owed_steer_sweep',
+      'adverse_event_draft_sweep',
     ]);
   }
 
@@ -141,6 +143,10 @@ export async function startBackgroundJobs(): Promise<void> {
     // very restart (ai-therapist-362; crisisPaging sweepSilenceChecks). A
     // harness child must not take those over either: its pager is neutered.
     startMessageScanSweeper();
+    // Adverse-event drafts that a high flag should have and does not
+    // (ai-therapist-513). Does nothing unless
+    // system_config.adverse_event_draft_retry is on.
+    startAdverseEventDraftSweeper();
   }
 
   // Nightly simulation-eval runs (config-gated via evals.harness_schedule;

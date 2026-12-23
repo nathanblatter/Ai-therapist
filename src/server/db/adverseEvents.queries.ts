@@ -3,6 +3,7 @@
 // time) so they survive content wipes / session deletion. Lifecycle is
 // draft -> submitted -> closed, enforced with WHERE-clause transition guards.
 import { pool } from '../config/db.js';
+import { harnessSessionSql } from './paging.queries.js';
 
 export interface AdverseEventTimelineEntry {
   at: string | null;
@@ -119,6 +120,101 @@ export async function insertAdverseEventDraft(input: InsertAdverseEventDraftInpu
     ],
   );
   return result.rows[0]?.report_id ?? null;
+}
+
+// ---- automatic drafts that were never written (ai-therapist-513) ------------
+
+/** system_config row that switches the check on and says where it starts. */
+export const AE_DRAFT_RETRY_CONFIG_KEY = 'adverse_event_draft_retry';
+
+/** The row as stored, or null when there is none. Throws when it cannot be read. */
+export async function getAeDraftRetryConfig(): Promise<{ value: unknown; updatedAt: Date | null } | null> {
+  const result = await pool.query<{ value: unknown; updated_at: Date | null }>(
+    `SELECT config_value AS value, updated_at::timestamptz AS updated_at FROM system_config WHERE config_key = $1`,
+    [AE_DRAFT_RETRY_CONFIG_KEY],
+  );
+  const row = result.rows[0];
+  return row ? { value: row.value, updatedAt: row.updated_at } : null;
+}
+
+export interface MissingCrisisDraft {
+  eventId: number;
+  sessionId: string;
+  flaggedAt: Date;
+  /** The participant's organization; null for an anonymous session. */
+  organizationId: number | null;
+  /** Written by recordRecoveryDisclosure: owed a draft only when its incident
+   *  had none (incidentHasCrisisAdverseEvent with `asOf`). */
+  recoveryDisclosure: boolean;
+}
+
+/** A crisis event the flagging code drafts a report for: a HIGH flag on a
+ *  session. The automatic stamp on a session that continues a cut one is not
+ *  a new event (the report belongs to the session of the disclosure). */
+const draftableFlagSql = (ce: string): string =>
+  `(${ce}.origin = 'session' AND ${ce}.event_type = 'flagged' AND ${ce}.severity = 'high'
+          AND NOT COALESCE(${ce}.risk_factors @> '["recovery_continuation"]'::jsonb, FALSE))`;
+
+/**
+ * High flags raised at or after `since`, and more than `graceSeconds` ago,
+ * that have no adverse-event report. Oldest first, at most `limit`. Never a
+ * demo, sandbox or red-team harness session.
+ *
+ * A flag has its report when one names its event. Before ai-therapist-513 a
+ * draft named the session's latest event of ANY kind, so one that names a
+ * later event that is not itself such a flag (an unflag, a score change)
+ * belongs to the flag just before that event.
+ */
+export async function getMissingCrisisDrafts(input: {
+  since: Date;
+  graceSeconds: number;
+  limit: number;
+}): Promise<MissingCrisisDraft[]> {
+  const result = await pool.query<{
+    event_id: string | number;
+    session_id: string;
+    created_at: Date;
+    organization_id: number | null;
+    recovery_disclosure: boolean;
+  }>(
+    `SELECT ce.event_id, ce.session_id, ce.created_at, u.organization_id,
+            (ce.previous_severity IS NOT NULL
+              AND EXISTS (SELECT 1 FROM crisis_events st
+                           WHERE st.session_id = ce.session_id AND st.event_type = 'flagged'
+                             AND st.risk_factors @> '["recovery_continuation"]'::jsonb)) AS recovery_disclosure
+       FROM crisis_events ce
+       JOIN therapy_sessions ts ON ts.session_id = ce.session_id
+       LEFT JOIN users u ON u.userid = ts.user_id
+      WHERE ${draftableFlagSql('ce')}
+        AND ce.created_at >= $1::timestamptz
+        AND ce.created_at < now() - make_interval(secs => $2)
+        AND ts.is_demo IS NOT TRUE
+        AND u.is_sandbox IS NOT TRUE
+        AND u.role IS DISTINCT FROM 'demo'
+        AND NOT ${harnessSessionSql('ts')}
+        AND NOT EXISTS (SELECT 1 FROM adverse_event_reports r WHERE r.crisis_event_id = ce.event_id)
+        AND NOT EXISTS (
+          SELECT 1 FROM adverse_event_reports r
+            JOIN crisis_events named ON named.event_id = r.crisis_event_id
+           WHERE r.session_id = ce.session_id
+             AND r.trigger_source = 'auto_crisis_flag'
+             AND named.event_id > ce.event_id
+             AND NOT ${draftableFlagSql('named')}
+             AND NOT EXISTS (SELECT 1 FROM crisis_events mid
+                              WHERE mid.session_id = ce.session_id
+                                AND mid.event_id > ce.event_id AND mid.event_id < named.event_id
+                                AND ${draftableFlagSql('mid')}))
+      ORDER BY ce.event_id
+      LIMIT $3`,
+    [input.since, input.graceSeconds, input.limit],
+  );
+  return result.rows.map((row) => ({
+    eventId: Number(row.event_id),
+    sessionId: row.session_id,
+    flaggedAt: new Date(row.created_at),
+    organizationId: row.organization_id,
+    recoveryDisclosure: row.recovery_disclosure,
+  }));
 }
 
 /**
