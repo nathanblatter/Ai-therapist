@@ -1404,22 +1404,34 @@ last 2 hours, and only when `ai_model` is a Live model, so the Realtime and Live
 namespaces never cross). A dropped socket retries up to 3 times with linear
 backoff, but never for a session already ended — the live session id is gone.
 
-The start-up look is made once, 5 s after boot. After it, every instance looks
-every 5 s for a call that no instance has beaten for in 20 s (`sideband_watch`)
-and attaches to it, whatever its risk record and whatever
-`sideband_gap_enforcement` says: a call that began on the old container after
-the new one had looked is monitored again within about 27 s of the old one
-stopping. One instance gets a call (`claimStaleSidebands` writes a 30 s claim on
-the watch row), and the gap is recorded as a reconnect's (`sideband_gap` /
-`reconnect`, `away_ms` counted from the last heartbeat). Not taken: a session
-that is over, a call that finished or whose state is not known, a typed chat, a
-Grok call (it is proxied, and ends with its container), and a session with no
-heartbeat (demo, sandbox, red-team). If the vendor answers that the call is gone
-(404, 410), its state is recorded as unknown and nothing is ended or paged; any
-other refusal fails closed, as for a reconnect. An instance that took a call
-lets go of it when the earlier holder beats again within a minute, and an
-instance whose attach fails for good neither ends nor pages a call another
-instance has beaten for in the last 15 s.
+**A container that stops hands its calls over** (`services/sidebandHandover.service.ts`).
+The start-up look is made once, 5 s after boot, and the old container of a
+deploy takes calls until it is stopped. On SIGTERM it starts no new voice call
+(503, the ordinary "temporarily unavailable" answer) and offers the ones it has
+on their `sideband_watch` rows (`seen_by = 'released:<instance>'`). Every other
+instance looks for offers every 2 s, claims a call (`reattach:<time>:<instance>`,
+void after 30 s) and attaches. The old one goes on monitoring until the new one
+has beaten for the call, or for 7 s, then stores and scores what it has heard of
+an unfinished turn and closes its socket. The process ends when that is done, at
+the latest 9.3 s after the signal: `docker stop` kills it at 10 s.
+
+- Only the holder can offer a call. An old heartbeat is never taken to mean that
+  nobody has it: an instance that is slow, paused or cut off from the database
+  keeps its calls.
+- An attach to an offered call that fails, whatever the vendor answers, ends and
+  pages nothing. The call is offered again and tried again after 2 s, doubling to
+  30 s, and until somebody has it the gap watch judges it like any other gap.
+  Dials are 100 to 200 ms apart.
+- Around the change both hear the call for a moment, and the vendor replays the
+  last 3 s to the new one, so words from then can be stored and scored twice
+  (the rows carry the same `start_ms` and `end_ms`). None are dropped for being
+  doubles.
+- Not handed over: a session that is over, a call that finished or whose state is
+  not known, a typed chat, a Grok call (it is proxied, and ends with its
+  container), and a session with no watch row (demo, sandbox, red-team). Nor a
+  call whose container died without a SIGTERM: the gap watch judges that one.
+- The signal has to reach the process. `npm start` runs its command in a shell
+  that does not pass it on, so the `start` script says `exec`.
 
 Errors are surfaced three ways: `therapy_sessions.sideband_error`, the
 `sideband:error` / `sideband:status-update` admin broadcasts, and server logs.

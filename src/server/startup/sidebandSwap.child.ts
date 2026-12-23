@@ -27,6 +27,9 @@ async function main(): Promise<void> {
   if (!dbName.startsWith('rt_') && !dbName.includes('scratch')) throw new Error(`refusing database ${dbName}`);
   const { sidebandManager } = await import('../services/sidebandManager.service.js');
   const { bootSafetySwitches, startSafetySwitchRefresh } = await import('../utils/safetySwitches.js');
+  // As src/server/index.ts does: a lost database connection does not end the process.
+  (await import('../config/db.js')).pool.on('error', () => undefined);
+  process.on('unhandledRejection', () => undefined);
   await bootSafetySwitches();
   startSafetySwitchRefresh();
   (await import('../services/sidebandGapWatch.service.js')).startSidebandGapWatch();

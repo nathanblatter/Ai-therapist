@@ -657,26 +657,6 @@ async function noteRecovered(r: RecoveredGap, opts: { told?: boolean } = {}): Pr
   );
 }
 
-let beating = false;
-
-/** Beat for the calls this instance holds. `recovered` is null when it could
- *  not be written. Never throws. */
-async function beatForMine(sideband: Sideband): Promise<{ sessions: number; recovered: number | null }> {
-  beating = true;
-  try {
-    await (sideband as Partial<Sideband>).leaveCallsHeldElsewhere?.();
-    const mine = sideband.getActiveConnections().filter((id) => sideband.getDelegationMode(id) !== null);
-    const recovered = await beatSidebandWatch(mine, INSTANCE);
-    for (const r of recovered ?? []) {
-      forgetUnmonitoredEnd(r.session_id);
-      await noteRecovered(r);
-    }
-    return { sessions: mine.length, recovered: recovered === null ? null : recovered.length };
-  } finally {
-    beating = false;
-  }
-}
-
 /** One pass. Exported for tests; never throws. */
 export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promise<{
   beat: number;
@@ -705,10 +685,15 @@ export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promi
     //    (getDelegationMode is null for another backend's session): a Grok
     //    voice call is proxied through this server, so when its socket is
     //    gone there is no call left to be unmonitored, and it is never judged.
-    const beat = await beatForMine(sidebandManager);
-    out.beat = beat.sessions;
-    if (beat.recovered === null) tick.fail();
-    else out.recovered = beat.recovered;
+    const mine = sidebandManager.getActiveConnections().filter((id) => sidebandManager.getDelegationMode(id) !== null);
+    out.beat = mine.length;
+    const recovered = await beatSidebandWatch(mine, INSTANCE);
+    if (recovered === null) tick.fail();
+    for (const r of recovered ?? []) {
+      out.recovered += 1;
+      forgetUnmonitoredEnd(r.session_id);
+      await noteRecovered(r);
+    }
 
     // 2. Owed steers: close what can no longer be delivered, deliver what this
     //    instance can.
@@ -970,16 +955,7 @@ export function startSidebandGapWatch(): void {
   sweepStarted('sideband_gap_watch', SIDEBAND_BEAT_MS);
   sweepStarted('owed_steer_sweep', SIDEBAND_BEAT_MS);
   timer = setInterval(() => {
-    if (running) {
-      // A pass that takes long must not stop the beat: another instance would
-      // take the calls held here for calls nobody monitors.
-      if (!beating) {
-        void import('./sidebandManager.service.js')
-          .then((m) => beatForMine(m.sidebandManager))
-          .catch((err: unknown) => log.error({ err }, '[gap-watch] beat failed'));
-      }
-      return;
-    }
+    if (running) return;
     running = true;
     void runSidebandGapWatch().finally(() => {
       running = false;

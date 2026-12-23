@@ -46,6 +46,7 @@ import {
   resolveLeadConversation,
   getLanguageName,
 } from '../../utils/sessionHelpers.js';
+import { isHandingOver } from '../../services/sidebandHandover.service.js';
 import { recordSessionOwnership } from '../../utils/sessionOwnership.js';
 import { rememberSessionAccount } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart } from '../../utils/recentTurns.js';
@@ -179,6 +180,9 @@ export default function liveSessionRoutes(): Router {
         if (typeof sdpOffer !== 'string' || !sdpOffer.trim()) {
           return res.status(400).json({ error: 'An SDP offer is required' });
         }
+        // This container is stopping: a call that began now would have to be
+        // handed over at once.
+        if (isHandingOver()) return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
 
         // GPT-Live is the only voice backend, but ai_model remains admin-editable
         // and a typo there would otherwise be sent to OpenAI as a model id and

@@ -20,6 +20,8 @@ import { startMessageEmbeddingScheduler } from '../services/messageEmbedding.ser
 import { startSurveyReminderScheduler } from '../services/qualtricsReminders.service.js';
 import { startMessageScanSweeper } from '../services/messageSafety.service.js';
 import { startAbandonedSessionSweeper } from '../services/sessionLifecycle.service.js';
+import { installSidebandHandover, isHandingOver } from '../services/sidebandHandover.service.js';
+import { harnessStateKnownMissing } from '../db/harnessState.queries.js';
 import { createLogger } from '../utils/logger.js';
 import { requireSweeps } from '../utils/sweepLiveness.js';
 import { startupReattachDone, startupReattachPending } from '../utils/startupReattach.js';
@@ -181,11 +183,15 @@ export async function startBackgroundJobs(): Promise<void> {
   startSidebandReattach();
 }
 
-/** After the start-up look: how often this process looks for live calls nobody monitors. */
-const ORPHAN_LOOK_MS = 5_000;
+/** How often this instance looks for calls that a stopping instance has offered. */
+const TAKEOVER_LOOK_MS = 2_000;
 
-/** Exported for the two-process test. */
+/** Exported for the test with real processes. */
 export function startSidebandReattach(): void {
+  if (process.env.SOCKET_PG_ADAPTER !== 'off') {
+    installSidebandHandover();
+    takeOverOfferedCalls();
+  }
   // Re-attach sidebands orphaned by a blue-green cutover: the old container
   // dies with every in-memory sideband WS, which silently kills tool
   // execution + crisis steering for sessions that stay live through the
@@ -196,22 +202,20 @@ export function startSidebandReattach(): void {
   const bootedAt = Date.now();
   startupReattachPending(bootedAt);
   const reattach = async (attempt: number): Promise<void> => {
+    // Its calls are being handed over: none is taken back.
+    if (isHandingOver()) return;
     try {
       const { getOpenAIKey } = await import('../config/secrets.js');
       const { sidebandManager } = await import('../services/sidebandManager.service.js');
       await sidebandManager.reattachActiveSessions(await getOpenAIKey());
       startupReattachDone();
-      if (process.env.SOCKET_PG_ADAPTER !== 'off') lookForOrphans();
     } catch (err) {
       const giveUp = Date.now() - bootedAt > REATTACH_GIVE_UP_MS;
       log.error(
         { err },
         `[Sideband] startup re-attach sweep failed (attempt ${attempt}); ${giveUp ? 'NOT tried again' : 'it is tried again'}`,
       );
-      if (giveUp) {
-        if (process.env.SOCKET_PG_ADAPTER !== 'off') lookForOrphans();
-        return;
-      }
+      if (giveUp) return;
       const timer = setTimeout(
         () => void reattach(attempt + 1),
         Math.min(REATTACH_RETRY_MAX_MS, REATTACH_DELAY_MS * 2 ** Math.min(attempt - 1, 10)),
@@ -222,30 +226,26 @@ export function startSidebandReattach(): void {
   setTimeout(() => void reattach(1), REATTACH_DELAY_MS);
 }
 
-/**
- * The old container of a deploy goes on taking calls after the look above, and
- * then stops: those calls are found here, by their heartbeat. A look that
- * fails is simply made again.
- */
-function lookForOrphans(): void {
+/** Calls that a stopping instance offers (services/sidebandHandover.service.ts). A look that fails is made again. */
+function takeOverOfferedCalls(): void {
   let looking = false;
   let failing = false;
   const timer = setInterval(() => {
-    if (looking) return;
+    if (looking || isHandingOver() || harnessStateKnownMissing()) return;
     looking = true;
     void (async () => {
       const { getOpenAIKey } = await import('../config/secrets.js');
       const { sidebandManager } = await import('../services/sidebandManager.service.js');
-      await sidebandManager.reattachActiveSessions(await getOpenAIKey(), { staleOnly: true });
+      await sidebandManager.takeOverReleased(await getOpenAIKey());
       failing = false;
     })()
       .catch((err: unknown) => {
-        if (!failing) log.error({ err }, '[Sideband] the look for calls nobody monitors failed; it is made again');
+        if (!failing) log.error({ err }, '[Sideband] the look for offered voice calls failed; it is made again');
         failing = true;
       })
       .finally(() => {
         looking = false;
       });
-  }, ORPHAN_LOOK_MS);
+  }, TAKEOVER_LOOK_MS);
   timer.unref?.();
 }

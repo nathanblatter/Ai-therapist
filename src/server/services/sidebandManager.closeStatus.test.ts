@@ -15,8 +15,9 @@ const h = vi.hoisted(() => ({
   dialledAt: [] as number[],
   dialFails: false,
   beatenElsewhere: false,
-  claimStale: vi.fn(),
-  beatenByAnother: vi.fn(),
+  claimReleased: vi.fn(),
+  putBack: vi.fn(async () => undefined),
+  beat: vi.fn(async () => []),
   sendCrisisAlert: vi.fn(),
   serverEndSession: vi.fn(),
   /** How long every statement takes, in ms. */
@@ -110,9 +111,11 @@ vi.mock('../utils/pagerBlankedProcess.js', () => ({ isPagerBlankedHarnessProcess
 vi.mock('../db/harnessState.queries.js', () => ({
   sessionParticipation: async () => 'participant',
   insertStateUnknownEvent: vi.fn(async () => true),
-  REATTACH_COLUMNS_SQL: '',
-  claimStaleSidebands: h.claimStale,
-  beatenByAnother: h.beatenByAnother,
+  beatSidebandWatch: h.beat,
+}));
+vi.mock('../db/sidebandHandover.queries.js', () => ({
+  claimReleasedSidebands: h.claimReleased,
+  putBackSideband: h.putBack,
 }));
 // The record of the pages cannot be read either: this process's memory stands in.
 vi.mock('../db/unmonitoredEnd.queries.js', () => ({
@@ -141,6 +144,7 @@ vi.mock('./sidebandGapWatch.service.js', () => ({
 }));
 
 import { noteEndRequested, SIDEBAND_HANDSHAKE_MS } from './sidebandCloseStatus.js';
+import { runCrisisPipeline } from './crisisPipeline.service.js';
 import { sidebandManager } from './sidebandManager.service.js';
 import { _resetUnmonitoredEndingsForTests, pageUnmonitoredOnce } from './unmonitoredEnding.service.js';
 
@@ -331,119 +335,108 @@ describe('the status can be read when the sideband closes', () => {
   });
 });
 
-describe('a call no instance has beaten for (reattachActiveSessions staleOnly)', () => {
-  // The manager is one object for the whole file.
-  beforeEach(() => (sidebandManager as unknown as { takenOver: Map<string, number> }).takenOver.clear());
-  const row = () => ({
-    session_id: ID,
+describe('a call another instance has offered (takeOverReleased)', () => {
+  const offered = (id = ID) => ({
+    session_id: id,
     openai_live_session_id: 'live_1',
     ai_model: 'gpt-live-1.2',
     live_backend_model: 'm',
     recovery: false,
-    gap_ms: 22_000,
+    gap_ms: 12_000,
   });
   const look = async () => {
-    await sidebandManager.reattachActiveSessions('sk-test', { staleOnly: true });
-    await settle();
+    await sidebandManager.takeOverReleased('sk-test');
+    await vi.advanceTimersByTimeAsync(0);
   };
-  const quiet = () => {
+  const skipped = () => h.claimReleased.mock.calls.at(-1)![1] as string[];
+  const neitherEndedNorPaged = () => {
     expect(h.sendCrisisAlert).not.toHaveBeenCalled();
     expect(h.serverEndSession).not.toHaveBeenCalled();
   };
 
-  it('is attached to, the gap is recorded as a reconnect of the age of its last beat, and nobody is paged', async () => {
-    h.claimStale.mockResolvedValue([row()]);
+  it('is attached to, and the time nobody had it is recorded as a reconnect', async () => {
+    h.claimReleased.mockResolvedValue([offered()]);
     await look();
     await open(sockets()[0]);
     expect(sidebandManager.isConnected(ID)).toBe(true);
     const gaps = h.noteIntegrityEvent.mock.calls.map((c) => c[0]).filter((e) => e.kind === 'sideband_gap');
     expect(gaps).toEqual([
-      expect.objectContaining({ reason: 'reconnect', detail: expect.objectContaining({ away_ms: 22_000 }) }),
+      expect.objectContaining({ reason: 'reconnect', detail: expect.objectContaining({ away_ms: 12_000 }) }),
     ]);
-    await vi.advanceTimersByTimeAsync(20 * 60_000);
-    quiet();
+    neitherEndedNorPaged();
   });
 
-  it('a call held here, and one being reconnected here, are not asked for', async () => {
-    h.claimStale.mockResolvedValue([]);
-    const ws = await call();
-    await look();
-    await drop(ws);
-    await look();
-    for (const [, opts] of h.claimStale.mock.calls) expect(opts).toMatchObject({ staleMs: 20_000 });
-    expect(h.claimStale.mock.calls.map((c) => c[1].skip.includes(ID))).toEqual([true, true]);
-  });
-
-  it.each([404, 410])(
-    'the vendor answers %i: that call is over, so nothing is ended and nobody is paged',
+  it.each([503, 429, 401, 404])(
+    'refused with %i every time for ten minutes: never ended or paged from here',
     async (code) => {
-      h.claimStale.mockResolvedValue([row()]);
-      await look();
-      await reject(sockets()[0], code);
-      await vi.advanceTimersByTimeAsync(20 * 60_000);
-      expect(sockets()).toHaveLength(1);
-      quiet();
+      h.claimReleased.mockImplementation(async (_me: string, skip: string[]) => (skip.includes(ID) ? [] : [offered()]));
+      const at: number[] = [];
+      for (let t = 0; t < 600; t += 2) {
+        const before = sockets().length;
+        await look();
+        if (sockets().length > before) {
+          at.push(Date.now());
+          await reject(sockets().at(-1)!, code);
+          expect(h.putBack).toHaveBeenLastCalledWith(ID, expect.any(String));
+        }
+        await vi.advanceTimersByTimeAsync(2_000);
+      }
+      neitherEndedNorPaged();
+      const waits = at.slice(1).map((t, i) => t - at[i]);
+      expect(Math.max(...waits.slice(0, 2))).toBeLessThanOrEqual(7_000);
+      expect(Math.max(...waits)).toBeLessThanOrEqual(40_000);
+      expect(at.length).toBeLessThan(35);
     },
   );
 
-  it('the vendor refuses for another reason: it cannot be monitored, so it is ended and paged once', async () => {
-    h.claimStale.mockResolvedValue([row()]);
+  it('the handshake is never answered: tried again, not ended', async () => {
+    h.claimReleased.mockResolvedValueOnce([offered()]).mockResolvedValue([]);
     await look();
-    await reject(sockets()[0], 401);
+    await vi.advanceTimersByTimeAsync(SIDEBAND_HANDSHAKE_MS + 100);
+    expect(h.putBack).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(20 * 60_000);
-    expect(h.serverEndSession).toHaveBeenCalledTimes(1);
-    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(1);
+    expect(sockets()).toHaveLength(1);
+    neitherEndedNorPaged();
   });
 
-  it('the instance it was taken from beats again: this one lets go, without ending or paging', async () => {
-    h.claimStale.mockResolvedValue([row()]);
+  it('twenty at once are not dialled at once', async () => {
+    h.claimReleased.mockResolvedValue(Array.from({ length: 20 }, (_, i) => offered(`${ID}_${i}`)));
     await look();
-    await open(sockets()[0]);
-    h.beatenByAnother.mockResolvedValue([]);
-    await sidebandManager.leaveCallsHeldElsewhere();
-    expect(sidebandManager.isConnected(ID)).toBe(true);
-    h.beatenByAnother.mockRejectedValue(new Error('down'));
-    await sidebandManager.leaveCallsHeldElsewhere();
-    expect(sidebandManager.isConnected(ID)).toBe(true);
-    h.beatenByAnother.mockResolvedValue([ID]);
-    await sidebandManager.leaveCallsHeldElsewhere();
+    expect(h.dialledAt).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(h.dialledAt).toHaveLength(20);
+    const gaps = h.dialledAt.slice(1).map((t, i) => t - h.dialledAt[i]);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(99);
+  });
+
+  it('one that is attached here already is only beaten for; one that is attaching is not asked for', async () => {
+    await call();
+    h.claimReleased.mockResolvedValue([offered()]);
+    await look();
+    expect(sockets()).toHaveLength(1);
+    expect(h.beat).toHaveBeenCalledWith([ID], expect.any(String));
+    ID = `${ID}_b`;
+    await sidebandManager.connect(ID, 'live_1', 'sk-test', { model: 'gpt-live-1.2', backendModel: 'm' });
+    await look();
+    expect(skipped()).toContain(ID);
+  });
+
+  it('letting go keeps what was heard of an unfinished turn, and neither ends, reconnects nor pages', async () => {
+    const ws = await call();
+    ws.emit(
+      'message',
+      JSON.stringify({ type: 'session.input_transcript.delta', delta: 'I want to', start_ms: 1, end_ms: 2 }),
+    );
+    await settle();
+    expect(runCrisisPipeline).not.toHaveBeenCalled();
+    sidebandManager.letGo(ID);
+    await sidebandManager.turnsSettled();
+    expect(vi.mocked(runCrisisPipeline).mock.calls.map((c) => c[0].content)).toEqual(['I want to']);
+    expect(ws.close).not.toHaveBeenCalled();
     expect(sidebandManager.isConnected(ID)).toBe(false);
     await vi.advanceTimersByTimeAsync(20 * 60_000);
     expect(sockets()).toHaveLength(1);
-    quiet();
-  });
-
-  it('a call that was not taken over, or was a minute ago, is never let go of', async () => {
-    await call();
-    h.beatenByAnother.mockResolvedValue([ID]);
-    await sidebandManager.leaveCallsHeldElsewhere();
-    expect(h.beatenByAnother).not.toHaveBeenCalled();
-    expect(sidebandManager.isConnected(ID)).toBe(true);
-    ID = `${ID}_later`;
-    h.claimStale.mockResolvedValue([row()]);
-    await look();
-    await open(sockets()[1]);
-    await vi.advanceTimersByTimeAsync(60_001);
-    await sidebandManager.leaveCallsHeldElsewhere();
-    expect(h.beatenByAnother).not.toHaveBeenCalled();
-    expect(sidebandManager.isConnected(ID)).toBe(true);
-  });
-
-  it('the reconnects run out here while another instance has the call: not ended, nobody paged', async () => {
-    let ws = await call();
-    h.beatenElsewhere = true;
-    for (let i = 0; i < 3; i++) {
-      await drop(ws);
-      await vi.advanceTimersByTimeAsync(2_000 * (i + 1));
-      ws = sockets()[i + 1];
-    }
-    await drop(ws);
-    await vi.advanceTimersByTimeAsync(20 * 60_000);
-    quiet();
-    // Should the other one stop, this instance may take the call.
-    h.claimStale.mockResolvedValue([]);
-    await look();
-    expect(h.claimStale.mock.calls[0][1].skip).not.toContain(ID);
+    neitherEndedNorPaged();
   });
 });
 

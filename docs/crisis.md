@@ -1167,9 +1167,9 @@ a session nobody ends does not keep the pill degraded.
 - **After a restart.** The start-up re-attach is retried (5 s, 10 s, 20 s, then every 30 s,
   for up to two hours) until it has run once, because Postgres can come up later than the
   app. Calm gaps are not recorded until it has run and its attaches have had 30 s (at most
-  15 minutes; `utils/startupReattach.ts`). Gaps on risk sessions do not wait for it. After
-  it, calls that no instance has beaten for in 20 s are looked for every 5 s and attached to
-  (docs/gpt-live.md, "Reconnects"), so such a gap normally ends before it is declared.
+  15 minutes; `utils/startupReattach.ts`). Gaps on risk sessions do not wait for it. A
+  container that is told to stop hands its live calls to another one (docs/gpt-live.md,
+  "Reconnects").
 - **A gap as an unknown turn (switch on).** With `sideband_gap_enforcement` on, a gap in
   which speech could have been missed (declared or recorded, or MEASURED longer than the
   vendor's 3-second replay: a reconnect's `away_ms`, the age of the heartbeat at a

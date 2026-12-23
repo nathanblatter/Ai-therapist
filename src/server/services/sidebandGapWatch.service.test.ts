@@ -725,21 +725,6 @@ describe('what the sideband manager tells the watch', () => {
     for (let i = 0; i < 6; i++) await Promise.resolve();
   };
 
-  it('a pass that takes long does not stop the beat: another instance would take the call for one nobody holds', async () => {
-    vi.useFakeTimers();
-    try {
-      m.sideband.getActiveConnections.mockReturnValue(['held']);
-      m.sweepOwedSteers.mockReturnValue(new Promise(() => undefined));
-      startSidebandGapWatch();
-      await vi.advanceTimersByTimeAsync(4 * SIDEBAND_BEAT_MS);
-      expect(m.sweepOwedSteers).toHaveBeenCalledTimes(1);
-      expect(m.beatSidebandWatch.mock.calls.filter((c) => c[0].includes('held'))).toHaveLength(4);
-    } finally {
-      stopSidebandGapWatch();
-      vi.useRealTimers();
-    }
-  });
-
   it('an attach beats at once, as an ATTACH (it re-opens a row closed by an earlier call)', async () => {
     startSidebandGapWatch();
     noteSidebandAttached('s-attach');

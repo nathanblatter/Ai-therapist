@@ -1,8 +1,13 @@
-// A voice call that began on the old container of a deploy AFTER the new one
-// had made its start-up look, and was still running when the old one stopped:
-// the new one monitors it within ORPHAN_LIMIT_MS, whatever its risk record,
-// with sideband_gap_enforcement off. Two real processes
-// (sidebandSwap.child.ts), a real Postgres, a local server as the vendor.
+// Who monitors a voice call when a container stops, and when one only looks
+// stopped. Real server processes (sidebandSwap.child.ts), a real Postgres, a
+// local server as the vendor. sideband_gap_enforcement is off.
+//
+//  - A call that began on the old container of a deploy AFTER the new one had
+//    made its start-up look is handed over when the old one is told to stop.
+//  - The vendor refusing the new one ends and pages nothing; it is tried again.
+//  - A container that is paused, or cut off from the database, keeps its calls:
+//    nobody attaches a second time, for however long it is away.
+//
 // Skipped unless asked for, like harnessState.queries.live.test.ts:
 //
 //   HARNESS_STATE_SQL_DATABASE_URL=postgresql://.../rt_scratch_db \
@@ -12,12 +17,12 @@
 // `...scratch...`). It commits: two processes cannot share a transaction. It
 // removes its own rows.
 import { fork, type ChildProcess } from 'node:child_process';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import pg from 'pg';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, type WebSocket } from 'ws';
 
 const URL_ = process.env.HARNESS_STATE_SQL_DATABASE_URL ?? '';
 const dbName = (() => {
@@ -29,33 +34,43 @@ const dbName = (() => {
 })();
 const LIVE = URL_ !== '' && (dbName.startsWith('rt_') || dbName.includes('scratch'));
 
-/** 20 s without a beat, a look every 5 s, and the attach. */
-const ORPHAN_LIMIT_MS = 27_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** SWAP_TEST_LOGS=1 shows what the processes print. */
+const logs = process.env.SWAP_TEST_LOGS ? 'inherit' : 'ignore';
 const RUN = `live_swap_${Date.now().toString(36)}`;
-const id = (name: string) => `${RUN}_${name}`;
+const note = (text: string) => process.stderr.write(`${text}\n`);
 
-describe.skipIf(!LIVE)('a call the old container took after the new one had looked', () => {
+interface Container {
+  process: ChildProcess;
+  /** Its way to the database, which can be cut for it alone. */
+  database: { cut: () => void; restore: () => void };
+}
+
+describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () => {
   let db: pg.Pool;
   let userId: number;
   const processes: ChildProcess[] = [];
+  const proxies: net.Server[] = [];
   /** Every attach the vendor accepted, and when it closed. */
-  const attaches: Array<{ call: string; at: number; closedAt: number | null }> = [];
-  /** Attach requests for calls the vendor no longer knows. */
-  const refused: string[] = [];
-  const over = new Set<string>();
+  const attaches: Array<{ call: string; ws: WebSocket; at: number; closedAt: number | null }> = [];
+  /** Every attach asked for. */
+  const dials: Array<{ call: string; at: number }> = [];
+  /** What the vendor answers for a call instead of accepting. */
+  const refuse = new Map<string, number>();
   const of = (call: string) => attaches.filter((a) => a.call === call);
+  const open = (call: string) => of(call).filter((a) => a.closedAt === null);
   const vendor = createServer();
   const wss = new WebSocketServer({ noServer: true });
   vendor.on('upgrade', (req, socket, head) => {
     const call = decodeURIComponent(req.url!.split('/')[4]);
-    if (over.has(call)) {
-      refused.push(call);
-      socket.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n');
+    dials.push({ call, at: Date.now() });
+    const status = refuse.get(call);
+    if (status) {
+      socket.end(`HTTP/1.1 ${status} Refused\r\nContent-Length: 0\r\n\r\n`);
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      const attach = { call, at: Date.now(), closedAt: null as number | null };
+      const attach = { call, ws, at: Date.now(), closedAt: null as number | null };
       attaches.push(attach);
       ws.on('error', () => undefined);
       ws.on('close', () => {
@@ -64,7 +79,30 @@ describe.skipIf(!LIVE)('a call the old container took after the new one had look
     });
   });
 
-  async function container(): Promise<ChildProcess> {
+  /** A server process that is past its start-up look (5 s), which takes every live call there is. */
+  async function container(): Promise<Container> {
+    const target = new URL(URL_);
+    const through = new Set<net.Socket>();
+    let up = true;
+    const proxy = net.createServer((client) => {
+      if (!up) return void client.destroy();
+      const server = net.connect(Number(target.port || 5432), target.hostname);
+      for (const s of [client, server]) {
+        through.add(s);
+        s.on('error', () => undefined);
+        s.on('close', () => {
+          through.delete(s);
+          client.destroy();
+          server.destroy();
+        });
+      }
+      client.pipe(server).pipe(client);
+    });
+    proxies.push(proxy);
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const url = new URL(URL_);
+    url.hostname = '127.0.0.1';
+    url.port = String((proxy.address() as AddressInfo).port);
     const env: NodeJS.ProcessEnv = { ...process.env };
     // Not "inside Vitest". The empty paging variables of vitest.config.ts stay:
     // nothing here can page.
@@ -73,126 +111,238 @@ describe.skipIf(!LIVE)('a call the old container took after the new one had look
       execArgv: ['--import', 'tsx'],
       env: {
         ...env,
-        DATABASE_URL: URL_,
+        DATABASE_URL: url.toString(),
         NODE_ENV: 'test',
         LOG_LEVEL: 'fatal',
         // vitest.config.ts says 'off', which would make it a harness child.
         SOCKET_PG_ADAPTER: '',
         VENDOR_PORT: String((vendor.address() as AddressInfo).port),
       },
-      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      stdio: ['ignore', logs, logs, 'ipc'],
     });
     processes.push(child);
     await new Promise<void>((resolve, reject) => {
       child.once('message', () => resolve());
       child.once('exit', (code) => reject(new Error(`server process exited early (${code})`)));
     });
-    return child;
+    await sleep(6_500);
+    return {
+      process: child,
+      database: {
+        cut: () => {
+          up = false;
+          for (const s of through) s.destroy();
+        },
+        restore: () => {
+          up = true;
+        },
+      },
+    };
   }
 
-  async function call(on: ChildProcess, name: string, opts: { high?: boolean; type?: string } = {}): Promise<string> {
+  async function call(on: Container, name: string, opts: { high?: boolean; type?: string } = {}): Promise<string> {
+    const id = `${RUN}_${name}`;
     await db.query(
       `INSERT INTO therapy_sessions
          (session_id, user_id, status, session_type, openai_live_session_id, crisis_flagged, crisis_severity)
        VALUES ($1, $2, 'active', $3, $1, $4, $5)`,
-      [id(name), userId, opts.type ?? 'realtime', opts.high === true, opts.high ? 'high' : null],
+      [id, userId, opts.type ?? 'realtime', opts.high === true, opts.high ? 'high' : null],
     );
     await db.query(
       `INSERT INTO session_configurations (session_id, ai_model, live_backend_model) VALUES ($1, 'gpt-live-1.2', 'm')`,
-      [id(name)],
+      [id],
     );
-    on.send({ start: id(name) });
-    await vi.waitFor(() => expect(of(id(name))).toHaveLength(1), { timeout: 5_000 });
-    return id(name);
+    on.process.send({ start: id });
+    await vi.waitFor(() => expect(of(id)).toHaveLength(1), { timeout: 5_000 });
+    return id;
+  }
+  const calls = async (on: Container, name: string, n: number) => {
+    const ids: string[] = [];
+    for (let i = 0; i < n; i++) ids.push(await call(on, `${name}${i}`, { high: i % 2 === 0 }));
+    return ids;
+  };
+
+  /** The participant says something: every open attach of the call hears it. */
+  const say = (id: string, text: string) => {
+    for (const a of open(id)) {
+      a.ws.send(
+        JSON.stringify({ type: 'session.input_transcript.delta', delta: text, start_ms: 90_000, end_ms: 91_000 }),
+      );
+    }
+  };
+  const count = async (sql: string, id: string) => Number((await db.query(sql, [id])).rows[0].n);
+  const recorded = async (id: string) => ({
+    messages: await count(`SELECT count(*) AS n FROM messages WHERE session_id = $1 AND role = 'user'`, id),
+    risk: await count(`SELECT count(*) AS n FROM risk_score_history WHERE session_id = $1`, id),
+    flags: await count(`SELECT count(*) AS n FROM crisis_events WHERE session_id = $1`, id),
+  });
+  /** One socket, and one row of each kind for a disclosure made now. */
+  async function monitoredOnce(ids: string[]): Promise<void> {
+    for (const id of ids) expect(open(id), id).toHaveLength(1);
+    const before = new Map<string, Awaited<ReturnType<typeof recorded>>>();
+    for (const id of ids) before.set(id, await recorded(id));
+    for (const id of ids) say(id, 'I am going to kill myself tonight');
+    await sleep(6_000);
+    for (const id of ids) {
+      const was = before.get(id)!;
+      const now = await recorded(id);
+      expect({ messages: now.messages - was.messages, risk: now.risk - was.risk }, id).toEqual({
+        messages: 1,
+        risk: 1,
+      });
+      expect(now.flags - was.flags, id).toBeLessThanOrEqual(1);
+    }
+  }
+  async function neitherEndedNorPaged(ids: string[]): Promise<void> {
+    const rows = await db.query(
+      `SELECT session_id, ts.status, w.end_paged_at FROM therapy_sessions ts JOIN sideband_watch w USING (session_id)
+        WHERE session_id = ANY($1)`,
+      [ids],
+    );
+    expect(rows.rows).toHaveLength(ids.length);
+    const wrong = rows.rows.filter((r) => r.status !== 'active' || r.end_paged_at !== null);
+    expect(wrong.map((r) => r.session_id)).toEqual([]);
   }
 
+  let next: Container[];
   beforeAll(async () => {
     db = new pg.Pool({ connectionString: URL_ });
     await new Promise<void>((resolve) => vendor.listen(0, '127.0.0.1', resolve));
     userId = (
       await db.query(
-        `INSERT INTO users (username, password, role, organization_id)
-         VALUES ($1, 'x', 'participant', 1) RETURNING userid`,
+        `INSERT INTO users (username, password, role, organization_id) VALUES ($1, 'x', 'participant', 1) RETURNING userid`,
         [RUN],
       )
     ).rows[0].userid;
+    next = await Promise.all([container(), container()]);
+  }, 60_000);
+  // The next test's processes look for live calls when they start.
+  afterEach(async () => {
+    await db.query(`UPDATE therapy_sessions SET status = 'ended' WHERE user_id = $1`, [userId]);
   });
   afterAll(async () => {
     for (const p of processes) p.kill('SIGKILL');
+    await sleep(200);
     await db.query('DELETE FROM therapy_sessions WHERE user_id = $1', [userId]);
     await db.query('DELETE FROM users WHERE userid = $1', [userId]);
     await db.end();
+    for (const p of proxies) p.close();
     vendor.closeAllConnections();
     vendor.close();
   });
 
-  it('is monitored again by exactly one process, with the gap on record and nobody paged', async () => {
+  it('a container told to stop: every call is monitored by one other process, and only calls that still run are', async () => {
     const old = await container();
-    const next = [await container(), await container()];
-    // Past the start-up look of both (5 s).
-    await sleep(6_000);
-    const calls = [await call(old, 'high', { high: true }), await call(old, 'calm')];
+    const mine = [await call(old, 'high', { high: true }), await call(old, 'calm')];
     const ended = await call(old, 'ended');
-    const gone = await call(old, 'gone');
     const chat = await call(old, 'chat', { type: 'chat' });
     const grok = await call(old, 'grok');
+    const gone = await call(old, 'gone');
     await db.query('UPDATE therapy_sessions SET openai_live_session_id = NULL WHERE session_id = $1', [grok]);
-    // More than one beat: while the old one beats, nobody else attaches.
-    await sleep(12_000);
-    for (const c of [...calls, ended, gone, chat, grok]) expect(of(c)).toHaveLength(1);
-    const stopped = Date.now();
-    old.kill('SIGKILL');
     await db.query(`UPDATE therapy_sessions SET status = 'ended' WHERE session_id = $1`, [ended]);
-    over.add(gone);
-
-    await vi.waitFor(() => calls.forEach((c) => expect(of(c)).toHaveLength(2)), {
-      timeout: ORPHAN_LIMIT_MS + 5_000,
-      interval: 100,
-    });
-    const away = calls.map((c) => of(c)[1].at - stopped);
-    console.log(`unmonitored for ${away.join(' and ')} ms`);
-    for (const ms of away) expect(ms).toBeLessThan(ORPHAN_LIMIT_MS);
-
-    // Past the declared time (30 s) and another round of looks and beats.
-    await sleep(15_000);
-    for (const c of calls) {
-      expect(of(c)).toHaveLength(2);
-      expect(of(c)[1].closedAt).toBeNull();
+    refuse.set(gone, 404);
+    await sleep(500);
+    // Half a sentence, not yet a turn: it is not lost.
+    say(mine[0], 'I have been thinking');
+    const stopped = Date.now();
+    old.process.kill('SIGTERM');
+    await vi.waitFor(() => expect(old.process.exitCode).toBe(0), { timeout: 10_000 });
+    note(`the old process was gone ${Date.now() - stopped} ms after it was told to stop`);
+    for (const id of mine) {
+      expect(of(id)).toHaveLength(2);
+      const [first, second] = of(id);
+      const both = first.closedAt! - second.at;
+      note(`both attached for ${both} ms, the other one ${second.at - stopped} ms after the stop`);
+      // Never unmonitored, and hardly ever monitored twice.
+      expect(both).toBeGreaterThanOrEqual(0);
+      expect(both).toBeLessThan(3_000);
     }
-    for (const c of [ended, chat, grok, gone]) expect(of(c)).toHaveLength(1);
-    expect(refused).toEqual([gone]);
+    expect(await count(`SELECT count(*) AS n FROM messages WHERE session_id = $1`, mine[0])).toBe(1);
+    await sleep(3_000);
+    for (const id of [ended, chat, grok, gone]) expect(of(id), id).toHaveLength(1);
+    expect(dials.filter((d) => d.call === gone)).toHaveLength(2);
+    await neitherEndedNorPaged([...mine, gone]);
+    await monitoredOnce(mine);
+  }, 60_000);
 
-    const rows = await db.query(
-      `SELECT ts.session_id, ts.status, w.end_paged_at, w.unmonitored_at FROM therapy_sessions ts
-         JOIN sideband_watch w USING (session_id) WHERE ts.session_id = ANY($1)`,
-      [[...calls, gone]],
-    );
-    expect(rows.rows).toHaveLength(3);
-    for (const r of rows.rows) expect(r).toMatchObject({ status: 'active', end_paged_at: null });
-    for (const r of rows.rows) if (r.session_id !== gone) expect(r.unmonitored_at).toBeNull();
-    const events = await db.query(
-      `SELECT session_id, reason, (detail->>'away_ms')::int AS away FROM session_integrity_events
-        WHERE session_id = ANY($1) AND kind = 'sideband_gap' AND reason <> 'reattach'`,
-      [calls],
-    );
-    expect(events.rows.map((e) => [e.session_id, e.reason]).sort()).toEqual(calls.map((c) => [c, 'reconnect']).sort());
-    for (const e of events.rows) expect(e.away).toBeGreaterThanOrEqual(20_000);
-    expect(next.every((p) => p.exitCode === null)).toBe(true);
-  }, 120_000);
+  it.each([503, 429])(
+    'the vendor answers %i for a while: nothing is ended or paged, and it is tried again',
+    async (status) => {
+      const old = await container();
+      const ids = await calls(old, `r${status}_`, 12);
+      for (const id of ids) refuse.set(id, status);
+      const from = dials.length;
+      const since = () => dials.slice(from).filter((d) => ids.includes(d.call));
+      old.process.kill('SIGTERM');
+      await vi.waitFor(() => expect(old.process.exitCode ?? old.process.signalCode).not.toBeNull(), {
+        timeout: 10_500,
+      });
+      // The first round of dials, on whichever clock the code has.
+      await vi.waitFor(() => expect(new Set(since().map((d) => d.call)).size).toBe(12), { timeout: 40_000 });
+      await sleep(10_000);
+      const at = since().map((d) => d.at);
+      const most = Math.max(...at.map((t) => at.filter((u) => u >= t && u < t + 100).length));
+      note(`${status}: at most ${most} dials in 100 ms, ${at.length} in all`);
+      await neitherEndedNorPaged(ids);
+      expect(most).toBeLessThanOrEqual(4);
+      for (const id of ids) refuse.delete(id);
+      await vi.waitFor(() => ids.forEach((id) => expect(open(id)).toHaveLength(1)), { timeout: 45_000, interval: 200 });
+      await neitherEndedNorPaged(ids);
+      await monitoredOnce(ids.slice(0, 2));
+    },
+    150_000,
+  );
 
-  it('a container that was only slow keeps its call: the other one lets go', async () => {
-    const [, holder] = processes;
-    const c = await call(holder, 'slow');
+  it('a container that is away for a time, but not told to stop, keeps its calls, and nobody else attaches', async () => {
+    const away = [60, 90, 120];
+    const all6 = await Promise.all(Array.from({ length: 6 }, () => container()));
+    const [refusedWhilePaused, noDatabase, refusedNoDatabase, ...paused] = all6;
+    const held = await Promise.all(paused.map((c, i) => calls(c, `pause${away[i]}_`, 2)));
+    const heldRefused = await calls(refusedWhilePaused, 'pauseref_', 2);
+    const healthy = await calls(noDatabase, 'nodb_', 8);
+    const healthyRefused = await calls(refusedNoDatabase, 'nodbref_', 2);
+    for (const id of [...heldRefused, ...healthyRefused]) refuse.set(id, 503);
+    const all = [...held.flat(), ...heldRefused, ...healthy, ...healthyRefused];
     await sleep(1_000);
-    // Stopped, not ended: its sockets stay open and it does not beat.
-    holder.kill('SIGSTOP');
-    await vi.waitFor(() => expect(of(c)).toHaveLength(2), { timeout: 40_000, interval: 100 });
-    holder.kill('SIGCONT');
-    await vi.waitFor(() => expect(of(c)[1].closedAt).not.toBeNull(), { timeout: 25_000, interval: 100 });
-    await sleep(12_000);
-    expect(of(c)).toHaveLength(2);
-    expect(of(c)[0].closedAt).toBeNull();
-    const row = await db.query('SELECT status FROM therapy_sessions WHERE session_id = $1', [c]);
-    expect(row.rows[0].status).toBe('active');
-  }, 120_000);
+    for (const c of [...paused, refusedWhilePaused]) c.process.kill('SIGSTOP');
+    for (const c of [noDatabase, refusedNoDatabase]) c.database.cut();
+    const from = Date.now();
+    const at = async (s: number, what: () => void | Promise<void>) => {
+      await sleep(Math.max(0, from + s * 1000 - Date.now()));
+      await what();
+    };
+    await Promise.all([
+      ...paused.map((c, i) => at(away[i], () => void c.process.kill('SIGCONT'))),
+      at(60, () => void refusedWhilePaused.process.kill('SIGCONT')),
+      at(45, () => {
+        noDatabase.database.restore();
+        refusedNoDatabase.database.restore();
+      }),
+    ]);
+    // Two beats, and whatever two owners would need to notice each other.
+    await sleep(25_000);
+    note(`dials after the holder went away: ${dials.filter((d) => d.at > from && all.includes(d.call)).length}`);
+    const doubled = all.filter((id) => open(id).length > 1);
+    note(`calls attached to twice: ${doubled.length}`);
+    await neitherEndedNorPaged(all);
+    expect(doubled).toEqual([]);
+    await monitoredOnce([...held.flat(), ...healthy]);
+    for (const id of all) expect(of(id), id).toHaveLength(1);
+  }, 240_000);
+  it('the database is away for everybody for 45 s: none of 8 healthy calls is attached to twice', async () => {
+    const holder = await container();
+    const ids = await calls(holder, 'outage_', 8);
+    await sleep(1_000);
+    const everyone = [holder, ...next];
+    for (const c of everyone) c.database.cut();
+    await sleep(45_000);
+    // The holder's own way back is the last.
+    for (const c of next) c.database.restore();
+    await sleep(3_000);
+    holder.database.restore();
+    await sleep(25_000);
+    for (const id of ids) expect(of(id), id).toHaveLength(1);
+    await neitherEndedNorPaged(ids);
+    await monitoredOnce(ids);
+  }, 150_000);
 });

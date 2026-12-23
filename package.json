@@ -2,7 +2,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx src/server/index.ts --dev",
-    "start": "NODE_ENV=production tsx src/server/index.ts",
+    "start": "NODE_ENV=production exec tsx src/server/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

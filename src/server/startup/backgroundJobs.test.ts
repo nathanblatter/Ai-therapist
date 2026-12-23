@@ -17,6 +17,9 @@ const m = vi.hoisted(() => ({
   harness: vi.fn(),
   weeklyDigest: vi.fn(),
   reattach: vi.fn(),
+  takeOver: vi.fn(),
+  handover: vi.fn(),
+  stopping: vi.fn(),
   getOpenAIKey: vi.fn(),
   logError: vi.fn(),
 }));
@@ -37,7 +40,11 @@ vi.mock('../services/pagingHealth.service.js', () => ({ getPagingHealth: m.pagin
 vi.mock('../services/harnessRunner.service.js', () => ({ startHarnessScheduler: m.harness }));
 vi.mock('../services/weeklyDigest.service.js', () => ({ startWeeklyDigestScheduler: m.weeklyDigest }));
 vi.mock('../services/sidebandManager.service.js', () => ({
-  sidebandManager: { reattachActiveSessions: m.reattach },
+  sidebandManager: { reattachActiveSessions: m.reattach, takeOverReleased: m.takeOver },
+}));
+vi.mock('../services/sidebandHandover.service.js', () => ({
+  installSidebandHandover: m.handover,
+  isHandingOver: m.stopping,
 }));
 vi.mock('../config/secrets.js', () => ({ getOpenAIKey: m.getOpenAIKey }));
 vi.mock('../utils/logger.js', () => ({
@@ -75,9 +82,6 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
 });
-
-/** Start-up looks: every live call, not only those nobody monitors. */
-const startupLooks = () => m.reattach.mock.calls.filter((c) => c[1] === undefined).length;
 
 describe('startBackgroundJobs', () => {
   it('starts every job on an ordinary server, and automatic evals stay off', async () => {
@@ -154,38 +158,42 @@ describe('startBackgroundJobs', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(m.reattach).toHaveBeenCalledTimes(3);
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(startupLooks()).toBe(3);
+    expect(m.reattach).toHaveBeenCalledTimes(3);
   });
 
-  it('after it, every 5 s, only calls nobody monitors are looked for, one look at a time, through failures', async () => {
+  it('calls offered by a stopping instance are looked for every 2 s, one look at a time, through failures', async () => {
+    m.takeOver.mockRejectedValueOnce(new Error('down')).mockRejectedValueOnce(new Error('down'));
     await startBackgroundJobs();
-    await vi.advanceTimersByTimeAsync(5_000);
-    m.reattach.mockClear();
-    m.reattach.mockRejectedValueOnce(new Error('down')).mockRejectedValueOnce(new Error('down'));
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(m.reattach.mock.calls).toEqual(Array(3).fill(['test-key', { staleOnly: true }]));
+    expect(m.handover).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(m.takeOver.mock.calls).toEqual([['test-key'], ['test-key'], ['test-key']]);
     expect(m.logError).toHaveBeenCalledTimes(1);
-    m.reattach.mockReturnValue(new Promise(() => undefined));
+    m.takeOver.mockReturnValueOnce(new Promise(() => undefined));
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(m.reattach).toHaveBeenCalledTimes(4);
+    expect(m.takeOver).toHaveBeenCalledTimes(4);
   });
 
-  it('a harness child makes the start-up look only', async () => {
+  it('an instance that is stopping, and a harness child, take none', async () => {
+    m.stopping.mockReturnValue(true);
+    await startBackgroundJobs();
+    await vi.advanceTimersByTimeAsync(60_000);
+    m.stopping.mockReturnValue(false);
+    vi.clearAllTimers();
+    m.handover.mockClear();
     vi.stubEnv('SOCKET_PG_ADAPTER', 'off');
     await startBackgroundJobs();
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(m.reattach).toHaveBeenCalledExactlyOnceWith('test-key');
+    expect(m.takeOver).not.toHaveBeenCalled();
+    expect(m.handover).not.toHaveBeenCalled();
   });
 
   it('one that never works stops after two hours', async () => {
     m.reattach.mockRejectedValue(new Error('down'));
     await startBackgroundJobs();
     await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000 + 60_000);
-    const n = startupLooks();
+    const n = m.reattach.mock.calls.length;
     expect(n).toBeGreaterThan(100);
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(startupLooks()).toBe(n);
-    // Calls nobody monitors are looked for all the same.
-    expect(m.reattach).toHaveBeenLastCalledWith('test-key', { staleOnly: true });
+    expect(m.reattach).toHaveBeenCalledTimes(n);
   });
 });
