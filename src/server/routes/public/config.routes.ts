@@ -1,6 +1,7 @@
 // Public (bot-facing) configuration endpoints. No auth required.
-import { Router } from 'express';
-import { getSystemConfig } from '../../utils/sessionHelpers.js';
+import { Router, type RequestHandler } from 'express';
+import { getSystemConfig, peekCachedSystemConfig } from '../../utils/sessionHelpers.js';
+import { isSystemConfigUnavailable } from '../../utils/systemConfigFallback.js';
 import { getQuietHoursStatus } from '../../utils/quietHours.js';
 import { getAiModel, type VoicesConfig, type LanguagesConfig } from '../../db/index.js';
 import { DEFAULT_CRISIS_CONTACT } from '../../../shared/openingPrompt.js';
@@ -9,21 +10,48 @@ import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('configRoutes');
 
+/** How long the crisis contact waits for the config read. Longer than the
+ *  pool's own limit for getting a connection (3 s); it is there for a read on
+ *  a connection whose other end has gone, which nothing else cuts short. */
+const CRISIS_CONTACT_READ_MS = 4_000;
+
+/**
+ * The crisis contact, whatever the database does. The configured one when the
+ * config can be read; otherwise the configured one this process last read, at
+ * any age; otherwise the built-in default (the same one the server-side
+ * GPT-Live opening falls back to). Never throws and never answers empty.
+ */
+async function crisisContact(): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const config = await Promise.race([
+      getSystemConfig(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), CRISIS_CONTACT_READ_MS);
+      }),
+    ]);
+    if (config && !isSystemConfigUnavailable(config)) return config.crisis_contact || DEFAULT_CRISIS_CONTACT;
+    if (!config) log.error('The crisis contact could not be read in time; serving the last known one or the default');
+  } catch (err) {
+    log.error({ err }, 'Failed to read the crisis contact; serving the last known one or the default');
+  } finally {
+    clearTimeout(timer);
+  }
+  return peekCachedSystemConfig()?.crisis_contact || DEFAULT_CRISIS_CONTACT;
+}
+
+/** GET /api/config/crisis. Uses nothing from the session. */
+export const crisisContactHandler: RequestHandler = async (_req, res) => {
+  res.json(await crisisContact());
+};
+
 export default function configRoutes(): Router {
   const router = Router();
 
-  // GET /api/config/crisis - crisis contact info
-  router.get('/api/config/crisis', async (_req, res) => {
-    try {
-      const config = await getSystemConfig();
-      // Same default the server-side GPT-Live opening falls back to.
-      const crisisContact = config.crisis_contact || DEFAULT_CRISIS_CONTACT;
-      res.json(crisisContact);
-    } catch (err) {
-      log.error({ err }, 'Failed to fetch crisis contact');
-      res.status(500).json({ error: 'Failed to fetch crisis contact' });
-    }
-  });
+  // GET /api/config/crisis - crisis contact info. A request that needs no
+  // session is answered earlier (middleware/aheadOfSession.ts); this is the
+  // same handler for the rest (staff outside the US).
+  router.get('/api/config/crisis', crisisContactHandler);
 
   // GET /api/config/quiet-hours - overnight session-blocking window
   // (ai-therapist-152). The client pre-checks this on load so participants
