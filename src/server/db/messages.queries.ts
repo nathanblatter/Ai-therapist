@@ -170,7 +170,7 @@ export async function updateMessage(
              content_redacted = $2,
              embedding = NULL,
              metadata = (COALESCE(metadata, '{}'::jsonb) - 'redaction_error' - 'redaction_rejected'
-                         - 'redaction_passthrough') || $3::jsonb
+                         - 'redaction_passthrough' - 'redaction_prescreened') || $3::jsonb
          WHERE message_id = $4
          RETURNING *`,
         [newContent, redactedContent, JSON.stringify({ ...editMetadata, ...redactionMeta }), messageId],
