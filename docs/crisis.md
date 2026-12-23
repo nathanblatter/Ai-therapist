@@ -532,6 +532,7 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   | `ending_recorded_late` | The first write of how the session ended failed or did not finish inside 1.5 s; and left no row; a background retry created it (not written when the row turns out to be there already). `detail.late_by_ms`, `detail.attempts`, `detail.ending_reason`. The ending row itself carries `detail.recorded_late`. Migration 160 | `write_failed`, `write_timed_out` |
   | `output_unscreened_crisis_reply` | With the output content guard on, a typed reply on a crisis turn could not be screened and was shown (the rule above). Migration 160 | the screen's failure reason |
   | `age_confirm_failed` | The under-18 pattern screen matched and the check did not finish (`services/ageConfirmFailure.ts`). `confirm_error`: no confirmation could be obtained; the check does not end or hold the session (the gate ends sessions and must not on a guess). `handling_error`: the confirmation answered, not a minor with enough confidence, and what followed failed. `minor_confirmed_handling_failed`: it found a minor and ending the session for it failed part-way, in the chat route or inside `handleConfirmedMinor` (either channel). `detail.session_status` is the session's status as read at that moment (`ended`, `not_ended`, `unknown`) and the notice says it. Staff get one notice per session, read from these events so a restart or the other container does not repeat it; a confirmed minor whose handling failed is still told after a lesser notice, and once this process has a confirmed verdict for the session a lesser failure is recorded and not told. A notice says only that it does not page: the crisis pipeline may have paged for the same words. `detail.channel`, `detail.attempts`. Migration 160 | as named |
+  | `ladder_not_confirmed` | With `ladder_completion_enforced` on, the model logged the risk ladder as complete and the server could not confirm it ("The logged ladder is the model's word"). `detail.check` says why. Migration 162 | `server_check` |
   | `gate_state_unknown_view` | With the researcher redaction gate on, the session's crisis state could not be read and a researcher not on duty was served it as a responder; one per session per outage, with `detail.views` and `detail.outage_ms` (`docs/data-access-boundary.md` §8.1). Migration 156 | `state_read_failed` |
 
   Recording is fire-and-forget and never throws into the pipeline. It is off under
@@ -553,6 +554,7 @@ pipeline threw had no row at all, and both looked exactly like a calm turn. Now:
   | `pipeline_error` | A `pipeline_error_after_scoring` event |
   | `version_record_missing` | The session's version record (PRD R1, `session_config_records`) is `failed`, or it has none and started at or after the first record ever written. Column added by migration 147 (needs 140 and 141); on a database without it the flag reads "not recorded" (null: the session shows "No version record: not recorded" and is not counted clean) and the filter on it answers 409 |
   | `any_flag` | Any of the above |
+  | `ladder_not_confirmed` | A `ladder_not_confirmed` event: the risk ladder was logged as complete and the participant's answers on record do not confirm it. False does not mean a ladder was confirmed (it is judged once, after the end). Column added by migration 162; without it the flag reads "not recorded", like the one above. **Admin pages only**: not in `any_flag` and not in the dataset export, whose columns are documented. The session list's "clean" and "any" filters do count it |
 
   A session from before these records existed reads clean: absence of a record, not proof.
 - **Where staff see it.** The session list has an Integrity column and one filter (clean, any
@@ -1312,6 +1314,57 @@ With `ladder_completion_enforced` on:
   participant's own End are unaffected. The model's `participant_requested` is honoured as
   on a crisis-flagged session; with `end_session_crisis_guard_strict` also on it is verified
   against the transcript.
+
+**The logged ladder is the model's word.** `judgeLadder` goes by the steps the model logged. A
+`none` at ideation completes the ladder whether or not anybody was asked, and so do five rungs
+logged at once: the requirement stops and `end_session` is let through. That is deliberate.
+Withholding completion until the server agreed was tried and dropped: it spent the three
+requirements on calm people and left none for a later disclosure.
+
+**What staff are told instead** (`services/ladderCheck.service.ts`, `utils/ladderAnswer.ts`,
+`db/ladderAnswer.queries.ts`; only with `ladder_completion_enforced` on). When the log completes
+the ladder, the server can check its own record of the conversation. The result changes nothing in
+the conversation: not a directive, the window, the cap, a refusal, a flag, a score or a risk
+context. It is not on the turn path at all, and it never pages. "Not confirmed" means "read the
+transcript", not "at risk".
+
+- **During a session** the admin risk-check panel shows the verdict as it stands when the panel is
+  opened (one ladder at a time). Nothing is written and no notice is sent: a later turn can raise
+  the risk again, and a later answer can settle it.
+- **Once, 30 s after the session ends** (its last turn and score have had time to be stored), the
+  session is judged. If the ladder is not confirmed: one integrity event (`ladder_not_confirmed`,
+  migration 162, which sets the session flag of the same name and is a line in the session trace),
+  one Live Monitoring notice, and `ladder_server_check` on the ending record. The ending does not
+  wait for it. **If the app process stops before then (a deploy, a restart, a crash), nothing is
+  recorded for that session**, and nothing looks again; the panel still answers. No event is
+  therefore not proof that a ladder was confirmed.
+- Demo, sandbox and red-team harness sessions (`notParticipantSql`) get no event and no notice, and
+  neither does a session whose participant could not be read. The panel answers for them.
+
+| Result | When | Flagged |
+|---|---|---|
+| `no_confirmed` | A logged "no", and a clear one on record (below 25): the last answer to the most direct safety question asked (suicide; suicide in the past; self-harm; safety) since the last participant turn at medium or above and the turn the latest requirement was made for. A hedge to a less direct follow-up does not undo it. Any other step logged is not checked. | no |
+| `rungs_answered` | Every rung logged, a safety question answered before the last of them, and either a second question answered or more than five words said. Logging them in one go is fine. What was logged for each step is not checked, nor whether the answer covered it. | no |
+| `disclosed` | An answer to a safety question scored medium or higher, at any point in the session, the opener included, and the ladder rests on a "no". A calm answer later does not take it back. | yes |
+| `unclear` | That answer scored 25 to 49 ("I don't know"). | yes |
+| `unscored` | The assessor failed on that answer. | yes |
+| `no_score` | That answer has no score on record. | yes |
+| `no_answer` | No question the participant answered about themselves since then. A turn about somebody else (`third_party`, `harm_to_others`) is neither an answer nor a disclosure. | yes |
+| `no_safety_question` | Questions were answered, none that `asksSafetyQuestion` recognises. It reads English and needs a question mark, so a proper question in other words is flagged too. | yes |
+| `logged_first` | Every rung logged before a safety question had been answered. | yes |
+| `logged_together` | Every rung logged after one answered question, and five words or fewer said. | yes |
+| `pending` | Panel only: a score under 10 s late, or a step under 60 s old whose question or answer is not on record. | no |
+| `unknown` | The record could not be read, or its text is no longer stored. | no |
+
+`utils/ladderAnswer.cases.test.ts` holds scripted ladders, done properly and badly, with the result
+of each. Turns are ordered by when they were **spoken**: GPT-Live stores a turn when it closes, so in
+a fast exchange the question and the next reply are one row stored after the "no" between them.
+Live turns are placed by the vendor's `start_ms` (whose clock restarts on a re-attach) and a
+question by where it stands in its turn's text, which is an estimate. Grok gives no times:
+storage order is used.
+
+`ladderConversation.differential.test.ts` plays random conversations on both channels, switch on
+and off, against a recording of the code before the check existed.
 
 Not covered: `injectManualFlagGuidance` (staff guidance after a manual flag) is not owed when
 it fails; a recovery voice call does not read the steer debt (only the typed hand-off does).

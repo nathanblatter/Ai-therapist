@@ -16,6 +16,8 @@ vi.mock('../db/harnessState.queries.js', () => ({
   getLadderRequirementEvidence: m.getLadderRequirementEvidence,
   getLadderSteps: m.getLadderSteps,
 }));
+const recordDb = vi.hoisted(() => ({ getLadderRecord: vi.fn() }));
+vi.mock('../db/ladderAnswer.queries.js', () => recordDb);
 vi.mock('./owedSteers.service.js', () => ({ closeOwedSteersAtEnd: m.closeOwedSteersAtEnd }));
 vi.mock('../utils/adminBroadcast.js', () => ({
   broadcastAdminEventForSession: (...args: unknown[]) => {
@@ -189,5 +191,23 @@ describe('unknown is written as unknown, never left out', () => {
       ladder: 'unknown',
       safety_steers_never_injected: 'unknown',
     });
+  });
+});
+
+describe('a ladder logged as complete (ladder_completion_enforced)', () => {
+  it('the check of it is left for later: the ending neither waits for it nor says anything of it', async () => {
+    vi.useFakeTimers();
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, true);
+    m.getLadderRequirementEvidence.mockResolvedValue({ required: true, delivered: true });
+    m.getLadderSteps.mockResolvedValue([rung('ideation', 'none')]);
+    recordDb.getLadderRecord.mockReset().mockReturnValue(new Promise(() => undefined));
+    expect(await closeOutSafetyDebts('checked-later')).toEqual({
+      ladder: 'complete',
+      ladder_steps_logged: 1,
+      ladder_basis: 'clear_at_ideation',
+    });
+    expect(recordDb.getLadderRecord).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(recordDb.getLadderRecord).toHaveBeenCalledTimes(1);
   });
 });

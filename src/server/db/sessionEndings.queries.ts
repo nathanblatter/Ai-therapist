@@ -121,6 +121,19 @@ export async function upsertSessionEnding(input: UpsertSessionEndingInput): Prom
   return result.rows[0] ?? null;
 }
 
+/** Add to the detail of an ending that is already on record; what it says stays.
+ *  Nothing when the session has no ending row (or migration 144 is missing). */
+export async function addToSessionEnding(sessionId: string, detail: Record<string, string>): Promise<void> {
+  try {
+    await pool.query('UPDATE session_endings SET detail = $2::jsonb || detail WHERE session_id = $1', [
+      sessionId,
+      JSON.stringify(detail),
+    ]);
+  } catch (err) {
+    if (!isMissingEndingsTable(err)) throw err;
+  }
+}
+
 export async function getSessionEndingRow(sessionId: string): Promise<SessionEndingRow | null> {
   const result = await pool.query<SessionEndingRow>('SELECT * FROM session_endings WHERE session_id = $1', [sessionId]);
   return result.rows[0] ?? null;

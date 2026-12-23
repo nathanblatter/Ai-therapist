@@ -16,6 +16,7 @@
 // re-exported from the barrel for the routes.
 import { pool } from '../config/db.js';
 import {
+  ADMIN_ONLY_INTEGRITY_FLAGS,
   INTEGRITY_FLAGS,
   isOptionalIntegrityFlag,
   type IntegrityEventKind,
@@ -221,9 +222,16 @@ export async function getSessionIntegrityFlags(
  * request. A database without the view makes the query fail with 42P01 (and
  * one whose view lacks an optional flag's column, with 42703); the caller
  * reports that the filter is unavailable instead of ignoring it.
+ * "Clean" and "any" count the admin-only flags, which the view's any_flag
+ * leaves out; one whose column is not there yet is read as not raised, so both
+ * filters keep working.
  */
 export function integrityFilterSql(filter: IntegrityFilter, sessionIdSql: string): string {
-  const condition = filter === 'clean' ? 'NOT sif.any_flag' : filter === 'any' ? 'sif.any_flag' : `sif.${filter}`;
+  const any = [
+    'sif.any_flag',
+    ...ADMIN_ONLY_INTEGRITY_FLAGS.map((flag) => `COALESCE(${integrityColumnSql(flag, 'sif')}, false)`),
+  ].join(' OR ');
+  const condition = filter === 'clean' ? `NOT (${any})` : filter === 'any' ? `(${any})` : `sif.${filter}`;
   return `EXISTS (SELECT 1 FROM session_integrity_flags sif WHERE sif.session_id = ${sessionIdSql} AND ${condition})`;
 }
 

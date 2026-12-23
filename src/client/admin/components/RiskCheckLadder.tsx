@@ -15,6 +15,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { getJson } from '../../shared/http';
 import { ChevronDown, ChevronRight, CheckSquare } from 'react-feather';
 import { RawDerivedWithheldNote } from './RedactionWithheld';
+import { ladderCheckLine, type LadderCheck } from '../../../shared/ladderCheck';
 import type { RedactionWithheldMarker } from '../../../shared/researcherRedactionGate';
 
 export type RiskBand = 'none' | 'low' | 'moderate' | 'high' | 'imminent';
@@ -41,6 +42,9 @@ export interface Ladder {
   /** A separate reading beside `completed`: complete as code judges it. */
   ladder_complete_by_code?: boolean;
   ladder_owed_rungs?: string[];
+  /** Sent for a ladder logged as complete, while completion is enforced: does
+   *  the record of the conversation confirm it? */
+  server_check?: LadderCheck;
   started_at: string | null;
   last_step_at: string | null;
 }
@@ -128,6 +132,7 @@ function LadderReadings({ ladder }: { ladder: Ladder }) {
     <div className="text-xs text-gray-600 flex flex-wrap gap-x-4 gap-y-1">
       <span>{recorded}</span>
       {byCode && <span>{byCode}</span>}
+      {ladder.server_check && <span className="font-medium">{ladderCheckLine(ladder.server_check)}</span>}
     </div>
   );
 }
