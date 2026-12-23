@@ -929,7 +929,13 @@ cannot be read within 1.9 s of the close is **unknown and handled as running**, 
 reconnect goes ahead on its usual schedule (2, 4 and 6 s) and the failure path follows if it
 runs out. The status is then looked at again every 5 s for up to an hour, and an attach to a
 session that had in fact ended is closed without a page. A reconnect that could not make a
-socket counts as one of the three attempts. Another backend's call
+socket, or whose handshake is silent for 5 s, counts as one of the three attempts. When a
+reconnect made on an unknown or slow (0.5 s or more) status is refused with 404 or 410, the
+vendor does not know the call and nothing is left to monitor: the session's ending gets up to
+15 s to show before it is ended and paged as unmonitored. If the participant's browser asked
+this instance to end it (`noteEndRequested`), a 404 or 410 is that ending, and nobody is paged.
+Every other refusal ends and pages at once, as before. The mark that the old connection is gone
+is conditional, so a late one cannot undo the new connection's. Another backend's call
 (Grok) is answered by that backend: its proxy knows when the upstream closed and is not
 being re-dialled (`grokVoiceManager.callFinished`), so a Grok turn scored after that is
 recorded `not_applicable_call_closed` and is not stored as a debt.

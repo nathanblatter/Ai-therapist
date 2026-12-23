@@ -63,6 +63,7 @@ vi.mock('../../services/sessionEval.service.js', () => ({
 }));
 
 import sessionsRoutes from './sessions.routes.js';
+import { endRequested } from '../../services/sidebandCloseStatus.js';
 
 const SESSION_ID = 'live_end_1';
 
@@ -105,6 +106,19 @@ describe('POST /api/sessions/:sessionId/end', () => {
     expect(sidebandMocks.injectClosingNote.mock.invocationCallOrder[0]).toBeLessThan(
       sidebandMocks.disconnect.mock.invocationCallOrder[0],
     );
+  });
+
+  it('notes the request in memory before the database is asked, and only for a session this browser owns', async () => {
+    getSessionMock.mockRejectedValue(new Error('db down'));
+    await request(makeApp()).post('/api/sessions/someone_elses/end').expect(500);
+    expect(endRequested('someone_elses')).toBe(false);
+    let notedAtRead = false;
+    getSessionMock.mockImplementation(async () => {
+      notedAtRead = endRequested(SESSION_ID);
+      throw new Error('db down');
+    });
+    await request(makeApp()).post(`/api/sessions/${SESSION_ID}/end`).expect(500);
+    expect(notedAtRead).toBe(true);
   });
 
   it('still closes the session when the note could not be handled', async () => {

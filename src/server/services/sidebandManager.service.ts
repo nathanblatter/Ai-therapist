@@ -61,8 +61,14 @@ import {
   CLOSE_STATUS_MS,
   CLOSE_WRITES_MS,
   END_STATUS_MS,
+  endIsShown,
   endQuietlyIfOver,
+  endRequested,
+  markSidebandDisconnected,
+  OPEN_STEPS_MS,
   readStatusAtClose,
+  SIDEBAND_HANDSHAKE_MS,
+  STATUS_SLOW_MS,
   within,
 } from './sidebandCloseStatus.js';
 import {
@@ -367,7 +373,14 @@ export class SidebandManager {
     sessionId: string,
     liveSessionId: string,
     apiKey: string,
-    opts: { model: string; backendModel: string; delegationMode?: LiveDelegationMode; initialAttach?: boolean },
+    opts: {
+      model: string;
+      backendModel: string;
+      delegationMode?: LiveDelegationMode;
+      initialAttach?: boolean;
+      /** A reconnect made although the session may have been ending. */
+      statusUnsure?: boolean;
+    },
   ): Promise<WebSocket> {
     const initialAttach = opts.initialAttach === true;
     if (this.endedSessions.has(sessionId)) {
@@ -391,6 +404,7 @@ export class SidebandManager {
     }
 
     const ws = new WebSocket(wsUrl, {
+      handshakeTimeout: SIDEBAND_HANDSHAKE_MS,
       headers: {
         Authorization: `Bearer ${apiKey}`,
         ...(safetyIdentifier ? { 'OpenAI-Safety-Identifier': safetyIdentifier } : {}),
@@ -497,8 +511,19 @@ export class SidebandManager {
         if (!initialAttach) {
           // The vendor does not know this call: it has probably ended, and
           // nothing may record that it ran on unmonitored.
-          if (res.statusCode === 404 || res.statusCode === 410) this.noteCallStateUnknown(sessionId);
-          void this.failClosedOrRetry(sessionId, `attach rejected with HTTP ${res.statusCode}`);
+          const gone = res.statusCode === 404 || res.statusCode === 410;
+          if (gone) this.noteCallStateUnknown(sessionId);
+          const failClosed = () => this.failClosedOrRetry(sessionId, `attach rejected with HTTP ${res.statusCode}`);
+          if (gone && (opts.statusUnsure || endRequested(sessionId))) {
+            // There is no call left to monitor, so waiting for a slow ending
+            // to show costs none, and a page now could be about a session that
+            // ended normally.
+            void endIsShown(sessionId, () => this.endedSessions.has(sessionId))
+              .then((over) => (over ? this.disconnect(sessionId) : failClosed()))
+              .catch((err) => console.error('[Live] After the rejected attach:', err));
+          } else {
+            void failClosed();
+          }
         }
       });
     });
@@ -876,8 +901,21 @@ export class SidebandManager {
     // this session's own business again from here on.
     const opened = this.sessions.get(sessionId);
     if (opened) opened.initialAttach = false;
-    try {
-      await pool.query(
+    // What needs no database comes first. Every step after it stands alone:
+    // one that fails, or is still running when the time is up, holds back none
+    // of the others (it goes on in the background).
+    this.startKeepalive(sessionId);
+    this.noteSidebandGap(sessionId);
+    const until = Date.now() + OPEN_STEPS_MS;
+    const step = async (what: string, work: () => unknown): Promise<void> => {
+      try {
+        await within(Promise.resolve(work()), until - Date.now());
+      } catch (err) {
+        console.error(`[Live] After the sideband opened for ${sessionId.substring(0, 12)}..., ${what}:`, err);
+      }
+    };
+    await step('marking it connected', () =>
+      pool.query(
         `UPDATE therapy_sessions
             SET openai_live_session_id = $1,
                 sideband_connected = TRUE,
@@ -885,35 +923,31 @@ export class SidebandManager {
                 sideband_error = NULL
           WHERE session_id = $2`,
         [liveSessionId, sessionId],
-      );
-
-      if (global.io) {
-        void broadcastAdminEventForSession(
-          global.io,
-          'sideband:connected',
-          {
-            sessionId,
-            callId: liveSessionId,
-            channel: 'live',
-            connectedAt: new Date(),
-            delegationMode: opened?.delegationMode ?? 'responses',
-          },
+      ),
+    );
+    if (global.io) {
+      void broadcastAdminEventForSession(
+        global.io,
+        'sideband:connected',
+        {
           sessionId,
-        );
-      }
-
-      this.startKeepalive(sessionId);
-      await this.delegations.loadDelegationContext(sessionId);
-      this.delegations.coverRecoveryReconnectGap(sessionId);
-      this.noteSidebandGap(sessionId);
-      await this.delegations.armReconnectGapWatch(sessionId);
-      await this.schedulePhaseNudges(sessionId);
-      await this.scheduleRegrounding(sessionId);
-      this.deliverOwedSteersOnAttach(sessionId, opened?.openingAttach === true);
-      console.log(`[Live] Sideband established for ${sessionId.substring(0, 12)}...`);
-    } catch (err) {
-      console.error('[Live] handleOpen failed:', err);
+          callId: liveSessionId,
+          channel: 'live',
+          connectedAt: new Date(),
+          delegationMode: opened?.delegationMode ?? 'responses',
+        },
+        sessionId,
+      );
     }
+    await step('the delegation context', () => this.delegations.loadDelegationContext(sessionId));
+    await step('the recovery gap message', () => this.delegations.coverRecoveryReconnectGap(sessionId));
+    await step('the reconnect-gap watch', () => this.delegations.armReconnectGapWatch(sessionId));
+    await step('the phase nudges', () => this.schedulePhaseNudges(sessionId));
+    await step('re-grounding', () => this.scheduleRegrounding(sessionId));
+    // It closed again meanwhile: there is nothing to deliver to or beat for.
+    if (opened && this.sessions.get(sessionId) !== opened) return;
+    this.deliverOwedSteersOnAttach(sessionId, opened?.openingAttach === true);
+    console.log(`[Live] Sideband established for ${sessionId.substring(0, 12)}...`);
   }
 
   /**
@@ -1783,15 +1817,7 @@ export class SidebandManager {
     stopQuietCheckIn(sessionId);
     this.sessions.delete(sessionId);
 
-    await within(
-      pool.query(
-        `UPDATE therapy_sessions
-          SET sideband_connected = FALSE, sideband_disconnected_at = CURRENT_TIMESTAMP
-        WHERE session_id = $1`,
-        [sessionId],
-      ),
-      writesLeft(),
-    ).catch(() => {});
+    await within(markSidebandDisconnected(sessionId, closedAt), writesLeft()).catch(() => {});
 
     if (global.io) {
       void broadcastAdminEventForSession(
@@ -1822,6 +1848,7 @@ export class SidebandManager {
     const reconnect = async (attempts: number, since: number): Promise<void> => {
       const status = await readStatusAtClose(sessionId, since + CLOSE_STATUS_MS - Date.now());
       if (status === 'over' || this.endedSessions.has(sessionId)) return;
+      const statusUnsure = status === 'unknown' || Date.now() - since >= STATUS_SLOW_MS;
       if (status === 'unknown') {
         // Not known is not over: monitoring comes first. If it had ended, the
         // call is closed quietly once the status can be read.
@@ -1847,6 +1874,7 @@ export class SidebandManager {
             model: state.model,
             backendModel: state.backendModel,
             delegationMode: state.delegationMode,
+            statusUnsure,
           })
             .then(
               () => {
