@@ -12,7 +12,7 @@
 import { readFileSync } from 'node:fs';
 
 /** Returns a label for the run ("production wording" or the file name). */
-export function applyCandidateWording(responsesResource, file, redactionModel = 'gpt-5') {
+export function applyCandidateWording(responsesResource, file, redactionModel = 'gpt-6.2-sol') {
   if (!file) return 'production wording';
   const edits = JSON.parse(readFileSync(file, 'utf8'));
   if (!Array.isArray(edits) || edits.some((e) => typeof e.find !== 'string' || typeof e.replace !== 'string')) {
