@@ -64,9 +64,11 @@ import {
   endIsShown,
   endQuietlyIfOver,
   endRequested,
+  finishRequestedEnd,
   markSidebandDisconnected,
   OPEN_STEPS_MS,
   readStatusAtClose,
+  REJECT_BODY_MS,
   SIDEBAND_HANDSHAKE_MS,
   STATUS_SLOW_MS,
   within,
@@ -473,7 +475,13 @@ export class SidebandManager {
       res.on('data', (chunk: Buffer) => {
         body += chunk.toString();
       });
-      res.on('end', () => {
+      let handled = false;
+      const rejected = () => {
+        if (handled) return;
+        handled = true;
+        clearTimeout(limit);
+        // Given up, closed or replaced meanwhile: whoever did that owns it.
+        if (this.sessions.get(sessionId) !== state) return;
         const detail = `Live sideband upgrade rejected: HTTP ${res.statusCode} for ${liveSessionId} — ${body || '(empty body)'}`;
         noteVendorFailure('sideband', `http_${res.statusCode}`);
         console.error(`[Live] ${detail}`);
@@ -519,13 +527,22 @@ export class SidebandManager {
             // to show costs none, and a page now could be about a session that
             // ended normally.
             void endIsShown(sessionId, () => this.endedSessions.has(sessionId))
-              .then((over) => (over ? this.disconnect(sessionId) : failClosed()))
+              .then((over) => {
+                if (!over) return failClosed();
+                if (endRequested(sessionId)) finishRequestedEnd(sessionId);
+                return this.disconnect(sessionId);
+              })
               .catch((err) => console.error('[Live] After the rejected attach:', err));
           } else {
             void failClosed();
           }
         }
-      });
+      };
+      // The answer is known from the status line. Its body is only for the
+      // log, and may never end: whatever comes first, once.
+      const limit = setTimeout(rejected, REJECT_BODY_MS);
+      limit.unref?.();
+      for (const event of ['end', 'aborted', 'close', 'error']) res.on(event, rejected);
     });
 
     return ws;

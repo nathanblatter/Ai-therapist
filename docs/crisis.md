@@ -933,7 +933,8 @@ socket, or whose handshake is silent for 5 s, counts as one of the three attempt
 reconnect made on an unknown or slow (0.5 s or more) status is refused with 404 or 410, the
 vendor does not know the call and nothing is left to monitor: the session's ending gets up to
 15 s to show before it is ended and paged as unmonitored. If the participant's browser asked
-this instance to end it (`noteEndRequested`), a 404 or 410 is that ending, and nobody is paged.
+this instance to end it (`noteEndRequested`), a 404 or 410 is that ending, and nobody is paged;
+if the row still says active, it is ended as the request would have (`finishRequestedEnd`).
 Every other refusal ends and pages at once, as before. The mark that the old connection is gone
 is conditional, so a late one cannot undo the new connection's. Another backend's call
 (Grok) is answered by that backend: its proxy knows when the upstream closed and is not
@@ -1043,7 +1044,9 @@ a session nobody ends does not keep the pill degraded.
   (`unmonitored_end_failed`) and is tried again: the gap watch puts the gap back in the
   queue (`requeueEnforcement`, so ANY instance retries it; when that write fails too, this
   process keeps the retry until it lands or the ending works); the sideband's own callers
-  (attach rejected, reconnect exhausted) retry in their process, seven attempts. The
+  (attach rejected, reconnect exhausted) retry in their process, seven attempts. Attempts
+  that could not read the session's status do not count: they go on every 5 minutes for up to
+  2 hours (`STATUS_UNREADABLE_MAX_MS`) and page nobody until it reads as active. The
   backoff is 10 s doubling to 5 minutes, kept on the watch row, so every instance waits for
   it. This record is unconditional; the ending itself is still only behind
   `sideband_gap_enforcement` (the gap watch) or the existing sideband paths.

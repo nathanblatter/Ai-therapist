@@ -14,6 +14,7 @@ import { randomUUID } from 'crypto';
 import { opsMetricsMiddleware } from './services/opsMetrics.service.js';
 import { createAdapter as createPostgresAdapter } from '@socket.io/postgres-adapter';
 import { pool } from './config/db.js';
+import { guardUpgradeSockets } from './utils/upgradeSockets.js';
 import { releaseOnEnd } from './config/dbHeldClient.js';
 import { adminPageGuard } from './middleware/auth.js';
 import { errorHandler } from './middleware/errorHandler.js';
@@ -127,6 +128,8 @@ const app = express();
 app.set('trust proxy', 1);
 
 const httpServer = createServer(app);
+// Before any other upgrade listener is added.
+guardUpgradeSockets(httpServer);
 const io = new Server(httpServer, {
   cors: {
     // Same-origin requests never need CORS headers, so production defaults to

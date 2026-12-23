@@ -117,12 +117,21 @@ export const UNMONITORED_END_RETRY_BASE_MS = 10_000;
 export const UNMONITORED_END_RETRY_MAX_MS = 5 * 60 * 1000;
 /** The sideband's own callers give up after this many attempts (about 10 minutes). */
 export const UNMONITORED_END_MAX_ATTEMPTS = 7;
+/**
+ * An attempt that could not read whether the session is still active is not
+ * one of those: nothing was tried, and a call may be running unmonitored. This
+ * process goes on, at the backoff's longest interval, until the status can be
+ * read or this long has passed. Nobody is paged on a status that is not known.
+ */
+export const STATUS_UNREADABLE_MAX_MS = 2 * 60 * 60 * 1000;
+/** Retry loops (one timer each) at which none goes on past the attempt limit. */
+const LONG_LOOPS_MAX = 500;
 /** The CORRECTION page waits until the ending has been failing for this long. */
 export const CORRECTION_AFTER_MS = 60_000;
 /** One retry holds the attempt this long; another instance waits. */
 const ATTEMPT_LEASE_MS = 30_000;
 /** A loop that keeps finding another instance at it stops after this long. */
-const LOOP_MAX_MS = 30 * 60 * 1000;
+const LOOP_MAX_MS = STATUS_UNREADABLE_MAX_MS;
 /** Longest the page or the ending waits for the row. */
 const ROW_TIMEOUT_MS = 2_000;
 /** How often a page another instance is sending is looked at, and for how long. */
@@ -694,9 +703,12 @@ export interface EndingRetry {
   onEnded?: () => Promise<unknown>;
 }
 
+const loopsRunning = (): number => [...endings.values()].filter((m) => m.loop).length;
+
 /**
  * Try a failed ending again in this process, with the backoff, up to
- * UNMONITORED_END_MAX_ATTEMPTS (the failed one included). One loop per
+ * UNMONITORED_END_MAX_ATTEMPTS (the failed one included; attempts that could
+ * not read the status: STATUS_UNREADABLE_MAX_MS instead). One loop per
  * session. Before each attempt the watch row is asked: an instance that has
  * beaten for the call since then holds it, and the session is not ended.
  * Never throws.
@@ -707,7 +719,9 @@ export function retryEndingHere(retry: EndingRetry, firstInMs: number | null): v
   if (m.loop || firstInMs === null) return;
   m.loop = true;
   const loopStartedAt = Date.now();
+  /** Attempts that got as far as knowing the status (the failed one before the loop counts). */
   let made = 1;
+  let tries = 1;
   const schedule = (ms: number): void => {
     m.timer = setTimeout(() => void attempt(), ms);
     m.timer.unref?.();
@@ -743,14 +757,19 @@ export function retryEndingHere(retry: EndingRetry, firstInMs: number | null): v
         });
       }
       if (endings.get(sessionId) !== m) return;
-      made += 1;
+      tries += 1;
+      const unreadable = readUnmonitoredEndOutcome(outcome).failure === 'status_unreadable';
+      if (!unreadable) made += 1;
       const settled = await settleUnmonitoredEnd({
         sessionId,
         outcome,
         what: retry.what,
         detail: retry.detail,
         source: retry.source,
-        final: made >= UNMONITORED_END_MAX_ATTEMPTS,
+        final: unreadable
+          ? Date.now() - loopStartedAt + UNMONITORED_END_RETRY_MAX_MS > STATUS_UNREADABLE_MAX_MS ||
+            (tries >= UNMONITORED_END_MAX_ATTEMPTS && loopsRunning() > LONG_LOOPS_MAX)
+          : made >= UNMONITORED_END_MAX_ATTEMPTS,
       });
       if (settled.outcome.result === 'ended') await retry.onEnded?.();
       if (settled.outcome.result === 'failed' && settled.retryInMs !== null) schedule(settled.retryInMs);

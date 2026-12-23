@@ -356,6 +356,20 @@ describe('ending an unmonitored session', () => {
     expect(h.serverEndSession).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['active', 1],
+    ['ended', 0],
+  ] as const)('the status cannot be read for an hour, then reads %s: %i page', async (status, times) => {
+    say('fails');
+    await failClosed();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(h.sendCrisisAlert).not.toHaveBeenCalled();
+    say(status);
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+    expect(h.sendCrisisAlert).toHaveBeenCalledTimes(times);
+    expect(h.serverEndSession).toHaveBeenCalledTimes(times);
+  });
+
   it('an attempt that never got as far as the page is not a retry: the page of an earlier gap does not cover it', async () => {
     await pageUnmonitoredOnce(ID, 'an earlier gap');
     await vi.advanceTimersByTimeAsync(5 * 60_000);
@@ -488,7 +502,26 @@ describe('the vendor does not know the call on a reconnect (404, 410)', () => {
     await reject(sockets()[1], 404);
     say('active');
     await vi.advanceTimersByTimeAsync(20 * 60_000);
-    noPage();
+    expect(h.sendCrisisAlert).not.toHaveBeenCalled();
+  });
+
+  it('the end asked for here is put on the row once the database allows it, once, for the cause the browser named', async () => {
+    const ws = await call();
+    say('fails', 'fails');
+    noteEndRequested(ID, 'page_closed');
+    await drop(ws);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await reject(sockets()[1], 410);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(h.serverEndSession).not.toHaveBeenCalled();
+    say('active');
+    h.serverEndSession.mockRejectedValueOnce(new Error('update failed'));
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(h.serverEndSession.mock.calls).toEqual([
+      [ID, { endedBy: 'user', reason: 'page_closed' }],
+      [ID, { endedBy: 'user', reason: 'page_closed' }],
+    ]);
+    expect(h.sendCrisisAlert).not.toHaveBeenCalled();
   });
 
   it('nothing shows that it ended: ended and paged after the wait', async () => {
