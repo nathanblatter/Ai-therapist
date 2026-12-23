@@ -46,7 +46,7 @@ import {
   resolveLeadConversation,
   getLanguageName,
 } from '../../utils/sessionHelpers.js';
-import { isHandingOver } from '../../services/sidebandHandover.service.js';
+import { attachOrRefuse, beginVoiceStart, isHandingOver } from '../../services/sidebandHandover.service.js';
 import { recordSessionOwnership } from '../../utils/sessionOwnership.js';
 import { rememberSessionAccount } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart } from '../../utils/recentTurns.js';
@@ -175,14 +175,15 @@ export default function liveSessionRoutes(): Router {
     requireOutsideQuietHours,
     requireActiveStudyStatus,
     async (req, res) => {
+      let endStart: (() => void) | null = null;
       try {
         const sdpOffer = req.body?.sdp;
         if (typeof sdpOffer !== 'string' || !sdpOffer.trim()) {
           return res.status(400).json({ error: 'An SDP offer is required' });
         }
         // This container is stopping: a call that began now would have to be
-        // handed over at once. A crisis recovery is not turned away for that.
-        if (isHandingOver() && req.body?.recovery !== true) return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
+        // handed over at once.
+        if (isHandingOver()) return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
 
         // GPT-Live is the only voice backend, but ai_model remains admin-editable
         // and a typo there would otherwise be sent to OpenAI as a model id and
@@ -440,6 +441,9 @@ export default function liveSessionRoutes(): Router {
         // Without the timeout a stalled upstream held this request open for
         // the platform's default five minutes.
         let response: globalThis.Response;
+        // Again, now that everything before the vendor request is done.
+        endStart = beginVoiceStart();
+        if (!endStart) return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
         try {
           response = await fetch('https://api.openai.com/v1/live/sessions', {
             method: 'POST',
@@ -651,18 +655,25 @@ export default function liveSessionRoutes(): Router {
           ).catch((e: unknown) => log.error({ err: e }, 'Failed to record the disabled sideband'));
         } else {
           try {
-            await sidebandManager.connectAndWait(sessionId, liveSessionId, apiKey, {
-              model: aiModel,
-              backendModel,
-              // Must match the delegation block buildLiveSessionConfig sent:
-              // recovery runs client-delegated with no backend or tools.
-              delegationMode: isRecovery ? 'client' : 'responses',
-            });
+            // It fails too when this container was told to stop meanwhile and
+            // can no longer hand the call over.
+            await attachOrRefuse(sessionId, () =>
+              sidebandManager.connectAndWait(sessionId, liveSessionId, apiKey, {
+                model: aiModel,
+                backendModel,
+                // Must match the delegation block buildLiveSessionConfig sent:
+                // recovery runs client-delegated with no backend or tools.
+                delegationMode: isRecovery ? 'client' : 'responses',
+              }),
+            );
           } catch (err) {
             log.error(
               { err },
               `Sideband attach FAILED for ${sessionId} — refusing to start an unmonitored ` + 'voice session',
             );
+
+            // Attached, or still attaching: no reconnect to a call we end.
+            if (isHandingOver()) void sidebandManager.disconnect(sessionId, { graceMs: 0 }).catch(() => undefined);
 
             // Hang up the OpenAI side so the participant's browser cannot keep
             // talking to a session we are not watching, and so we stop paying
@@ -808,6 +819,8 @@ export default function liveSessionRoutes(): Router {
       } catch (error) {
         log.error({ err: error }, 'Session creation error');
         res.status(500).json({ error: 'Failed to create Live session' });
+      } finally {
+        endStart?.();
       }
     },
   );

@@ -49,6 +49,8 @@ const note = (text: string) => process.stderr.write(`${text}\n`);
 
 interface Container {
   process: ChildProcess;
+  /** Where it answers POST /api/live/session. */
+  port: number;
   /** Its way to the database, which can be cut for it alone. */
   database: { cut: () => void; restore: () => void };
 }
@@ -83,6 +85,23 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
     });
   });
   const vendor = createServer();
+  /** A call is created after this long, under the id the offer carries; and the calls that were asked for and hung up. */
+  const mint = { delayMs: 0, asked: [] as string[], hungUp: [] as string[] };
+  vendor.on('request', (req, res) => {
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      if (req.url!.endsWith('/hangup')) {
+        const id = decodeURIComponent(req.url!.split('/')[1]);
+        mint.hungUp.push(id);
+        for (const a of open(id)) a.ws.close();
+        return res.end('{}');
+      }
+      const id = (JSON.parse(body) as { transport: { sdp: string } }).transport.sdp;
+      mint.asked.push(id);
+      setTimeout(() => res.end(JSON.stringify({ session: { id }, transport: { sdp: 'answer' } })), mint.delayMs);
+    });
+  });
   const wss = new WebSocketServer({ noServer: true });
   vendor.on('upgrade', (req, socket, head) => {
     const call = decodeURIComponent(req.url!.split('/')[4]);
@@ -144,18 +163,20 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
         CRISIS_ALERT_PHONE: '+15555550100',
         CRISIS_SMS_AWS_REGION: '',
         CRISIS_SMS_ORIGINATION_IDENTITY: '',
+        OPENAI_API_KEY: 'stand-in',
         VENDOR_PORT: String((vendor.address() as AddressInfo).port),
       },
       stdio: ['ignore', logs, logs, 'ipc'],
     });
     processes.push(child);
-    await new Promise<void>((resolve, reject) => {
-      child.once('message', () => resolve());
+    const port = await new Promise<number>((resolve, reject) => {
+      child.once('message', (m) => resolve((m as { port: number }).port));
       child.once('exit', (code) => reject(new Error(`server process exited early (${code})`)));
     });
     await sleep(6_500);
     return {
       process: child,
+      port,
       database: {
         cut: () => {
           up = false;
@@ -320,6 +341,52 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
     expect(dials.filter((d) => d.call === gone)).toHaveLength(2);
     await neitherEndedNorPaged([...mine, gone]);
     await monitoredOnce(mine);
+  }, 60_000);
+
+  it('a start that is under way when the process is told to stop is handed over or refused, never held by nobody', async () => {
+    const [early, late] = await Promise.all([container(), container()]);
+    const user = String(await participant('starter'));
+    /** What a browser does; the vendor gives the call the id in the offer. */
+    const start = async (on: Container, name: string, body: object = {}) => {
+      const res = await fetch(`http://127.0.0.1:${on.port}/api/live/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-user': user },
+        body: JSON.stringify({ sdp: `${RUN}_${name}`, ...body }),
+      });
+      return { id: `${RUN}_${name}`, status: res.status };
+    };
+    const asked = (name: string) =>
+      vi.waitFor(() => expect(mint.asked).toContain(`${RUN}_${name}`), { timeout: 5_000 });
+    mint.delayMs = 1_500;
+    const inTime = start(early, 'intime_start');
+    await asked('intime_start');
+    mint.delayMs = 5_500;
+    const tooLate = start(late, 'late_start');
+    await asked('late_start');
+    early.process.kill('SIGTERM');
+    late.process.kill('SIGTERM');
+    await sleep(300);
+    // New ones, a crisis recovery included: the vendor is not even asked.
+    for (const [name, body] of [
+      ['new_start', {}],
+      ['recovery_start', { recovery: true }],
+    ] as const) {
+      expect(await start(late, name, body)).toMatchObject({ status: 503 });
+      expect(mint.asked).not.toContain(`${RUN}_${name}`);
+    }
+    const kept = await inTime;
+    expect(kept.status).toBe(201);
+    const refused = await tooLate;
+    expect(refused.status).toBe(503);
+    expect(mint.hungUp).toEqual([refused.id]);
+    expect(open(refused.id)).toHaveLength(0);
+    await vi.waitFor(() => expect([early.process.exitCode, late.process.exitCode]).toEqual([0, 0]), 10_000);
+    const status = await db.query('SELECT status FROM therapy_sessions WHERE session_id = $1', [refused.id]);
+    expect(status.rows).toEqual([{ status: 'ended' }]);
+    await sleep(2_500);
+    expect(open(refused.id)).toHaveLength(0);
+    await neitherEndedNorPaged([kept.id]);
+    await monitoredOnce([kept.id]);
   }, 60_000);
 
   describe('pages to the on-call when the process is told to stop', () => {

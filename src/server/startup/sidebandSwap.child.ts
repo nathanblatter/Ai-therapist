@@ -23,8 +23,13 @@ const realFetch = globalThis.fetch;
 // The one address that is let through is the test's own stand-in for the pager.
 const pager = `${process.env.IMESSAGE_API_URL}/`;
 if (!pager.startsWith('http://127.0.0.1:')) throw new Error('refusing a pager that is not the stand-in');
+const VENDOR = 'https://api.openai.com/v1/live/sessions';
 globalThis.fetch = (url, init) =>
-  String(url).startsWith(pager) ? realFetch(url, init) : Promise.reject(new Error('stand-in: no network'));
+  String(url).startsWith(VENDOR)
+    ? realFetch(`http://127.0.0.1:${vendorPort}${String(url).slice(VENDOR.length)}`, init)
+    : String(url).startsWith(pager)
+      ? realFetch(url, init)
+      : Promise.reject(new Error('stand-in: no network'));
 
 async function main(): Promise<void> {
   if (!process.send) throw new Error('run by sidebandSwap.live.test.ts only');
@@ -52,7 +57,23 @@ async function main(): Promise<void> {
       .connect(m.start, m.start, 'sk-test', { model: 'gpt-live-1.2', backendModel: 'm' })
       .catch((err: unknown) => console.error(err));
   });
-  process.send({ ready: true });
+  // The route a browser starts a call through, for a participant who has consented.
+  const express = (await import('express')).default;
+  const { getActiveConsent } = await import('../utils/consent.js');
+  const { default: liveSessionRoutes } = await import('../routes/public/liveSession.routes.js');
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    void getActiveConsent().then(({ version }) => {
+      const session = { consentAccepted: true, consentVersion: version, userId: Number(req.headers['x-user']) };
+      Object.assign(req, { session: { ...session, userRole: 'participant' } });
+      next();
+    }, next);
+  });
+  app.use(liveSessionRoutes());
+  const server = app.listen(0, '127.0.0.1', () => {
+    process.send?.({ port: (server.address() as net.AddressInfo).port });
+  });
 }
 
 main().catch((err: unknown) => {

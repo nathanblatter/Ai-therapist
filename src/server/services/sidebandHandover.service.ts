@@ -18,7 +18,7 @@ import { createLogger } from '../utils/logger.js';
 import { INSTANCE } from '../utils/instanceId.js';
 import { beatSidebandWatch, harnessStateKnownMissing } from '../db/harnessState.queries.js';
 import { isHandoverMark, readSidebandHolders, releaseSidebands } from '../db/sidebandHandover.queries.js';
-import { settleBackground } from '../utils/backgroundWork.js';
+import { settleBackground, trackTurn } from '../utils/backgroundWork.js';
 import { within } from './sidebandCloseStatus.js';
 
 const log = createLogger('sideband-handover');
@@ -35,10 +35,59 @@ const SETTLE_MS = 500;
 /** Another instance's beat this recent means it monitors the call (it beats every 10 s). */
 const BEATEN_MS = 15_000;
 
+const signal = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => (resolve = r));
+  return { promise, resolve };
+};
+
 let handingOver = false;
+/** Voice starts under way here: from just before the vendor is asked until the route has answered. */
+const starts = new Set<Promise<void>>();
+/** Calls whose watch row was seen to say that they are offered, or taken by another instance. */
+const onOffer = new Set<string>();
+/** Resolves when this instance has stopped offering calls: one that is new after that reaches nobody. */
+let offersEnd = signal();
+let offersEnded = false;
+const endOffers = () => {
+  offersEnded = true;
+  offersEnd.resolve();
+};
 
 /** This process is about to end: no voice call may start here. */
 export const isHandingOver = (): boolean => handingOver;
+
+/**
+ * Called immediately before the vendor is asked for a call. Null: this process
+ * is stopping, and the call must not be made. Otherwise the process goes on
+ * offering calls, within its limits, until the returned function is called.
+ */
+export function beginVoiceStart(): (() => void) | null {
+  if (handingOver) return null;
+  const { promise, resolve } = signal();
+  starts.add(promise);
+  trackTurn(promise);
+  return () => {
+    starts.delete(promise);
+    resolve();
+  };
+}
+
+/**
+ * Attach to a call that was just created. Resolves when it is monitored here
+ * and this process goes on running, or when another instance can take it.
+ * Throws when the attach fails, and when this process is stopping and can no
+ * longer hand the call over: the caller then ends the call.
+ */
+export async function attachOrRefuse(sessionId: string, attach: () => Promise<void>): Promise<void> {
+  if (!offersEnded) await Promise.race([attach(), offersEnd.promise]);
+  while (handingOver && !offersEnded && !onOffer.has(sessionId)) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  if (handingOver && !onOffer.has(sessionId)) {
+    throw new Error('this instance is stopping and nobody else can take the new call');
+  }
+}
 
 /** Exported for tests. Resolves when the process may end; never throws. */
 export async function handOverSidebands(): Promise<void> {
@@ -59,12 +108,13 @@ export async function handOverSidebands(): Promise<void> {
     const offered = new Set<string>();
     while (left(LISTEN_MS) > 0 && !harnessStateKnownMissing()) {
       const calls = sidebandManager.callsToHandOver();
-      if (calls.held.length === 0 && calls.lost.length === 0 && !calls.opening) break;
+      if (calls.held.length === 0 && calls.lost.length === 0 && !calls.opening && starts.size === 0) break;
       try {
         const rows = await within(readSidebandHolders(calls.held), left(LISTEN_MS));
         const taken = rows.filter(
           (r) => r.seen_by !== null && r.seen_by !== INSTANCE.slice(0, 80) && !isHandoverMark(r.seen_by),
         );
+        for (const r of rows) if (r.seen_by !== null && r.seen_by !== INSTANCE.slice(0, 80)) onOffer.add(r.session_id);
         for (const r of taken) if (r.age_ms < BEATEN_MS) letGo(r.session_id);
         const known = new Set(rows.map((r) => r.session_id));
         const waiting = calls.held.filter((id) => known.has(id) || !offered.has(id));
@@ -73,12 +123,13 @@ export async function handOverSidebands(): Promise<void> {
         if (first.length > 0) await within(beatSidebandWatch(first, INSTANCE), left(LISTEN_MS));
         await within(releaseSidebands(calls, INSTANCE, BEATEN_MS), left(LISTEN_MS));
         for (const id of calls.held) offered.add(id);
-        if (waiting.length === 0 && !calls.opening) break;
+        if (waiting.length === 0 && !calls.opening && starts.size === 0) break;
       } catch (err) {
         log.warn({ err }, 'could not offer the voice calls of this instance; it is tried again');
       }
       await new Promise((resolve) => setTimeout(resolve, Math.min(POLL_MS, left(LISTEN_MS))));
     }
+    endOffers();
     const rest = sidebandManager.callsToHandOver().held;
     if (rest.length > 0) log.warn({ calls: rest.length }, 'nobody has taken these voice calls yet; they stay on offer');
     for (const id of rest) letGo(id);
@@ -98,6 +149,7 @@ export async function handOverSidebands(): Promise<void> {
     await within(settled, left(EXIT_MS)).catch(() => undefined);
   } catch (err) {
     log.error({ err }, 'handing over the voice calls failed');
+    endOffers();
   }
 }
 
@@ -116,4 +168,8 @@ export function installSidebandHandover(): void {
 /** For tests. */
 export const _resetSidebandHandoverForTests = (): void => {
   handingOver = false;
+  offersEnded = false;
+  offersEnd = signal();
+  starts.clear();
+  onOffer.clear();
 };

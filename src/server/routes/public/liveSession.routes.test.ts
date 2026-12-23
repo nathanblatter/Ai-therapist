@@ -32,8 +32,16 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../db/index.js', () => dbMocks);
-const stopping = vi.hoisted(() => vi.fn(() => false));
-vi.mock('../../services/sidebandHandover.service.js', () => ({ isHandingOver: stopping }));
+const handover = vi.hoisted(() => ({
+  stopping: vi.fn(() => false),
+  begin: vi.fn((): (() => void) | null => () => undefined),
+  attach: vi.fn((_id: string, attach: () => Promise<void>) => attach()),
+}));
+vi.mock('../../services/sidebandHandover.service.js', () => ({
+  isHandingOver: handover.stopping,
+  beginVoiceStart: handover.begin,
+  attachOrRefuse: handover.attach,
+}));
 vi.mock('../../config/secrets.js', () => ({ getOpenAIKey: async () => 'test-key' }));
 vi.mock('../../utils/sessionHelpers.js', () => ({
   checkSessionLimits: async () => ({ allowed: true, limits: null }),
@@ -85,7 +93,11 @@ vi.mock('../../utils/liveSessionConfig.js', async (importOriginal) => ({
   isLiveModel: () => true,
 }));
 vi.mock('../../services/sidebandManager.service.js', () => ({
-  sidebandManager: { connectAndWait: mocks.connectAndWait, tryInject: vi.fn(), disconnect: vi.fn() },
+  sidebandManager: {
+    connectAndWait: mocks.connectAndWait,
+    tryInject: vi.fn(),
+    disconnect: vi.fn(async () => undefined),
+  },
 }));
 vi.mock('../../services/toolRegistry.service.js', () => ({
   toolRegistry: { getEnabledToolDefinitions: async () => [] },
@@ -282,16 +294,51 @@ describe('POST /api/live/session sideband delegation mode', () => {
     expect(mocks.connectAndWait.mock.calls[0][3]).toMatchObject({ delegationMode: 'responses' });
   });
 
-  it('a container that is stopping starts no ordinary call, but does start a crisis recovery', async () => {
-    mocks.upstreamFetch.mockResolvedValue(healthy());
-    stopping.mockReturnValue(true);
-    try {
-      await start().expect(503);
+  describe('a container that is told to stop', () => {
+    const ended = vi.fn();
+    beforeEach(() => {
+      ended.mockReset();
+      handover.begin.mockReturnValue(ended);
+    });
+    afterEach(() => {
+      handover.stopping.mockReturnValue(false);
+      handover.begin.mockReturnValue(() => undefined);
+      handover.attach.mockImplementation((_id, attach) => attach());
+    });
+
+    it('starts no call, a crisis recovery included', async () => {
+      handover.stopping.mockReturnValue(true);
+      await start().expect(503, PROVIDER_UNAVAILABLE_BODY);
+      const recovery = { sdp: 'v=0 offer', recovery: true };
+      await request(makeApp()).post('/api/live/session').send(recovery).expect(503, PROVIDER_UNAVAILABLE_BODY);
       expect(mocks.upstreamFetch).not.toHaveBeenCalled();
-      await request(makeApp()).post('/api/live/session').send({ sdp: 'v=0 offer', recovery: true }).expect(201);
-    } finally {
-      stopping.mockReturnValue(false);
-    }
+    });
+
+    it('told so after the first look: the vendor is not asked', async () => {
+      handover.begin.mockReturnValue(null);
+      await start().expect(503, PROVIDER_UNAVAILABLE_BODY);
+      expect(mocks.upstreamFetch).not.toHaveBeenCalled();
+    });
+
+    it('told so while the vendor creates the call, and nobody can take it: the call is ended', async () => {
+      mocks.upstreamFetch.mockImplementation(async () => {
+        handover.stopping.mockReturnValue(true);
+        return healthy();
+      });
+      handover.attach.mockRejectedValue(new Error('stopping'));
+      await start().expect(503);
+      expect(String(mocks.upstreamFetch.mock.calls.at(-1)?.[0])).toMatch(/sess_live_2\/hangup$/);
+      expect(dbMocks.updateSessionStatus).toHaveBeenCalledWith('sess_live_2', 'ended', 'system');
+      expect(ended).toHaveBeenCalledOnce();
+    });
+
+    it('a start is over for the handover when it has been answered, however it went', async () => {
+      mocks.upstreamFetch.mockResolvedValue(healthy());
+      await start().expect(201);
+      mocks.upstreamFetch.mockResolvedValue(upstream(500, 'no'));
+      await start();
+      expect(ended).toHaveBeenCalledTimes(2);
+    });
   });
 
   it('attaches a recovery session as client-delegated', async () => {
