@@ -254,6 +254,7 @@ export const STAFF_EVENT_CLASSES: Readonly<Record<string, StaffEventClass>> = {
   'system:redaction-restored': NONE,
   'system:risk-assessment-degraded': NONE,
   'system:risk-assessment-restored': NONE,
+  'system:routine-checks': NONE,
 };
 
 /**

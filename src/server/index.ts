@@ -104,6 +104,8 @@ import {
   refuseUntilSwitchesRead,
 } from './middleware/switchReadinessGate.js';
 import { restrictParticipantsToUs } from './middleware/ipFilter.js';
+import { aheadOfSession } from './middleware/aheadOfSession.js';
+import { staticFiles } from './middleware/staticFiles.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
 import { bootSafetySwitches } from './utils/safetySwitches.js';
 import { startCardDeliverySweep } from './services/crisisCardDelivery.service.js';
@@ -352,6 +354,12 @@ const sessionMiddleware = session({
     sameSite: 'lax', // Prevent CSRF while allowing navigation
   },
 });
+
+// The built assets, the tutorial and the crisis contact need no session, so
+// they are answered before the session middleware reads the database
+// (middleware/aheadOfSession.ts). In development Vite serves the files.
+const builtFiles = process.env.NODE_ENV === 'production' ? staticFiles(path.resolve(__dirname, '../..')) : null;
+app.use(aheadOfSession(builtFiles));
 app.use(sessionMiddleware);
 
 // IP-based geolocation filtering
@@ -630,38 +638,8 @@ function applyDemoBranding(html: string): string {
 async function startProdServer() {
   log.info('Starting in production mode...');
 
-  // Cache policy: hashed build assets are content-addressed, so cache them
-  // forever (immutable); HTML must never be cached or browsers keep loading a
-  // stale bundle after a deploy.
-  const staticCache = (res: express.Response, filePath: string) => {
-    if (filePath.endsWith('.html')) {
-      res.setHeader('Cache-Control', 'no-store, must-revalidate');
-    } else if (/[.-][A-Za-z0-9_-]{8,}\.(js|css|woff2?|png|svg|jpe?g|gif|ico)$/.test(filePath)) {
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    } else {
-      res.setHeader('Cache-Control', 'no-cache');
-    }
-  };
-
-  // Serve static files from the client build directory. index: false — the
-  // raw index.html must never be served directly, or requests to / bypass the
-  // SSR catch-all (and its applyDemoBranding pass) entirely.
-  app.use(express.static(path.resolve(__dirname, '../../dist/client'), { index: false, setHeaders: staticCache }));
-
-  // Serve admin static assets (CSS, JS) - admin assets are prefixed with "admin-" so no conflicts
-  app.use(
-    '/assets',
-    express.static(path.resolve(__dirname, '../../dist/admin-client/assets'), { setHeaders: staticCache }),
-  );
-
-  // Participant app tutorial (onboarding material): a self-contained static
-  // page + narrated video at /tutorial. Public by design — participants need
-  // it before/without logging in, and it contains no sensitive data. Serving
-  // index.html here is fine (it is not the SPA shell; gotcha #6 concerns /).
-  app.use(
-    '/tutorial',
-    express.static(path.resolve(__dirname, '../../public/tutorial'), { index: 'index.html', setHeaders: staticCache }),
-  );
+  // Whatever was not served ahead of the session middleware above.
+  if (builtFiles) app.use(builtFiles);
 
   // Only the main app is SSR'd; admin is a plain SPA.
   // @ts-ignore – this module is generated at build time and not available during type-check

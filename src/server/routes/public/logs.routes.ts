@@ -132,7 +132,10 @@ export default function logsRoutes(): Router {
           recordSessionOwnership(req, sessionId);
           // Created for this requester: its account is known from here on
           // (the crisis pipeline's demo check needs no read, ai-therapist-369).
-          rememberSessionAccount(sessionId, req.session?.userRole);
+          rememberSessionAccount(sessionId, req.session?.userRole, {
+            sandbox: req.session?.isSandbox === true,
+            username: req.session?.username,
+          });
           // Started here: this process's copy of its turns is complete
           // (ai-therapist-373).
           rememberSessionStart(sessionId, null, userId);
