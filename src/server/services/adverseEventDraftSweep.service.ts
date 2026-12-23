@@ -8,24 +8,37 @@
 // unique index on crisis_event_id then allows one report per flag however many
 // attempts there are, a slow first one included.
 //
-// BEHIND system_config.adverse_event_draft_retry, OFF without the row:
-//   {"enabled": true}                       flags raised after the row was saved
+// BEHIND system_config.adverse_event_draft_retry, OFF without the row
+// (utils/aeDraftRetryConfig.ts):
+//   {"enabled": true}                        flags raised after the row was saved
 //   {"enabled": true, "since": "<ISO time>"} flags raised from then on
-// so no earlier session is drafted unless somebody writes the earlier date.
+// so no earlier session is drafted unless somebody writes the earlier time. A
+// value it cannot read is off, and the health strip says so.
 //
 // One draft at a time, one app instance at a time (an advisory lock). Never
-// pages. A draft still missing after NOTICE_AFTER_MS becomes one work-queue
-// item per organization, not one per session or per pass.
+// pages. A draft that was tried, failed and is over NOTICE_AFTER_MS old is
+// named on one work-queue item per organization, and the organization's
+// researchers get one live notice (at most hourly).
 import {
   getAeDraftRetryConfig,
   getIrbStudyOrgId,
   getMissingCrisisDrafts,
   incidentHasCrisisAdverseEvent,
+  listWorkItemsBySourcePrefix,
+  refreshOpenWorkItem,
+  expireWorkItem,
   type MissingCrisisDraft,
 } from '../db/index.js';
 import { withSessionJudgeClaim } from '../db/sessionJudge.queries.js';
-import { beginSweepTick, sweepStarted } from '../utils/sweepLiveness.js';
+import { beginSweepTick, setSweepConfigProblem, sweepStarted } from '../utils/sweepLiveness.js';
 import { createLogger } from '../utils/logger.js';
+import { readAeDraftRetry } from '../utils/aeDraftRetryConfig.js';
+import { broadcastAdminEventForOrg } from '../utils/adminBroadcast.js';
+import {
+  AE_DRAFTS_MISSING_EVENT,
+  aeDraftsMissingTitle,
+  type AeDraftsMissingPayload,
+} from '../../shared/aeDraftsMissing.js';
 import { draftAdverseEventFromCrisis } from './adverseEvent.service.js';
 import { enqueueWorkItem } from './workQueue.service.js';
 
@@ -40,23 +53,14 @@ export const AE_DRAFT_GRACE_MS = 5 * 60_000;
 export const AE_DRAFT_NOTICE_AFTER_MS = 30 * 60_000;
 /** A draft that staff have been told about is tried again this often. */
 export const AE_DRAFT_OVERDUE_RETRY_MS = 60 * 60_000;
+/** An organization's researchers get at most one live notice in this time. */
+export const AE_DRAFT_NOTICE_EVERY_MS = 60 * 60_000;
 export const AE_DRAFTS_PER_PASS = 5;
 const EXCERPT_TIMEOUT_MS = 60_000;
 const LIST_LIMIT = 200;
 
-export const AE_DRAFT_MISSING_TITLE = 'Adverse event draft missing after a high-risk flag';
-
-/** The first flag time the check covers, or null when it is off. */
-export function aeDraftRetryStart(row: { value: unknown; updatedAt: Date | null } | null): Date | null {
-  const value = row?.value as { enabled?: unknown; since?: unknown } | null | undefined;
-  if (!value || typeof value !== 'object' || value.enabled !== true) return null;
-  if (value.since !== undefined) {
-    const since = typeof value.since === 'string' ? new Date(value.since) : null;
-    if (since && !Number.isNaN(since.getTime())) return since;
-    log.warn('adverse_event_draft_retry.since is not a time; starting from when the row was saved');
-  }
-  return row?.updatedAt ?? null;
-}
+const ITEM = { itemType: 'adverse_event', sourceTable: 'adverse_event_reports' } as const;
+const ITEM_PREFIX = 'missing_drafts:';
 
 /** Flags owed a draft. A disclosure in a recovery session is not, when its
  *  incident already had a report (the rule of the first attempt). */
@@ -76,10 +80,14 @@ const overdue = (flag: MissingCrisisDraft): boolean => Date.now() - flag.flagged
 
 /** When this process last tried an overdue draft, by crisis event. */
 const lastTried = new Map<number, number>();
+/** Drafts this process tried that did not result in a report. */
+const triedAndFailed = new Set<number>();
 
 async function draftMissing(since: Date): Promise<number> {
   const missing = await listMissing(since);
-  for (const id of lastTried.keys()) if (!missing.some((flag) => flag.eventId === id)) lastTried.delete(id);
+  const stillOwed = new Set(missing.map((flag) => flag.eventId));
+  for (const id of lastTried.keys()) if (!stillOwed.has(id)) lastTried.delete(id);
+  for (const id of triedAndFailed) if (!stillOwed.has(id)) triedAndFailed.delete(id);
   const due = missing
     .filter((flag) => Date.now() - (lastTried.get(flag.eventId) ?? -Infinity) >= AE_DRAFT_OVERDUE_RETRY_MS)
     .slice(0, AE_DRAFTS_PER_PASS);
@@ -91,41 +99,99 @@ async function draftMissing(since: Date): Promise<number> {
     if (overdue(flag)) lastTried.set(flag.eventId, Date.now());
     const reportId = await draftAdverseEventFromCrisis(flag.sessionId, {
       crisisEventId: flag.eventId,
-      excerptTimeoutMs: EXCERPT_TIMEOUT_MS,
-      allowMissingExcerpt: overdue(flag),
+      late: { excerptTimeoutMs: EXCERPT_TIMEOUT_MS, allowMissingExcerpt: overdue(flag) },
     });
     if (reportId !== null) drafted += 1;
+    else triedAndFailed.add(flag.eventId);
   }
   if (drafted > 0) log.warn({ drafted }, 'drafted adverse-event reports that were missing');
 
-  const late = (due.length > 0 ? await listMissing(since) : missing).filter(overdue);
-  if (late.length > 0) await tellStaff(late);
+  await tellStaff(due.length > 0 ? await listMissing(since) : missing);
   return drafted;
 }
 
-/** One open item per organization. A person who closes it is told again only
- *  about a draft that became overdue after that. */
-async function tellStaff(late: MissingCrisisDraft[]): Promise<void> {
+interface ItemDetail {
+  missing: number;
+  crisis_event_ids: number[];
+  session_ids: string[];
+  /** The drafts the live notices so far were about, and when the last went out. */
+  notified_event_ids: number[];
+  notified_at: string | null;
+}
+
+function readDetail(detail: unknown): ItemDetail {
+  const d = (detail ?? {}) as Partial<ItemDetail>;
+  return {
+    missing: d.missing ?? 0,
+    crisis_event_ids: d.crisis_event_ids ?? [],
+    session_ids: d.session_ids ?? [],
+    notified_event_ids: d.notified_event_ids ?? [],
+    notified_at: d.notified_at ?? null,
+  };
+}
+
+/**
+ * Bring each organization's one item up to date with the drafts still missing.
+ * A draft is put on it once it was tried, failed and is overdue, and leaves it
+ * when its report exists; an item with none left expires. An item a person
+ * closed is opened again only for a draft it did not name.
+ */
+async function tellStaff(missing: MissingCrisisDraft[]): Promise<void> {
+  const items = await listWorkItemsBySourcePrefix(ITEM.itemType, ITEM.sourceTable, ITEM_PREFIX);
+  if (missing.length === 0 && items.length === 0) return;
   const studyOrg = await getIrbStudyOrgId();
-  const byOrg = new Map<number, MissingCrisisDraft[]>();
-  for (const flag of late) {
-    const org = flag.organizationId ?? studyOrg;
-    if (org !== null) byOrg.set(org, [...(byOrg.get(org) ?? []), flag]);
+  const orgOf = (flag: MissingCrisisDraft): number | null => flag.organizationId ?? studyOrg;
+  const orgs = new Set<number>(items.map((item) => item.org_id));
+  for (const flag of missing) {
+    const org = orgOf(flag);
+    if (org !== null) orgs.add(org);
   }
-  for (const [orgId, flags] of byOrg) {
-    const newest = Math.max(...flags.map((flag) => flag.flaggedAt.getTime()));
-    const told = await enqueueWorkItem({
-      itemType: 'adverse_event',
-      severity: 'warning',
-      title: AE_DRAFT_MISSING_TITLE,
-      detail: { missing: flags.length, session_ids: [...new Set(flags.map((flag) => flag.sessionId))].slice(0, 20) },
-      sourceTable: 'adverse_event_reports',
-      sourceId: `missing_drafts:${orgId}`,
-      orgId,
-      reopen: true,
-      reopenIfClosedBefore: new Date(newest + AE_DRAFT_NOTICE_AFTER_MS),
-    });
-    if (told) log.error({ orgId, crisisEventIds: flags.map((f) => f.eventId) }, 'adverse-event drafts still missing');
+
+  for (const orgId of orgs) {
+    const item = items.find((i) => i.org_id === orgId);
+    const before = readDetail(item?.detail);
+    const open = item?.status === 'open' || item?.status === 'acked';
+    const named = new Set(item?.status === 'expired' ? [] : before.crisis_event_ids);
+    const flags = missing.filter(
+      (flag) =>
+        orgOf(flag) === orgId && (named.has(flag.eventId) || (triedAndFailed.has(flag.eventId) && overdue(flag))),
+    );
+    const ids = flags.map((flag) => flag.eventId);
+    const added = ids.filter((id) => !named.has(id));
+    if (item && open && ids.length === 0) {
+      await expireWorkItem(item.item_id);
+      continue;
+    }
+    if (!open && added.length === 0) continue;
+
+    const notify =
+      ids.some((id) => !before.notified_event_ids.includes(id)) &&
+      (before.notified_at === null || Date.now() - Date.parse(before.notified_at) >= AE_DRAFT_NOTICE_EVERY_MS);
+    if (open && !notify && added.length === 0 && ids.length === named.size) continue;
+
+    const at = new Date().toISOString();
+    const write = {
+      ...ITEM,
+      sourceId: `${ITEM_PREFIX}${orgId}`,
+      title: aeDraftsMissingTitle(ids.length),
+      detail: {
+        missing: ids.length,
+        crisis_event_ids: ids,
+        session_ids: [...new Set(flags.map((flag) => flag.sessionId))].slice(0, 20),
+        notified_event_ids: notify ? ids : before.notified_event_ids,
+        notified_at: notify ? at : before.notified_at,
+      } satisfies ItemDetail,
+    };
+    const saved = open
+      ? await refreshOpenWorkItem(write)
+      : await enqueueWorkItem({ ...write, severity: 'warning', orgId, reopen: true });
+    // Not saved (closed meanwhile, or a failure already logged): next pass.
+    if (!saved || !notify) continue;
+    log.error({ orgId, crisisEventIds: ids }, 'adverse-event drafts still missing');
+    if (global.io) {
+      const payload: AeDraftsMissingPayload = { missing: ids.length, at };
+      await broadcastAdminEventForOrg(global.io, AE_DRAFTS_MISSING_EVENT, payload, orgId);
+    }
   }
 }
 
@@ -133,8 +199,14 @@ async function tellStaff(late: MissingCrisisDraft[]): Promise<void> {
 export async function sweepMissingAdverseEventDrafts(): Promise<number> {
   const tick = beginSweepTick('adverse_event_draft_sweep');
   try {
-    const since = aeDraftRetryStart(await getAeDraftRetryConfig());
-    if (!since) return 0;
+    const config = readAeDraftRetry(await getAeDraftRetryConfig());
+    const future = config.state === 'on' && config.since.getTime() > Date.now();
+    setSweepConfigProblem(
+      'adverse_event_draft_sweep',
+      config.state === 'invalid' ? 'config_invalid' : future ? 'starts_in_future' : null,
+    );
+    if (config.state !== 'on' || future) return 0;
+    const { since } = config;
     const claim = await withSessionJudgeClaim('adverse_event_reports', 'draft_sweep', '1', () => draftMissing(since));
     return claim.acquired ? claim.result : 0;
   } catch (err) {
@@ -169,4 +241,5 @@ export function _resetAdverseEventDraftSweepForTests(): void {
   timer = null;
   running = false;
   lastTried.clear();
+  triedAndFailed.clear();
 }

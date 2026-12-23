@@ -3,6 +3,7 @@ import { pool } from '../config/db.js';
 import { notUnverifiedSpeechSql } from './unverifiedSpeech.js';
 import { ownerOrgScopeSql } from './organizations.queries.js';
 import { CRISIS_EVENT_ADJUDICATIONS_SQL } from './crisisAdjudications.queries.js';
+import { leakCheckFlaggedSql, leakCheckNeedsReviewSql } from './leakCheckSql.js';
 import { getIncidentChainSessionIds, INCIDENT_CHAIN_BACKSTOP_MS } from './paging.queries.js';
 
 /** Anything that can run a parameterized query (the pool, or a transaction's
@@ -134,22 +135,62 @@ export const BOOKKEEPING_MESSAGE_TYPES = [
  * vendor produced from a muted microphone) is left out: nobody said it, so it
  * must not be read as context for what the participant says next.
  */
-export async function getRecentSessionMessages(
-  sessionId: string,
-  limit = 10,
-  /** Only messages up to this moment (a late adverse-event draft quotes what led to the flag, not what came after).
-   *  To the end of its millisecond: a Date read from the database has lost the microseconds. */
-  upTo: Date | null = null,
-): Promise<RecentSessionMessage[]> {
+export async function getRecentSessionMessages(sessionId: string, limit = 10): Promise<RecentSessionMessage[]> {
   const result = await pool.query<RecentSessionMessage>(
     `SELECT * FROM messages
      WHERE session_id = $1
        AND role IN ('user', 'assistant')
        AND message_type <> ALL($3::text[])
-       AND ${notUnverifiedSpeechSql()}${upTo ? "\n       AND created_at < $4::timestamptz + interval '1 millisecond'" : ''}
+       AND ${notUnverifiedSpeechSql()}
      ORDER BY created_at DESC
      LIMIT $2`,
-    [sessionId, limit, BOOKKEEPING_MESSAGE_TYPES, ...(upTo ? [upTo] : [])],
+    [sessionId, limit, BOOKKEEPING_MESSAGE_TYPES],
+  );
+  return result.rows.reverse();
+}
+
+export interface AeExcerptMessage {
+  role: string;
+  content: string | null;
+  content_redacted: string | null;
+  /** Set when the leak check flagged the redacted text, or could not run on
+   *  it, and nobody has reviewed it: it may still name somebody. */
+  hold: 'leak_flagged' | 'leak_check_errored' | null;
+}
+
+/**
+ * The messages an adverse-event excerpt is made of: the same window as
+ * getRecentSessionMessages, with the leak check's verdict on each.
+ *
+ * `upTo` is for a draft made late: the window then ends at the flag. At the
+ * flag's own message when it has one, by message id, because created_at can be
+ * the browser's clock (POST /logs/batch). Otherwise at the flag's time, to the
+ * end of its millisecond (a Date has lost the microseconds).
+ */
+export async function getAeExcerptMessages(
+  sessionId: string,
+  limit: number,
+  upTo?: { at: Date; messageId: number | null },
+): Promise<AeExcerptMessage[]> {
+  const byMessage = upTo !== undefined && upTo.messageId !== null;
+  const bound = !upTo
+    ? ''
+    : byMessage
+      ? 'AND message_id <= $4::bigint'
+      : "AND created_at < $4::timestamptz + interval '1 millisecond'";
+  const result = await pool.query<AeExcerptMessage>(
+    `SELECT role, content, content_redacted,
+            CASE WHEN NOT ${leakCheckNeedsReviewSql()} THEN NULL
+                 WHEN ${leakCheckFlaggedSql()} THEN 'leak_flagged'
+                 ELSE 'leak_check_errored' END AS hold
+       FROM messages
+      WHERE session_id = $1
+        AND role IN ('user', 'assistant')
+        AND message_type <> ALL($3::text[])
+        AND ${notUnverifiedSpeechSql()} ${bound}
+      ORDER BY ${byMessage ? 'message_id' : 'created_at'} DESC
+      LIMIT $2`,
+    [sessionId, limit, BOOKKEEPING_MESSAGE_TYPES, ...(upTo ? [byMessage ? upTo.messageId : upTo.at] : [])],
   );
   return result.rows.reverse();
 }

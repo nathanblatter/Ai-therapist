@@ -2794,9 +2794,10 @@ export async function handleHighTurnWithoutReflag(
     started.push(
       import('./adverseEvent.service.js')
         .then((m) =>
-          risk.subject
-            ? m.draftAdverseEventFromCrisis(turn.sessionId, { subject: risk.subject })
-            : m.draftAdverseEventFromCrisis(turn.sessionId),
+          m.draftAdverseEventFromCrisis(turn.sessionId, {
+            ...(recorded.eventId !== null ? { crisisEventId: recorded.eventId } : {}),
+            ...(risk.subject ? { subject: risk.subject } : {}),
+          }),
         )
         .catch((err) => console.error('AE auto-draft failed:', err)),
     );

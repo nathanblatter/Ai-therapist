@@ -3111,6 +3111,7 @@ export async function flagSessionCrisis(
 ): Promise<'written' | 'skipped_unflagged' | 'skipped_duplicate'> {
   const client = await pool.connect();
   const turnRowId = typeof options.historyId === 'number' ? options.historyId : null;
+  let crisisEventId: number;
   const turnFlagKey = options.historyFlag === 'rescore' ? 'rescoreFlagAt' : 'flagAt';
   try {
     await client.query('BEGIN');
@@ -3198,7 +3199,7 @@ export async function flagSessionCrisis(
     );
 
     // Create crisis event (single writer: db/crisis.queries recordCrisisEvent)
-    await recordCrisisEvent(
+    crisisEventId = await recordCrisisEvent(
       {
         sessionId,
         eventType: 'flagged',
@@ -3240,16 +3241,17 @@ export async function flagSessionCrisis(
   if (severity === 'high') {
     import('./adverseEvent.service.js')
       .then((m) => {
-        // The label the flag carries, so the draft says whom it was about. An
-        // unlabelled flag makes the call it always made.
+        // The label the flag carries, so the draft says whom it was about, and
+        // the flag's own event: by the time the draft is assembled the
+        // session's latest event can be another one (ai-therapist-513).
         const aboutSomeoneElse = factors.includes(THIRD_PARTY_FACTOR)
           ? ('third_party' as const)
           : factors.includes(HARM_TO_OTHERS_FACTOR)
             ? ('harm_to_others' as const)
             : null;
         return aboutSomeoneElse
-          ? m.draftAdverseEventFromCrisis(sessionId, { subject: aboutSomeoneElse })
-          : m.draftAdverseEventFromCrisis(sessionId);
+          ? m.draftAdverseEventFromCrisis(sessionId, { crisisEventId, subject: aboutSomeoneElse })
+          : m.draftAdverseEventFromCrisis(sessionId, { crisisEventId });
       })
       .catch((err) => console.error('AE auto-draft failed:', err));
   }

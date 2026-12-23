@@ -25,6 +25,9 @@ const h = vi.hoisted(() => ({
   pool: null as unknown,
   /** Queries matching this fail. */
   failOn: null as RegExp | null,
+  /** Queries matching this wait for their turn: each release lets one go. */
+  holdOn: null as RegExp | null,
+  held: [] as Array<() => void>,
   redact: vi.fn(),
   notify: vi.fn(async () => undefined),
 }));
@@ -39,10 +42,14 @@ vi.mock('./notification.service.js', () => ({ notifyWorkItem: h.notify, runDiges
 const { flagSessionCrisis, unflagSessionCrisis, updateRiskScore, THIRD_PARTY_FACTOR, HARM_TO_OTHERS_FACTOR } =
   await import('./crisisDetection.service.js');
 const { draftAdverseEventFromCrisis } = await import('./adverseEvent.service.js');
+const { sweepReading } = await import('../utils/sweepLiveness.js');
 const { markSessionCrisisContinuation, recordRecoveryDisclosure } = await import('../db/crisis.queries.js');
-const { sweepMissingAdverseEventDrafts, _resetAdverseEventDraftSweepForTests, AE_DRAFT_MISSING_TITLE } = await import(
-  './adverseEventDraftSweep.service.js'
-);
+const {
+  sweepMissingAdverseEventDrafts,
+  _resetAdverseEventDraftSweepForTests,
+  AE_DRAFT_NOTICE_EVERY_MS,
+  startAdverseEventDraftSweeper,
+} = await import('./adverseEventDraftSweep.service.js');
 
 const KEY = 'adverse_event_draft_retry';
 const tag = `ae513_${Date.now().toString(36)}`;
@@ -104,6 +111,16 @@ const setSwitch = async (value: object, savedAt = 'now()') => {
   await q(`DELETE FROM system_config WHERE config_key = $1`, [KEY]);
   await q(`INSERT INTO system_config (config_key, config_value, updated_at) VALUES ($1, $2, ${savedAt})`, [KEY, value]);
 };
+/** A report as staff file it by hand from the session page. */
+const byHand = async (s: string, minutesAgo: number) => {
+  const id = await draftAdverseEventFromCrisis(s, { triggerSource: 'manual', createdBy: 'staff' });
+  await q(`UPDATE adverse_event_reports SET created_at = now() - make_interval(mins => $2::int) WHERE report_id = $1`, [
+    id,
+    minutesAgo,
+  ]);
+};
+/** What the staff rooms were sent. */
+let sent: Array<[room: string, event: string, payload: unknown]> = [];
 const items = async () =>
   (await q(`SELECT * FROM work_items WHERE source_id LIKE 'missing_drafts:%' ORDER BY item_id`)).rows;
 
@@ -115,6 +132,11 @@ describe.skipIf(!LIVE)('missing adverse-event drafts in Postgres', () => {
     const query = (...args: unknown[]) => {
       const text = typeof args[0] === 'string' ? args[0] : '';
       if (h.failOn?.test(text)) return Promise.reject(new Error('injected database failure'));
+      if (h.holdOn?.test(text)) {
+        return new Promise<void>((go) => h.held.push(go)).then(() =>
+          (pool.query as (...a: unknown[]) => unknown)(...args),
+        );
+      }
       return (pool.query as (...a: unknown[]) => unknown)(...args);
     };
     h.pool = { query, connect: () => pool.connect() };
@@ -122,6 +144,12 @@ describe.skipIf(!LIVE)('missing adverse-event drafts in Postgres', () => {
   });
   beforeEach(async () => {
     h.failOn = null;
+    h.holdOn = null;
+    h.held = [];
+    sent = [];
+    global.io = {
+      to: (room: string) => ({ emit: (event: string, payload: unknown) => sent.push([room, event, payload]) }),
+    } as unknown as typeof global.io;
     h.redact
       .mockReset()
       .mockImplementation(async (list: Array<{ id: number }>) => new Map(list.map((i) => [i.id, 'ok'])));
@@ -132,7 +160,9 @@ describe.skipIf(!LIVE)('missing adverse-event drafts in Postgres', () => {
   });
   afterEach(async () => {
     vi.restoreAllMocks();
+    global.io = undefined as unknown as typeof global.io;
     h.failOn = null;
+    h.holdOn = null;
     await q(
       `DELETE FROM work_items WHERE source_table = 'adverse_event_reports' AND created_at > now() - interval '1 hour'`,
     );
@@ -219,7 +249,7 @@ describe.skipIf(!LIVE)('missing adverse-event drafts in Postgres', () => {
     await updateRiskScore(s, 60, 'medium', 'staff', null); // the latest event is no longer the flag
     let answer: (v: Map<number, string>) => void = () => undefined;
     h.redact.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
-    const slow = draftAdverseEventFromCrisis(s);
+    const slow = draftAdverseEventFromCrisis(s, { crisisEventId: Number((await events(s))[0]) });
     await settle();
     await age(s, 10);
     await sweepMissingAdverseEventDrafts();
@@ -329,14 +359,130 @@ describe.skipIf(!LIVE)('missing adverse-event drafts in Postgres', () => {
     expect(JSON.stringify(report)).not.toContain('RAW WORDS');
   });
 
-  it('still missing after the retries: one work item however many sessions and passes, reopened only for a newer one', async () => {
-    const a = await session(participant);
-    const b = await session(participant);
-    for (const s of [a, b]) {
+  it('switch off: two slow first attempts, each overtaken by a later event, still file one report per flag', async () => {
+    await q(`DELETE FROM system_config WHERE config_key = $1`, [KEY]);
+    const s = await session(participant);
+    h.holdOn = /crisis_flagged_at,[\s\S]*FROM therapy_sessions WHERE session_id = \$1$/; // an attempt's first read
+    await flag(s, [THIRD_PARTY_FACTOR, 'x'], 70);
+    await flag(s, ['x'], 90);
+    await settle();
+    expect(h.held).toHaveLength(2);
+    h.held[0](); // the first flag's attempt reads after the second flag
+    await settle();
+    await unflagSessionCrisis(s, 'staff', null);
+    h.held[1](); // the second flag's attempt reads after the unflag
+    await settle();
+    const found = await reports(s);
+    expect(found.map((r) => String(r.crisis_event_id))).toEqual((await events(s)).slice(0, 2));
+    expect(found.map((r) => r.summary.startsWith('SUBJECT: THIRD PARTY'))).toEqual([true, false]);
+  });
+
+  it('text the leak check flagged or could not check stays out, first attempts included, until it is reviewed', async () => {
+    const s = await session(participant);
+    const say = (redacted: string, check: object) =>
+      q(
+        `INSERT INTO messages (session_id, role, message_type, content, content_redacted, metadata)
+         VALUES ($1, 'user', 'message', 'RAW', $2, $3)`,
+        [s, redacted, { redaction_check: check }],
+      );
+    await q(`DELETE FROM messages WHERE session_id = $1`, [s]);
+    await say('clean', { flagged: false, p_leak: 0.1 });
+    await say('LEAK one', { flagged: true, p_leak: 0.9 });
+    await say('LEAK two', { flagged: false, status: 'errored', error: 'x' });
+    await say('reviewed', { flagged: true, reviewed: true });
+    const excerpt = [
+      'Participant: clean',
+      'Participant: [Pending verification: the leak check flagged this message for review]',
+      'Participant: [Pending verification: the leak check could not run]',
+      'Participant: reviewed',
+    ].join('\n');
+    await flag(s);
+    await settle();
+    expect((await reports(s))[0].transcript_excerpt).toBe(excerpt);
+    await q(`DELETE FROM adverse_event_reports WHERE session_ref = $1`, [s]);
+    await age(s, 10);
+    await sweepMissingAdverseEventDrafts();
+    expect((await reports(s))[0].transcript_excerpt).toBe(excerpt);
+  });
+
+  it("a late excerpt ends at the flag's own message, whatever the browser clocks said", async () => {
+    const s = await session(participant);
+    await q(`DELETE FROM messages WHERE session_id = $1`, [s]);
+    const say = async (text: string, clock: string) =>
+      (
+        await q(
+          `INSERT INTO messages (session_id, role, message_type, content_redacted, created_at)
+           VALUES ($1, 'user', 'message', $2, now() + $3::interval) RETURNING message_id`,
+          [s, text, clock],
+        )
+      ).rows[0].message_id as number;
+    await say('before', '2 hours');
+    const flagged = await say('the flagged turn', '3 hours');
+    h.failOn = /INSERT INTO adverse_event_reports/;
+    await flagSessionCrisis(s, 'high', 80, 'system', 'auto', flagged, ['x'], null);
+    await settle();
+    h.failOn = null;
+    await say('after', '-3 hours');
+    await age(s, 10);
+    await sweepMissingAdverseEventDrafts();
+    expect((await reports(s))[0].transcript_excerpt).toBe('Participant: before\nParticipant: the flagged turn');
+  });
+
+  it('a flag that a report filed by hand covers is left alone; a report from before the flag covers nothing', async () => {
+    const covered = await session(participant);
+    const older = await session(participant);
+    for (const s of [covered, older]) {
+      await lostFlag(s);
+      await age(s, 60);
+    }
+    await byHand(covered, 30);
+    await byHand(older, 90);
+    await sweepMissingAdverseEventDrafts();
+    const sources = async (s: string) => (await reports(s)).map((r) => r.trigger_source).sort();
+    expect(await sources(covered)).toEqual(['manual']);
+    expect(await sources(older)).toEqual(['auto_crisis_flag', 'manual']);
+  });
+
+  it.each(['2026-08-01', 'last week', null])(
+    'a `since` it cannot read (%s) is off, not "from now on"',
+    async (since) => {
+      const s = await session(participant);
+      await lostFlag(s);
+      await age(s, 10);
+      await setSwitch({ enabled: true, since }, `now() - interval '1 day'`);
+      startAdverseEventDraftSweeper();
+      expect(await sweepMissingAdverseEventDrafts()).toBe(0);
+      expect(await reports(s)).toHaveLength(0);
+      expect(sweepReading('adverse_event_draft_sweep').problem).toBe('config_invalid');
+    },
+  );
+
+  it('a backlog larger than one pass is worked off without telling anybody that drafts are missing', async () => {
+    const all: string[] = [];
+    for (let i = 0; i < 7; i++) {
+      const s = await session(participant);
+      await lostFlag(s);
+      await age(s, 120);
+      all.push(s);
+    }
+    expect(await sweepMissingAdverseEventDrafts()).toBe(5);
+    expect(await sweepMissingAdverseEventDrafts()).toBe(2);
+    for (const s of all) expect(await reports(s)).toHaveLength(1);
+    expect(await items()).toHaveLength(0);
+    expect(sent).toEqual([]);
+  });
+
+  it('still missing after the retries: one item and one live notice, kept up to date while open', async () => {
+    const lost = async () => {
+      const s = await session(participant);
       await lostFlag(s);
       await age(s, 45);
-    }
-    h.failOn = /INSERT INTO adverse_event_reports/;
+      return s;
+    };
+    const fails = /INSERT INTO adverse_event_reports/;
+    const a = await lost();
+    const b = await lost();
+    h.failOn = fails;
     for (let pass = 0; pass < 3; pass++) await sweepMissingAdverseEventDrafts();
     let [item, ...more] = await items();
     expect(more).toEqual([]);
@@ -344,17 +490,49 @@ describe.skipIf(!LIVE)('missing adverse-event drafts in Postgres', () => {
       item_type: 'adverse_event',
       status: 'open',
       org_id: 1,
-      title: AE_DRAFT_MISSING_TITLE,
+      title: '2 adverse event drafts missing after a high-risk flag',
     });
-    expect(item.detail).toEqual({ missing: 2, session_ids: [a, b] });
+    expect(item.detail).toMatchObject({ missing: 2, session_ids: [a, b] });
+    expect(sent).toEqual([['admin-broadcast', 'adverse-event:drafts-missing', { missing: 2, at: expect.any(String) }]]);
 
-    await q(`UPDATE work_items SET status = 'resolved', resolved_at = now() WHERE item_id = $1`, [item.item_id]);
+    // Another one while the item is open: on the item at once, announced when the hour is over.
+    h.failOn = null;
+    const c = await lost();
+    h.failOn = fails;
     await sweepMissingAdverseEventDrafts();
-    expect((await items())[0].status, 'closed by a person who knew').toBe('resolved');
-    await q(`UPDATE work_items SET resolved_at = now() - interval '20 minutes' WHERE item_id = $1`, [item.item_id]);
+    [item] = await items();
+    expect(item.title).toBe('3 adverse event drafts missing after a high-risk flag');
+    expect(item.detail.session_ids).toEqual([a, b, c]);
+    expect(sent).toHaveLength(1);
+    await q(
+      `UPDATE work_items SET detail = jsonb_set(detail, '{notified_at}', to_jsonb($2::text)) WHERE item_id = $1`,
+      [item.item_id, new Date(Date.now() - AE_DRAFT_NOTICE_EVERY_MS).toISOString()],
+    );
+    for (let pass = 0; pass < 2; pass++) await sweepMissingAdverseEventDrafts();
+    expect(sent.map(([, , payload]) => payload)).toMatchObject([{ missing: 2 }, { missing: 3 }]);
+
+    // Closed by a person: stays closed for the three it named, however long ago.
+    const close = `UPDATE work_items SET status = 'resolved', resolved_at = now() - interval '1 day' WHERE item_id = $1`;
+    await q(close, [item.item_id]);
+    await sweepMissingAdverseEventDrafts();
+    expect((await items())[0].status).toBe('resolved');
+
+    // One it did not name, flagged BEFORE it was closed: open again.
+    h.failOn = null;
+    const d = await lost();
+    h.failOn = fails;
+    await q(`UPDATE work_items SET resolved_at = now() WHERE item_id = $1`, [item.item_id]);
     await sweepMissingAdverseEventDrafts();
     [item, ...more] = await items();
     expect(more).toEqual([]);
-    expect(item.status).toBe('open');
+    expect(item).toMatchObject({ status: 'open', title: '4 adverse event drafts missing after a high-risk flag' });
+    expect(item.detail.session_ids).toEqual([a, b, c, d]);
+
+    // All drafted in the end: nothing left to say.
+    h.failOn = null;
+    _resetAdverseEventDraftSweepForTests();
+    await sweepMissingAdverseEventDrafts();
+    for (const s of [a, b, c, d]) expect(await reports(s)).toHaveLength(1);
+    expect((await items())[0].status).toBe('expired');
   });
 });

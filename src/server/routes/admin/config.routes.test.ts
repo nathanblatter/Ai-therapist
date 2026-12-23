@@ -529,6 +529,37 @@ describe('PUT /admin/api/config/crisis_alert (behaviour unchanged)', () => {
   });
 });
 
+describe('PUT /admin/api/config/adverse_event_draft_retry', () => {
+  const put = (value: unknown) =>
+    request(appAs('researcher')).put('/admin/api/config/adverse_event_draft_retry').send({ value });
+
+  it.each([
+    { enabled: true, since: '2026-08-01' },
+    { enabled: true, since: '2026-08-01T00:00:00' },
+    { enabled: true, since: '2026' },
+    { enabled: true, since: null },
+    { enabled: false, since: 'last week' },
+    { enabled: 'true' },
+    { since: '2026-08-01T00:00:00Z' },
+    [],
+  ])('refuses %j and saves nothing', async (value) => {
+    const res = await put(value);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/full ISO 8601 time with an offset/);
+    expect(upsertSystemConfigMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { enabled: false },
+    { enabled: true },
+    { enabled: true, since: '2026-08-01T00:00:00Z' },
+    { enabled: true, since: '2026-08-01T00:00:00-06:00' },
+  ])('saves %j', async (value) => {
+    expect((await put(value)).status).toBe(200);
+    expect(upsertSystemConfigMock).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('UPSERTABLE_CONFIG_KEYS', () => {
   it('covers every key the admin UI saves through this route', () => {
     for (const key of [

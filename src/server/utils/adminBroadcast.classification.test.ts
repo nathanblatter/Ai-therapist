@@ -32,7 +32,7 @@ function sourceFiles(dir: string): string[] {
 // The event argument of each helper: the 2nd of broadcastAdminEvent(ForSession)
 // and broadcastSystemAlert (after `io`), the 1st of the wrappers.
 const CALLS: Array<{ re: RegExp; what: string }> = [
-  { re: /\bbroadcastAdminEvent(?:ForSession)?\(\s*[\w.]+,\s*([^,)]+?)\s*,/g, what: 'broadcastAdminEvent' },
+  { re: /\bbroadcastAdminEvent(?:ForSession|ForOrg)?\(\s*[\w.]+,\s*([^,)]+?)\s*,/g, what: 'broadcastAdminEvent' },
   { re: /\bbroadcastSystemAlert\(\s*[\w.]+,\s*([^,)]+?)\s*,/g, what: 'broadcastSystemAlert' },
   { re: /\bemitSummaryEvent\(\s*([^,)]+?)\s*,/g, what: 'emitSummaryEvent' },
   { re: /\bemitEscalationEvent\(\s*([^,)]+?)\s*,/g, what: 'emitEscalationEvent' },
@@ -47,6 +47,8 @@ const INDIRECT: Record<string, string[]> = {
   HARNESS_STATE_EVENT: ['session:crisis-harness-state'],
   // shared/routineChecksNotice.ts: export const ROUTINE_CHECKS_EVENT = 'system:routine-checks'
   ROUTINE_CHECKS_EVENT: ['system:routine-checks'],
+  // shared/aeDraftsMissing.ts: export const AE_DRAFTS_MISSING_EVENT = 'adverse-event:drafts-missing'
+  AE_DRAFTS_MISSING_EVENT: ['adverse-event:drafts-missing'],
   // The helpers' own parameters and pass-throughs (adminBroadcast.ts,
   // researcherRooms.ts, escalations.routes.ts emitEscalationEvent).
   event: [],

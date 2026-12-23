@@ -310,7 +310,7 @@ describe('a high turn the re-flag rule let pass (handleHighTurnWithoutReflag)', 
     const events = emitMock.mock.calls.map((c) => c[0]);
     expect(events).toContain('session:crisis-detected');
     expect(incidentHasCrisisAdverseEventMock).toHaveBeenCalledWith('chat_1');
-    expect(draftAdverseEventFromCrisisMock).toHaveBeenCalledWith('chat_1');
+    expect(draftAdverseEventFromCrisisMock).toHaveBeenCalledWith('chat_1', { crisisEventId: 501 });
     expect(enqueueWorkItemMock).toHaveBeenCalledWith(
       expect.objectContaining({ itemType: 'crisis_flag', sourceId: 'chat_1:high', sessionId: 'chat_1', reopen: true }),
     );
@@ -332,7 +332,7 @@ describe('a high turn the re-flag rule let pass (handleHighTurnWithoutReflag)', 
     recordRecoveryDisclosureMock.mockResolvedValue(recordedAs);
     incidentHasCrisisAdverseEventMock.mockRejectedValue(new Error('db down'));
     await handleHighTurnWithoutReflag(TURN, HIGH, 'realtime');
-    expect(draftAdverseEventFromCrisisMock).toHaveBeenCalledWith('chat_1');
+    expect(draftAdverseEventFromCrisisMock).toHaveBeenCalledWith('chat_1', { crisisEventId: 501 });
   });
 
   // PR 65 with PR 70: the rule that a critical turn without a re-flag always
@@ -401,7 +401,10 @@ describe('a high turn the re-flag rule let pass (handleHighTurnWithoutReflag)', 
       'auto_flag',
       expect.objectContaining({ recoveryDisclosure: true, subject: 'third_party', escalation: 'plan_or_time' }),
     );
-    expect(draftAdverseEventFromCrisisMock).toHaveBeenCalledWith('chat_1', { subject: 'third_party' });
+    expect(draftAdverseEventFromCrisisMock).toHaveBeenCalledWith('chat_1', {
+      crisisEventId: 501,
+      subject: 'third_party',
+    });
     expect(enqueueWorkItemMock.mock.calls[0][0].title).toContain('third party at risk');
   });
 

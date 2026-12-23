@@ -20,6 +20,9 @@
 //                than SWEEP_STALL_FLOOR_MS). "Finished", not "began": a pass
 //                that hangs keeps a timer firing and must not read alive.
 //   failing      its last SWEEP_FAILING_AFTER_TICKS passes all failed
+//   config_invalid, starts_in_future
+//                it runs, and its own switch says something it cannot act on
+//                (setSweepConfigProblem)
 // A sweep that is neither required nor started in this process (a unit test,
 // the red-team harness's child, a script) is not judged: there is nothing to
 // say about a job this process was never meant to run.
@@ -59,7 +62,11 @@ interface SweepState {
   lastOkAt: number | null;
   consecutiveFailures: number;
   failingSince: number | null;
+  configProblem: SweepConfigProblem | null;
+  configProblemSince: number | null;
 }
+
+export type SweepConfigProblem = 'config_invalid' | 'starts_in_future';
 
 const fresh = (): SweepState => ({
   requiredAt: null,
@@ -70,6 +77,8 @@ const fresh = (): SweepState => ({
   lastOkAt: null,
   consecutiveFailures: 0,
   failingSince: null,
+  configProblem: null,
+  configProblemSince: null,
 });
 
 const state = new Map<SweepName, SweepState>();
@@ -99,6 +108,17 @@ export function sweepStopped(name: SweepName): void {
   const s = of(name);
   s.startedAt = null;
   s.intervalMs = null;
+}
+
+/** What the sweep's own switch says cannot be acted on; null when it can. */
+export function setSweepConfigProblem(
+  name: SweepName,
+  problem: SweepConfigProblem | null,
+  now: number = Date.now(),
+): void {
+  const s = of(name);
+  if (s.configProblem !== problem) s.configProblemSince = problem ? now : null;
+  s.configProblem = problem;
 }
 
 export interface SweepTick {
@@ -143,7 +163,7 @@ export interface SweepReading {
   lastTickAt: string | null;
   lastOkAt: string | null;
   consecutiveFailures: number;
-  problem: 'not_started' | 'stalled' | 'failing' | null;
+  problem: 'not_started' | 'stalled' | 'failing' | SweepConfigProblem | null;
   /** When the problem began (ISO); null when there is none. */
   since: string | null;
 }
@@ -169,6 +189,9 @@ function readingOf(name: SweepName, now: number): SweepReading {
     } else if (s.consecutiveFailures >= SWEEP_FAILING_AFTER_TICKS) {
       problem = 'failing';
       since = s.failingSince;
+    } else if (s.configProblem) {
+      problem = s.configProblem;
+      since = s.configProblemSince;
     }
   }
   return {

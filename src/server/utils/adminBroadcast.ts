@@ -1098,6 +1098,21 @@ export async function broadcastAdminEvent(
 }
 
 /**
+ * Emit a notice about an organization's own records, tied to no participant
+ * (counts only), to that organization's researchers. An organization whose
+ * room cannot be resolved gets nothing and the call throws: never widened to
+ * another organization.
+ */
+export async function broadcastAdminEventForOrg(
+  io: AdminBroadcastIo,
+  event: string,
+  payload: unknown,
+  orgId: number,
+): Promise<void> {
+  io.to(await researcherRoomForOrg(orgId)).emit(event, payload);
+}
+
+/**
  * Fire-and-forget summary-tier emit for a client-linked event, using the
  * process-global io (no-op before socket setup). The wrapper exists so
  * summary-surface emitters (escalations, signed notes) cannot forget the

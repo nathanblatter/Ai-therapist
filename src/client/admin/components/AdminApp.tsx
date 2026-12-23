@@ -35,6 +35,7 @@ import {
 import AdminHeader from './AdminHeader';
 import SandboxBanner from './SandboxBanner';
 import HealthStrip from './HealthStrip';
+import MissingDraftsNotice from './MissingDraftsNotice';
 import useAuth from '../hooks/useAuth';
 import {
   configureAdminUsageTelemetry,
@@ -438,6 +439,7 @@ export default function AdminApp() {
       {/* Health strip (PRD S3): on every admin page, for every staff role.
           Demo accounts have a fixture-backed admin API and no health reading. */}
       {userRole && userRole !== 'demo' && <HealthStrip />}
+      {userRole === 'researcher' && <MissingDraftsNotice />}
       {isSandbox && <SandboxBanner />}
       <DemoSwitcher context="admin" role={userRole} />
 

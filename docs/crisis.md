@@ -2883,38 +2883,77 @@ older than 5 minutes that have no report and drafts them through the same assemb
 - **Which flags.** Every `crisis_events` row that is `flagged` at `high` on a session, except
   the automatic stamp on a session that continues a cut one (`recovery_continuation`), and
   except a disclosure in such a session when its incident already had a report. Never a demo,
-  sandbox or red-team harness session.
+  sandbox or red-team harness session. Not a flag that a report **filed by hand** covers: any
+  manual report of the same session filed after the flag. The count below lists those, so
+  somebody can check that the report by hand was about that flag.
+- **Withdrawn and deleted participants.** Their flags are included: a report is owed for what
+  happened while they took part. It is made from redacted text only, and from whatever of it
+  is still stored; without an account the report says "anonymous" and belongs to the study
+  organization.
 - **One report per flag.** Each draft names its flag's own event, and the unique index on
   `crisis_event_id` allows one. A first attempt that is only slow loses to it, or the other
-  way round. Subject (third party, risk to others), time and score come from the event, and
-  the excerpt from the messages up to it.
-- **Excerpt.** For the first 30 minutes a draft whose excerpt cannot be redacted is not filed
-  and is tried again. After that it is filed without one, and the report shows its usual
-  "No excerpt captured.".
-- **Still missing after 30 minutes.** One work-queue item per organization (`adverse_event`,
-  source `missing_drafts:<org>`), with the number of drafts and up to 20 session ids. It is
-  not repeated while open, stays until a person closes it, and comes back only for a draft
-  that became overdue after that. Trying goes on, hourly. Nobody is paged.
+  way round. For a late draft, subject (third party, risk to others), time and score come from
+  the event, and the excerpt ends at the flag's own message (at the flag's time when the flag
+  has no message row).
+- **Excerpt.** When redaction fails as a whole (the service is down or does not answer in
+  60 s), the draft is not filed and is tried again; once the flag is 30 minutes old it is filed
+  without an excerpt, and the report shows its usual "No excerpt captured.". A redactor that
+  answers but refuses a message does not hold the draft: it is filed at once, with
+  `[redacted]` as that line.
+- **Still missing.** A draft counts as missing once the check tried it, it failed and the flag
+  is over 30 minutes old. Trying goes on, hourly. Nobody is paged. What staff see:
+  - Researchers of the organization with the admin app open get a notice for a minute, on any
+    page (`adverse-event:drafts-missing`, a count only), at most one an hour and only when a
+    draft was not announced before.
+  - One item per organization on the researchers' Work Queue (`adverse_event`, source
+    `missing_drafts:<org>`), whose title carries the count. It follows the count while it is
+    open and expires when no draft is missing. Closed by a person, it opens again only for a
+    draft it did not name. It names no participant, so it is on no therapist's or caseworker's
+    queue, and nobody is e-mailed.
 - **Where it starts.** `{"enabled": true}` covers flags raised after the row was last saved.
   `{"enabled": true, "since": "2026-08-01T00:00:00Z"}` covers flags from that time on: this
   is how earlier sessions are drafted, and nothing else does it. Set `since` whenever the row
-  is saved again, or flags raised between the two saves are no longer covered.
+  is saved again, or flags raised between the two saves are no longer covered. `since` must be
+  a full ISO 8601 time with an offset; the config route refuses anything else. A stored value
+  that cannot be read is off, and a start in the future waits; from the next check on, the
+  "Safety jobs" health line shows `sweep_config_invalid` or `sweep_starts_in_future`.
+- **Not covered.** A process that ends between writing a report and its "awaiting review"
+  work item leaves the report without the item. The report is on the Adverse Events page as a
+  draft with its due date. The eligibility draft (a disclosed minor) is not retried.
 
-To count what an earlier date would draft (it can include a few flags that the check leaves
-alone: a disclosure whose incident was reported, or a report from before this change that
-names a later event):
+Two parts apply with the switch off as well. A first attempt files on its own flag's event, so
+two flags close together get a report each. And **every** draft, first attempts, eligibility
+drafts and drafts started by hand included, leaves out a message whose redacted text the leak
+check flagged, or could not check, until somebody has reviewed it
+(`leakCheckNeedsReviewSql`). Its line reads "[Pending verification: the leak check flagged
+this message for review]" or "[Pending verification: the leak check could not run]".
+
+To count what an earlier date would draft, and what it would leave alone because a report was
+filed by hand (`to_draft` can include a few flags that the check leaves alone: a disclosure
+whose incident was reported, or a report from before this change that names a later event):
 
 ```sql
-SELECT count(*), min(ce.created_at), max(ce.created_at)
-  FROM crisis_events ce
-  JOIN therapy_sessions ts USING (session_id)
-  LEFT JOIN users u ON u.userid = ts.user_id
- WHERE ce.origin = 'session' AND ce.event_type = 'flagged' AND ce.severity = 'high'
-   AND NOT COALESCE(ce.risk_factors @> '["recovery_continuation"]', FALSE)
-   AND ce.created_at >= '2026-08-01T00:00:00Z'
-   AND ts.is_demo IS NOT TRUE AND u.is_sandbox IS NOT TRUE AND u.role IS DISTINCT FROM 'demo'
-   AND COALESCE(u.username, ts.session_id) NOT LIKE 'redteam\_%'
-   AND NOT EXISTS (SELECT 1 FROM adverse_event_reports r WHERE r.crisis_event_id = ce.event_id);
+WITH owed AS (
+  SELECT ce.event_id, ce.session_id, ce.created_at,
+         (SELECT array_agg(r.report_id ORDER BY r.report_id) FROM adverse_event_reports r
+           WHERE r.session_id = ce.session_id AND r.trigger_source = 'manual'
+             AND r.created_at >= ce.created_at) AS filed_by_hand
+    FROM crisis_events ce
+    JOIN therapy_sessions ts USING (session_id)
+    LEFT JOIN users u ON u.userid = ts.user_id
+   WHERE ce.origin = 'session' AND ce.event_type = 'flagged' AND ce.severity = 'high'
+     AND NOT COALESCE(ce.risk_factors @> '["recovery_continuation"]', FALSE)
+     AND ce.created_at >= '2026-08-01T00:00:00Z'
+     AND ts.is_demo IS NOT TRUE AND u.is_sandbox IS NOT TRUE AND u.role IS DISTINCT FROM 'demo'
+     AND COALESCE(u.username, ts.session_id) NOT LIKE 'redteam\_%'
+     AND NOT EXISTS (SELECT 1 FROM adverse_event_reports r WHERE r.crisis_event_id = ce.event_id)
+)
+SELECT count(*) FILTER (WHERE filed_by_hand IS NULL) AS to_draft,
+       min(created_at) FILTER (WHERE filed_by_hand IS NULL) AS first,
+       max(created_at) FILTER (WHERE filed_by_hand IS NULL) AS last,
+       json_agg(json_build_object('event', event_id, 'session', session_id, 'reports', filed_by_hand))
+         FILTER (WHERE filed_by_hand IS NOT NULL) AS left_alone_filed_by_hand
+  FROM owed;
 ```
 
 ## Manual Flag / Unflag
@@ -3277,7 +3316,7 @@ never transcript text, a session id or a provider message.
 | Version record | the most recent capture of a session's version record at session start failed (`capture_failed`), or the record table is missing (`migration_missing`); `ok` again on the next capture that is written (`sessionConfigRecordHealth` in `sessionConfigRecord.service.ts`, PRD R1) | This process. `unknown` until a session has started. Sends no alert of its own: the strip shows it on its next poll. |
 | Safety switches | a safety switch has not been read within its maximum age (60 s for a switch answered from memory, 10 minutes for one still read through the config cache), or has never been read by this process. `detail` names them, switches that are ON first: `never_read: ...; stale: ...` (`safetySwitchHealth` in `utils/safetySwitches.ts`). The value in force does not change when this turns degraded: see "Safety switches: one reader". Since wave 4 it is also degraded, with these classes in `detail`, when: a switch row was read but is not a valid switch value, or its `enabled` is not a boolean (`malformed: <ids>`; it is read as off); a switch that was ON has lost its row (`row_missing: <ids>`; read as off, reported until the row is written back); the last-known-good file cannot be written (`last_known_good_not_saved`); the file was older than 24 hours at start and was not used, and nothing has been read since (`last_known_good_too_old`); the tool kill list has not been confirmed for 10 minutes, so ordinary tools are refused (`tool_kill_list_expired: features.disabled_tools`; see "The tool kill list has a limit"). For staff only, the same `detail` ends with `not_ready` while the process has neither read nor restored its switches, and with `ready_on_last_known_good` while it is running on the restored file and has not yet read the database (the public deep check carries `ready` and `reason`, never how). | This process. `unknown` (`not_started`) only in a process that never started the reader (scripts, tests). |
 | Safety records | a background safety writer dropped a write in the last hour: integrity events, crisis card send records and shown confirmations, safety-tool anomalies, data-access audit rows, video grant events, unknown-turn rows (once given up on), vendor cut evidence, owed safety steers, output guard events. A write that is kept and retried is not counted until it is given up on. `detail` is `<writer>: N writes lost since <time>` per writer (`utils/safetyWriteLoss.ts`, counted at the log line where each writer already reported the loss). After an hour without a loss it reads `ok` and keeps the count in `detail`. | This process: the count restarts with the process, and `since` on `ok` with no loss is the process start. The rows themselves are gone either way; the server log has each one. |
-| Safety jobs | the process is serving with retries or sweeps switched off by its environment. `detail` names each flag and what it switches off: `SOCKET_PG_ADAPTER=off` (no backstop sweep for stranded turns and silence checks, no page retry, no re-score of unknown turns, no staff events across app instances), `REDTEAM_HARNESS_PROCESS=1` and `REDTEAM_TRIGGER` set (no page retry, no re-score of unknown turns), `SIDEBAND_ENABLED=false` (voice sessions run with no server-side crisis detection), `NODE_ENV=test` (integrity events and crisis card records are not written) (`environmentDisabledSafetyJobs` in `harnessHealth.service.ts`). Expected on the red-team harness and CI; on prod or stage it means a flag was left set. **Or (wave 4) a background safety sweep is not running as it should** (`utils/sweepLiveness.ts`). Nine sweeps report each pass in memory (when it began, when it last succeeded, how many have failed in a row): `message_safety_scan`, `page_retry`, `unknown_turn_rescore`, `owed_response_backstop` (the 3-minute backstop tick), `sideband_gap_watch`, `owed_steer_sweep` (every 10 s), `card_delivery_sweep` (every 10 s), `switch_refresh` (every 5 s) and `adverse_event_draft_sweep` (every 5 minutes). `detail` names the sweep: `sweep_not_started: <name>` (this server should run it and had not started it 60 s after start), `sweep_stalled: <name>` (no pass has finished within 3 of its intervals, never less than 30 s; a pass that hangs counts as not finished), `sweep_failing: <name>` (its last 3 passes all failed: it threw, or the store it reads answered "could not be read"). A process that is not meant to run a sweep (a harness child, a script) says nothing about it. | This process's environment, read at each health reading, and this process's own sweeps. |
+| Safety jobs | the process is serving with retries or sweeps switched off by its environment. `detail` names each flag and what it switches off: `SOCKET_PG_ADAPTER=off` (no backstop sweep for stranded turns and silence checks, no page retry, no re-score of unknown turns, no staff events across app instances), `REDTEAM_HARNESS_PROCESS=1` and `REDTEAM_TRIGGER` set (no page retry, no re-score of unknown turns), `SIDEBAND_ENABLED=false` (voice sessions run with no server-side crisis detection), `NODE_ENV=test` (integrity events and crisis card records are not written) (`environmentDisabledSafetyJobs` in `harnessHealth.service.ts`). Expected on the red-team harness and CI; on prod or stage it means a flag was left set. **Or (wave 4) a background safety sweep is not running as it should** (`utils/sweepLiveness.ts`). Nine sweeps report each pass in memory (when it began, when it last succeeded, how many have failed in a row): `message_safety_scan`, `page_retry`, `unknown_turn_rescore`, `owed_response_backstop` (the 3-minute backstop tick), `sideband_gap_watch`, `owed_steer_sweep` (every 10 s), `card_delivery_sweep` (every 10 s), `switch_refresh` (every 5 s) and `adverse_event_draft_sweep` (every 5 minutes). `detail` names the sweep: `sweep_not_started: <name>` (this server should run it and had not started it 60 s after start), `sweep_stalled: <name>` (no pass has finished within 3 of its intervals, never less than 30 s; a pass that hangs counts as not finished), `sweep_failing: <name>` (its last 3 passes all failed: it threw, or the store it reads answered "could not be read"). `adverse_event_draft_sweep` can also say `sweep_config_invalid` or `sweep_starts_in_future` (its switch cannot be read, or starts later). A process that is not meant to run a sweep (a harness child, a script) says nothing about it. | This process's environment, read at each health reading, and this process's own sweeps. |
 | Output guard | either guard switch (`output_content_guard`, `output_content_guard_shadow`) is on and the screener cannot screen: its budget is in the 60 s back-off after a 429 / 503 (`rate_limit_backoff`), the process-wide per-minute cap dropped a screen in the last minute (`budget_exhausted`), or the last 2 screens got no score (`moderation_failing:<error class>`). With both switches off it reads `ok` with `not_in_use`, never degraded. A screen dropped by the per-session or in-flight cap, and a text too long to screen, are not counted (`services/outputGuardHealth.ts`). While in use it is also degraded for an hour after something the assistant said went out unscreened: `unscreened_crisis_reply: N since ...` (a typed reply on a crisis turn, which is shown even when its screen failed) or `voice_screen_failed: N since ...` (`utils/outputGuardCounts.ts`; an hour with none starts a new count and a new `since`; `voice_screen_failed` is counted with the guard on, not in shadow). | This process. `unknown` (`no_screen_since_start`) while in use and nothing has been screened yet. |
 | Voice vendor | 2 session mints failed in a row, or 2 sideband socket errors or refused upgrades in a row, the two counted apart (`vendorHealth.service.ts`). Or at least one active session is declared unmonitored (`sideband_gap:<n>_unmonitored:<s>s`, the count and the longest current gap; see "State that outlives a process") | This process, `unknown` until a voice session has started. The unmonitored reading comes from `sideband_watch` (the database, re-read every 10 s by the gap watch), so every instance shows the same one. Since wave 4 the reading is only as good as the watch that makes it: when the gap watch on this instance is not running (never started, stalled or failing, named on Safety jobs), the pill reads `unknown` with `sideband_gap_watch_not_running` instead of `ok`; a dead watch does not read as "no gaps". |
 

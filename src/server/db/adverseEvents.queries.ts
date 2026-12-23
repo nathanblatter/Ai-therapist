@@ -4,6 +4,7 @@
 // draft -> submitted -> closed, enforced with WHERE-clause transition guards.
 import { pool } from '../config/db.js';
 import { harnessSessionSql } from './paging.queries.js';
+import { AE_DRAFT_RETRY_CONFIG_KEY } from '../utils/aeDraftRetryConfig.js';
 
 export interface AdverseEventTimelineEntry {
   at: string | null;
@@ -124,9 +125,6 @@ export async function insertAdverseEventDraft(input: InsertAdverseEventDraftInpu
 
 // ---- automatic drafts that were never written (ai-therapist-513) ------------
 
-/** system_config row that switches the check on and says where it starts. */
-export const AE_DRAFT_RETRY_CONFIG_KEY = 'adverse_event_draft_retry';
-
 /** The row as stored, or null when there is none. Throws when it cannot be read. */
 export async function getAeDraftRetryConfig(): Promise<{ value: unknown; updatedAt: Date | null } | null> {
   const result = await pool.query<{ value: unknown; updated_at: Date | null }>(
@@ -158,7 +156,8 @@ const draftableFlagSql = (ce: string): string =>
 /**
  * High flags raised at or after `since`, and more than `graceSeconds` ago,
  * that have no adverse-event report. Oldest first, at most `limit`. Never a
- * demo, sandbox or red-team harness session.
+ * demo, sandbox or red-team harness session, and not a flag that a report
+ * filed BY HAND covers: one for the same session, filed after the flag.
  *
  * A flag has its report when one names its event. Before ai-therapist-513 a
  * draft named the session's latest event of ANY kind, so one that names a
@@ -193,6 +192,9 @@ export async function getMissingCrisisDrafts(input: {
         AND u.role IS DISTINCT FROM 'demo'
         AND NOT ${harnessSessionSql('ts')}
         AND NOT EXISTS (SELECT 1 FROM adverse_event_reports r WHERE r.crisis_event_id = ce.event_id)
+        AND NOT EXISTS (SELECT 1 FROM adverse_event_reports r
+                         WHERE r.session_id = ce.session_id AND r.trigger_source = 'manual'
+                           AND r.created_at >= ce.created_at)
         AND NOT EXISTS (
           SELECT 1 FROM adverse_event_reports r
             JOIN crisis_events named ON named.event_id = r.crisis_event_id
