@@ -976,7 +976,13 @@ cannot be read within 1.9 s of the close is **unknown and handled as running**, 
 reconnect goes ahead on its usual schedule (2, 4 and 6 s) and the failure path follows if it
 runs out. The status is then looked at again every 5 s for up to an hour, and an attach to a
 session that had in fact ended is closed without a page. A reconnect that could not make a
-socket counts as one of the three attempts. Another backend's call
+socket, or whose handshake is silent for 5 s, counts as one of the three attempts. When a
+reconnect made on an unknown or slow (0.5 s or more) status is refused with 404 or 410, the
+vendor does not know the call and nothing is left to monitor: the session's ending gets up to
+15 s to show before it is ended and paged as unmonitored. If the participant's browser asked
+this instance to end it (`noteEndRequested`), a 404 or 410 is that ending, and nobody is paged.
+Every other refusal ends and pages at once, as before. The mark that the old connection is gone
+is conditional, so a late one cannot undo the new connection's. Another backend's call
 (Grok) is answered by that backend: its proxy knows when the upstream closed and is not
 being re-dialled (`grokVoiceManager.callFinished`), so a Grok turn scored after that is
 recorded `not_applicable_call_closed` and is not stored as a debt.
@@ -3257,9 +3263,15 @@ the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts
   is needed. Always answered: `/health`,
   `/health/deep` and CSP reports. Let through to their ordinary handlers:
   `GET /admin/api/health`, static assets, `/tutorial`, `GET /api/config/crisis` and the two
-  crisis-card delivery routes. Those sit behind the session middleware, which reads the
-  database, so while the database is down a request that carries a session cookie gets a 500
-  from them, as it does with the variable off. A page load gets a small page with the crisis lines that reloads itself; other
+  crisis-card delivery routes. The static assets, `/tutorial` and the crisis contact are served
+  ahead of the session middleware (`src/server/middleware/aheadOfSession.ts`), so they answer
+  while the database is down whether or not the browser is signed in; the crisis contact is then
+  the last one this process read, or the built-in default. A request from an address the US-only
+  gate would check goes through the session as before. The health reading and the card delivery
+  routes take their authentication and ownership from the session, so with a session cookie they
+  answer 500 until the database is back, as they do with the variable off; the browser asks for an
+  owed card again until it is answered. A page load gets a small page with the crisis lines that
+  reloads itself; other
   callers get `{ error: "database_unavailable", reason: "safety_switches_not_read", message }`,
   which the chat already shows as a notice without ending the session. Refused on purpose: the
   Qualtrics webhook (it retries on 503, and the scheduled sync catches the rest), sign-in

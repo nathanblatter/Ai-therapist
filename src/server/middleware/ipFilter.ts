@@ -116,6 +116,32 @@ function isSignInPath(path: string): boolean {
   return SIGN_IN_PATHS.has(path) || SIGN_IN_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
+/** Paths this gate does not check, whoever asks. */
+function isExemptPath(path: string): boolean {
+  // Admin routes: staff roles handle their own auth.
+  if (path.startsWith('/admin')) return true;
+  // The sign-in page and the sign-in routes, so staff abroad can log in
+  // (their role then exempts them below). The page and both providers' routes
+  // have to be here, not only the legacy password route: /admin sends a
+  // signed-out browser to /login, and the page signs in through
+  // /api/auth/squawk/* or /api/auth/cognito/*. Until 2026-11-28 those were
+  // refused, so the 403 told staff to log in on a page it also refused
+  // (ai-therapist-421). Signing in grants a participant nothing here: every
+  // other route still checks their address.
+  if (isSignInPath(path)) return true;
+  // Static assets.
+  return path.startsWith('/assets') || path.startsWith('/dist');
+}
+
+/**
+ * Would restrictParticipantsToUs let this request through whoever sent it? For
+ * what is served before the session is known (middleware/aheadOfSession.ts).
+ * False means the answer depends on the role, never that it is refused.
+ */
+export function passesUsGateWithoutSession(req: Request): boolean {
+  return isExemptPath(req.path) || isUsBasedIp(getClientIp(req));
+}
+
 /**
  * Middleware to restrict participant access to US-based IPs only.
  * Staff roles (canAccessAdmin: therapist, researcher, caseworker) can access
@@ -125,27 +151,7 @@ function isSignInPath(path: string): boolean {
  * restricted like participants.
  */
 export function restrictParticipantsToUs(req: Request, res: Response, next: NextFunction): Response | void {
-  // Skip IP check for admin routes - staff roles handle their own auth
-  if (req.path.startsWith('/admin')) {
-    return next();
-  }
-
-  // Skip IP check for the sign-in page and the sign-in routes so staff abroad
-  // can log in (their role then exempts them below). The page and both
-  // providers' routes have to be here, not only the legacy password route:
-  // /admin sends a signed-out browser to /login, and the page signs in
-  // through /api/auth/squawk/* or /api/auth/cognito/*. Until 2026-11-28 those
-  // were refused, so the 403 told staff to log in on a page it also refused
-  // (ai-therapist-421). Signing in grants a participant nothing here: every
-  // other route still checks their address.
-  if (isSignInPath(req.path)) {
-    return next();
-  }
-
-  // Skip IP check for static assets
-  if (req.path.startsWith('/assets') || req.path.startsWith('/dist')) {
-    return next();
-  }
+  if (isExemptPath(req.path)) return next();
 
   const clientIp = getClientIp(req);
   const userRole = req.session?.userRole;
