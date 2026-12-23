@@ -15,6 +15,28 @@ const log = createLogger('configRoutes');
  *  a connection whose other end has gone, which nothing else cuts short. */
 const CRISIS_CONTACT_READ_MS = 4_000;
 
+/** Stands in for a missing name: the label of the app's own crisis button
+ *  (client/main/components/Header.tsx). */
+const UNNAMED_LINE = 'Crisis Resources';
+
+/**
+ * The stored contact, or the default when it has no phone. A name is optional
+ * in the admin form, so a contact without one keeps its number and gets a
+ * neutral name: with the field blank the browser's end and recovery screens
+ * put the 988 Lifeline's name beside the stored number, and with the field
+ * absent the opening says "undefined".
+ */
+function usableContact(stored: unknown): unknown {
+  const contact = (stored ?? {}) as { hotline?: unknown; phone?: unknown };
+  const text = (value: unknown): string =>
+    typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+  const phone = text(contact.phone);
+  if (!phone) return DEFAULT_CRISIS_CONTACT;
+  if (typeof contact.phone === 'string' && text(contact.hotline)) return stored;
+  const unnamed = phone === DEFAULT_CRISIS_CONTACT.phone ? DEFAULT_CRISIS_CONTACT.hotline : UNNAMED_LINE;
+  return { ...contact, phone, hotline: text(contact.hotline) || unnamed };
+}
+
 /**
  * The crisis contact, whatever the database does. The configured one when the
  * config can be read; otherwise the configured one this process last read, at
@@ -30,14 +52,14 @@ async function crisisContact(): Promise<unknown> {
         timer = setTimeout(() => resolve(null), CRISIS_CONTACT_READ_MS);
       }),
     ]);
-    if (config && !isSystemConfigUnavailable(config)) return config.crisis_contact || DEFAULT_CRISIS_CONTACT;
+    if (config && !isSystemConfigUnavailable(config)) return usableContact(config.crisis_contact);
     if (!config) log.error('The crisis contact could not be read in time; serving the last known one or the default');
   } catch (err) {
     log.error({ err }, 'Failed to read the crisis contact; serving the last known one or the default');
   } finally {
     clearTimeout(timer);
   }
-  return peekCachedSystemConfig()?.crisis_contact || DEFAULT_CRISIS_CONTACT;
+  return usableContact(peekCachedSystemConfig()?.crisis_contact);
 }
 
 /** GET /api/config/crisis. Uses nothing from the session. */

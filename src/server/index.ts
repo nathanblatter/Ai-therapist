@@ -104,6 +104,7 @@ import {
 } from './middleware/switchReadinessGate.js';
 import { restrictParticipantsToUs } from './middleware/ipFilter.js';
 import { aheadOfSession } from './middleware/aheadOfSession.js';
+import { markSessionReadFailures, sessionStoreDownPage } from './middleware/sessionStoreDown.js';
 import { staticFiles } from './middleware/staticFiles.js';
 import { startBackgroundJobs } from './startup/backgroundJobs.js';
 import { bootSafetySwitches } from './utils/safetySwitches.js';
@@ -336,11 +337,13 @@ if (process.env.NODE_ENV === 'production' && !process.env.SESSION_SECRET) {
 warnIfSafetyIdentifierUnsalted();
 const PgSession = connectPgSimple(session);
 const sessionMiddleware = session({
-  store: new PgSession({
-    pool: pool,
-    tableName: 'user_sessions',
-    createTableIfMissing: false, // We create table via migration
-  }),
+  store: markSessionReadFailures(
+    new PgSession({
+      pool: pool,
+      tableName: 'user_sessions',
+      createTableIfMissing: false, // We create table via migration
+    }),
+  ),
   secret: process.env.SESSION_SECRET || 'dev-only-insecure-secret',
   resave: false,
   saveUninitialized: false,
@@ -358,6 +361,8 @@ const sessionMiddleware = session({
 const builtFiles = process.env.NODE_ENV === 'production' ? staticFiles(path.resolve(__dirname, '../..')) : null;
 app.use(aheadOfSession(builtFiles));
 app.use(sessionMiddleware);
+// A page load whose session could not be read gets a page that retries.
+app.use(sessionStoreDownPage);
 
 // IP-based geolocation filtering
 // Restricts participants to US-based access only

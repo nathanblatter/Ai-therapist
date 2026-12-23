@@ -1895,7 +1895,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       await score(s, await said(s, 'user', 10), 45, 'low');
       await required(s, 8, { delivered: true, riskScore: 45 });
       await logNo(s, 5);
-      expect(await verdict(s)).toBe('no_answer');
+      expect(checkLadder((await getLadderRecord(s))!, 'clear_at_ideation', true)).toBe('no_answer');
       expect((await getLadderRecord(s))!.requirements).toMatchObject([{ threshold: 40 }]);
     });
 
@@ -2006,7 +2006,7 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
         );
         await q(
           `INSERT INTO session_endings (session_id, category, reason, source, detail)
-           VALUES ($1, 'normal', 'participant_ended', 'server', '{"ladder": "complete"}')`,
+           VALUES ($1, 'finished', 'participant_ended', 'server', '{"ladder": "complete"}')`,
           [s],
         );
       }
