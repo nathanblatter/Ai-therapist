@@ -57,6 +57,8 @@ import { buildRecoverySpeakFirstNudge, type RecoveryCrisisContact } from '../../
 import { noteVoiceHeadsUpSpeech, voiceHeadsUpPending } from './voiceHeadsUp.service.js';
 import { noteParticipantSpeechForQuietCheckIn, stopQuietCheckIn } from './liveQuietCheckIn.service.js';
 import { noteVendorFailure, noteVendorSuccess } from './vendorHealth.service.js';
+import type { ReattachRow } from '../db/harnessState.queries.js';
+import { INSTANCE } from '../utils/instanceId.js';
 import {
   CLOSE_STATUS_MS,
   CLOSE_WRITES_MS,
@@ -140,6 +142,13 @@ export {
   VENDOR_CUT_RECORD_REUSE_MS,
 } from './sideband/vendorCut.js';
 
+/** Nobody has beaten for a call for this long: two beats missed. */
+const REATTACH_STALE_MS = 20_000;
+/** A beat of another instance this recent means that it has the call. */
+const HELD_ELSEWHERE_MS = 15_000;
+/** How long after a take-over this instance lets go for one that beats again. */
+const TAKEN_OVER_MS = 60_000;
+
 export class SidebandManager {
   private sessions = new Map<string, LiveSessionState>();
   private delegates: VoiceSidebandDelegate[] = [];
@@ -172,6 +181,8 @@ export class SidebandManager {
    * Absent after a process restart: the gap is then unknown.
    */
   private sidebandClosedAt = new Map<string, number>();
+  /** Calls taken over from an instance that had stopped beating, and when (leaveCallsHeldElsewhere). */
+  private takenOver = new Map<string, number>();
   /**
    * Sessions this process has attached to, kept after their state is gone
    * (bounded). The text hand-off asks, so that "nothing pending" from a
@@ -382,6 +393,8 @@ export class SidebandManager {
       initialAttach?: boolean;
       /** A reconnect made although the session may have been ending. */
       statusUnsure?: boolean;
+      /** A call no instance was monitoring (reattachActiveSessions staleOnly). */
+      orphan?: boolean;
     },
   ): Promise<WebSocket> {
     const initialAttach = opts.initialAttach === true;
@@ -529,7 +542,11 @@ export class SidebandManager {
           const gone = res.statusCode === 404 || res.statusCode === 410;
           if (gone) this.noteCallStateUnknown(sessionId);
           const failClosed = () => this.failClosedOrRetry(sessionId, `attach rejected with HTTP ${res.statusCode}`);
-          if (gone && (opts.statusUnsure || endRequested(sessionId))) {
+          if (gone && opts.orphan) {
+            // It ended while nobody watched. Left to the gap watch, as it was
+            // before anybody tried to attach; marked above, so not tried again.
+            this.sidebandClosedAt.delete(sessionId);
+          } else if (gone && (opts.statusUnsure || endRequested(sessionId))) {
             // There is no call left to monitor, so waiting for a slow ending
             // to show costs none, and a page now could be about a session that
             // ended normally.
@@ -831,6 +848,15 @@ export class SidebandManager {
    */
   private async failClosedOrRetry(sessionId: string, reason: string): Promise<void> {
     try {
+      // Another instance has the call (the old container of a deploy, or one
+      // that took it over): it is monitored. Not known in time is "no". Should
+      // that instance stop, the call is taken over like any other.
+      const { beatenElsewhereWithin } = await import('../db/unmonitoredEnd.queries.js');
+      if (await within(beatenElsewhereWithin(sessionId, HELD_ELSEWHERE_MS), 1_000).catch(() => false)) {
+        console.warn(`[Live] ${sessionId.substring(0, 12)}... (${reason}) is monitored by another instance.`);
+        this.sidebandClosedAt.delete(sessionId);
+        return;
+      }
       const outcome = await this.failClosedUnmonitored(sessionId, reason);
       // Only an attempt after one that got as far as the page is a retry.
       let pageTried = outcome?.page !== 'not_attempted';
@@ -2014,36 +2040,45 @@ export class SidebandManager {
    * Re-attach sidebands orphaned by a deploy. Mirrors the Realtime manager's
    * reattachActiveSessions, keyed on openai_live_session_id so the two
    * namespaces never cross.
+   *
+   * `staleOnly` is the look that is repeated afterwards: a call that began on
+   * the old container after this one had looked is on no other list. Only calls
+   * no instance has beaten for in REATTACH_STALE_MS, each claimed by one
+   * instance on the shared watch row. The gap is recorded as a reconnect's.
    */
-  async reattachActiveSessions(apiKey: string): Promise<{ attempted: number }> {
+  async reattachActiveSessions(apiKey: string, opts: { staleOnly?: boolean } = {}): Promise<{ attempted: number }> {
     const { isLiveModel, LIVE_DEFAULT_BACKEND_MODEL } = await import('../utils/liveSessionConfig.js');
-    const result = await pool.query<{
-      session_id: string;
-      openai_live_session_id: string;
-      ai_model: string | null;
-      live_backend_model: string | null;
-      recovery?: boolean | null;
-    }>(
-      // A recovery session's only durable marker is the crisis_events row
-      // markSessionCrisisContinuation writes (risk factor recovery_continuation).
-      // Without it a re-attached recovery session would be treated as
-      // responses-delegated and send updates the Live API rejects.
-      `SELECT ts.session_id, ts.openai_live_session_id, sc.ai_model, sc.live_backend_model,
-              EXISTS (
-                SELECT 1 FROM crisis_events ce
-                 WHERE ce.session_id = ts.session_id
-                   AND ce.risk_factors @> '["recovery_continuation"]'::jsonb
-              ) AS recovery
+    const { claimStaleSidebands, REATTACH_COLUMNS_SQL } = await import('../db/harnessState.queries.js');
+    const rows = opts.staleOnly
+      ? await claimStaleSidebands(INSTANCE, {
+          staleMs: REATTACH_STALE_MS,
+          // Attached here, over, or being reconnected by handleClose.
+          skip: [
+            ...this.sessions.keys(),
+            ...this.endedSessions,
+            ...this.finishedCalls.keys(),
+            ...this.sidebandClosedAt.keys(),
+          ],
+        })
+      : (
+          await pool.query<ReattachRow>(
+            `SELECT ${REATTACH_COLUMNS_SQL}
          FROM therapy_sessions ts
          LEFT JOIN session_configurations sc ON sc.session_id = ts.session_id
         WHERE ts.status = 'active'
           AND ts.openai_live_session_id IS NOT NULL
           AND ts.created_at > NOW() - INTERVAL '2 hours'`,
-    );
+          )
+        ).rows;
 
-    for (const row of result.rows) {
+    for (const row of rows) {
       if (this.sessions.has(row.session_id)) continue;
       if (!isLiveModel(row.ai_model)) continue;
+      if (row.gap_ms !== undefined) {
+        // Counted from the last heartbeat, which is up to one beat before the loss.
+        this.sidebandClosedAt.set(row.session_id, Date.now() - row.gap_ms);
+        this.takenOver.set(row.session_id, Date.now());
+      }
       console.log(`[Live] Re-attaching orphaned session ${row.session_id.substring(0, 12)}... after restart`);
       try {
         await this.connect(row.session_id, row.openai_live_session_id, apiKey, {
@@ -2053,15 +2088,44 @@ export class SidebandManager {
           // token usage and run re-grounding on a model the session never used.
           backendModel: row.live_backend_model ?? LIVE_DEFAULT_BACKEND_MODEL,
           delegationMode: row.recovery === true ? 'client' : 'responses',
+          ...(opts.staleOnly ? { orphan: true } : {}),
         });
       } catch (err) {
+        if (opts.staleOnly) this.sidebandClosedAt.delete(row.session_id);
         console.error(
           `[Live] Re-attach failed for ${row.session_id.substring(0, 12)}...:`,
           err instanceof Error ? err.message : err,
         );
       }
     }
-    return { attempted: result.rows.length };
+    return { attempted: rows.length };
+  }
+
+  /**
+   * A call taken over because its heartbeat was stale has been beaten for by
+   * another instance since: that instance was only slow, or has it back. It
+   * keeps the call and this one lets go of its own socket, which ends nothing.
+   * Only just after the take-over, so that two instances never both let go.
+   * Asked right before this instance beats. Never throws.
+   */
+  async leaveCallsHeldElsewhere(): Promise<void> {
+    for (const [id, at] of this.takenOver) if (Date.now() - at > TAKEN_OVER_MS) this.takenOver.delete(id);
+    const mine = [...this.takenOver.keys()].filter((id) => this.isConnected(id));
+    if (mine.length === 0) return;
+    try {
+      const { beatenByAnother } = await import('../db/harnessState.queries.js');
+      for (const id of await within(beatenByAnother(mine, INSTANCE), 2_000)) {
+        const state = this.sessions.get(id);
+        if (!state) continue;
+        console.warn(`[Live] ${id.substring(0, 12)}... is monitored by another instance; letting go of it here.`);
+        this.takenOver.delete(id);
+        this.sidebandClosedAt.delete(id);
+        stopQuietCheckIn(id);
+        this.abandonAttach(id, state.ws);
+      }
+    } catch (err) {
+      console.error('[Live] Could not ask who else monitors the calls taken over:', err);
+    }
   }
 
   private async logConnectionError(sessionId: string, error: unknown): Promise<void> {

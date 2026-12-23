@@ -163,7 +163,8 @@ vi.mock('../db/unmonitoredEnd.queries.js', () => {
       return { claim: 'go' };
     },
     sidebandOpenedWithin: async () => h.openedElsewhere.value,
-    beatenElsewhereWithin: async (_id: string, ms: number) => r.exists && Date.now() - r.seenAt < Math.min(ms, 30_000),
+    beatenElsewhereWithin: async (_id: string, ms: number) =>
+      usable() && !current() && Date.now() - r.seenAt < Math.min(ms, 30_000),
     readEndState: async () =>
       !usable()
         ? null

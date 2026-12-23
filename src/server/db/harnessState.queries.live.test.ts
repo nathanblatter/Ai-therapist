@@ -1443,6 +1443,73 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
   });
 
   // Review of PR 197, bound (h): a socket that closed normally with no word.
+  describe('taking a call no instance beats for', () => {
+    const liveCall = async (secondsAgo: number, opts: Parameters<typeof session>[0] = {}) => {
+      const s = await session(opts);
+      await q(`UPDATE therapy_sessions SET openai_live_session_id = 'live_' || session_id WHERE session_id = $1`, [s]);
+      await hs.beatSidebandWatch([s], 'old', { attach: true });
+      await lastSeen(s, secondsAgo);
+      return s;
+    };
+    const claim = async (instance: string, skip: string[] = []) =>
+      (await hs.claimStaleSidebands(instance, { staleMs: 20_000, skip })).filter((r) =>
+        sessions.includes(r.session_id),
+      );
+
+    it('two instances ask at once: one gets it, with the age of the last beat, which the claim leaves alone', async () => {
+      const s = await liveCall(25);
+      const answers = await Promise.all([claim('a'), claim('b'), claim('c')]);
+      const got = answers.flat();
+      expect(got).toHaveLength(1);
+      expect(got[0]).toMatchObject({ session_id: s, openai_live_session_id: `live_${s}`, recovery: false });
+      expect(got[0].gap_ms).toBeGreaterThanOrEqual(25_000);
+      expect(got[0].gap_ms).toBeLessThan(30_000);
+      const age = await q(`SELECT now() - seen_at > interval '24 s' AS old FROM sideband_watch WHERE session_id = $1`, [
+        s,
+      ]);
+      expect(age.rows[0].old).toBe(true);
+      // The claim holds for 30 s; then whoever made it is gone.
+      expect(await claim('b')).toEqual([]);
+      await q(
+        `UPDATE sideband_watch SET seen_by = 'reattach:' || (floor(extract(epoch FROM now()))::bigint - 31) || ':a'
+          WHERE session_id = $1`,
+        [s],
+      );
+      expect(await claim('b')).toHaveLength(1);
+      // An attach ends it.
+      await hs.beatSidebandWatch([s], 'b', { attach: true });
+      expect(await claim('a')).toEqual([]);
+    });
+
+    it('never one that is beaten for, over, finished, of unknown state, a typed chat, a Grok call or asked to be skipped', async () => {
+      await liveCall(15);
+      await liveCall(40, { status: 'ended' });
+      await liveCall(40, { type: 'chat' });
+      const finished = await liveCall(40);
+      await hs.closeSidebandWatch(finished, 'vendor_closed', { finishedMsAgo: 0, correct: false });
+      const unknown = await liveCall(40);
+      await q(`UPDATE sideband_watch SET closed_reason = 'state_unknown' WHERE session_id = $1`, [unknown]);
+      const grok = await liveCall(40);
+      await q('UPDATE therapy_sessions SET openai_live_session_id = NULL WHERE session_id = $1', [grok]);
+      const old = await liveCall(40);
+      await q(`UPDATE therapy_sessions SET created_at = now() - interval '3 hours' WHERE session_id = $1`, [old]);
+      const skipped = await liveCall(40);
+      expect(await claim('a', [skipped])).toEqual([]);
+      expect((await claim('a')).map((r) => r.session_id)).toEqual([skipped]);
+    });
+
+    it('who else beats for it: another instance, recently; not this one, and not a claim', async () => {
+      const s = await liveCall(5);
+      expect(await hs.beatenByAnother([s], 'new')).toEqual([s]);
+      expect(await hs.beatenByAnother([s], 'old')).toEqual([]);
+      await lastSeen(s, 25);
+      expect(await hs.beatenByAnother([s], 'new')).toEqual([]);
+      await claim('other');
+      await lastSeen(s, 5);
+      expect(await hs.beatenByAnother([s], 'new')).toEqual([]);
+    });
+  });
+
   describe('a call whose state is not known', () => {
     const silentCall = async () => {
       const s = await session();

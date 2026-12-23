@@ -178,6 +178,14 @@ export async function startBackgroundJobs(): Promise<void> {
       .catch((err) => log.error({ err }, 'Failed to start the sideband gap watch'));
   }
 
+  startSidebandReattach();
+}
+
+/** After the start-up look: how often this process looks for live calls nobody monitors. */
+const ORPHAN_LOOK_MS = 5_000;
+
+/** Exported for the two-process test. */
+export function startSidebandReattach(): void {
   // Re-attach sidebands orphaned by a blue-green cutover: the old container
   // dies with every in-memory sideband WS, which silently kills tool
   // execution + crisis steering for sessions that stay live through the
@@ -193,13 +201,17 @@ export async function startBackgroundJobs(): Promise<void> {
       const { sidebandManager } = await import('../services/sidebandManager.service.js');
       await sidebandManager.reattachActiveSessions(await getOpenAIKey());
       startupReattachDone();
+      if (process.env.SOCKET_PG_ADAPTER !== 'off') lookForOrphans();
     } catch (err) {
       const giveUp = Date.now() - bootedAt > REATTACH_GIVE_UP_MS;
       log.error(
         { err },
         `[Sideband] startup re-attach sweep failed (attempt ${attempt}); ${giveUp ? 'NOT tried again' : 'it is tried again'}`,
       );
-      if (giveUp) return;
+      if (giveUp) {
+        if (process.env.SOCKET_PG_ADAPTER !== 'off') lookForOrphans();
+        return;
+      }
       const timer = setTimeout(
         () => void reattach(attempt + 1),
         Math.min(REATTACH_RETRY_MAX_MS, REATTACH_DELAY_MS * 2 ** Math.min(attempt - 1, 10)),
@@ -208,4 +220,32 @@ export async function startBackgroundJobs(): Promise<void> {
     }
   };
   setTimeout(() => void reattach(1), REATTACH_DELAY_MS);
+}
+
+/**
+ * The old container of a deploy goes on taking calls after the look above, and
+ * then stops: those calls are found here, by their heartbeat. A look that
+ * fails is simply made again.
+ */
+function lookForOrphans(): void {
+  let looking = false;
+  let failing = false;
+  const timer = setInterval(() => {
+    if (looking) return;
+    looking = true;
+    void (async () => {
+      const { getOpenAIKey } = await import('../config/secrets.js');
+      const { sidebandManager } = await import('../services/sidebandManager.service.js');
+      await sidebandManager.reattachActiveSessions(await getOpenAIKey(), { staleOnly: true });
+      failing = false;
+    })()
+      .catch((err: unknown) => {
+        if (!failing) log.error({ err }, '[Sideband] the look for calls nobody monitors failed; it is made again');
+        failing = true;
+      })
+      .finally(() => {
+        looking = false;
+      });
+  }, ORPHAN_LOOK_MS);
+  timer.unref?.();
 }

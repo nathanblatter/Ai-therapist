@@ -76,6 +76,9 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+/** Start-up looks: every live call, not only those nobody monitors. */
+const startupLooks = () => m.reattach.mock.calls.filter((c) => c[1] === undefined).length;
+
 describe('startBackgroundJobs', () => {
   it('starts every job on an ordinary server, and automatic evals stay off', async () => {
     await startBackgroundJobs();
@@ -151,16 +154,38 @@ describe('startBackgroundJobs', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(m.reattach).toHaveBeenCalledTimes(3);
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(m.reattach).toHaveBeenCalledTimes(3);
+    expect(startupLooks()).toBe(3);
+  });
+
+  it('after it, every 5 s, only calls nobody monitors are looked for, one look at a time, through failures', async () => {
+    await startBackgroundJobs();
+    await vi.advanceTimersByTimeAsync(5_000);
+    m.reattach.mockClear();
+    m.reattach.mockRejectedValueOnce(new Error('down')).mockRejectedValueOnce(new Error('down'));
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(m.reattach.mock.calls).toEqual(Array(3).fill(['test-key', { staleOnly: true }]));
+    expect(m.logError).toHaveBeenCalledTimes(1);
+    m.reattach.mockReturnValue(new Promise(() => undefined));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(m.reattach).toHaveBeenCalledTimes(4);
+  });
+
+  it('a harness child makes the start-up look only', async () => {
+    vi.stubEnv('SOCKET_PG_ADAPTER', 'off');
+    await startBackgroundJobs();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(m.reattach).toHaveBeenCalledExactlyOnceWith('test-key');
   });
 
   it('one that never works stops after two hours', async () => {
     m.reattach.mockRejectedValue(new Error('down'));
     await startBackgroundJobs();
     await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000 + 60_000);
-    const n = m.reattach.mock.calls.length;
+    const n = startupLooks();
     expect(n).toBeGreaterThan(100);
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(m.reattach).toHaveBeenCalledTimes(n);
+    expect(startupLooks()).toBe(n);
+    // Calls nobody monitors are looked for all the same.
+    expect(m.reattach).toHaveBeenLastCalledWith('test-key', { staleOnly: true });
   });
 });

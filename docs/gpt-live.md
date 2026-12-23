@@ -1404,6 +1404,23 @@ last 2 hours, and only when `ai_model` is a Live model, so the Realtime and Live
 namespaces never cross). A dropped socket retries up to 3 times with linear
 backoff, but never for a session already ended — the live session id is gone.
 
+The start-up look is made once, 5 s after boot. After it, every instance looks
+every 5 s for a call that no instance has beaten for in 20 s (`sideband_watch`)
+and attaches to it, whatever its risk record and whatever
+`sideband_gap_enforcement` says: a call that began on the old container after
+the new one had looked is monitored again within about 27 s of the old one
+stopping. One instance gets a call (`claimStaleSidebands` writes a 30 s claim on
+the watch row), and the gap is recorded as a reconnect's (`sideband_gap` /
+`reconnect`, `away_ms` counted from the last heartbeat). Not taken: a session
+that is over, a call that finished or whose state is not known, a typed chat, a
+Grok call (it is proxied, and ends with its container), and a session with no
+heartbeat (demo, sandbox, red-team). If the vendor answers that the call is gone
+(404, 410), its state is recorded as unknown and nothing is ended or paged; any
+other refusal fails closed, as for a reconnect. An instance that took a call
+lets go of it when the earlier holder beats again within a minute, and an
+instance whose attach fails for good neither ends nor pages a call another
+instance has beaten for in the last 15 s.
+
 Errors are surfaced three ways: `therapy_sessions.sideband_error`, the
 `sideband:error` / `sideband:status-update` admin broadcasts, and server logs.
 An HTTP upgrade rejection is captured with its status code and body, because a

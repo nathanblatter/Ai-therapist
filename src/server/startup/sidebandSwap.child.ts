@@ -1,0 +1,47 @@
+// One SERVER PROCESS of sidebandSwap.live.test.ts. Never imported by the
+// application: the test forks two of these (node --import tsx) against a
+// throwaway database, as the old and the new container of a deploy.
+//
+// Real: the sideband manager, the `ws` client, the gap watch with its
+// heartbeats and the start-up re-attach, on their own timers. Stood in for:
+// the vendor (a local server; the vendor's address is sent there) and every
+// other outgoing request, which is refused.
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+
+const vendorPort = Number(process.env.VENDOR_PORT);
+(https as { request: unknown }).request = (opts: http.RequestOptions) =>
+  http.request({
+    ...opts,
+    protocol: 'http:',
+    host: '127.0.0.1',
+    port: vendorPort,
+    createConnection: () => net.connect(vendorPort, '127.0.0.1'),
+  });
+globalThis.fetch = () => Promise.reject(new Error('stand-in: no network'));
+
+async function main(): Promise<void> {
+  if (!process.send) throw new Error('run by sidebandSwap.live.test.ts only');
+  const dbName = new URL(process.env.DATABASE_URL ?? 'postgresql://x/none').pathname.replace(/^\//, '');
+  if (!dbName.startsWith('rt_') && !dbName.includes('scratch')) throw new Error(`refusing database ${dbName}`);
+  const { sidebandManager } = await import('../services/sidebandManager.service.js');
+  const { bootSafetySwitches, startSafetySwitchRefresh } = await import('../utils/safetySwitches.js');
+  await bootSafetySwitches();
+  startSafetySwitchRefresh();
+  (await import('../services/sidebandGapWatch.service.js')).startSidebandGapWatch();
+  const jobs = (await import('./backgroundJobs.js')) as { startSidebandReattach?: () => void };
+  if (jobs.startSidebandReattach) jobs.startSidebandReattach();
+  else setTimeout(() => void sidebandManager.reattachActiveSessions('sk-test'), 5_000);
+  process.on('message', (m: { start: string }) => {
+    void sidebandManager
+      .connect(m.start, m.start, 'sk-test', { model: 'gpt-live-1.2', backendModel: 'm' })
+      .catch((err: unknown) => console.error(err));
+  });
+  process.send({ ready: true });
+}
+
+main().catch((err: unknown) => {
+  console.error(err);
+  process.exit(1);
+});

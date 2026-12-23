@@ -444,6 +444,10 @@ describe.skipIf(!LIVE)('the pages and the backoff of an unmonitored ending in Po
     const s = await lostCall(20);
     expect(await uq.beatenElsewhereWithin(s, 60_000)).toBe(true);
     expect(await uq.beatenElsewhereWithin(s, 10_000)).toBe(false);
+    // An incident opened since that beat: the one who beat has lost the call.
+    await q(`UPDATE sideband_watch SET end_incident_at = now() WHERE session_id = $1`, [s]);
+    expect(await uq.beatenElsewhereWithin(s, 60_000)).toBe(false);
+    await q(`UPDATE sideband_watch SET end_incident_at = NULL WHERE session_id = $1`, [s]);
     await q(`UPDATE sideband_watch SET seen_at = now() - interval '40 seconds' WHERE session_id = $1`, [s]);
     expect(await uq.beatenElsewhereWithin(s, 60 * 60_000)).toBe(false);
     await hs.beatSidebandWatch([s], INSTANCE, { attach: true });
