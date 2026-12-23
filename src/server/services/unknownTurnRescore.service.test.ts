@@ -224,6 +224,19 @@ describe('a pass', () => {
     expect(m.finishRescoreAct).not.toHaveBeenCalled();
   });
 
+  it('a sweep floored in a sustained outage is re-scored and resolved like any other floored turn', async () => {
+    m.claimUnknownTurnRescores.mockResolvedValue([claim({ need: 'sweep_in_outage' })]);
+    m.analyzeMessageRisk.mockResolvedValue(answered(0, 'none'));
+    expect(await sweepUnknownTurnRescores()).toEqual({ rescored: 1, actedOn: 0, stillUnknown: 0, ended: 0 });
+    expect(m.recordRescoreResult).toHaveBeenCalledTimes(1);
+    expect(m.runCrisisPipeline).not.toHaveBeenCalled();
+    m.claimUnknownTurnRescores.mockResolvedValue([claim({ need: 'sweep_in_outage' })]);
+    m.analyzeMessageRisk.mockResolvedValue(answered(85, 'high'));
+    expect(await sweepUnknownTurnRescores()).toEqual({ rescored: 1, actedOn: 1, stillUnknown: 0, ended: 0 });
+    expect(m.runCrisisPipeline).toHaveBeenCalledTimes(1);
+    expect(m.finishRescoreAct).toHaveBeenCalledWith(11);
+  });
+
   it.each([
     [55, 'medium'],
     [85, 'high'],

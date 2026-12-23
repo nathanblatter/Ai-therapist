@@ -35,11 +35,26 @@
 import { createLogger } from '../utils/logger.js';
 import type { OpenAIErrorInfo } from '../utils/openaiErrors.js';
 import { broadcastSystemAlert } from '../utils/researcherRooms.js';
+import { knownTestSession } from '../utils/sessionAccounts.js';
 
 const log = createLogger('riskAssessorHealth');
 
 /** Failed assessments in a row that make an incident. */
 export const SUSTAINED_FAILURES = 2;
+
+/**
+ * How long the assessor must have been failing for participants before a turn
+ * that only the periodic sweep sent to it is floored like any other unknown
+ * turn (services/unknownTurnFloor.ts; only with unknown_turn_floor on).
+ *
+ * Three minutes, because everything that ends a blip has had its chance by
+ * then: one call's own patient retries are over (three 10 s attempts and at
+ * most 120 s of waiting, CRISIS_PATIENT_RETRY_POLICY), and so are the first
+ * two re-scores of the first failed turn (made within about a minute of it),
+ * either of which would have ended the outage by succeeding. Much longer would
+ * leave keyword-free turns with no live response for a good part of a session.
+ */
+export const SUSTAINED_OUTAGE_FLOOR_MS = 3 * 60 * 1000;
 
 /** intervention_actions.action_type has a CHECK constraint (migration 118); a
  *  degraded-assessor row rides the existing 'external_api_called' type with a
@@ -59,6 +74,20 @@ let lastError: { kind: OpenAIErrorInfo['kind']; status: number | null; code: str
 let lastSuccessAt: number | null = null;
 let okSince: number | null = null;
 const startedAt = Date.now();
+// The clock of a sustained outage AS PARTICIPANTS SEE IT: the first failed
+// assessment of a participant's session turn since one last succeeded, or
+// null. Separate from the incident above, which counts every caller, because
+// this one decides how a participant is responded to:
+//   - a session known to be test traffic (demo, sandbox, harness) neither
+//     starts nor ends it (utils/sessionAccounts knownTestSession; a session
+//     this process knows nothing about counts as a participant's);
+//   - nor does an assessment with no session (a scanned thread message);
+//   - a failed re-score does not start it (it is never reported here), and a
+//     successful one ends it. A participant's failed turn is re-scored on a
+//     schedule, so an old blip does not leave this running.
+// null is "no outage seen by THIS process", not "the assessor works": a
+// process that has just started, or has seen no call, does not know.
+let participantOutageSince: number | null = null;
 // Sessions already marked during the current run of failures.
 const markedSessions = new Set<string>();
 const MARKED_SESSIONS_MAX = 2000;
@@ -81,8 +110,23 @@ export function assessorIncidentOpen(): boolean {
   return consecutiveFailures >= SUSTAINED_FAILURES;
 }
 
+const isParticipantTurn = (sessionId: string | null | undefined): boolean =>
+  typeof sessionId === 'string' && sessionId !== '' && !knownTestSession(sessionId);
+
+/**
+ * Has the assessor been failing for participants, with no success between, for
+ * at least SUSTAINED_OUTAGE_FLOOR_MS? Synchronous, from this process's memory.
+ * False also means "not known": see participantOutageSince. Asked right after
+ * a turn's own failure was noted, so a single failure is never an outage (its
+ * clock reads zero).
+ */
+export function assessorOutageSustained(now: number = Date.now()): boolean {
+  return participantOutageSince !== null && now - participantOutageSince >= SUSTAINED_OUTAGE_FLOOR_MS;
+}
+
 /** Test hook: forget all state. */
 export function _resetAssessorHealthForTests(): void {
+  participantOutageSince = null;
   consecutiveFailures = 0;
   firstFailureAt = null;
   incidentReported = false;
@@ -120,10 +164,13 @@ export function assessorHealthSnapshot(): AssessorHealthSnapshot {
   return { status: 'unknown', since: new Date(startedAt).toISOString(), ...base };
 }
 
-/** An assessment succeeded: any open incident is over. Never throws. */
-export function noteAssessorSuccess(): void {
+/** An assessment succeeded: any open incident is over. `sessionId`: the
+ *  session whose turn it was (a re-score included); absent for an assessment
+ *  with no session. Never throws. */
+export function noteAssessorSuccess(sessionId: string | null = null): void {
   try {
     const now = Date.now();
+    if (isParticipantTurn(sessionId)) participantOutageSince = null;
     lastSuccessAt = now;
     if (okSince === null) okSince = now;
     if (consecutiveFailures === 0) return;
@@ -165,6 +212,9 @@ export async function noteAssessorFailure(sessionId: string | null, info: OpenAI
   try {
     consecutiveFailures += 1;
     firstFailureAt ??= Date.now();
+    // Before anything is awaited: the scorer asks assessorOutageSustained()
+    // in the same tick.
+    if (isParticipantTurn(sessionId)) participantOutageSince ??= Date.now();
     lastError = { kind: info.kind, status: info.status, code: info.code };
 
     if (sessionId && !markedSessions.has(sessionId)) {

@@ -10,22 +10,33 @@
 // read as before (services/suppression sessionSuppressesSafetyPipeline), and a
 // failed read there still runs the pipeline (fail toward paging): that case is
 // genuinely unknown.
+import { isHarnessReservedName } from './harnessReservedNames.js';
 
 const KNOWN_ACCOUNTS_MAX = 5000;
 /** How long the demo answer outlives the session's end: the last turn of a
  *  voice session is scored as it closes (the same grace as utils/recentTurns). */
 export const KNOWN_ACCOUNT_END_GRACE_MS = 2 * 60 * 1000;
-const knownDemoSessions = new Map<string, { demo: boolean; endedAt: number | null }>();
+const knownDemoSessions = new Map<string, { demo: boolean; test: boolean; endedAt: number | null }>();
 
 /**
  * Record whose session this is, from the request that created it (`role`:
  * the signed-in user's users.role; undefined for an anonymous browser, which
- * is never a demo account). Never throws.
+ * is never a demo account). `who`: what else the request says about the
+ * account, for knownTestSession. Never throws.
  */
-export function rememberSessionAccount(sessionId: string, role: string | null | undefined): void {
+export function rememberSessionAccount(
+  sessionId: string,
+  role: string | null | undefined,
+  who: { sandbox?: boolean; username?: string | null } = {},
+): void {
   if (!sessionId) return;
   knownDemoSessions.delete(sessionId);
-  knownDemoSessions.set(sessionId, { demo: role === 'demo', endedAt: null });
+  const demo = role === 'demo';
+  knownDemoSessions.set(sessionId, {
+    demo,
+    test: demo || who.sandbox === true || isHarnessReservedName(who.username),
+    endedAt: null,
+  });
   if (knownDemoSessions.size > KNOWN_ACCOUNTS_MAX) {
     for (const id of knownDemoSessions.keys()) {
       if (knownDemoSessions.size <= KNOWN_ACCOUNTS_MAX / 2) break;
@@ -44,6 +55,19 @@ export function knownDemoAccountSession(sessionId: string): boolean | null {
     return null;
   }
   return known.demo;
+}
+
+/**
+ * Is this session KNOWN, without a read, to be test traffic: a demo or sandbox
+ * account's, a red-team harness account's, or one under the harness's session
+ * id prefix? False when it is a participant's and when this process does not
+ * know (it did not see the session start): not knowing is never "test".
+ */
+export function knownTestSession(sessionId: string): boolean {
+  if (isHarnessReservedName(sessionId)) return true;
+  // Also drops an entry past its grace.
+  if (knownDemoAccountSession(sessionId) === null) return false;
+  return knownDemoSessions.get(sessionId)?.test === true;
 }
 
 /**

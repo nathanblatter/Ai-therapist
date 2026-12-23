@@ -239,7 +239,10 @@ export default function grokSessionRoutes(): Router {
         recordSessionOwnership(req, sessionId);
         // The crisis pipeline's demo check, known from now on without a read
         // (ai-therapist-369).
-        rememberSessionAccount(sessionId, userRole);
+        rememberSessionAccount(sessionId, userRole, {
+          sandbox: req.session?.isSandbox === true,
+          username: req.session?.username,
+        });
         // The crisis pipeline's in-memory context starts here, with the
         // check-in's words (ai-therapist-373).
         rememberSessionStart(sessionId, checkin, userId);

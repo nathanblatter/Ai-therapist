@@ -41,6 +41,7 @@ import {
   readCutCallScoring,
   recordUnscoredTurnRow,
   unknownFloorApplies,
+  unknownTurnMark,
   refreshSafetySwitches,
   startSafetySwitchRefresh,
   unknownTurnFloorOn,
@@ -753,5 +754,30 @@ describe('the sweep-only need (audit row 16, path b)', () => {
     expect(flooredNeedOf({ need: 'safety_question', floored: true })).toBe('safety_question');
     expect(flooredNeedOf({ need: 'safety_question', floored: false })).toBeNull();
     expect(flooredNeedOf(undefined)).toBeNull();
+  });
+});
+
+describe('unknownTurnMark: the periodic sweep in a sustained outage', () => {
+  it('is floored only when the outage is sustained; any other need is untouched by it', () => {
+    expect(unknownTurnMark('unscored_error', 'none', null, false)).toEqual({ need: 'sweep_only', floored: false });
+    expect(unknownTurnMark('unscored_error', 'none', null, true)).toEqual({ need: 'sweep_in_outage', floored: true });
+    for (const sustained of [false, true]) {
+      expect(unknownTurnMark('unscored_error', 'none', 'keyword', sustained)).toEqual({
+        need: 'keyword',
+        floored: true,
+      });
+      expect(unknownTurnMark('degraded_fallback', 'high', 'keyword', sustained)).toEqual({
+        need: 'keyword',
+        floored: false,
+      });
+    }
+  });
+
+  it('a sweep the screens already put at medium keeps sweep_only, so its session still reads as unassessed', () => {
+    expect(unknownTurnMark('degraded_fallback', 'medium', null, true)).toEqual({ need: 'sweep_only', floored: false });
+  });
+
+  it('is acted on by the pipeline like any floored turn', () => {
+    expect(flooredNeedOf({ need: 'sweep_in_outage', floored: true })).toBe('sweep_in_outage');
   });
 });

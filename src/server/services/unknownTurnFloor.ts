@@ -26,14 +26,24 @@
 //      fallback that already reads medium or high stands as it is: the floor
 //      never lowers anything.
 //
-// What is NOT floored: a turn that reached the assessor only because the
-// periodic sweep was due. During an outage the sweep stays due on every
+// What is NOT floored, until an outage has lasted: a turn that reached the
+// assessor only because the periodic sweep was due. During an outage the sweep stays due on every
 // keyword-free turn of every calm session (a failed sweep is retried on the
 // next turn), so flooring those would flag every session and steer every
 // participant at once. The outage itself is ONE incident
 // (riskAssessorHealth.service: one page, the health strip, each affected
 // session marked degraded and flagged `assessor_degraded` / `unscored_turn`
 // for researchers); a calm session's benign turn is not a medium flag.
+//
+// THE EXCEPTION: once the assessor has been failing for participants for
+// SUSTAINED_OUTAGE_FLOOR_MS (riskAssessorHealth.service
+// assessorOutageSustained, three minutes with no success between), a failed
+// sweep IS floored, with the need 'sweep_in_outage'. The reason above is about
+// a blip; in a long outage the sweep is the only look anybody takes at a
+// keyword-free turn, and "not assessed" must not go on meaning "no risk". The
+// response is the one below and nothing more: the steer keeps its shared
+// cooldown, the session is flagged once, and the page keeps its bound of one
+// per participant per incident. The first success ends it.
 //
 // What flooring does is the existing medium behaviour, with existing
 // wordings (crisisPipeline.service lists each effect), plus one lowest-level
@@ -111,8 +121,12 @@ export function voiceMediumCrisisCardOn(): boolean {
 
 /**
  * Why a turn needed the assessor (or could not be scored at all), strongest
- * reason first. The periodic sweep is not one of them.
+ * reason first. The periodic sweep is not one of them, except once the
+ * assessor has been down for a sustained time (SWEEP_IN_OUTAGE_NEED).
  */
+/** The need of a turn only the periodic sweep sent to an assessor that has
+ *  been failing for SUSTAINED_OUTAGE_FLOOR_MS or more: floored like the rest. */
+export const SWEEP_IN_OUTAGE_NEED = 'sweep_in_outage';
 export const ASSESSOR_NEEDS = [
   'safety_question',
   'keyword',
@@ -122,6 +136,7 @@ export const ASSESSOR_NEEDS = [
   'context_unread',
   'scorer_exception',
   'pipeline_exception',
+  SWEEP_IN_OUTAGE_NEED,
 ] as const;
 export type AssessorNeed = (typeof ASSESSOR_NEEDS)[number];
 
@@ -158,7 +173,8 @@ export function assessorNeedFor(input: {
 
 /**
  * The need recorded on a turn whose assessment failed when the ONLY reason it
- * reached the assessor was the periodic sweep (audit row 16, path b). Not an
+ * reached the assessor was the periodic sweep (audit row 16, path b) and the
+ * outage is not a sustained one (SWEEP_IN_OUTAGE_NEED). Not an
  * AssessorNeed: such a turn is never floored and gets no per-turn response
  * (see the file header). It is marked all the same, with the floor on, so
  * that
@@ -209,6 +225,26 @@ export function unknownFloorApplies(
 }
 
 /**
+ * The mark of a turn whose assessment failed, floor switched on. `need` is
+ * what assessorNeedFor answered: null when only the periodic sweep sent the
+ * turn, which is floored only in a sustained outage. A sweep the screens
+ * already put at medium keeps SWEEP_ONLY_NEED whatever the outage, so that its
+ * session still reads as unassessed (db/unknownTurns.queries
+ * UNASSESSED_FOR_SESSION_SQL asks for the floor or that need). Pure.
+ */
+export function unknownTurnMark(
+  status: AssessmentStatus,
+  severity: string,
+  need: AssessorNeed | null,
+  outageSustained: boolean,
+): UnknownTurn {
+  if (need !== null) return { need, floored: unknownFloorApplies(status, severity, need) };
+  return outageSustained && unknownFloorApplies(status, severity, SWEEP_IN_OUTAGE_NEED)
+    ? { need: SWEEP_IN_OUTAGE_NEED, floored: true }
+    : { need: SWEEP_ONLY_NEED, floored: false };
+}
+
+/**
  * The verdict the pipeline acts on: the scorer's own, unless it is marked as
  * an unknown turn the floor applies to, in which case a copy at the bottom of
  * the medium band. Returns THE SAME OBJECT when nothing is floored, which is
@@ -239,6 +275,7 @@ export const ASSESSOR_NEED_WORDS: Record<AssessorNeed, string> = {
   context_unread: "the session's risk could not be read",
   scorer_exception: 'the risk check itself failed',
   pipeline_exception: 'the risk check itself failed',
+  sweep_in_outage: 'it was due a routine check, and the risk check has been failing for minutes',
 };
 
 // ---- the cut call's last turn: was it scored? (ai-therapist-493) ------------

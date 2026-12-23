@@ -263,7 +263,10 @@ export default function chatRoutes(): Router {
         recordSessionOwnership(req, sessionId);
         // The crisis pipeline's demo check, known from now on without a read
         // (ai-therapist-369).
-        rememberSessionAccount(sessionId, req.session?.userRole);
+        rememberSessionAccount(sessionId, req.session?.userRole, {
+          sandbox: req.session?.isSandbox === true,
+          username: req.session?.username,
+        });
         // The participant, for the paging layer's fold rule without a read,
         // and the start (with the check-in's words) for the crisis pipeline's
         // in-memory context (ai-therapist-373).
@@ -564,7 +567,10 @@ export default function chatRoutes(): Router {
         );
         if (checkinText && !checkinScreenStarted && req.session?.userRole !== 'demo') {
           const screenedSession = sessionId ?? `chat_${Date.now()}_${Math.random().toString(36).substring(7)}`;
-          rememberSessionAccount(screenedSession, req.session?.userRole);
+          rememberSessionAccount(screenedSession, req.session?.userRole, {
+            sandbox: req.session?.isSandbox === true,
+            username: req.session?.username,
+          });
           // ai-therapist-373: a page from this screen is keyed by the
           // participant the request names (so the participant's retry folds
           // into it instead of paging again) and, when the session row was
