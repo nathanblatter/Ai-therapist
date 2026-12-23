@@ -167,7 +167,8 @@ describe('startBackgroundJobs', () => {
     expect(m.handover).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(6_000);
     expect(m.takeOver.mock.calls).toEqual([['test-key'], ['test-key'], ['test-key']]);
-    expect(m.logError).toHaveBeenCalledTimes(1);
+    // Two failures in a row are reported once. (Other jobs log here too.)
+    expect(m.logError.mock.calls.filter((c) => String(c[1]).includes('offered voice calls'))).toHaveLength(1);
     m.takeOver.mockReturnValueOnce(new Promise(() => undefined));
     await vi.advanceTimersByTimeAsync(60_000);
     expect(m.takeOver).toHaveBeenCalledTimes(4);
