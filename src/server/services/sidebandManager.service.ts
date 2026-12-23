@@ -679,6 +679,9 @@ export class SidebandManager {
     }
     try {
       ws.removeAllListeners();
+      // A socket keeps an 'error' listener for as long as it can emit one,
+      // which includes being terminated while it is still connecting.
+      ws.on('error', () => {});
       ws.terminate();
     } catch {
       /* already gone */
