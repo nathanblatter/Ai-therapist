@@ -3227,6 +3227,12 @@ the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts
   APIs are refused too. The background jobs started after `listen` are not held back by it.
   While it is off and a switch is on, the **Safety switches** pill says so in its description
   (`refuse_until_read_off`); the pill's status does not change.
+- **A page load while the session cannot be read.** The same page, with the same 503 and
+  `Retry-After`, whatever the variable is set to: a `GET` that asks for HTML and carries a session
+  cookie the database cannot look up (`src/server/middleware/sessionStoreDown.ts`). It reloads the
+  same address, so after recovery the person is back in the app, still signed in. API
+  callers and `/admin` keep the 500 JSON (a browser does not refresh an address with a fragment,
+  which staff links have), and any other error stays a 500.
 - **The tool kill list has a limit: 10 minutes.** A list that was read and then not confirmed
   for `TOOL_KILL_LIST_MAX_AGE_MS` is no longer trusted to be complete. From then, until it is
   read again: a tool the last known list names stays refused; the safety tools

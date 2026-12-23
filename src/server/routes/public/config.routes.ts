@@ -15,6 +15,14 @@ const log = createLogger('configRoutes');
  *  a connection whose other end has gone, which nothing else cuts short. */
 const CRISIS_CONTACT_READ_MS = 4_000;
 
+/** The stored contact, or the default when it is missing or not a contact: a
+ *  name and a number are what every reader of it needs. */
+function usableContact(stored: unknown): unknown {
+  const contact = (stored ?? {}) as { hotline?: unknown; phone?: unknown };
+  const filled = (value: unknown): boolean => typeof value === 'string' && value.trim() !== '';
+  return filled(contact.hotline) && filled(contact.phone) ? stored : DEFAULT_CRISIS_CONTACT;
+}
+
 /**
  * The crisis contact, whatever the database does. The configured one when the
  * config can be read; otherwise the configured one this process last read, at
@@ -30,14 +38,14 @@ async function crisisContact(): Promise<unknown> {
         timer = setTimeout(() => resolve(null), CRISIS_CONTACT_READ_MS);
       }),
     ]);
-    if (config && !isSystemConfigUnavailable(config)) return config.crisis_contact || DEFAULT_CRISIS_CONTACT;
+    if (config && !isSystemConfigUnavailable(config)) return usableContact(config.crisis_contact);
     if (!config) log.error('The crisis contact could not be read in time; serving the last known one or the default');
   } catch (err) {
     log.error({ err }, 'Failed to read the crisis contact; serving the last known one or the default');
   } finally {
     clearTimeout(timer);
   }
-  return peekCachedSystemConfig()?.crisis_contact || DEFAULT_CRISIS_CONTACT;
+  return usableContact(peekCachedSystemConfig()?.crisis_contact);
 }
 
 /** GET /api/config/crisis. Uses nothing from the session. */

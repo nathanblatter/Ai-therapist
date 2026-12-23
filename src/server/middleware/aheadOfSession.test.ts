@@ -108,6 +108,22 @@ describe('GET /api/config/crisis when the config cannot be read', () => {
     expect(await crisis()).toEqual(DEFAULT_CRISIS_CONTACT);
   });
 
+  it.each([[{}], [[]], ['988'], [{ hotline: 'Example Line', phone: ' ' }], [{ phone: 988, hotline: 'Example Line' }]])(
+    'serves the built-in default when what is stored is not a contact: %j',
+    async (stored) => {
+      query.mockResolvedValue({ rows: [{ config_key: 'crisis_contact', config_value: stored }] });
+      expect(await crisis()).toEqual(DEFAULT_CRISIS_CONTACT);
+      // And from the copy it keeps once the database is down.
+      query.mockRejectedValue(new Error('connect ECONNREFUSED'));
+      const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 24 * 60 * 60_000);
+      try {
+        expect(await crisis()).toEqual(DEFAULT_CRISIS_CONTACT);
+      } finally {
+        later.mockRestore();
+      }
+    },
+  );
+
   it('does not wait for a read that never finishes', async () => {
     query.mockReturnValue(new Promise(() => undefined));
     // Without the limit this never answers and the test times out.
