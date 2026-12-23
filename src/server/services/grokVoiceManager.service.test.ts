@@ -1138,6 +1138,15 @@ describe('reconnection (ai-therapist-245)', () => {
     expect(statusUpdates().map((s) => s.status)).not.toContain('client_reconnecting');
   });
 
+  it('re-dials without asking the database whether the session is active (ai-therapist-507)', async () => {
+    const { upstream } = await bringUp({ reconnectWindowMs: 60_000, conversationId: 'conv_abc' });
+    queryMock.mockReset().mockRejectedValue(new Error('db down'));
+    upstream.emit('close', 1006, Buffer.from(''));
+    await flush();
+    expect(upstreams).toHaveLength(2);
+    expect(serverEndSessionMock).not.toHaveBeenCalled();
+  });
+
   it('re-dials xAI with the conversation id when the upstream drops, replays nothing, keeps usage assigned, and delivers queued steers', async () => {
     const { client, upstream } = await bringUp({ reconnectWindowMs: 60_000, conversationId: 'conv_abc' });
     fire(upstream, {
