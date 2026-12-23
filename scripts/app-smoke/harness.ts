@@ -85,6 +85,8 @@ export class StubServer {
   /** Text frames the page sent on the Grok socket, and its loudest microphone frame. */
   readonly grokMessages: Json[] = [];
   grokMicPeak = 0;
+  /** Set to stop answering every request from then on, as a server that hangs. */
+  silent = false;
   grokSocket: WebSocket | null = null;
   grokConnections = 0;
   /** Set by the test: hands an SDP offer to the vendor page. */
@@ -126,6 +128,7 @@ export class StubServer {
     for (const list of [this.requests, this.unknown, this.socketEvents, this.grokMessages]) list.length = 0;
     this.grokMicPeak = 0;
     this.grokConnections = 0;
+    this.silent = false;
     this.grokSocket = null;
   }
 
@@ -197,6 +200,7 @@ export class StubServer {
       answered: Infinity,
     };
     this.requests.push(seen);
+    if (this.silent) return; // recorded, never answered
     let reply: Reply | undefined;
     try {
       reply = this.scenario.replies[`${seen.method} ${pathname}`]?.(seen) ?? (await this.defaultReply(seen));
