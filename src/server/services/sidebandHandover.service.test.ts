@@ -40,7 +40,6 @@ vi.mock('../config/db.js', () => ({ pool: {} }));
 import { trackBackground, trackTurn } from '../utils/backgroundWork.js';
 import {
   _resetSidebandHandoverForTests,
-  attachOrRefuse,
   beginVoiceStart,
   EXIT_MS,
   handOverSidebands,
@@ -161,67 +160,51 @@ describe('handing over the voice calls of an instance that stops', () => {
   });
 
   describe('a voice start that is under way at the signal', () => {
-    /** Says how it ended; `attach` is when the call is monitored here. */
-    const starting = (attachMs: number, id = 'new') => {
-      const end = beginVoiceStart();
-      let outcome: string | null = null;
-      const attach = async () => {
-        await new Promise((resolve) => setTimeout(resolve, attachMs));
-        h.held = [...h.held, id];
-      };
-      void attachOrRefuse(id, attach)
-        .then(
-          () => (outcome = 'started'),
-          () => (outcome = 'refused'),
-        )
-        .finally(end);
-      return () => outcome;
-    };
-    beforeEach(() => {
-      h.held = [];
-      h.release.mockImplementation(async ({ held }: { held: string[] }) => {
-        for (const id of held) if (rows[id]) rows[id].by = 'released:old';
-      });
-    });
-
     it('none begins after the signal', () => {
       run();
       expect(beginVoiceStart()).toBeNull();
     });
 
-    it('is started only once its row says that others may take it, and the offers go on until then', async () => {
-      const outcome = starting(2_000);
-      const ended = run();
-      await vi.advanceTimersByTimeAsync(1_900);
-      expect(ended()).toBeNull();
-      // Attached, and nobody can know of it yet.
-      await vi.advanceTimersByTimeAsync(600);
-      expect(outcome()).toBeNull();
+    it('is refused at once, its call is never offered, and the process waits until it is ended', async () => {
+      const start = beginVoiceStart()!;
+      start.sessionId = 'new';
+      const attach = start.unlessStopping(() => new Promise(() => undefined));
+      const refused = expect(attach).rejects.toThrow('stopping');
+      // Monitored already, but the browser has no answer: next to one that has.
+      h.held = ['a', 'new'];
       rows.new = { by: 'old', age: 10 };
-      await vi.advanceTimersByTimeAsync(700);
-      expect(outcome()).toBe('started');
-      expect(h.letGo).not.toHaveBeenCalled();
-    });
-
-    it.each([
-      ['attached too late', 6_000, () => undefined],
-      ['no row that others can read', 100, () => undefined],
-      ['the database fails', 100, () => h.read.mockRejectedValue(new Error('down'))],
-      ['migration 154 is not there', 100, () => (h.missing = true)],
-    ])('is refused in time for the call to be ended: %s', async (_name, attachMs, given) => {
-      given();
-      const outcome = starting(attachMs);
       const ended = run();
-      await vi.advanceTimersByTimeAsync(LISTEN_MS + 200);
-      expect(outcome()).toBe('refused');
-      await vi.advanceTimersByTimeAsync(EXIT_MS);
-      expect(ended()).toBeLessThanOrEqual(EXIT_MS + 10);
+      await vi.advanceTimersByTimeAsync(0);
+      await refused;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(h.release).toHaveBeenCalled();
+      for (const [calls] of h.release.mock.calls) expect(calls.held).toEqual(['a']);
+      rows.a = { by: 'new', age: 100 };
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(h.letGo).toHaveBeenCalledExactlyOnceWith('a');
+      expect(ended()).toBeNull();
+      start.end();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(ended()).not.toBeNull();
     });
 
-    it('a process that goes on running waits for the attach and nothing else', async () => {
-      const outcome = starting(100);
-      await vi.advanceTimersByTimeAsync(100);
-      expect(outcome()).toBe('started');
+    it('one that never ends does not hold the process beyond the limit', async () => {
+      h.held = [];
+      const start = beginVoiceStart()!;
+      const ended = run();
+      await vi.advanceTimersByTimeAsync(EXIT_MS + 100);
+      expect(ended()).toBeLessThanOrEqual(EXIT_MS + 10);
+      start.end();
+    });
+
+    it('one that was answered before the signal is handed over like any call', async () => {
+      const start = beginVoiceStart()!;
+      start.sessionId = 'a';
+      await start.unlessStopping(async () => undefined);
+      start.end();
+      run();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(h.release).toHaveBeenCalledWith(expect.objectContaining({ held: ['a'] }), 'old', expect.any(Number));
     });
   });
 

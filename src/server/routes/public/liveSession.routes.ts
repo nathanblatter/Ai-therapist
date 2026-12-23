@@ -46,7 +46,7 @@ import {
   resolveLeadConversation,
   getLanguageName,
 } from '../../utils/sessionHelpers.js';
-import { attachOrRefuse, beginVoiceStart, isHandingOver } from '../../services/sidebandHandover.service.js';
+import { beginVoiceStart, isHandingOver, type VoiceStart } from '../../services/sidebandHandover.service.js';
 import { recordSessionOwnership } from '../../utils/sessionOwnership.js';
 import { rememberSessionAccount } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart } from '../../utils/recentTurns.js';
@@ -175,7 +175,7 @@ export default function liveSessionRoutes(): Router {
     requireOutsideQuietHours,
     requireActiveStudyStatus,
     async (req, res) => {
-      let endStart: (() => void) | null = null;
+      let start: VoiceStart | null = null;
       try {
         const sdpOffer = req.body?.sdp;
         if (typeof sdpOffer !== 'string' || !sdpOffer.trim()) {
@@ -442,8 +442,8 @@ export default function liveSessionRoutes(): Router {
         // the platform's default five minutes.
         let response: globalThis.Response;
         // Again, now that everything before the vendor request is done.
-        endStart = beginVoiceStart();
-        if (!endStart) return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
+        start = beginVoiceStart();
+        if (!start) return res.status(503).json(PROVIDER_UNAVAILABLE_BODY);
         try {
           response = await fetch('https://api.openai.com/v1/live/sessions', {
             method: 'POST',
@@ -522,6 +522,7 @@ export default function liveSessionRoutes(): Router {
         noteVendorSuccess('mint');
         const sessionId = liveSessionId;
         const username = req.session?.username || null;
+        start.sessionId = sessionId;
 
         recordSessionOwnership(req, sessionId);
         // The crisis pipeline's demo check, known from now on without a read
@@ -624,6 +625,34 @@ export default function liveSessionRoutes(): Router {
           sessionPrompt: isRecovery ? null : configuredPrompt,
         });
 
+        // The start fails: end the call, and say so.
+        const failStart = async () => {
+          // Attached, or still attaching: no reconnect to a call we end.
+          if (isHandingOver()) void sidebandManager.disconnect(sessionId, { graceMs: 0 }).catch(() => undefined);
+
+          // Hang up the OpenAI side so the participant's browser cannot keep
+          // talking to a session we are not watching, and so we stop paying
+          // for it.
+          await fetch(`https://api.openai.com/v1/live/sessions/${encodeURIComponent(liveSessionId)}/hangup`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${apiKey}` },
+          }).catch((e: unknown) => log.error({ err: e }, 'hangup after failed attach also failed'));
+
+          await updateSessionStatus(sessionId, 'ended', 'system').catch((e: unknown) =>
+            log.error({ err: e }, 'Failed to mark unmonitored session ended'),
+          );
+          // Why it ended, for staff (harness PRD P3): it never started.
+          // Bounded and never throws.
+          await import('../../services/sessionEnding.service.js')
+            .then((m) => m.recordServerEnding(sessionId, 'start_failed', { endedBy: 'system' }))
+            .catch((e: unknown) => log.error({ err: e }, 'could not record how the session ended'));
+
+          return res.status(503).json({
+            error: 'monitoring_unavailable',
+            message: 'We could not start your session right now. Please try again in a moment.',
+          });
+        };
+
         // The sideband must be OPEN before this route returns, and a failure to
         // attach must fail the session start.
         //
@@ -655,9 +684,7 @@ export default function liveSessionRoutes(): Router {
           ).catch((e: unknown) => log.error({ err: e }, 'Failed to record the disabled sideband'));
         } else {
           try {
-            // It fails too when this container was told to stop meanwhile and
-            // can no longer hand the call over.
-            await attachOrRefuse(sessionId, () =>
+            await start.unlessStopping(() =>
               sidebandManager.connectAndWait(sessionId, liveSessionId, apiKey, {
                 model: aiModel,
                 backendModel,
@@ -672,30 +699,7 @@ export default function liveSessionRoutes(): Router {
               `Sideband attach FAILED for ${sessionId} — refusing to start an unmonitored ` + 'voice session',
             );
 
-            // Attached, or still attaching: no reconnect to a call we end.
-            if (isHandingOver()) void sidebandManager.disconnect(sessionId, { graceMs: 0 }).catch(() => undefined);
-
-            // Hang up the OpenAI side so the participant's browser cannot keep
-            // talking to a session we are not watching, and so we stop paying
-            // for it.
-            await fetch(`https://api.openai.com/v1/live/sessions/${encodeURIComponent(liveSessionId)}/hangup`, {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${apiKey}` },
-            }).catch((e: unknown) => log.error({ err: e }, 'hangup after failed attach also failed'));
-
-            await updateSessionStatus(sessionId, 'ended', 'system').catch((e: unknown) =>
-              log.error({ err: e }, 'Failed to mark unmonitored session ended'),
-            );
-            // Why it ended, for staff (harness PRD P3): it never started.
-            // Bounded and never throws.
-            await import('../../services/sessionEnding.service.js')
-              .then((m) => m.recordServerEnding(sessionId, 'start_failed', { endedBy: 'system' }))
-              .catch((e: unknown) => log.error({ err: e }, 'could not record how the session ended'));
-
-            return res.status(503).json({
-              error: 'monitoring_unavailable',
-              message: 'We could not start your session right now. Please try again in a moment.',
-            });
+            return await failStart();
           }
 
           // The opening is authored here and held until the browser reports
@@ -799,6 +803,9 @@ export default function liveSessionRoutes(): Router {
           }
         }
 
+        // Told to stop since: the browser does not have the call yet, so it is
+        // ended here and not handed over. Nothing may be awaited after this.
+        if (isHandingOver()) return await failStart();
         res.status(201).json({
           session_id: sessionId,
           sdp: sdpAnswer,
@@ -820,7 +827,7 @@ export default function liveSessionRoutes(): Router {
         log.error({ err: error }, 'Session creation error');
         res.status(500).json({ error: 'Failed to create Live session' });
       } finally {
-        endStart?.();
+        start?.end();
       }
     },
   );

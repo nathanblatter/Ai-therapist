@@ -1408,8 +1408,8 @@ backoff, but never for a session already ended — the live session id is gone.
 The start-up look is made once, 5 s after boot, and the old container of a
 deploy takes calls until it is stopped. On SIGTERM it starts no new voice call
 (503, the ordinary "temporarily unavailable" answer), a crisis recovery included,
-and offers the ones it has on their `sideband_watch` rows (`seen_by = 'released:<instance>'`). Every other
-instance looks for offers every 2 s, claims a call (`reattach:<time>:<instance>`,
+and offers the ones whose browser has its answer on their `sideband_watch` rows
+(`seen_by = 'released:<instance>'`). Every other instance looks for offers every 2 s, claims a call (`reattach:<time>:<instance>`,
 void after 30 s) and attaches. The old one goes on monitoring until the new one
 has beaten for the call, or for 5 s, then stores and scores what it has heard of
 an unfinished turn and closes its socket. The process ends when that is done, at
@@ -1421,13 +1421,11 @@ drafts (`utils/backgroundWork.ts`). A page that has no answer after 8 s is writt
 down as not delivered with its retry owed, so that another instance sends it
 (docs/crisis.md). With nothing under way the process ends at once.
 
-A voice start that had passed the first check when the signal came is checked again
-immediately before the vendor is asked, and again after the vendor's answer. While
-one is in progress the process goes on offering calls, for the same 5 s at most. The
-browser gets its call only when the watch row says that others can take it;
-otherwise the call is hung up and the start fails as any start does whose monitoring
-did not attach. A call the vendor creates after the process has ended has no browser
-in it.
+A voice start that is still in progress when the signal comes (the browser has no
+answer yet) is refused, not handed over: the vendor is not asked, or its call is hung
+up and the session ended as in any start whose monitoring did not attach. The process
+waits for that within the same limits. A call the vendor creates after the process
+has ended has no browser in it.
 
 - Only the holder can offer a call. An old heartbeat is never taken to mean that
   nobody has it: an instance that is slow, paused or cut off from the database

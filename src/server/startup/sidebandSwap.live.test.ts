@@ -343,11 +343,11 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
     await monitoredOnce(mine);
   }, 60_000);
 
-  it('a start that is under way when the process is told to stop is handed over or refused, never held by nobody', async () => {
-    const [early, late] = await Promise.all([container(), container()]);
-    const user = String(await participant('starter'));
+  it('told to stop just after a start was answered: it is handed over; while one is under way: its call is ended, not offered', async () => {
+    const [answered, busy] = await Promise.all([container(), container()]);
     /** What a browser does; the vendor gives the call the id in the offer. */
     const start = async (on: Container, name: string, body: object = {}) => {
+      const user = String(await participant(name));
       const res = await fetch(`http://127.0.0.1:${on.port}/api/live/session`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-user': user },
@@ -355,36 +355,30 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
       });
       return { id: `${RUN}_${name}`, status: res.status };
     };
-    const asked = (name: string) =>
-      vi.waitFor(() => expect(mint.asked).toContain(`${RUN}_${name}`), { timeout: 5_000 });
+    const kept = await start(answered, 'answered_start');
+    answered.process.kill('SIGTERM');
+    expect(kept.status).toBe(201);
     mint.delayMs = 1_500;
-    const inTime = start(early, 'intime_start');
-    await asked('intime_start');
-    mint.delayMs = 5_500;
-    const tooLate = start(late, 'late_start');
-    await asked('late_start');
-    early.process.kill('SIGTERM');
-    late.process.kill('SIGTERM');
+    const underWay = start(busy, 'late_start');
+    await vi.waitFor(() => expect(mint.asked).toContain(`${RUN}_late_start`), { timeout: 5_000 });
+    busy.process.kill('SIGTERM');
     await sleep(300);
     // New ones, a crisis recovery included: the vendor is not even asked.
     for (const [name, body] of [
       ['new_start', {}],
       ['recovery_start', { recovery: true }],
     ] as const) {
-      expect(await start(late, name, body)).toMatchObject({ status: 503 });
+      expect(await start(busy, name, body)).toMatchObject({ status: 503 });
       expect(mint.asked).not.toContain(`${RUN}_${name}`);
     }
-    const kept = await inTime;
-    expect(kept.status).toBe(201);
-    const refused = await tooLate;
+    const refused = await underWay;
     expect(refused.status).toBe(503);
     expect(mint.hungUp).toEqual([refused.id]);
-    expect(open(refused.id)).toHaveLength(0);
-    await vi.waitFor(() => expect([early.process.exitCode, late.process.exitCode]).toEqual([0, 0]), 10_000);
+    await vi.waitFor(() => expect([answered.process.exitCode, busy.process.exitCode]).toEqual([0, 0]), 10_000);
     const status = await db.query('SELECT status FROM therapy_sessions WHERE session_id = $1', [refused.id]);
     expect(status.rows).toEqual([{ status: 'ended' }]);
     await sleep(2_500);
-    expect(open(refused.id)).toHaveLength(0);
+    expect(dials.filter((d) => d.call === refused.id)).toEqual([]);
     await neitherEndedNorPaged([kept.id]);
     await monitoredOnce([kept.id]);
   }, 60_000);

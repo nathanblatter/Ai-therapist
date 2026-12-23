@@ -32,15 +32,17 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../db/index.js', () => dbMocks);
-const handover = vi.hoisted(() => ({
-  stopping: vi.fn(() => false),
-  begin: vi.fn((): (() => void) | null => () => undefined),
-  attach: vi.fn((_id: string, attach: () => Promise<void>) => attach()),
-}));
+const handover = vi.hoisted(() => {
+  const start = {
+    sessionId: null as string | null,
+    end: vi.fn(),
+    unlessStopping: vi.fn((work: () => Promise<void>) => work()),
+  };
+  return { stopping: vi.fn(() => false), start, begin: vi.fn((): typeof start | null => start) };
+});
 vi.mock('../../services/sidebandHandover.service.js', () => ({
   isHandingOver: handover.stopping,
   beginVoiceStart: handover.begin,
-  attachOrRefuse: handover.attach,
 }));
 vi.mock('../../config/secrets.js', () => ({ getOpenAIKey: async () => 'test-key' }));
 vi.mock('../../utils/sessionHelpers.js', () => ({
@@ -295,15 +297,11 @@ describe('POST /api/live/session sideband delegation mode', () => {
   });
 
   describe('a container that is told to stop', () => {
-    const ended = vi.fn();
-    beforeEach(() => {
-      ended.mockReset();
-      handover.begin.mockReturnValue(ended);
-    });
+    beforeEach(() => handover.start.end.mockReset());
     afterEach(() => {
       handover.stopping.mockReturnValue(false);
-      handover.begin.mockReturnValue(() => undefined);
-      handover.attach.mockImplementation((_id, attach) => attach());
+      handover.begin.mockReturnValue(handover.start);
+      handover.start.unlessStopping.mockImplementation((work) => work());
     });
 
     it('starts no call, a crisis recovery included', async () => {
@@ -320,24 +318,26 @@ describe('POST /api/live/session sideband delegation mode', () => {
       expect(mocks.upstreamFetch).not.toHaveBeenCalled();
     });
 
-    it('told so while the vendor creates the call, and nobody can take it: the call is ended', async () => {
-      mocks.upstreamFetch.mockImplementation(async () => {
-        handover.stopping.mockReturnValue(true);
-        return healthy();
-      });
-      handover.attach.mockRejectedValue(new Error('stopping'));
-      await start().expect(503);
-      expect(String(mocks.upstreamFetch.mock.calls.at(-1)?.[0])).toMatch(/sess_live_2\/hangup$/);
-      expect(dbMocks.updateSessionStatus).toHaveBeenCalledWith('sess_live_2', 'ended', 'system');
-      expect(ended).toHaveBeenCalledOnce();
-    });
+    it.each(['before the attach is done', 'after it, before the browser has its answer'])(
+      'told so %s: the call is ended and the start refused',
+      async (when) => {
+        mocks.upstreamFetch.mockImplementation(async () => healthy());
+        if (when.startsWith('before')) handover.start.unlessStopping.mockRejectedValue(new Error('stopping'));
+        else mocks.connectAndWait.mockImplementation(async () => void handover.stopping.mockReturnValue(true));
+        await start().expect(503);
+        expect(handover.start.sessionId).toBe('sess_live_2');
+        expect(String(mocks.upstreamFetch.mock.calls.at(-1)?.[0])).toMatch(/sess_live_2\/hangup$/);
+        expect(dbMocks.updateSessionStatus).toHaveBeenCalledExactlyOnceWith('sess_live_2', 'ended', 'system');
+        expect(handover.start.end).toHaveBeenCalledOnce();
+      },
+    );
 
     it('a start is over for the handover when it has been answered, however it went', async () => {
       mocks.upstreamFetch.mockResolvedValue(healthy());
       await start().expect(201);
       mocks.upstreamFetch.mockResolvedValue(upstream(500, 'no'));
       await start();
-      expect(ended).toHaveBeenCalledTimes(2);
+      expect(handover.start.end).toHaveBeenCalledTimes(2);
     });
   });
 
