@@ -371,6 +371,104 @@ describe('GPT-Live', () => {
     expectClean();
   });
 
+  it('puts the crisis screen up at the cut without waiting for anything from the server', async () => {
+    await start();
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await micOn();
+    await page.evaluate(`
+      window.shownAt = null;
+      new MutationObserver(() => {
+        const up = [...document.querySelectorAll('[role=dialog]')].some((d) => /still here/.test(d.innerText) && /988/.test(d.innerText));
+        if (up) window.shownAt ??= performance.now();
+      }).observe(document.body, { childList: true, subtree: true });
+    `);
+    stub.silent = true;
+    const cutAt = Number(await page.evaluate('performance.now()'));
+    await vendor.send(id, { type: 'session.closed', reason: 'content' });
+    await until(async () => expect(await page.evaluate('window.shownAt')).not.toBeNull());
+    expect(Number(await page.evaluate('window.shownAt')) - cutAt).toBeLessThan(500);
+    await dialog("I'm still here").waitFor();
+    expect(pageErrors).toEqual([]);
+  });
+
+  it('follows the vendor’s events: captions, a card the model opens, a stopped reply, the time limit', async () => {
+    await start();
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    const say = (role: 'input' | 'output', delta: string, start_ms: number, end_ms: number) =>
+      vendor.send(id, { type: `session.${role}_transcript.delta`, delta, start_ms, end_ms });
+    await say('output', 'How are', 0, 400);
+    await say('input', 'I am', 300, 600); // both talking at once
+    await say('output', ' you?', 400, 800);
+    await say('input', ' fine.', 600, 900);
+    await say('output', 'A new turn.', 60_000, 60_400);
+    await page.getByText('How are you?', { exact: true }).waitFor();
+    await page.getByText('I am fine.', { exact: true }).waitFor();
+    await page.getByText('A new turn.', { exact: true }).waitFor();
+
+    const card = dialog('Support is available');
+    const tool = {
+      type: 'response.event',
+      event: {
+        type: 'response.output_item.done',
+        item: { type: 'function_call', name: 'show_resource_card', call_id: 'c1', arguments: '{}' },
+      },
+    };
+    await vendor.send(id, tool);
+    await closeCrisisCard();
+    await vendor.send(id, tool); // redelivered: not again
+    await vendor.send(id, { type: 'error', error: { code: 'rate_limit', message: 'smoke hiccup' } }); // not terminal
+    await until(() =>
+      expect(stub.to('POST', '/api/client-events').map((r) => r.body)).toContainEqual(
+        expect.objectContaining({
+          kind: 'data_channel_error',
+          sessionId: id,
+          detail: { stage: 'live_error', code: 'rate_limit', message: 'smoke hiccup' },
+        }),
+      ),
+    );
+    expect(await card.count()).toBe(0);
+    await vendor.send(id, { type: 'error', error: { code: 'content_filter', message: 'stopped' } });
+    await closeCrisisCard(); // the reply stopped partway: the numbers go up, the call goes on
+    expect(await disconnectButton().count()).toBe(1);
+
+    // The model asks to end, delivered twice. The server decides; it is recorded once.
+    const ask = structuredClone(tool);
+    Object.assign(ask.event.item, { name: 'end_session', call_id: 'c2' });
+    await vendor.send(id, ask);
+    await vendor.send(id, ask);
+    await vendor.send(id, { type: 'session.closed', reason: 'expired', usage: { seconds: 3600 } });
+    await text('Session complete');
+    expect(stub.to('POST', '/api/chat/start')).toEqual([]);
+    const logged = stub.logRecords().filter((r) => r.sessionId === id);
+    expect(logged.map((r) => r.message)).toEqual(
+      expect.arrayContaining([
+        'Function show_resource_card called',
+        'Live API error: smoke hiccup',
+        'Live session closed',
+        'Session ended',
+      ]),
+    );
+    expect(logged.filter((r) => r.message === 'Function show_resource_card called')).toHaveLength(1);
+    expect(logged.filter((r) => r.message === 'Function end_session called')).toHaveLength(1);
+    await expectReleased(1);
+    expectClean();
+  });
+
+  it('continues in chat when the time limit ends a call that is in crisis', async () => {
+    await start();
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    stub.emit(id, 'session:crisis-emergency', { severity: 'high', emitId: 'smoke-1' });
+    await closeCrisisCard();
+    await vendor.send(id, { type: 'session.closed', reason: 'expired' });
+    await text(HANDOFF_OPENING);
+    expect(stub.to('POST', '/api/chat/start')[0].body).toMatchObject({ continued_from: id, handoff_reason: 'expired' });
+    await expectReleased(1);
+    expectClean();
+  });
+
   it('words the hand-off itself when the server says nothing about it, until the server has recorded that', async () => {
     let recorded = false;
     await start({

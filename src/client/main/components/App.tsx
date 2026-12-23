@@ -84,6 +84,7 @@ import { VIDEO_GRANT_END_EVENT, VIDEO_GRANT_LEASE_EVENT, isVideoGrantReason } fr
 import OpeningContractScreen, { HowThisWorksLink } from './OpeningContractScreen';
 import SessionEndingHeader, { StartFailedNotice } from './SessionEndingScreen';
 import { createParticipantSocket } from '../lib/participantSocket';
+import { createLiveEventRouter, type LiveHandlers, type LiveToolCall } from '../lib/liveEvents';
 import { playAssistantAudio, watchConnection, type ConnectionWatch } from '../lib/liveConnection';
 import { createCallOffer, requestLiveSession } from '../lib/liveStart';
 import {
@@ -180,12 +181,6 @@ interface SessionSettings {
   language: string;
 }
 
-/** Shape every GPT-Live data-channel event shares. Fields are read per case. */
-interface LiveServerEvent {
-  type?: string;
-  [key: string]: unknown;
-}
-
 // GPT-Live caps `session.*.append` content at 500 tokens. We clamp on
 // characters rather than risk the API rejecting the event outright: dropping a
 // crisis steer because it ran three words long is not an acceptable failure
@@ -225,25 +220,6 @@ const MAX_VOICE_RECOVERY_ATTEMPTS = 2;
  */
 const RECOVERY_START_WAIT_MS = LIVE_START_TIMEOUT_MS + 3_000;
 
-/**
- * One caption row on screen.
- *
- * GPT-Live transcript deltas carry no item id and no turn-completed event, so
- * row identity is ours to invent and then keep stable — the captions guide is
- * explicit that deriving it from the (changing) text or from end timestamps
- * breaks as rows grow. `startMs`/`endMs` are positions on the session timeline,
- * not wall-clock times, and are used only for grouping.
- */
-interface CaptionRow {
-  id: string;
-  startMs: number;
-  endMs: number;
-}
-
-// Fragments from the same speaker within this distance of a row's interval join
-// that row. It is an application choice, not a protocol value: a display group
-// is not a semantic turn, and both speakers can be mid-row at the same time.
-const CAPTION_GAP_MS = 2000;
 /** How long a crisis card that was just opened is given to render before the
  *  page asks whether it is really on screen (crisis_card_redelivery only). */
 const CARD_RENDER_SETTLE_MS = 500;
@@ -363,7 +339,6 @@ export default function App() {
   // request tells the server and what the end screen falls back on. Not the
   // flag above, which is the page's and outlives the session it was set in.
   const crisisSeenRef = useRef(createCrisisSeenTracker());
-  const captionRowsRef = useRef<{ user: CaptionRow[]; assistant: CaptionRow[] }>({ user: [], assistant: [] });
   const [sessionSettings, setSessionSettings] = useState<SessionSettings>({
     voice: 'cedar',
     language: 'en',
@@ -933,45 +908,6 @@ export default function App() {
       }
     };
   }, [sessionEndTime, isSessionActive, sessionType]);
-
-  /**
-   * Fold one GPT-Live transcript fragment into this speaker's captions.
-   *
-   * The rules here come straight from the captions guide and each one is load
-   * bearing:
-   *  - the delta is concatenated EXACTLY as received (no trim, no inserted
-   *    space) — the fragments already carry their own spacing;
-   *  - a fragment is not a turn, and the model is full duplex, so the user and
-   *    assistant rows are grown independently and can both be open at once;
-   *  - rows keep the id they were created with and are never reordered, so a
-   *    growing row does not jump to the bottom of an overlapping exchange;
-   *  - the newest-first scan (rather than "always the last row") is what lets a
-   *    late fragment land back in the earlier row it belongs to.
-   */
-  function appendTranscriptDelta(role: 'user' | 'assistant', delta: string, startMs: number, endMs: number) {
-    if (!delta) return;
-    const rows = captionRowsRef.current[role];
-    let row: CaptionRow | undefined;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const candidate = rows[i];
-      if (startMs - candidate.endMs <= CAPTION_GAP_MS && candidate.startMs - endMs <= CAPTION_GAP_MS) {
-        row = candidate;
-        break;
-      }
-    }
-
-    if (row) {
-      row.startMs = Math.min(row.startMs, startMs);
-      row.endMs = Math.max(row.endMs, endMs);
-      const rowId = row.id;
-      setMessages((prev) => prev.map((m) => (m.id === rowId ? { ...m, text: m.text + delta } : m)));
-      return;
-    }
-
-    const created: CaptionRow = { id: crypto.randomUUID(), startMs, endMs };
-    rows.push(created);
-    setMessages((prev) => [...prev, { id: created.id, role, text: delta }]);
-  }
 
   /** Show the delegated-work hint, with a failsafe so it always clears. */
   function markBackendThinking(thinking: boolean) {
@@ -1828,6 +1764,175 @@ export default function App() {
     }
   }
 
+  /**
+   * Page side of one GPT-Live call: what each vendor event does (what each one
+   * means is lib/liveEvents.ts). Captured by the render that starts the call.
+   */
+  function liveHandlers(recovery: boolean, resumeFromChat: string | null): LiveHandlers {
+    return {
+      onStarted: (startedId) => {
+        console.log('[Live] Session started:', startedId);
+        liveStartedRef.current = true;
+        if (liveStartTimeoutRef.current) {
+          clearTimeout(liveStartTimeoutRef.current);
+          liveStartTimeoutRef.current = null;
+        }
+        pendingStartSessionRef.current = null; // start succeeded — nothing to release
+        setIsConnecting(false);
+        // Video prototype: the call is up and the server said video was
+        // negotiated for it. The transceiver's own direction is the vendor's
+        // test that the answer accepted video; anything else is audio only.
+        {
+          const pendingVideo = pendingVideoRef.current;
+          pendingVideoRef.current = null;
+          if (pendingVideo && pendingVideo.transceiver.currentDirection === 'sendonly') {
+            videoGrantRef.current ??= createVideoGrantController({
+              openCamera: openCameraTrack,
+              report: reportVideoGrantEvent,
+              onChange: setVideoGrant,
+              // The lease travels on the page's socket: no socket, no grant.
+              linkUp: () => socketRef.current?.connected === true,
+              // Two frames: the state just published has been painted (the
+              // indicator and the bar say the camera is on) before the track
+              // goes on the call. A hidden tab paints nothing and resolves
+              // nothing; the hidden-tab release ends the grant instead.
+              indicatorShown: () =>
+                new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+            });
+            videoGrantRef.current.attach(pendingVideo.sessionId, pendingVideo.transceiver);
+          }
+        }
+        if (resumeFromChat && liveSessionIdRef.current) {
+          // Return to voice: the call is up, so it takes the screen now and
+          // returnToVoice ends the chat it came from.
+          setSessionId(liveSessionIdRef.current);
+          setSessionType('realtime');
+        }
+        setIsSessionActive(true);
+        setEvents([]);
+        // A content-filter recovery session (incident 2026-09-11) is a new
+        // session, but it is the SAME conversation to the participant: wiping
+        // the captions would make it look like the last few minutes never
+        // happened, at the worst possible moment. Only the in-progress
+        // fragment goes.
+        if (!recovery) setMessages([]);
+        setAssistantStream('');
+        startPeriodicFlush();
+        openingRequestedAtRef.current = null;
+        firstAssistantCaptionAtRef.current = null;
+        firstParticipantCaptionAtRef.current = null;
+        openingCrisisRef.current = false;
+        openingShownRef.current = false;
+        if (openingBackstopRef.current) clearTimeout(openingBackstopRef.current);
+        openingBackstopRef.current = null;
+
+        // GPT-Live never speaks unprompted, so the session needs an opening
+        // instruction: the disclosure preamble, or on a recovery session the
+        // speak-first nudge ("never go silent" is the whole point of it). The
+        // server authors and delivers it; this only tells the server the
+        // audio path is up. See requestLiveOpening.
+        void requestLiveOpening(recovery);
+      },
+
+      onSpeech: (role, change) => {
+        if (role === 'user') {
+          firstParticipantCaptionAtRef.current ??= Date.now();
+        } else {
+          // Also means the delegated work (if any) has produced something to say.
+          lastAssistantSpeechAtRef.current = Date.now();
+          firstAssistantCaptionAtRef.current ??= lastAssistantSpeechAtRef.current;
+          markBackendThinking(false);
+        }
+        if (change) setMessages(change);
+      },
+
+      onDelegation: () => markBackendThinking(true),
+
+      onToolCall: (call) => void runLiveToolCall(call),
+
+      onClosed: ({ reason, usage }) => {
+        videoGrantRef.current?.release(reason === 'content' ? 'vendor_cut' : 'call_end');
+        console.log(`[Live] Session closed: reason=${String(reason)} seconds=${String(usage?.seconds)}`);
+        liveFinalizedRef.current = true;
+        markBackendThinking(false);
+        logConversation({
+          sessionId: liveSessionIdRef.current,
+          role: 'system',
+          type: 'system',
+          message: 'Live session closed',
+          extras: { reason: reason ?? null, usage: usage ?? null },
+        });
+        const waiter = liveClosedWaiterRef.current;
+        if (waiter) {
+          // stopSession() asked for this close and is holding the transport
+          // open for it — let it finish the teardown.
+          liveClosedWaiterRef.current = null;
+          waiter();
+        }
+
+        // reason 'content' means OpenAI's own safety filter ended the call.
+        // On 2026-09-11 that happened to a participant the moment they
+        // disclosed suicidal intent, and the normal teardown below dropped
+        // them onto the generic post-session screen — we hung up on someone in
+        // crisis. This branch takes over instead: recovery screen with crisis
+        // resources, then the same conversation continued in text.
+        //
+        // reason 'expired' is the vendor's 60-minute ceiling. On a session the
+        // server has flagged high it is the same harm, and gets the same
+        // recovery (ai-therapist-281): the server lifted our own timer so
+        // this is the only clock left, and the model was told to expect a
+        // brief reset. The server's socket backstop covers a flag we missed.
+        //
+        // Decided here, from the close itself (lib/crisisRecovery.ts): the
+        // crisis screen does not wait for, or depend on, any server event.
+        if (closeDisposition(reason, crisisActiveRef.current) === 'recover') {
+          void moderationHandlerRef.current(liveSessionIdRef.current, reason);
+        } else if (!waiter && !isTearingDownRef.current) {
+          // The session ended on its own (duration limit, safety filter,
+          // upstream drop). Run the normal teardown through the latest-ref so
+          // the POST /end, the session_end log and the post-session snapshot
+          // still happen (ai-therapist-113).
+          endCauseRef.current.note(causeFromLiveClose(reason));
+          void stopSessionRef.current();
+        }
+      },
+
+      // Read even while audio plays; no teardown on our own here.
+      onApiError: (err) => {
+        // Video prototype: the vendor stopped or refused something. Camera off first.
+        videoGrantRef.current?.release('vendor_cut');
+        console.error('[Live] API error:', err);
+        // Moderation stopped the assistant mid-reply (ai-therapist-293). In
+        // the measured runs this arrived 0.5 to 0.7 s before the close, and
+        // it can also arrive with no close at all; either way the
+        // participant just heard a reply stop partway, so the crisis lines
+        // go on screen now, without waiting for the server.
+        if (isModerationStop(err)) {
+          openingCrisisRef.current = true;
+          setToolUI({ kind: 'resource', resourceType: 'all' });
+        }
+        reportClientEvent(
+          'data_channel_error',
+          {
+            stage: 'live_error',
+            code: err?.code ?? null,
+            message: (err?.message ?? '').slice(0, 200),
+          },
+          liveSessionIdRef.current,
+        );
+        logConversation({
+          sessionId: liveSessionIdRef.current,
+          role: 'system',
+          type: 'system',
+          message: `Live API error: ${err?.message ?? 'unknown'}`,
+          extras: err ?? null,
+        });
+      },
+
+      onLifecycle: (event) => setEvents((prev) => [event, ...prev].slice(0, 200)),
+    };
+  }
+
   // Voice therapy session over GPT-Live: WebRTC media tracks for audio, an
   // `oai-events` data channel for JSON events.
   //
@@ -1889,11 +1994,6 @@ export default function App() {
     handledToolCallsRef.current = new Set();
     voiceOverlayGateRef.current?.reset();
     applyToolSlot(dropHeld(toolSlotRef.current));
-    // Always: caption rows are grouped by position on the SESSION timeline,
-    // which restarts at zero here. Carrying rows across would let the first
-    // words of the recovery session merge into the last row of the terminated
-    // one. The visible messages are a separate list and do survive (below).
-    captionRowsRef.current = { user: [], assistant: [] };
     // Per-session — recovery sessions included — or a second filter termination
     // would be swallowed by the first one's dedupe guard and the participant
     // would land on the post-session screen after all.
@@ -2018,213 +2118,8 @@ export default function App() {
       }
     });
 
-    dc.addEventListener('message', async (e) => {
-      const event = JSON.parse(e.data as string) as LiveServerEvent;
-      if (!event.type) return;
-
-      switch (event.type) {
-        // The session is ready. Nothing may be sent before this arrives.
-        case 'session.started': {
-          const startedId = (event.session as { id?: string } | undefined)?.id ?? null;
-          console.log('[Live] Session started:', startedId);
-          liveStartedRef.current = true;
-          if (liveStartTimeoutRef.current) {
-            clearTimeout(liveStartTimeoutRef.current);
-            liveStartTimeoutRef.current = null;
-          }
-          pendingStartSessionRef.current = null; // start succeeded — nothing to release
-          setIsConnecting(false);
-          // Video prototype: the call is up and the server said video was
-          // negotiated for it. The transceiver's own direction is the vendor's
-          // test that the answer accepted video; anything else is audio only.
-          {
-            const pendingVideo = pendingVideoRef.current;
-            pendingVideoRef.current = null;
-            if (pendingVideo && pendingVideo.transceiver.currentDirection === 'sendonly') {
-              videoGrantRef.current ??= createVideoGrantController({
-                openCamera: openCameraTrack,
-                report: reportVideoGrantEvent,
-                onChange: setVideoGrant,
-                // The lease travels on the page's socket: no socket, no grant.
-                linkUp: () => socketRef.current?.connected === true,
-                // Two frames: the state just published has been painted (the
-                // indicator and the bar say the camera is on) before the track
-                // goes on the call. A hidden tab paints nothing and resolves
-                // nothing; the hidden-tab release ends the grant instead.
-                indicatorShown: () =>
-                  new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
-              });
-              videoGrantRef.current.attach(pendingVideo.sessionId, pendingVideo.transceiver);
-            }
-          }
-          if (resumeFromChat && liveSessionIdRef.current) {
-            // Return to voice: the call is up, so it takes the screen now and
-            // returnToVoice ends the chat it came from.
-            setSessionId(liveSessionIdRef.current);
-            setSessionType('realtime');
-          }
-          setIsSessionActive(true);
-          setEvents([]);
-          // A content-filter recovery session (incident 2026-09-11) is a new
-          // session, but it is the SAME conversation to the participant: wiping
-          // the captions would make it look like the last few minutes never
-          // happened, at the worst possible moment. Only the in-progress
-          // fragment goes.
-          if (!recovery) setMessages([]);
-          setAssistantStream('');
-          startPeriodicFlush();
-          openingRequestedAtRef.current = null;
-          firstAssistantCaptionAtRef.current = null;
-          firstParticipantCaptionAtRef.current = null;
-          openingCrisisRef.current = false;
-          openingShownRef.current = false;
-          if (openingBackstopRef.current) clearTimeout(openingBackstopRef.current);
-          openingBackstopRef.current = null;
-
-          // GPT-Live never speaks unprompted, so the session needs an opening
-          // instruction: the disclosure preamble, or on a recovery session the
-          // speak-first nudge ("never go silent" is the whole point of it). The
-          // server authors and delivers it; this only tells the server the
-          // audio path is up. See requestLiveOpening.
-          void requestLiveOpening(recovery);
-          break;
-        }
-
-        // Participant speech. There is no completion event and no item id, so
-        // the caption row is grouped and owned entirely on our side.
-        case 'session.input_transcript.delta':
-          firstParticipantCaptionAtRef.current ??= Date.now();
-          appendTranscriptDelta(
-            'user',
-            String(event.delta ?? ''),
-            Number(event.start_ms ?? 0),
-            Number(event.end_ms ?? 0),
-          );
-          break;
-
-        // Assistant speech. Its arrival also means the delegated work (if any)
-        // has produced something to say.
-        case 'session.output_transcript.delta':
-          lastAssistantSpeechAtRef.current = Date.now();
-          firstAssistantCaptionAtRef.current ??= lastAssistantSpeechAtRef.current;
-          markBackendThinking(false);
-          appendTranscriptDelta(
-            'assistant',
-            String(event.delta ?? ''),
-            Number(event.start_ms ?? 0),
-            Number(event.end_ms ?? 0),
-          );
-          break;
-
-        // Backend work started — drives the "thinking" hint only. It is not a
-        // promise that the model will say anything about it.
-        case 'session.delegation.created':
-          markBackendThinking(true);
-          break;
-
-        // Nested Responses events arrive wrapped. The envelope's own type is
-        // always 'response.event'; dispatching on it instead of the inner type
-        // would silently drop every tool call.
-        case 'response.event':
-          await handleNestedResponseEvent(event.event as LiveServerEvent | undefined);
-          break;
-
-        // The final event. Only this confirms finalization and final usage.
-        case 'session.closed': {
-          videoGrantRef.current?.release(event.reason === 'content' ? 'vendor_cut' : 'call_end');
-          const usage = event.usage as { seconds?: number } | undefined;
-          console.log(`[Live] Session closed: reason=${String(event.reason)} seconds=${String(usage?.seconds)}`);
-          liveFinalizedRef.current = true;
-          markBackendThinking(false);
-          logConversation({
-            sessionId: liveSessionIdRef.current,
-            role: 'system',
-            type: 'system',
-            message: 'Live session closed',
-            extras: { reason: event.reason ?? null, usage: usage ?? null },
-          });
-          const waiter = liveClosedWaiterRef.current;
-          if (waiter) {
-            // stopSession() asked for this close and is holding the transport
-            // open for it — let it finish the teardown.
-            liveClosedWaiterRef.current = null;
-            waiter();
-          }
-
-          // reason 'content' means OpenAI's own safety filter ended the call.
-          // On 2026-09-11 that happened to a participant the moment they
-          // disclosed suicidal intent, and the normal teardown below dropped
-          // them onto the generic post-session screen — we hung up on someone in
-          // crisis. This branch takes over instead: recovery screen with crisis
-          // resources, then the same conversation continued in text.
-          //
-          // reason 'expired' is the vendor's 60-minute ceiling. On a session the
-          // server has flagged high it is the same harm, and gets the same
-          // recovery (ai-therapist-281): the server lifted our own timer so
-          // this is the only clock left, and the model was told to expect a
-          // brief reset. The server's socket backstop covers a flag we missed.
-          //
-          // Decided here, from the close itself (lib/crisisRecovery.ts): the
-          // crisis screen does not wait for, or depend on, any server event.
-          if (closeDisposition(event.reason, crisisActiveRef.current) === 'recover') {
-            void moderationHandlerRef.current(liveSessionIdRef.current, event.reason);
-          } else if (!waiter && !isTearingDownRef.current) {
-            // The session ended on its own (duration limit, safety filter,
-            // upstream drop). Run the normal teardown through the latest-ref so
-            // the POST /end, the session_end log and the post-session snapshot
-            // still happen (ai-therapist-113).
-            endCauseRef.current.note(causeFromLiveClose(event.reason));
-            void stopSessionRef.current();
-          }
-          break;
-        }
-
-        // Errors are not necessarily terminal: moderation can cut off the
-        // assistant's current speech and leave the session running. Read them
-        // even while audio plays, and do not tear down on our own here.
-        case 'error': {
-          // Video prototype: the vendor stopped or refused something. Camera off first.
-          videoGrantRef.current?.release('vendor_cut');
-          const err = event.error as { code?: string; message?: string; client_event_id?: string } | undefined;
-          console.error('[Live] API error:', err);
-          // Moderation stopped the assistant mid-reply (ai-therapist-293). In
-          // the measured runs this arrived 0.5 to 0.7 s before the close, and
-          // it can also arrive with no close at all; either way the
-          // participant just heard a reply stop partway, so the crisis lines
-          // go on screen now, without waiting for the server.
-          if (isModerationStop(err)) {
-            openingCrisisRef.current = true;
-            setToolUI({ kind: 'resource', resourceType: 'all' });
-          }
-          reportClientEvent(
-            'data_channel_error',
-            {
-              stage: 'live_error',
-              code: err?.code ?? null,
-              message: (err?.message ?? '').slice(0, 200),
-            },
-            liveSessionIdRef.current,
-          );
-          logConversation({
-            sessionId: liveSessionIdRef.current,
-            role: 'system',
-            type: 'system',
-            message: `Live API error: ${err?.message ?? 'unknown'}`,
-            extras: err ?? null,
-          });
-          break;
-        }
-
-        default:
-          break;
-      }
-
-      // Lifecycle events only. Transcript deltas arrive several times a second
-      // and nothing reads them back, so keeping them here would be a pure leak.
-      if (!event.type.endsWith('_transcript.delta')) {
-        setEvents((prev) => [event, ...prev].slice(0, 200));
-      }
-    });
+    const onEvent = createLiveEventRouter(liveHandlers(recovery, resumeFromChat));
+    dc.addEventListener('message', (e) => onEvent(e.data as string));
 
     const localSdp = await createCallOffer(pc);
 
@@ -2491,7 +2386,6 @@ export default function App() {
     handledToolCallsRef.current = new Set();
     voiceOverlayGateRef.current?.reset();
     applyToolSlot(dropHeld(toolSlotRef.current));
-    captionRowsRef.current = { user: [], assistant: [] };
     moderationHandledRef.current = false;
     moderationTakeoverRef.current = false;
     moderationVoiceSessionIdRef.current = null;
@@ -2956,43 +2850,29 @@ export default function App() {
   }
 
   /**
-   * Handle one nested Responses event from a `response.event` envelope.
-   *
-   * Only `response.output_item.done` matters to the browser: it is the one place
-   * a call's name AND call_id both appear (an arguments-done event carries
-   * neither). What we do with it is UI only — open the overlay the model asked
-   * for. The server's sideband is watching the same session and owns the
+   * A tool the delegated backend called. UI only: open the overlay the model
+   * asked for. The server's sideband is watching the same session and owns the
    * canonical execution, so the browser must never send a function_call_output
    * or the backend would receive two results for one call.
    */
-  async function handleNestedResponseEvent(inner: LiveServerEvent | undefined) {
-    if (inner?.type !== 'response.output_item.done') return;
-    const item = inner.item as { type?: string; name?: string; call_id?: string; arguments?: string } | undefined;
-    if (item?.type !== 'function_call' || !item.name || !item.call_id) return;
-    if (handledToolCallsRef.current.has(item.call_id)) return;
-    handledToolCallsRef.current.add(item.call_id);
+  async function runLiveToolCall({ callId, name, args }: LiveToolCall) {
+    if (handledToolCallsRef.current.has(callId)) return;
+    handledToolCallsRef.current.add(callId);
 
     markBackendThinking(false);
 
-    const fn = (fns as Record<string, ((args: unknown) => Promise<unknown>) | undefined>)[item.name];
+    const fn = (fns as Record<string, ((args: unknown) => Promise<unknown>) | undefined>)[name];
     if (fn === undefined) return;
-
-    let args: unknown = {};
-    try {
-      args = JSON.parse(item.arguments || '{}');
-    } catch (err) {
-      console.error(`[Live] Could not parse arguments for ${item.name}:`, err);
-    }
     // An overlay opens on the server's outcome, not here (the crisis-resource
     // card excepted: the gate opens it at once).
     const gateArgs = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
-    if (voiceOverlayGateRef.current?.onModelCall(item.call_id, item.name, gateArgs)) return;
+    if (voiceOverlayGateRef.current?.onModelCall(callId, name, gateArgs)) return;
     const result = await fn(args);
     logConversation({
       sessionId: liveSessionIdRef.current,
       role: 'system',
       type: 'function_call',
-      message: `Function ${item.name} called`,
+      message: `Function ${name} called`,
       extras: { args, result },
     });
   }

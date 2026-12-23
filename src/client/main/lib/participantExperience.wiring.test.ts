@@ -257,9 +257,12 @@ describe('the camera: one place, behind the server and the participant', () => {
       ],
       [
         'vendor close',
-        /case 'session\.closed': \{\s*videoGrantRef\.current\?\.release\(event\.reason === 'content' \? 'vendor_cut' : 'call_end'\);/,
+        /onClosed: \(\{ reason, usage \}\) => \{\s*videoGrantRef\.current\?\.release\(reason === 'content' \? 'vendor_cut' : 'call_end'\);/,
       ],
-      ['vendor error (a stopped reply)', /case 'error': \{\s*videoGrantRef\.current\?\.release\('vendor_cut'\);/],
+      [
+        'vendor error (a stopped reply)',
+        /onApiError: \(err\) => \{\s*videoGrantRef\.current\?\.release\('vendor_cut'\);/,
+      ],
       [
         'call end',
         /videoGrantRef\.current\?\.detach\('call_end'\);\s*pendingVideoRef\.current = null;\s*isTearingDownRef\.current = true;/,
@@ -278,8 +281,31 @@ describe('the camera: one place, behind the server and the participant', () => {
   it('the safety releases come first in their handlers: the camera goes off before anything else is done', () => {
     // In each of these handlers the release is the first statement.
     expect(code).toMatch(/socket\.on\('session:crisis-emergency', \(data[^)]*\) => \{\s*videoGrantRef/);
-    expect(code).toMatch(/case 'error': \{\s*videoGrantRef/);
-    expect(code).toMatch(/case 'session\.closed': \{\s*videoGrantRef/);
+    // The vendor's two: lib/liveEvents.ts calls these in the tick the event
+    // arrives and before anything else (liveEvents.test.ts).
+    expect(code).toMatch(/onApiError: \(err\) => \{\s*videoGrantRef/);
+    expect(code).toMatch(/onClosed: \(\{ reason, usage \}\) => \{\s*videoGrantRef/);
+    expect(code).toMatch(/dc\.addEventListener\('message', \(e\) => onEvent\(e\.data as string\)\);/);
+  });
+
+  it('a vendor cut puts the crisis screen up in the same tick: nothing is awaited on the way', () => {
+    const between = (start: string, end: string) => {
+      const from = code.indexOf(start);
+      expect(from, start).toBeGreaterThan(-1);
+      const to = code.indexOf(end, from);
+      expect(to, end).toBeGreaterThan(from);
+      return code.slice(from, to);
+    };
+    const closed = between('onClosed: ({ reason, usage }) => {', 'onApiError: (err) => {');
+    expect(closed).toMatch(
+      /if \(closeDisposition\(reason, crisisActiveRef\.current\) === 'recover'\) \{\s*void moderationHandlerRef\.current\(liveSessionIdRef\.current, reason\);/,
+    );
+    expect(closed).not.toMatch(/await|\.then\(|setTimeout/);
+    const takeover = between('async function handleModerationTermination(', 'setModerationRecovery(plan);');
+    expect(takeover).not.toMatch(/await|\.then\(|setTimeout/);
+    const stopped = between('onApiError: (err) => {', "setToolUI({ kind: 'resource', resourceType: 'all' });");
+    expect(stopped).toMatch(/if \(isModerationStop\(err\)\) \{/);
+    expect(stopped).not.toMatch(/await|\.then\(|setTimeout/);
   });
 
   it('a grant is offered only from the grounding exercise, and not while a crisis signal is up', () => {
