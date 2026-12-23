@@ -37,6 +37,8 @@ const {
   claimUnknownTurnPage,
   claimUnknownTurnRescoreFor,
   claimUnknownTurnRescores,
+  countNeverAssessedTurns,
+  countTurnsNotAssessed,
   expireUnknownTurnRescores,
   finishRescoreAct,
   getRiskContextAsOf,
@@ -273,6 +275,29 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       }
       await settleAll();
     });
+  });
+
+  it('a failed periodic sweep: unknown to every session read until it is re-scored, claimed like any other, never floored', async () => {
+    const s = await session();
+    const m1 = await msg(s, 'user', 'we talked about my week', 10);
+    const id = await unknownRow(s, m1, { need: 'sweep_only', floored: false });
+    expect(await hasFlooredUnknownTurn([s], null, null)).toBe(true);
+    expect((await getLastParticipantTurnScoring(s)).state).toBe('unknown');
+    expect(await countTurnsNotAssessed(s)).toBe(1);
+    const claimed = await claimUnknownTurnRescoreFor(s, m1, 'inst-a');
+    expect(claimed).toMatchObject({ historyId: id, need: 'sweep_only', floored: false });
+    expect(await recordRescoreResult(id, 0, null, JSON.stringify({ method: 'llm_assessed' }), null, 'inst-a')).toBe(
+      true,
+    );
+    expect(await mark(id)).toMatchObject({ need: 'sweep_only', rescore: 'done' });
+    expect(await hasFlooredUnknownTurn([s], null, null)).toBe(false);
+    expect((await getLastParticipantTurnScoring(s)).state).toBe('scored');
+    expect(await countTurnsNotAssessed(s)).toBe(0);
+    // Never re-scored: it is in the "never assessed" record.
+    const expired = await session();
+    await unknownRow(expired, null, { need: 'sweep_only', floored: false, mark: { rescore: 'expired' } });
+    expect(await countNeverAssessedTurns(expired)).toEqual({ turns: 1, floored: 0 });
+    await settleAll();
   });
 
   describe('getLastParticipantTurnScoring (ai-therapist-493, the stored-record check)', () => {
@@ -964,6 +989,55 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       expect(await getRiskContextAsOf(other, c.turnId, FLOOR, 30)).toBeNull();
       await settleAll();
     });
+
+    // The LIVE context is the same read whether the floor is on or off: the
+    // flag an unassessed turn left counts, and with it the rows from before
+    // a staff unflag.
+    it.each(['realtime', 'chat'])(
+      'A fails, staff clear, B fails, A is re-scored 58: the next turn reads a flagged session with a 58 in it (%s)',
+      async (type) => {
+        const { getSessionRiskContext } = await import('../services/crisisDetection.service.js');
+        const { _setSafetySwitchRowForTests } = await import('../utils/safetySwitches.js');
+        const s = await session(userId, type);
+        const flagged = (secondsAgo: number) =>
+          q(
+            `UPDATE therapy_sessions SET crisis_flagged = TRUE, crisis_severity = 'medium',
+                    crisis_flagged_at = now() - make_interval(secs => $2::int) WHERE session_id = $1`,
+            [s, secondsAgo],
+          );
+        const a = await msg(s, 'user', 'yes', 301);
+        const rowA = await unknownRow(s, a, { ageSeconds: 300 });
+        await flag(s, 'medium', 299, [FLOOR]);
+        await flagged(299);
+        await q(
+          `UPDATE therapy_sessions SET crisis_flagged = FALSE, crisis_severity = NULL,
+                  crisis_unflagged_at = now() - interval '200 seconds' WHERE session_id = $1`,
+          [s],
+        );
+        await unknownRow(s, await msg(s, 'user', 'yes', 101), { ageSeconds: 100 });
+        await flag(s, 'medium', 99, [FLOOR]);
+        await flagged(99);
+        expect(await claimUnknownTurnRescoreFor(s, a, 'i')).toMatchObject({ historyId: rowA });
+        expect(await recordRescoreResult(rowA, 58, 'medium', '{"method":"llm_assessed"}')).toBe(true);
+        try {
+          for (const enabled of [true, false]) {
+            _setSafetySwitchRowForTests('unknown_turn_floor', { enabled });
+            expect(await getSessionRiskContext(s)).toMatchObject({
+              elevated: true,
+              flagged: true,
+              flaggedSeverity: 'medium',
+              recentPeak: 58,
+              lookupFailed: false,
+            });
+          }
+        } finally {
+          _setSafetySwitchRowForTests('unknown_turn_floor', { enabled: false });
+        }
+        // B is still not assessed.
+        expect(await countTurnsNotAssessed(s)).toBe(1);
+        await settleAll();
+      },
+    );
 
     it('the trajectory run-up: the rows before the turn, newest first, without the parts of the same sentence', async () => {
       const c = await conversation();
