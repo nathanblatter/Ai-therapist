@@ -748,3 +748,86 @@ describe('somebody else ended it', () => {
     expect(notices()[0].message).toMatch(/\(by the participant\).*The on-call was paged/);
   });
 });
+
+describe('the row cannot be read: what this process remembers covers a new trigger for 10 s only (ai-therapist-503)', () => {
+  /** A finds the page of the first gap delivered by B; monitoring then comes back on B, which A is not told. */
+  const firstGapPagedByB = async () => {
+    const a = await instance();
+    const b = await instance();
+    await b.trigger();
+    await a.trigger();
+    expect(pages()).toEqual([1, 0]);
+    await run(1_000);
+    beat();
+    return { a, b };
+  };
+
+  it('two instances, two gaps: B sent the first page, A cannot read the row in the second gap and sends its page', async () => {
+    const { a, b } = await firstGapPagedByB();
+    b.die();
+    h.store.available = false;
+    await run(12_000);
+    await a.trigger();
+    expect(pages()).toEqual([2, 0]);
+  });
+
+  it('two gaps, and A sent the first page itself: the second gap gets its page as well', async () => {
+    const a = await instance();
+    await a.trigger();
+    await run(1_000);
+    beat();
+    h.store.available = false;
+    await run(12_000);
+    await a.trigger();
+    expect(pages()).toEqual([2, 0]);
+  });
+
+  it('the same gap, a trigger every second for a minute: at most one page in 10 s, so 6', async () => {
+    h.store.available = false;
+    const a = await instance();
+    for (let second = 0; second < 60; second += 1) {
+      await a.trigger();
+      if (second === 9) expect(pages()).toEqual([1, 0]);
+      await run(1_000);
+    }
+    expect(pages()).toEqual([6, 0]);
+    // The retries of the ending go on for minutes. They are not triggers.
+    await run(3 * 60 * 60_000);
+    expect(pages()).toEqual([6, 0]);
+  });
+
+  it('a page read from the row covers the next trigger for the same 10 s, and being used does not extend it', async () => {
+    const a = await instance();
+    const b = await instance();
+    await b.trigger();
+    await a.trigger();
+    b.die();
+    h.store.available = false;
+    await run(6_000);
+    await a.trigger();
+    expect(pages()).toEqual([1, 0]);
+    await run(6_000);
+    await a.trigger();
+    expect(pages()).toEqual([2, 0]);
+  });
+
+  it('the row can be read again: triggers a minute apart in one gap send nothing more', async () => {
+    const a = await instance();
+    const b = await instance();
+    await b.trigger();
+    for (let minute = 0; minute < 5; minute += 1) {
+      await a.trigger();
+      await run(60_000);
+    }
+    expect(pages()).toEqual([1, 1]);
+  });
+
+  it('a session that is not a participant has no row to read: one page for the gap, as before', async () => {
+    h.kind.value = 'not_participant';
+    const a = await instance();
+    await a.trigger();
+    await run(12_000);
+    await a.trigger();
+    expect(pages()).toEqual([1, 0]);
+  });
+});
