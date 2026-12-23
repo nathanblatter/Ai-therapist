@@ -610,32 +610,42 @@ both hold:
    | `risk_context` | came in a session that already holds risk (flagged for more than the floor itself, or a recent screen score of 25 or more), and was not skipped as a filler fragment |
    | `context_unread` | came in a session whose risk could not be read (the code assesses such a turn) |
    | `scorer_exception`, `pipeline_exception` | could not be scored at all |
-   | `sweep_in_outage` | reached the assessor only because the periodic sweep was due, and the assessor has been failing for at least 3 minutes ("A sustained outage" below) |
 
 2. what the screens gave it is **below medium**. A keyword fallback of 50 or 75 stands as it
    is (and already flags and pages); the floor never lowers anything.
 
-**Not floored, while an outage is young:** a turn that reached the assessor only because the
-periodic sweep was due. During an outage the sweep stays due on every keyword-free turn of every calm session, so
+**Not floored:** a turn that reached the assessor only because the periodic sweep was due.
+During an outage the sweep stays due on every keyword-free turn of every calm session, so
 flooring those would flag every session and steer every participant at once. The outage is
 **one incident** (one page, the health strip, each affected session marked `assessor_degraded`
 / `unscored_turn` for researchers, as above), not a medium flag per benign turn.
 
-**A sustained outage (audit row 16).** That reason is about a blip. Once the assessor has been
-failing for participants for **3 minutes** (`SUSTAINED_OUTAGE_FLOOR_MS`, a constant, in
-`riskAssessorHealth.service`), a failed sweep is floored like the other unknown turns: `need:
-'sweep_in_outage'`, `floored: true`, with the same level, steer, ladder requirement, flag,
-card, page rule, owed response and re-score as any row of the table above. There is no
-separate switch: it is part of `unknown_turn_floor`.
+**A sustained outage (audit row 16).** That holds however long the outage lasts. Flooring failed
+sweeps after 3 minutes was built and measured: in a 30-minute outage the assistant was told to
+ask a calm participant about their safety on 13 of 30 messages. So a failed sweep changes
+nothing for the participant or the model: no steer, ladder requirement, card, flag or page, and
+no effect on how later turns are scored (`crisisPipeline.calmOutage.test.ts` counts 0 of 30).
+What a sustained outage adds is for staff, only with `unknown_turn_floor` on: once the assessor
+has been failing for participants for **3 minutes** (`SUSTAINED_OUTAGE_MS`, a constant, in
+`riskAssessorHealth.service`), a session whose routine check fails gets one Live Monitoring
+notice, `session:crisis-harness-state` with status `routine_checks_failing`
+(`noteRoutineCheckFailed`).
 
+- *What this leaves.* A disclosure that none of the screens catch during an outage is **not
+  steered live**. The word list, the context signals, the reply to a safety question, the
+  moderation screen and risk already on the session still floor a turn at once. Any other turn
+  waits for the assessor: a turn whose check failed is re-scored for up to 2 hours and a medium
+  or high late score is acted on then, and one that was never due for a check is not re-scored.
+- *Once per session per outage*, per app instance (the memory is the process's own), and never
+  for a demo, sandbox or harness session. It is a dashboard notice: it is not stored, so staff
+  who open the dashboard later read the session's `assessor_degraded` / `unscored_turn` marks
+  instead. It stays until dismissed; nothing announces recovery per session.
 - *Why 3 minutes.* What ends a blip has had its chance: one call's own patient retries (three
   10 s attempts, at most 120 s of waiting) and, for a turn that can be re-scored, its first two
   re-scores (within about a minute of it).
 - *Start and end of the clock.* The clock (`assessorOutageSustained()`, synchronous, from
   memory) starts at the first failed assessment of a participant's session turn since one last
   succeeded; the first success on a participant's session turn, a re-score included, stops it.
-  The decision is made when a turn's own assessment fails, so a turn that was assessed is never
-  floored by this rule, and a first failure never is.
 - *The evidence must be continuous.* A failure more than **12 minutes**
   (`OUTAGE_EVIDENCE_GAP_MS`) after the last sign of the outage starts the clock again: two
   failures hours apart are two blips. Twelve, because in a quiet period the only sign is the
@@ -644,49 +654,13 @@ separate switch: it is part of `unknown_turn_floor`.
   timed out, over quota), not when the assessor refused that turn's words.
 - *The switch.* The clock runs only while `unknown_turn_floor` is on, and never counts time from
   before it was turned on.
-- *Partial outages are not covered.* The rule is for an assessor that answers no participant.
-  With some calls succeeding, each success starts the 3 minutes again, so failed sweeps are
-  marked `sweep_only` and re-scored, not floored. A failed sweep stays due, so that session's
-  next turn is tried again.
-- *What remains after recovery.* The first success stops the clock, not what was done to a
-  session before it. The medium flag, its alert and its work item stay until a person clears
-  them, and everything staff-facing or conservative that reads the flag still does (the
-  dashboard, the end-session guard, the hand-off after a vendor cut); the steer stays in the
-  model's conversation; and a late re-score at medium or high is acted on. What does **not**
-  remain is the flag as evidence of risk: see "The floor's flag is not a finding" below.
-- *A flag cleared during the outage comes back.* If staff clear it while the assessor is still
-  failing, that session's next floored turn flags it again, with a new alert and work item.
+- *Partial outages.* With some calls succeeding, each success starts the 3 minutes again, so
+  staff may get no notice, or another one for the same session after a success.
 - *Test traffic.* A session known to be a demo, sandbox or harness one neither starts nor stops
   the clock (`knownTestSession`, from the request that started the session), nor does the scan
-  of a thread message. A session this process did not see start counts as a participant's. So
-  this rule cannot be tried with a sandbox account alone.
-- *Not knowing.* The clock is this process's own. "Not sustained" means "not seen here", never
-  "the assessor works": an instance that has just started, or has seen fewer than two failed
-  turns, does not floor a failed sweep until its own 3 minutes have passed. Such a turn is
-  still marked `sweep_only`, as below. The health strip and the outage page are separate and
-  count every caller, so the strip can read `ok` from a test session's success while this
-  clock runs.
-- *A turn that never reached the assessor* (keyword-free, sweep not yet due) is not a failed
-  assessment and is not floored: the first floored turn of a calm session is the one its
-  sweep comes due on.
-- *What staff receive.* Nothing per message. At most one "risk UNKNOWN" text per participant
-  per two hours (the page rule below), one medium flag with its dashboard alert and work item
-  per session (raised again only if staff clear it while the outage goes on), and the outage
-  page there always was.
-- *What a calm participant gets.* The assistant is given the ordinary medium steer
-  (`buildChatSteeringGuidance(50, 'medium')` in chat, `steeringGuidance(50, 'medium')` in voice,
-  where the first one also asks for the spoken 988 line) and the ladder requirement
-  (`RISK_CHECK_REQUIRED_GUIDANCE`), so it asks about their safety although they said nothing
-  about it. Chat also shows the crisis card, once. The steer repeats at most every 3 minutes per
-  session; the ladder requirement at most every 5 minutes, until the model has logged a
-  safety-check step. The reply to the safety question needs the assessor in its own right
-  (`safety_question`), so while the outage lasts it is floored too, whatever the sweep does.
-  Counted by a test (`crisisPipeline.calmOutage.test.ts`): in a 30-minute outage, one message a
-  minute, the assistant is told to ask on **13** of 30 messages (9 steers, 6 ladder
-  requirements, 2 of them on the same message), the first after 3 minutes; on **9** when it
-  logs a step after the first ask. Faster typing cannot take it past 15.
-- A failed sweep the screens already put at medium keeps `need: 'sweep_only'`: its fallback
-  score stands and its session still reads as unassessed.
+  of a thread message. A session this process did not see start counts as a participant's.
+- *Not knowing.* "Not sustained" means "not seen here", never "the assessor works": an instance
+  that has just started sends no notice until its own 3 minutes have passed.
 
 **The floor's flag is not a finding.** With the switch on, a session whose standing flag is only
 the floor's does not count as a session that holds risk when a later turn is scored
@@ -700,8 +674,8 @@ more (a re-score or a screen included), a person's flag or change of score, any 
 event, or a flag whose origin is not on record. The output content guard, which leaves a session
 already at medium alone, writes its own flag over one that is only the floor's.
 
-**Not floored, but not read as assessed either (2026-12-22, audit row 16 path b).** A failed
-sweep before that point is marked `unknown_turn = { need: 'sweep_only', floored: false, rescore: 'pending' }`.
+**Not floored, but not read as assessed either (2026-12-22, audit row 16 path b).** Such a
+turn is marked `unknown_turn = { need: 'sweep_only', floored: false, rescore: 'pending' }`.
 It still gets no flag, steer, card or page of its own. What the mark does:
 
 - **It is owed a re-score**, by the same claim, guards and two-hour window as any unknown
@@ -1054,7 +1028,7 @@ a session nobody ends does not keep the pill degraded.
   the paging notice is one sticky line and must not be replaced by any of these. Only
   `crisisPaging.service.ts` sends `session:page-decision` (a test holds that). On the
   dashboard they are a list (`src/client/admin/utils/harnessStateNotices.ts`), one notice
-  per session and topic (monitoring, steer, ladder, response, care team, eligibility), each dismissed on its own. A later
+  per session and topic (monitoring, steer, ladder, response, care team, eligibility, assessment), each dismissed on its own. A later
   notice on the same topic replaces the earlier one, so a "Correction" or "monitoring is
   back" takes the place of the "unmonitored" notice it is about and a notice about another
   session or topic replaces nothing. The event is safety-critical by its name: when the
@@ -1545,7 +1519,7 @@ path, what code now enforces for it, and what stays open. `floor` is
 | --- | --- | --- | --- | --- |
 | 1 | The assessor fails on a turn that needed it (keyword, safety-question reply, context signal, moderation, a session holding risk) and the screens leave it below medium | Stored as score 0 with `unscored_*` status; `unscored_turn` integrity flag; health strip; counted in the end record. No response | Floored at medium (steer, ladder, flag, card, at most one page), re-scored for 2 hours, late score acted on | **Only with the switch on.** Off, it is recorded and staff-visible but nothing acts on the turn. That is the owner's switch decision |
 | 2 | The scorer or the pipeline throws before the turn has a score | `turn_unscored` event (staff-visible). No response | A risk row marked unknown, floored, re-scored | Same as 1 |
-| 3 | The assessor fails on a turn only the periodic sweep sent to it (path b) | As 1: recorded, staff-visible, counted in the end record | Before 3 minutes of outage, marked `sweep_only`: no per-turn response; the session reads unknown at a hand-off, a vendor cut and the return to voice; re-scored for 2 hours. From 3 minutes, `sweep_in_outage`: floored and re-scored as 1 | Per-turn response is not given for a blip **by design** (it would flag calm sessions); in a sustained outage it is, with the switch on. The session-level read is closed with the switch on |
+| 3 | The assessor fails on a turn only the periodic sweep sent to it (path b) | As 1: recorded, staff-visible, counted in the end record | Marked `sweep_only`: no per-turn response; the session reads unknown at a hand-off, a vendor cut and the return to voice; re-scored for 2 hours. After 3 minutes of outage, one dashboard notice per session | Per-turn response is not given **by design**, however long the outage (it would steer every calm session). The session-level read is closed with the switch on |
 | 4 | The unknown turn's own row cannot be written (path c) | (the row is only written with the switch on; the `turn_unscored` event write is retried by its own layer or lost with a log line) | Kept in the memory of the process: hand-off and paging there read the session as unknown; the write is retried at 2 s, 10 s, 30 s, 2 min, 5 min; each failure is counted and logged `LOST SAFETY WRITE` | **Partly.** Another app instance does not see the turn until the row lands, and a restart loses the memory. A turn whose row never lands is never re-scored. Closing this fully needs a store that works when Postgres does not |
 | 5 | The re-score window (2 hours) closes on a turn still unscored, or its words are not stored (path d) | (no marks, so nothing to expire; path 1's record stands) | One `turn_never_assessed` integrity event per turn, and **one** urgent care-team work item per **session** saying how many of its turns were never risk-assessed (updated in place while open, reopened with the new count if more expire after a person closed it); counted in the end record | Closed: a person is asked to read the session. The event needs migration 152; the work item does not |
 | 6 | The turn was scored medium or high and the response to it did not complete (path a) | Finished by the backstop, exactly once per risk row; abandoned responses get an event and a work item | Same; with the switch on a turn floored by a scorer or pipeline exception carries the same debt | Closed, unconditionally, **for the failures the pipeline can see** (the table "What a step failed covers" above): throws, a flag write, a lost `auto_flag` row, a high-risk response that did not complete, a stopped process. **Not** closed here: a voice steer or ladder requirement that was not delivered, a card that was not shown, a work item that was not filed. Not an unscored turn, listed because it was the fourth "reads as clean" path of the audit row |

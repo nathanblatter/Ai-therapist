@@ -451,42 +451,6 @@ describe('one unknown page per session per incident (an outage is not a page per
     expect(m.pageUnknownTurn).toHaveBeenCalledTimes(2);
   });
 
-  // The flood a sustained outage must not become: with the assessor down for
-  // minutes every ordinary message of every calm session is floored
-  // (need 'sweep_in_outage').
-  it('a 30-minute outage, 10 sessions, a floored message a minute each: 10 page requests, 10 flags, 10 work items', async () => {
-    m.assessorIncidentOpen.mockReturnValue(true);
-    const flagged = new Set<string>();
-    m.getSessionCrisisState.mockImplementation(async (id: string) =>
-      flagged.has(id)
-        ? { crisis_flagged: true, crisis_severity: 'medium', crisis_risk_score: 50 }
-        : { crisis_flagged: false, crisis_severity: null, crisis_risk_score: null },
-    );
-    m.flagSessionCrisis.mockImplementation(async (id: string) => {
-      flagged.add(id);
-      return { eventId: 9 };
-    });
-    scorerReturns(unknownVerdict('sweep_in_outage'));
-    const sessions = Array.from({ length: 10 }, turn);
-    vi.useFakeTimers();
-    try {
-      for (let minute = 0; minute < 30; minute++) {
-        for (const t of sessions) await runCrisisPipeline({ ...t, messageId: 1000 + minute }, 'realtime');
-        await vi.advanceTimersByTimeAsync(60_000);
-      }
-    } finally {
-      vi.useRealTimers();
-    }
-    await _settleBackgroundForTests();
-    expect(m.analyzeMessageRisk).toHaveBeenCalledTimes(300);
-    expect(m.pageUnknownTurn).toHaveBeenCalledTimes(10);
-    expect(new Set(m.pageUnknownTurn.mock.calls.map((c) => (c as unknown[])[0])).size).toBe(10);
-    expect(m.flagSessionCrisis).toHaveBeenCalledTimes(10);
-    expect(m.enqueueWorkItem).toHaveBeenCalledTimes(10);
-    expect(m.broadcast.mock.calls.filter((c) => (c as unknown[])[1] === 'session:crisis-detected')).toHaveLength(10);
-    expect(m.pageHighRisk).not.toHaveBeenCalled();
-  });
-
   it('after the incident look-back the session pages again', async () => {
     vi.useFakeTimers();
     try {

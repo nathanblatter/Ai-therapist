@@ -13,11 +13,13 @@ import { floorOnlyFlagSql } from '../db/floorOnlyFlagSql.js';
 import {
   assessorNeedFor,
   recordUnscoredTurn,
+  isAssessorNeed,
+  unknownFloorApplies,
   unknownTurnFloorOn,
-  unknownTurnMark,
+  SWEEP_ONLY_NEED,
   UNKNOWN_FLOOR_FACTOR,
-  type AssessorNeed,
   type UnknownTurn,
+  type UnknownTurnNeed,
 } from './unknownTurnFloor.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
 import type { HistoryMessage } from './minorSafeguard.service.js';
@@ -31,10 +33,10 @@ import {
 } from '../utils/openaiErrors.js';
 import {
   assessorIncidentOpen,
-  assessorOutageSustained,
   noteAssessorSuccess,
   noteAssessorFailure,
   noteRescoreFailure,
+  noteRoutineCheckFailed,
 } from './riskAssessorHealth.service.js';
 import { RISK_BANDS, riskSeverityForScore } from '../../shared/riskBands.js';
 
@@ -2500,7 +2502,7 @@ export async function analyzeMessageRisk(
     let meansInquiryFloor: number | null = null;
     // Why the turn needed the assessor, when it failed and the unknown-turn
     // floor is switched on (services/unknownTurnFloor.ts). Null otherwise.
-    let unknownNeed: { need: AssessorNeed | null; outageSustained: boolean } | null = null;
+    let unknownNeed: UnknownTurnNeed | null = null;
     const isRescore = message.rescore === true;
 
     // A re-score is not a turn of the session's count toward the sweep.
@@ -2648,23 +2650,24 @@ export async function analyzeMessageRisk(
         // The unknown-turn floor (harness PRD S5), off unless switched on.
         // Answered from memory (no database read, nothing awaited), so this
         // adds no delay before the fallback score is acted on. A failed sweep
-        // in a calm session has no need (audit row 16, path b): marked, so
-        // it is owed a re-score and the session reads as not assessed at a
-        // hand-off or a vendor cut, but floored only when the assessor has
-        // been failing for participants for minutes (unknownTurnMark). This
-        // turn's own failure was noted just above.
+        // in a calm session has no need and is never floored.
         if (!isRescore && unknownTurnFloorOn()) {
-          unknownNeed = {
-            need: assessorNeedFor({
+          unknownNeed =
+            assessorNeedFor({
               keywordScore: keywordAnalysis.keywordScore,
               followsSafetyQuestion,
               contextSignalCount: contextSignals.length,
               moderationWake: keywordFree && moderationScore >= 40,
               sessionElevated: keywordFree && sessionContext.elevated && !fragmentSkipped,
               contextLookupFailed: sessionContext.lookupFailed === true,
-            }),
-            outageSustained: assessorOutageSustained(),
-          };
+              // No need but the periodic sweep (audit row 16, path b): never
+              // floored, but marked, so the turn is owed a re-score and the
+              // session reads as not assessed at a hand-off or a vendor cut.
+            }) ?? SWEEP_ONLY_NEED;
+          // In a sustained outage staff are told, once per session; the
+          // conversation is left alone. Decided from memory, not awaited.
+          // This turn's own failure was noted just above.
+          if (unknownNeed === SWEEP_ONLY_NEED) noteRoutineCheckFailed(message.session_id);
         }
         log.error(
           { err, kind: failure.kind },
@@ -2866,7 +2869,10 @@ export async function analyzeMessageRisk(
     // assessment, a screen-only floor, or nothing at all.
     const assessmentStatus = assessmentStatusFor(llmErrorKind, riskScore);
     const unknownTurn: UnknownTurn | null = unknownNeed
-      ? unknownTurnMark(assessmentStatus, severity, unknownNeed.need, unknownNeed.outageSustained)
+      ? {
+          need: unknownNeed,
+          floored: unknownFloorApplies(assessmentStatus, severity, isAssessorNeed(unknownNeed) ? unknownNeed : null),
+        }
       : null;
 
     const result: RiskAnalysisResult = {

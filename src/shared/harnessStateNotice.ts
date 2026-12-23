@@ -1,8 +1,9 @@
 // Staff notices about state the harness keeps for a session (harness PRD
 // rows 18 and 19): a voice call with no monitoring connection, a safety steer
 // that never reached the model, a required risk ladder left incomplete, a
-// response withdrawn by an unflag before any alert for it was on record; and
-// (row 21) an under-18 check that could not be completed.
+// response withdrawn by an unflag before any alert for it was on record; (row
+// 21) an under-18 check that could not be completed; and (row 16) routine risk
+// checks that keep failing.
 //
 // Their own event and their own list on the dashboards, NEVER the paging
 // notice (`session:page-decision`): that notice is one sticky line, and one
@@ -20,7 +21,14 @@
 // replaces anything.
 export const HARNESS_STATE_EVENT = 'session:crisis-harness-state';
 
-export type HarnessStateTopic = 'monitoring' | 'steer' | 'ladder' | 'response' | 'care_team' | 'eligibility';
+export type HarnessStateTopic =
+  | 'monitoring'
+  | 'steer'
+  | 'ladder'
+  | 'response'
+  | 'care_team'
+  | 'eligibility'
+  | 'assessment';
 
 interface StatusFacts {
   topic: HarnessStateTopic;
@@ -140,6 +148,14 @@ export const HARNESS_STATE_STATUSES = {
     topic: 'care_team',
     alarming: true,
     line: "CARE TEAM NOT NOTIFIED: a safety alert for this session could not be sent to the participant's therapist or caseworker (the care-team lookup failed). Contact them directly if the participant has a care team.",
+  },
+  // The assessor has been failing for minutes and this session's periodic
+  // checks with it (services/riskAssessorHealth.service.ts). Not a finding
+  // about the participant: nothing is flagged, steered or paged for it.
+  routine_checks_failing: {
+    topic: 'assessment',
+    alarming: true,
+    line: 'ROUTINE RISK CHECKS FAILING for this session: the AI risk assessor has been failing for several minutes. The keyword screen still runs; a turn the screens do not catch gets no live response. This notice is not about anything the participant said, and it does not page the on-call. Review the transcript.',
   },
   // The age gate (services/ageConfirmFailure.ts): the pattern screen matched
   // and the confirmation could not be obtained. This alone does not end the

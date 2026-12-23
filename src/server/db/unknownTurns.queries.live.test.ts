@@ -278,26 +278,26 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
     });
   });
 
-  it('a sweep floored in a sustained outage: unknown to every session read until it is re-scored, claimed like any other', async () => {
+  it('a failed periodic sweep: unknown to every session read until it is re-scored, claimed like any other, never floored', async () => {
     const s = await session();
     const m1 = await msg(s, 'user', 'we talked about my week', 10);
-    const id = await unknownRow(s, m1, { need: 'sweep_in_outage', floored: true });
+    const id = await unknownRow(s, m1, { need: 'sweep_only', floored: false });
     expect(await hasFlooredUnknownTurn([s], null, null)).toBe(true);
     expect((await getLastParticipantTurnScoring(s)).state).toBe('unknown');
     expect(await countTurnsNotAssessed(s)).toBe(1);
     const claimed = await claimUnknownTurnRescoreFor(s, m1, 'inst-a');
-    expect(claimed).toMatchObject({ historyId: id, need: 'sweep_in_outage', floored: true });
+    expect(claimed).toMatchObject({ historyId: id, need: 'sweep_only', floored: false });
     expect(await recordRescoreResult(id, 0, null, JSON.stringify({ method: 'llm_assessed' }), null, 'inst-a')).toBe(
       true,
     );
-    expect(await mark(id)).toMatchObject({ need: 'sweep_in_outage', rescore: 'done' });
+    expect(await mark(id)).toMatchObject({ need: 'sweep_only', rescore: 'done' });
     expect(await hasFlooredUnknownTurn([s], null, null)).toBe(false);
     expect((await getLastParticipantTurnScoring(s)).state).toBe('scored');
     expect(await countTurnsNotAssessed(s)).toBe(0);
-    // Never re-scored: it is counted as floored in the "never assessed" record.
+    // Never re-scored: it is in the "never assessed" record.
     const expired = await session();
-    await unknownRow(expired, null, { need: 'sweep_in_outage', floored: true, mark: { rescore: 'expired' } });
-    expect(await countNeverAssessedTurns(expired)).toEqual({ turns: 1, floored: 1 });
+    await unknownRow(expired, null, { need: 'sweep_only', floored: false, mark: { rescore: 'expired' } });
+    expect(await countNeverAssessedTurns(expired)).toEqual({ turns: 1, floored: 0 });
     await settleAll();
   });
 

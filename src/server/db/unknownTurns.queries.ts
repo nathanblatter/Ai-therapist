@@ -49,9 +49,7 @@ const UNRESOLVED_SQL = (alias: string): string =>
     AND COALESCE(${alias}.score_factors #>> '{unknown_turn,rescore}', '') NOT IN ('done', 'acting'))`;
 
 /** The assessor need recorded on a turn that reached the assessor ONLY because
- *  the periodic sweep was due (services/unknownTurnFloor SWEEP_ONLY_NEED). In a
- *  sustained outage such a turn is floored instead, with the need
- *  'sweep_in_outage': a floored turn like any other to every reader here. */
+ *  the periodic sweep was due (services/unknownTurnFloor SWEEP_ONLY_NEED). */
 const SWEEP_ONLY = 'sweep_only';
 
 /**
