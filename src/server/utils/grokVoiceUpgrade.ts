@@ -34,9 +34,11 @@ export function parseGrokVoicePath(url: string | undefined): string | null {
   }
 }
 
-function rejectUpgrade(socket: Duplex, status: number, text: string): void {
+/** Answer an upgrade with an HTTP error on the raw socket, and close it. */
+export function rejectUpgrade(socket: Duplex, status: number, text: string, retryAfterS?: number): void {
+  const retry = retryAfterS === undefined ? '' : `Retry-After: ${retryAfterS}\r\n`;
   try {
-    socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    socket.write(`HTTP/1.1 ${status} ${text}\r\n${retry}Connection: close\r\nContent-Length: 0\r\n\r\n`);
   } catch {
     /* socket already gone */
   }
@@ -44,6 +46,11 @@ function rejectUpgrade(socket: Duplex, status: number, text: string): void {
 }
 
 export interface GrokUpgradeDeps {
+  /** True while this server must accept no participant (503, and the browser
+   *  tries again): middleware/switchReadinessGate.ts. */
+  refuse?: () => boolean;
+  /** Seconds, for the Retry-After of that 503. */
+  retryAfterS?: number;
   sessionMiddleware: RequestHandler;
   /** Ownership check, injected so this module stays free of DB imports. */
   canAccess: (req: Request, sessionId: string) => Promise<boolean>;
@@ -63,6 +70,7 @@ export function attachGrokVoiceUpgrade(httpServer: HttpServer, deps: GrokUpgrade
     if (!sessionId) return;
 
     socket.on('error', (err) => log.warn({ err }, 'upgrade socket error'));
+    if (deps.refuse?.()) return rejectUpgrade(socket, 503, 'Service Unavailable', deps.retryAfterS);
 
     // Load the express-session from the cookie. express-session only needs a
     // response object for Set-Cookie on new sessions, which never happens here

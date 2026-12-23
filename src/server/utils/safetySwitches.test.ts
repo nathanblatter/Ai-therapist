@@ -447,6 +447,68 @@ describe('the background refresh', () => {
     expect(safetySwitchOn('unknown_turn_floor')).toBe(true);
   });
 
+  // A database that steadily takes `ms` to answer; says how many reads ran at once.
+  const slowDatabase = (ms: number) => {
+    const seen = { ms, running: 0, most: 0 };
+    const loader = vi.fn<SafetySwitchLoader>(async () => {
+      seen.most = Math.max(seen.most, ++seen.running);
+      await new Promise((r) => setTimeout(r, seen.ms));
+      seen.running -= 1;
+      return new Map<string, unknown>([['unknown_turn_floor', { enabled: true }]]);
+    });
+    return { seen, loader };
+  };
+
+  it('until the first good read a refresh gets the boot limit, one read at a time; after it, the short one', async () => {
+    const { seen, loader } = slowDatabase(SAFETY_SWITCH_BOOT_TIMEOUT_MS + 1_000);
+    _configureSafetySwitchesForTests({ loader, stateFile: null });
+    expect((await boot()).read).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000); // the abandoned boot query ends
+    expect(safetySwitchReadiness().ready).toBe(false);
+
+    // Steadily slower than the short limit, faster than the boot limit.
+    seen.ms = 3_000;
+    seen.most = 0;
+    await vi.advanceTimersByTimeAsync(2 * SAFETY_SWITCH_REFRESH_MS);
+    expect(safetySwitchReadiness()).toMatchObject({ ready: true, basis: 'read' });
+    expect(safetySwitchOn('unknown_turn_floor')).toBe(true);
+    expect(seen.most).toBe(1);
+
+    // From here the limit is the short one again: a 3 s read is a failed one.
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_REFRESH_MS);
+    const pending = refreshSafetySwitches();
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_TIMEOUT_MS + 1);
+    expect(await pending).toBe(false);
+    expect(safetySwitchReadiness().ready).toBe(true);
+  });
+
+  it('before the first good read nobody who asks waits longer than before: the read goes on without them', async () => {
+    const { loader } = slowDatabase(3_000);
+    _configureSafetySwitchesForTests({ loader, stateFile: null });
+    const answered: string[] = [];
+    const note = (name: string, p: Promise<unknown>) => void p.then((v) => answered.push(`${name}:${String(v)}`));
+    note('first', refreshSafetySwitches());
+    note('joined', refreshSafetySwitches());
+    note('afterChange', refreshSafetySwitches({ afterChange: true }));
+    expect(loader).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_TIMEOUT_MS + 1);
+    expect(answered).toEqual(['first:false', 'joined:false']);
+    await vi.advanceTimersByTimeAsync(SAFETY_SWITCH_TIMEOUT_MS);
+    expect(answered).toContain('afterChange:false');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(safetySwitchOn('unknown_turn_floor')).toBe(true);
+  });
+
+  it('a switch question asked while the first read is slow is answered at once once the reader has started', async () => {
+    const { loader } = slowDatabase(3_000);
+    _configureSafetySwitchesForTests({ loader, stateFile: null });
+    startSafetySwitchRefresh();
+    let answer: boolean | undefined;
+    void safetySwitchOnAsync('unknown_turn_floor').then((v) => (answer = v));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(answer).toBe(false);
+  });
+
   it('never rejects, whatever the loader does', async () => {
     const loader = vi.fn<SafetySwitchLoader>(() => {
       throw new Error('synchronous throw');
