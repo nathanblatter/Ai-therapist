@@ -9,6 +9,7 @@
 import { Router, json } from 'express';
 import { requireAuth } from '../../middleware/auth.js';
 import { appendChunk, isFinalized, trackSampleRate } from '../../services/recorder.service.js';
+import { noteEndRequested } from '../../services/sidebandCloseStatus.js';
 import { noteSessionActivity } from '../../services/sessionLifecycle.service.js';
 import {
   getSession,
@@ -589,6 +590,9 @@ export default function sessionsRoutes(): Router {
   router.post('/api/sessions/:sessionId/end', async (req, res) => {
     try {
       const { sessionId } = req.params;
+      // Before the database is asked anything: the end may be slow or fail, and
+      // the voice sideband may ask meanwhile (sidebandCloseStatus.ts).
+      if (req.session?.ownedSessions?.includes(sessionId)) noteEndRequested(sessionId);
       const session = await getSession(sessionId);
       if (!session) {
         return res.status(404).json({ error: 'Session not found' });

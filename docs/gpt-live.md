@@ -2149,7 +2149,7 @@ rollback has something to restore. They are inert.
 | `system_config.vendor_cut_screening_floor` | `{ "enabled": true }` | A content cut is handled as medium risk, not no risk: the vendor's safety cut is itself a signal (since 2026-12-22), as is evidence the assistant was screening the participant (section 7, "Screening floor"). Default **off** (migration 139 seeds `false`). Changes what a participant reads and when the on-call is texted: the study owner's decision per environment. |
 | `system_config.unknown_turn_floor` | `{ "enabled": true }` | A turn the risk assessor was needed for and could not score is handled as at least medium, counts as unknown at a hand-off and a vendor cut, and is re-scored when the assessor recovers; the hand-off's "still scoring" wait fails closed (section 7, "Unknown turns at the hand-off"; `docs/crisis.md`, "Unknown is acted on"). Default **off** (migration 146 seeds `false`). Changes what a participant sees and when the on-call is texted: the study owner's decision per environment. |
 | `system_config.voice_medium_crisis_card` | `{ "enabled": true }` | A voice turn scored medium puts the crisis-resource card on screen (`session:crisis-resources`), once per session, without touching the opening watch, the crisis mark or the speaker counters (`docs/crisis.md`, "Socket.io Events"). Default **off** (migration 146 seeds `false`). The study owner's decision per environment. |
-| `system_config.video_input_prototype` | `{ "enabled": true }` | **Stage only, not part of the study.** One of three locks on the camera-input prototype ("Video input prototype" below); has no effect unless the deployment is stage (`DEMO_SITE=true`) and the account is a demo or sandbox account. Default **off** (migration 150 seeds `false`). |
+| `system_config.video_input_prototype` | `{ "enabled": true }` | **Stage only, not part of the study.** One of three locks on the camera-input prototype ("Video input prototype" below); has no effect unless the deployment is stage (`DEMO_SITE=true`) and the account is a demo, sandbox or researcher account. Default **off** (migration 150 seeds `false`). |
 | `LIVE_OPENING_DELIVERY` (env) | `instructions` (default) or `recipe` | How the ordinary opening (the AI disclosure) is delivered; see "Opening preamble" for the 2026-11-26 measurement of both. `recipe` only with PI sign-off. |
 | `LIVE_FILTERED_REPLY_HANDOFF` (env) | `on`; anything else is off (default) | A reply stopped by the vendor's filter on a high-risk (or unreadable) session that has not closed 3 s later is handled as a content cut and moved to typed chat; see section 7, "A filtered reply on a session that stays open". Not run live; the study owner's decision. |
 | `SIDEBAND_ENABLED` (env) | `'false'` disables | Records the session id only; no server-side tools, transcripts, usage or crisis steering. Diagnostic use only. |
@@ -2284,11 +2284,12 @@ time; the browser is told and never decides alone.
    safety action: the participant-experience answer for a stage test account,
    a mint whose offer carries video, and a grant step.
 3. **Account.** The browser session is signed in and the account is a demo
-   account (role `demo`) or a sandbox account (`users.is_sandbox`). These are
-   the accounts whose sessions are already stored `is_demo = TRUE` and kept
-   out of every research surface. A study participant, an anonymous browser
-   and a staff role (researcher, therapist, caseworker) are not eligible:
-   staff test with a sandbox account.
+   account (role `demo`), a sandbox account (`users.is_sandbox`) or a
+   researcher (added 2026-12-22 at the owner's request, so the study team can
+   try it from their own account). A study participant, an anonymous browser,
+   a therapist and a caseworker are not eligible. Demo and sandbox sessions
+   are stored `is_demo = TRUE` and kept out of every research surface; a
+   researcher's session is not, and exists only on stage, whose data is fake.
 
 Three preconditions on top, each closed by default: `perception_indicator`
 is on (the camera is never on without the indicator that says so),
