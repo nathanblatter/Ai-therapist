@@ -15,17 +15,19 @@
 // nothing (no key but a placeholder the code requires to load).
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_CRISIS_CONTACT } from '../shared/openingPrompt.js';
 import { SAFETY_SWITCHES, SAFETY_SWITCH_RESTORE_MAX_AGE_MS } from './utils/safetySwitches.js';
 
 /** Nothing listens on port 1: the connection is refused at once. */
 const DATABASE_URL = 'postgresql://nobody:nobody@127.0.0.1:1/none';
+const SESSION_SECRET = 'readiness-process-test-secret-0123456789';
 const ENTRY = fileURLToPath(new URL('./index.ts', import.meta.url));
 const ROOT = path.resolve(path.dirname(ENTRY), '../..');
 
@@ -57,7 +59,7 @@ async function start(stateFile: string, extraEnv: Record<string, string> = {}): 
       PORT: String(port),
       DATABASE_URL,
       DATABASE_SSL: 'false',
-      SESSION_SECRET: 'readiness-process-test-secret-0123456789',
+      SESSION_SECRET,
       // Required to be set for the modules to load; never used: nothing here calls a model.
       OPENAI_API_KEY: 'sk-not-a-real-key',
       SAFETY_SWITCH_STATE_FILE: stateFile,
@@ -113,7 +115,7 @@ function writeStateFile(file: string, readAt: number): void {
 }
 
 let dir: string;
-const servers: Record<'none' | 'file' | 'old' | 'refusing' | 'refusingFile', Server> = {} as never;
+const servers: Record<'none' | 'file' | 'old' | 'refusing' | 'refusingFile' | 'production', Server> = {} as never;
 const answers: Record<'none' | 'file' | 'old', { status: number; body: Record<string, unknown> }> = {} as never;
 
 beforeAll(async () => {
@@ -128,7 +130,9 @@ beforeAll(async () => {
   writeStateFile(path.join(dir, 'refusing-file.json'), Date.now() - 60_000);
   servers.refusing = await start(path.join(dir, 'refusing-none.json'), refuse);
   servers.refusingFile = await start(path.join(dir, 'refusing-file.json'), refuse);
-  await Promise.all([deepHealth(servers.refusing), deepHealth(servers.refusingFile)]);
+  // As `npm start` runs it (without dist/ it still serves public/ and the APIs).
+  servers.production = await start(path.join(dir, 'production.json'), { NODE_ENV: 'production' });
+  await Promise.all([servers.refusing, servers.refusingFile, servers.production].map(deepHealth));
   for (const name of ['none', 'file', 'old'] as const) answers[name] = await deepHealth(servers[name]);
 }, 120_000);
 
@@ -253,5 +257,60 @@ describe('REFUSE_UNTIL_SWITCHES_READ, in a real server process with no database'
     const res = await post(s, '/api/chat/start');
     expect(JSON.stringify(await res.json().catch(() => null))).not.toContain('safety_switches_not_read');
     expect(s.log()).not.toMatch(/REFUSING PARTICIPANT TRAFFIC/);
+  });
+});
+
+// ai-therapist-506: what a browser that is signed in gets while the database
+// is down. Its cookie makes the session middleware read the database.
+describe('a signed-in browser, in a real server process with no database', () => {
+  const SID = 'readiness-process-test-session-id';
+  const signature = createHmac('sha256', SESSION_SECRET).update(SID).digest('base64').replace(/=+$/, '');
+  const cookie = `connect.sid=${encodeURIComponent(`s:${SID}.${signature}`)}`;
+  const get = (s: Server, p: string, headers: Record<string, string> = {}) =>
+    fetch(`http://127.0.0.1:${s.port}${p}`, { headers: { cookie, ...headers } });
+  const cards = '/api/sessions/00000000-0000-4000-8000-000000000000/crisis-cards';
+
+  it.each(['none', 'production'] as const)('gets the crisis contact (%s server)', async (name) => {
+    const res = await get(servers[name], '/api/config/crisis');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(DEFAULT_CRISIS_CONTACT);
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.has('content-security-policy-report-only')).toBe(name === 'production');
+    expect(res.headers.get('set-cookie')).toBeNull();
+    // Still one line in the request log.
+    await vi.waitFor(() => expect(servers[name].log()).toMatch(/"url":"\/api\/config\/crisis"/));
+  });
+
+  it('gets the tutorial, with the same headers as a signed-out one', async () => {
+    const signedIn = await get(servers.production, '/tutorial/');
+    const signedOut = await get(servers.production, '/tutorial/', { cookie: '' });
+    expect(signedIn.status).toBe(200);
+    expect(signedIn.headers.get('cache-control')).toBe('no-store, must-revalidate');
+    expect(signedIn.headers.has('content-security-policy-report-only')).toBe(true);
+    const comparable = (res: Response) => [...res.headers].filter(([name]) => name !== 'date');
+    expect(comparable(signedIn)).toEqual(comparable(signedOut));
+    expect(await signedIn.text()).toBe(await signedOut.text());
+  });
+
+  it('does not pass anything that takes its authentication or ownership from the session', async () => {
+    for (const name of ['none', 'production'] as const) {
+      // 500, not a refusal and not an answer: the cookie was believed and its session could not be read.
+      expect((await get(servers[name], '/admin/api/health')).status).toBe(500);
+      expect((await get(servers[name], `${cards}/pending`)).status).toBe(500);
+      const ack = await fetch(`http://127.0.0.1:${servers[name].port}${cards}/ack`, {
+        method: 'POST',
+        headers: { cookie, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(ack.status).toBe(500);
+    }
+  });
+
+  it('from outside the US, is not answered without its session: the US-only gate still decides', async () => {
+    const abroad = { 'X-Forwarded-For': '81.2.69.142' };
+    for (const p of ['/api/config/crisis', '/tutorial/']) {
+      expect((await get(servers.production, p, abroad)).status, p).toBe(500);
+      expect((await get(servers.production, p, { ...abroad, cookie: '' })).status, p).toBe(403);
+    }
   });
 });
