@@ -89,6 +89,9 @@ export function attachGrokVoiceUpgrade(httpServer: HttpServer, deps: GrokUpgrade
             return rejectUpgrade(socket, 403, 'Forbidden');
           }
           wss.handleUpgrade(req, socket, head, (ws) => {
+            // A socket has an 'error' listener from its first moment, whatever
+            // onClient then does with it.
+            ws.on('error', (e) => log.warn({ err: e }, `Client socket error for ${sessionId.substring(0, 12)}...`));
             deps.onClient(sessionId, ws).catch((e) => {
               log.error({ err: e }, `Client attach failed for ${sessionId.substring(0, 12)}...`);
               try {
