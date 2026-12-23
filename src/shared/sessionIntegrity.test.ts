@@ -103,6 +103,9 @@ describe('labels', () => {
     expect(
       describeIntegrityEvent({ kind: 'pipeline_error_after_scoring', reason: 'safety_steer_never_injected' }),
     ).toBe('Safety steer never injected: a steer the crisis pipeline asked for never reached the model');
+    expect(describeIntegrityEvent({ kind: 'ladder_not_confirmed', reason: 'server_check' })).toBe(
+      "Risk ladder not confirmed: it was logged as complete, and the participant's answers on record do not confirm it",
+    );
     expect(describeIntegrityEvent({ kind: 'risk_check_undelivered', reason: 'ladder_incomplete_at_end' })).toBe(
       'Risk ladder not complete: the session ended with the required ladder not complete',
     );

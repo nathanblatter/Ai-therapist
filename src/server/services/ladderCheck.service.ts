@@ -10,7 +10,7 @@
 //   - at the end of a session: the same, and the ending record says what was
 //     found (`ladder_server_check`);
 //   - the admin risk-check panel asks for it when it is opened.
-import { getLadderSteps, insertIntegrityEventOnce } from '../db/harnessState.queries.js';
+import { getLadderSteps, insertIntegrityEventOnceOutcome } from '../db/harnessState.queries.js';
 import { ANSWER_SCORE_GRACE_MS, checkLadder } from '../utils/ladderAnswer.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { withReadDeadline } from '../utils/readDeadline.js';
@@ -41,17 +41,26 @@ export async function checkLoggedLadder(
   }
 }
 
+/** Sessions this process has reported: the background check stops there. */
+const reported = new Set<string>();
+const REPORTED_MAX = 1_000;
+
 /** Once per session, whichever path finds it first: the event and the notice.
- *  Nothing for a ladder that is confirmed, or not yet known. */
+ *  Nothing for a ladder that is confirmed, or not yet known. An event that
+ *  cannot be written (a failed write, or migration 162 not applied; logged by
+ *  the query) does not cost staff the notice: it then goes once per process. */
 async function report(sessionId: string, check: LadderCheck | null): Promise<void> {
   if (check === null || check === 'confirmed' || check === 'pending' || check === 'unknown') return;
-  const first = await insertIntegrityEventOnce({
+  const outcome = await insertIntegrityEventOnceOutcome({
     sessionId,
-    kind: 'risk_check_undelivered',
-    reason: 'ladder_not_confirmed',
+    kind: 'ladder_not_confirmed',
+    reason: 'server_check',
     detail: { check },
   });
-  if (!first) return;
+  const told = reported.has(sessionId);
+  reported.add(sessionId);
+  if (reported.size > REPORTED_MAX) reported.delete(reported.values().next().value as string);
+  if (told || outcome === 'already') return;
   emitHarnessStateNotice(
     sessionId,
     'ladder_not_confirmed',
@@ -64,7 +73,7 @@ const checking = new Set<string>();
 
 /** After a turn's own safety work. Returns at once; never throws. */
 export function checkLadderInBackground(sessionId: string): void {
-  if (!ladderCompletionEnforcedOn() || checking.has(sessionId)) return;
+  if (!ladderCompletionEnforcedOn() || checking.has(sessionId) || reported.has(sessionId)) return;
   checking.add(sessionId);
   trackBackground(
     (async () => report(sessionId, await checkLoggedLadder(sessionId, await getLadderSteps(sessionId))))()

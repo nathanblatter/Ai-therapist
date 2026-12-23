@@ -12,7 +12,7 @@ const m = vi.hoisted(() => ({
 vi.mock('../config/db.js', () => ({ pool: { query: vi.fn() } }));
 vi.mock('../db/harnessState.queries.js', () => ({
   getLadderSteps: m.getLadderSteps,
-  insertIntegrityEventOnce: m.insertIntegrityEventOnce,
+  insertIntegrityEventOnceOutcome: m.insertIntegrityEventOnce,
 }));
 vi.mock('../db/ladderAnswer.queries.js', () => ({ getLadderRecord: m.getLadderRecord }));
 vi.mock('./harnessStateNotice.js', () => ({ emitHarnessStateNotice: m.emit }));
@@ -53,7 +53,7 @@ const fresh = () => `check_${++n}`;
 beforeEach(() => {
   vi.clearAllMocks();
   m.getLadderSteps.mockResolvedValue(NO);
-  m.insertIntegrityEventOnce.mockResolvedValue(true);
+  m.insertIntegrityEventOnce.mockResolvedValue('written');
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   enforce(true);
 });
@@ -69,8 +69,8 @@ it('a "no" the record does not confirm: one event, one notice that says why and 
   await _settleBackgroundForTests();
   expect(m.insertIntegrityEventOnce).toHaveBeenCalledWith({
     sessionId: id,
-    kind: 'risk_check_undelivered',
-    reason: 'ladder_not_confirmed',
+    kind: 'ladder_not_confirmed',
+    reason: 'server_check',
     detail: { check: 'unclear' },
   });
   expect(m.emit.mock.calls).toEqual([
@@ -81,10 +81,33 @@ it('a "no" the record does not confirm: one event, one notice that says why and 
         'an answer to a safety question was scored 25 to 49, which is not a clear no. Review the session.',
     ],
   ]);
-  // The event is on record already: no second notice, from here or another instance.
-  m.insertIntegrityEventOnce.mockResolvedValue(false);
+  // Reported: this process looks no further.
   checkLadderInBackground(id);
   await _settleBackgroundForTests();
+  expect(m.insertIntegrityEventOnce).toHaveBeenCalledTimes(1);
+});
+
+it('on record already, from another instance: no second notice', async () => {
+  m.getLadderRecord.mockImplementation(async () => answered(40));
+  m.insertIntegrityEventOnce.mockResolvedValue('already');
+  checkLadderInBackground(fresh());
+  await _settleBackgroundForTests();
+  expect(m.emit).not.toHaveBeenCalled();
+});
+
+it('an event that cannot be written (migration 162 not applied): staff are still told, once, and nothing else changes', async () => {
+  m.getLadderRecord.mockImplementation(async () => answered(40));
+  m.insertIntegrityEventOnce.mockResolvedValue('lost');
+  const id = fresh();
+  for (let turn = 0; turn < 3; turn++) {
+    checkLadderInBackground(id);
+    await _settleBackgroundForTests();
+  }
+  // Not tried again on every turn; once more when the session ends.
+  expect(m.insertIntegrityEventOnce).toHaveBeenCalledTimes(1);
+  expect(await checkLadderAtEnd(id)).toBe('unclear');
+  await _settleBackgroundForTests();
+  expect(m.insertIntegrityEventOnce).toHaveBeenCalledTimes(2);
   expect(m.emit).toHaveBeenCalledTimes(1);
 });
 

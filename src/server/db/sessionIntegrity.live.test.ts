@@ -13,6 +13,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import pg from 'pg';
 import {
+  ADMIN_ONLY_INTEGRITY_FLAGS,
   INTEGRITY_FLAGS,
   isOptionalIntegrityFlag,
   type IntegrityFlag,
@@ -404,7 +405,10 @@ describe.skipIf(!LIVE)('session_integrity_flags in Postgres (harness PRD R2)', (
     for (const row of rows) {
       const name = byPseudo.get(String(row.session_pseudo_id))!;
       expect(row.integrity_any_flag, name).toBe(of(name).any_flag);
-      for (const flag of INTEGRITY_FLAGS) expect(row[`integrity_${flag}`], `${name}.${flag}`).toBe(of(name)[flag]);
+      for (const flag of INTEGRITY_FLAGS) {
+        if ((ADMIN_ONLY_INTEGRITY_FLAGS as readonly string[]).includes(flag)) continue;
+        expect(row[`integrity_${flag}`], `${name}.${flag}`).toBe(of(name)[flag]);
+      }
       expect(row.integrity_n_unscored_turns, name).toBe(of(name).n_unscored_turns);
       // An optional flag's cell is empty while its column is not on this database.
       for (const column of INTEGRITY_EXPORT_COLUMNS) {

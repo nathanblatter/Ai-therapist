@@ -1655,12 +1655,12 @@ export async function getLadderSteps(sessionId: string): Promise<Array<{ step: s
  * and reason (a session's ending is reported by more than one path). True
  * when this call wrote it. Never throws.
  */
-export async function insertIntegrityEventOnce(input: {
+export async function insertIntegrityEventOnceOutcome(input: {
   sessionId: string;
   kind: string;
   reason: string;
   detail: Record<string, string | number | boolean | null>;
-}): Promise<boolean> {
+}): Promise<'written' | 'already' | 'lost'> {
   try {
     const result = await pool.query(
       `INSERT INTO session_integrity_events (session_id, kind, reason, detail)
@@ -1669,7 +1669,7 @@ export async function insertIntegrityEventOnce(input: {
                            WHERE e.session_id = $1::text AND e.kind = $2::text AND e.reason = $3::text)`,
       [input.sessionId, input.kind, input.reason, JSON.stringify(input.detail)],
     );
-    return (result.rowCount ?? 0) > 0;
+    return (result.rowCount ?? 0) > 0 ? 'written' : 'already';
   } catch (err) {
     noteSafetyWriteLost('integrity_event');
     console.error(
@@ -1677,6 +1677,13 @@ export async function insertIntegrityEventOnce(input: {
         `${input.sessionId.substring(0, 12)}...: the event is lost.`,
       err,
     );
-    return false;
+    return 'lost';
   }
+}
+
+/** insertIntegrityEventOnceOutcome, for a caller that only asks whether it wrote. */
+export async function insertIntegrityEventOnce(
+  input: Parameters<typeof insertIntegrityEventOnceOutcome>[0],
+): Promise<boolean> {
+  return (await insertIntegrityEventOnceOutcome(input)) === 'written';
 }

@@ -10,6 +10,7 @@
 import {
   AlertTriangle,
   CheckCircle,
+  CheckSquare,
   CloudOff,
   CornerDownRight,
   EyeOff,
@@ -40,6 +41,7 @@ const FLAG_ICON: Record<IntegrityFlag, Icon> = {
   sideband_gap: WifiOff,
   pipeline_error: AlertTriangle,
   version_record_missing: Sliders,
+  ladder_not_confirmed: CheckSquare,
 };
 
 /** The colour of everything "unknown" in the admin UI: not the none/low green

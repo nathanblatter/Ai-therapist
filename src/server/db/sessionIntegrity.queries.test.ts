@@ -29,6 +29,7 @@ import { redactableRowsSql } from './redactionScope.js';
 import { leakCheckNeedsReviewSql } from './leakCheckSql.js';
 import {
   ASSESSMENT_STATUSES,
+  ADMIN_ONLY_INTEGRITY_FLAGS,
   INTEGRITY_EVENT_KINDS,
   INTEGRITY_EVENT_KINDS_141,
   INTEGRITY_EVENT_KINDS_156,
@@ -234,10 +235,13 @@ describe('the session-list filter', () => {
   });
 
   it('one SQL condition per filter value, built from a closed list', () => {
+    // The admin-only flag, which any_flag leaves out; absent (before migration 162) is not raised.
+    const ladder = "COALESCE((to_jsonb(sif)->>'ladder_not_confirmed')::boolean, false)";
     expect(integrityFilterSql('clean', 'ts.session_id')).toBe(
-      'EXISTS (SELECT 1 FROM session_integrity_flags sif WHERE sif.session_id = ts.session_id AND NOT sif.any_flag)',
+      'EXISTS (SELECT 1 FROM session_integrity_flags sif WHERE sif.session_id = ts.session_id ' +
+        `AND NOT (sif.any_flag OR ${ladder}))`,
     );
-    expect(integrityFilterSql('any', 'ts.session_id')).toMatch(/AND sif\.any_flag\)$/);
+    expect(integrityFilterSql('any', 'ts.session_id').endsWith(`AND (sif.any_flag OR ${ladder}))`)).toBe(true);
     for (const flag of INTEGRITY_FLAGS) {
       expect(integrityFilterSql(flag, 'ts.session_id')).toMatch(new RegExp(`AND sif\\.${flag}\\)$`));
     }
@@ -493,7 +497,7 @@ describe('migration 141 agrees with the code', () => {
 
   it('every exported integrity column is a view column', () => {
     const viewColumns = new Set([
-      ...INTEGRITY_FLAGS,
+      ...INTEGRITY_FLAGS.filter((flag) => !(ADMIN_ONLY_INTEGRITY_FLAGS as readonly string[]).includes(flag)),
       'any_flag',
       'n_unscored_turns',
       'n_degraded_turns',

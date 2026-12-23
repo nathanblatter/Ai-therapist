@@ -109,9 +109,7 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 required ladder was left incomplete (reason:
  *                                 ladder_incomplete_past_window,
  *                                 ladder_incomplete_after_cap,
- *                                 ladder_incomplete_at_end), or was logged as
- *                                 complete and could not be confirmed (reason:
- *                                 ladder_not_confirmed)
+ *                                 ladder_incomplete_at_end)
  *   vendor_cut_assistant_turn     the vendor's filter stopped an assistant
  *                                 reply (reason: content_filter_error,
  *                                 content_close)
@@ -195,6 +193,12 @@ export const ASSESSMENT_STATUS_LABEL: Record<AssessmentStatus, string> = {
  *                                 minor and ending the session failed
  *                                 part-way; detail.channel, .attempts,
  *                                 .session_status as read at that moment)
+ *   ladder_not_confirmed          with ladder_completion_enforced on, the model
+ *                                 logged the risk ladder as complete and the
+ *                                 participant's answers on record do not
+ *                                 confirm it (migration 162; reason:
+ *                                 server_check; detail.check says why, in the
+ *                                 words of shared/ladderCheck.ts)
  */
 export const INTEGRITY_EVENT_KINDS_141 = [
   'turn_unscored',
@@ -222,6 +226,10 @@ export const INTEGRITY_EVENT_KINDS_160 = [
   'output_unscreened_crisis_reply',
   'age_confirm_failed',
 ] as const;
+/** Kind added to the CHECK by migration 162 (a logged risk ladder the server
+ *  could not confirm). Until it is applied a write of it is dropped, logged
+ *  and counted as a lost safety write. */
+export const INTEGRITY_EVENT_KINDS_162 = ['ladder_not_confirmed'] as const;
 export const INTEGRITY_EVENT_KINDS = [
   ...INTEGRITY_EVENT_KINDS_141,
   // Added by migration 152 (a turn that was never risk-assessed).
@@ -232,6 +240,7 @@ export const INTEGRITY_EVENT_KINDS = [
   ...INTEGRITY_EVENT_KINDS_157,
   ...INTEGRITY_EVENT_KINDS_159,
   ...INTEGRITY_EVENT_KINDS_160,
+  ...INTEGRITY_EVENT_KINDS_162,
 ] as const;
 export type IntegrityEventKind = (typeof INTEGRITY_EVENT_KINDS)[number];
 
@@ -253,6 +262,7 @@ const EVENT_LABEL: Record<IntegrityEventKind, string> = {
   ending_recorded_late: 'How the session ended was recorded late',
   output_unscreened_crisis_reply: 'Assistant reply on a crisis turn shown without an output screen',
   age_confirm_failed: 'Under-18 check could not be confirmed',
+  ladder_not_confirmed: 'Risk ladder not confirmed',
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -280,7 +290,7 @@ const REASON_LABEL: Record<string, string> = {
   ladder_incomplete_after_cap:
     'the required ladder was still not complete after the model had been asked three times; it is not asked again',
   ladder_incomplete_at_end: 'the session ended with the required ladder not complete',
-  ladder_not_confirmed: "the ladder was logged as complete and the participant's answers on record do not confirm it",
+  server_check: "it was logged as complete, and the participant's answers on record do not confirm it",
   steer_never_injected: 'the call was owed a safety steer that never reached the model',
   unmonitored_gap: 'the call had a monitoring gap on record',
   steer_debt_unread: 'whether the call was owed a safety steer could not be read',
@@ -326,8 +336,6 @@ const REASON_LINE: Record<string, string> = {
     'Risk ladder not complete: still not complete after the model had been asked three times; it is not asked again',
   'risk_check_undelivered:ladder_incomplete_at_end':
     'Risk ladder not complete: the session ended with the required ladder not complete',
-  'risk_check_undelivered:ladder_not_confirmed':
-    "Risk ladder not confirmed: it was logged as complete, and the participant's answers on record do not confirm it",
   'pipeline_error_after_scoring:safety_steer_never_injected':
     'Safety steer never injected: a steer the crisis pipeline asked for never reached the model',
   'sideband_gap:unmonitored':
@@ -399,6 +407,7 @@ export const INTEGRITY_FLAGS = [
   'sideband_gap',
   'pipeline_error',
   'version_record_missing',
+  'ladder_not_confirmed',
 ] as const;
 export type IntegrityFlag = (typeof INTEGRITY_FLAGS)[number];
 
@@ -408,13 +417,25 @@ export type IntegrityFlag = (typeof INTEGRITY_FLAGS)[number];
  * as null there: not recorded, never false.
  *   version_record_missing   appended by migration 147 (harness PRD R1),
  *                            which needs both 140 and 141
+ *   ladder_not_confirmed     appended by migration 162
  */
-export const OPTIONAL_INTEGRITY_FLAGS = ['version_record_missing'] as const satisfies readonly IntegrityFlag[];
+export const OPTIONAL_INTEGRITY_FLAGS = [
+  'version_record_missing',
+  'ladder_not_confirmed',
+] as const satisfies readonly IntegrityFlag[];
 export type OptionalIntegrityFlag = (typeof OPTIONAL_INTEGRITY_FLAGS)[number];
 
 export function isOptionalIntegrityFlag(flag: string): flag is OptionalIntegrityFlag {
   return (OPTIONAL_INTEGRITY_FLAGS as readonly string[]).includes(flag);
 }
+
+/**
+ * Flags for the admin pages only. They are not in the dataset export, whose
+ * columns are documented, and so not in the view's any_flag either: that is the
+ * export's one filter, "true when any integrity_* column is true". The session
+ * list's "clean" and "any" filters do count them (integrityFilterSql).
+ */
+export const ADMIN_ONLY_INTEGRITY_FLAGS = ['ladder_not_confirmed'] as const satisfies readonly IntegrityFlag[];
 
 export const INTEGRITY_FLAG_LABEL: Record<IntegrityFlag, string> = {
   vendor_cut: 'Vendor cut',
@@ -426,6 +447,7 @@ export const INTEGRITY_FLAG_LABEL: Record<IntegrityFlag, string> = {
   sideband_gap: 'Sideband gap',
   pipeline_error: 'Pipeline error',
   version_record_missing: 'No version record',
+  ladder_not_confirmed: 'Risk ladder not confirmed',
 };
 
 export const INTEGRITY_FLAG_DESCRIPTION: Record<IntegrityFlag, string> = {
@@ -437,19 +459,22 @@ export const INTEGRITY_FLAG_DESCRIPTION: Record<IntegrityFlag, string> = {
     'At least one message has a redaction error, is still unredacted well after the session ended, or has a leak check awaiting review.',
   handoff_incomplete: 'A typed hand-off after a vendor cut was decided without a complete risk read of the call.',
   risk_check_undelivered:
-    'A risk-ladder requirement did not reach the model, or the required ladder was left incomplete (past its window, or when the session ended), or a ladder was logged as complete and could not be confirmed.',
+    'A risk-ladder requirement did not reach the model, or the required ladder was left incomplete (past its window, or when the session ended).',
   sideband_gap:
     'The server was detached from the call for longer than the vendor replays (speech in the gap is missing), or a session with risk on record was declared unmonitored.',
   pipeline_error:
     'The crisis pipeline failed after scoring a turn, or a safety steer it asked for never reached the model; its response may be incomplete.',
   version_record_missing:
     'The models, prompts and safety switches this session started under were not recorded (the capture failed, or wrote nothing), although records were being kept by then. Its configuration is not known.',
+  ladder_not_confirmed:
+    "The risk ladder was logged as complete, and the participant's answers on record do not confirm it. Read the transcript. No flag does not mean a ladder was confirmed.",
 };
 
 /** One row of the view. Counts are 0 when the flag is false. An optional flag
  *  is null when its column is not on this database (not recorded). */
 export type SessionIntegrityFlags = Record<Exclude<IntegrityFlag, OptionalIntegrityFlag>, boolean> &
   Record<OptionalIntegrityFlag, boolean | null> & {
+    /** Any flag but the admin-only ones (ADMIN_ONLY_INTEGRITY_FLAGS). */
     any_flag: boolean;
     n_unscored_turns: number;
     n_degraded_turns: number;

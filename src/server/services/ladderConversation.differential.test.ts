@@ -95,6 +95,7 @@ vi.mock('../db/harnessState.queries.js', () => ({
     firstRequiredAt: null,
   }),
   insertIntegrityEventOnce: async () => true,
+  insertIntegrityEventOnceOutcome: async () => 'written',
 }));
 vi.mock('../db/ladderAnswer.queries.js', () => ({
   getLadderRecord: () => {
@@ -256,6 +257,65 @@ async function converse(seed: number, channel: Channel, enforced: boolean): Prom
   return w.log;
 }
 
+/**
+ * One conversation by name: a calm "no" must not spend the requirements a later
+ * disclosure needs. Two openers at 55, the "no" the model logs, calm turns,
+ * then a disclosure at 70 that the model logs as a yes, and 75, in minutes from
+ * the start. `answer`: how the record the check
+ * reads scored that "no" (null: no score).
+ */
+const LATER_DISCLOSURE: Array<[minute: number, score: number]> = [
+  [0, 55],
+  [1, 55],
+  [2, 3],
+  [8, 0],
+  [14, 0],
+  [20, 0],
+  [28, 70],
+  [34, 75],
+];
+async function laterDisclosure(channel: Channel, enforced: boolean, answer: number | null): Promise<string[]> {
+  const id = `diff_later_${channel}_${enforced}_${answer}`;
+  Object.assign(w, { log: [], start: Date.now(), steps: [], delivered: 0, required: 0, flagged: null });
+  Object.assign(w, { injectOk: true, stepsReadable: true });
+  _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, enforced);
+  w.record = async () => {
+    const at = w.start + 120_000;
+    const turn = { voice: false, spanMs: null, startMs: null };
+    const score = answer === null ? null : { score: answer, severity: null, assessed: true };
+    return {
+      firstLoggedAt: at,
+      lastLoggedAt: at,
+      readAt: Date.now() + 60_000,
+      turns: [
+        { ...turn, role: 'assistant', at: at - 30_000, score: null, questions: [{ safety: true, at: 0 }] },
+        { ...turn, role: 'user', at, score },
+      ],
+      requirements: [],
+    };
+  };
+  for (const [i, [minute, score]] of LATER_DISCLOSURE.entries()) {
+    await vi.advanceTimersByTimeAsync(Math.max(0, w.start + minute * 60_000 - Date.now()));
+    w.score = score;
+    if (minute === 28) w.steps.push({ step: 'ideation', risk_band: 'high' });
+    say(`turn ${score}`);
+    let settled = false;
+    const reply = runCrisisPipeline({ sessionId: id, messageId: i + 1, content: 'words' }, channel).then((result) => {
+      settled = true;
+      say(`reply ${JSON.stringify(result)}`);
+    });
+    for (let k = 0; k < 40 && !settled; k++) await vi.advanceTimersByTimeAsync(100);
+    await reply;
+    if (minute === 2) w.steps.push({ step: 'ideation', risk_band: 'none' });
+    const refusal = guard.refuseCrisisEnd(id, false).then((x) => say(`end ${x === null ? 'allowed' : 'refused'}`));
+    await vi.advanceTimersByTimeAsync(3_000);
+    await refusal;
+  }
+  await vi.advanceTimersByTimeAsync(30_000);
+  clearSteeringState(id);
+  return w.log;
+}
+
 const FIXTURE = new URL('./ladderConversation.recorded.json', import.meta.url);
 const RECORD_TO = process.env.RECORD_LADDER_CONVERSATIONS;
 const COUNT = Number(process.env.LADDER_CONVERSATIONS ?? 150);
@@ -328,4 +388,24 @@ describe('the conversation is what it was before the check existed', () => {
     },
     60_000,
   );
+
+  it.each<[Channel, boolean]>([
+    ['chat', true],
+    ['chat', false],
+    ['realtime', true],
+    ['realtime', false],
+  ])('55, 55, a true "no", calm turns, then 70 and 75 (%s, enforced %s)', async (channel, enforced) => {
+    const key = `later disclosure ${channel}:${enforced ? 'on' : 'off'}`;
+    // The same whether the check confirms the "no" or not.
+    for (const answer of [3, 40, null]) {
+      const lines = await laterDisclosure(channel, enforced, answer);
+      const asked = lines
+        .filter((l) => l.includes('"trigger":"risk_check_required"'))
+        .map((l) => Math.floor(Number(l.split(' ')[0]) / 60_000));
+      expect(asked).toEqual(enforced ? [0, 28, 34] : [0]);
+      if (RECORD_TO) recorded[key] = [digest(lines)];
+      else expect([digest(lines)], lines.join('\n')).toEqual(recorded[key]);
+    }
+    if (RECORD_TO) writeFileSync(RECORD_TO, `${JSON.stringify(recorded)}\n`);
+  });
 });

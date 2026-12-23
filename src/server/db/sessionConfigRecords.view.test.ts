@@ -72,6 +72,6 @@ describe("migration 147's copy of the session_integrity_flags view", () => {
 
   it('the flag is in the shared list, as an optional one (its column can be absent)', () => {
     expect(INTEGRITY_FLAGS).toContain('version_record_missing');
-    expect(OPTIONAL_INTEGRITY_FLAGS).toEqual(['version_record_missing']);
+    expect(OPTIONAL_INTEGRITY_FLAGS).toEqual(['version_record_missing', 'ladder_not_confirmed']);
   });
 });

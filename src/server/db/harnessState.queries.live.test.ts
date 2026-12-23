@@ -13,6 +13,7 @@
 // not start with `rt_` or contain `scratch`. Every row it touches is one it
 // seeded, except that the sweeps act on every due row in the database: that is
 // why the database must be a scratch one.
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import pg from 'pg';
 
@@ -34,7 +35,7 @@ vi.mock('../config/db.js', () => ({
 }));
 
 const hs = await import('./harnessState.queries.js');
-const { getSessionIntegrityFlags } = await import('./sessionIntegrity.queries.js');
+const { getSessionIntegrityFlags, integrityFilterSql } = await import('./sessionIntegrity.queries.js');
 const { judgeLadder } = await import('../utils/riskLadder.js');
 const { checkLadder } = await import('../utils/ladderAnswer.js');
 const { getLadderRecord } = await import('./ladderAnswer.queries.js');
@@ -1940,6 +1941,106 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(await hs.insertIntegrityEventOnce(input)).toBe(false);
       expect(await hs.insertIntegrityEventOnce({ ...input, reason: 'ladder_incomplete_past_window' })).toBe(true);
       expect((await getSessionIntegrityFlags([s]))!.get(s)).toMatchObject({ risk_check_undelivered: true });
+    });
+
+    it('an unconfirmed ladder has a kind and a flag of its own; the exported any_flag does not move (migration 162)', async () => {
+      const [s, plain] = [await session(), await session()];
+      const event = {
+        sessionId: s,
+        kind: 'ladder_not_confirmed',
+        reason: 'server_check',
+        detail: { check: 'unclear' },
+      };
+      expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('written');
+      expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('already');
+      const flags = (await getSessionIntegrityFlags([s, plain]))!;
+      expect(flags.get(s)).toMatchObject({
+        ladder_not_confirmed: true,
+        risk_check_undelivered: false,
+        any_flag: false,
+      });
+      expect(flags.get(plain)).toMatchObject({ ladder_not_confirmed: false });
+      // The list filter: neither "clean" nor missed by "any".
+      const listed = async (filter: 'clean' | 'any' | 'ladder_not_confirmed') =>
+        (
+          await q(
+            `SELECT ts.session_id FROM therapy_sessions ts
+              WHERE ts.session_id = ANY($1) AND ${integrityFilterSql(filter, 'ts.session_id')}`,
+            [[s, plain]],
+          )
+        ).rows.map((r) => r.session_id);
+      expect(await listed('clean')).toEqual([plain]);
+      expect(await listed('any')).toEqual([s]);
+      expect(await listed('ladder_not_confirmed')).toEqual([s]);
+    });
+
+    it('before migration 162 (its rollback, then the migration twice, in a transaction that is rolled back)', async () => {
+      const s = await session();
+      const event = {
+        sessionId: s,
+        kind: 'ladder_not_confirmed',
+        reason: 'server_check',
+        detail: { check: 'unclear' },
+      };
+      expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('written');
+      const file = (name: string) =>
+        readFileSync(new URL(`../../database/migrations/${name}`, import.meta.url), 'utf8').replace(
+          /^(BEGIN|COMMIT);$/gm,
+          '',
+        );
+      const view = async (c: pg.PoolClient) =>
+        (await c.query(`SELECT pg_get_viewdef('session_integrity_flags'::regclass) AS def`)).rows[0].def as string;
+      const check = async (c: pg.PoolClient) =>
+        (
+          await c.query(
+            `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'session_integrity_events_kind_check'`,
+          )
+        ).rows[0].def as string;
+      const client = await pool.connect();
+      const real = holder.pool;
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await client.query('BEGIN');
+        const [headView, headCheck] = [await view(client), await check(client)];
+        await client.query(file('162_ladder_not_confirmed_rollback.sql'));
+        expect(await check(client)).not.toContain('ladder_not_confirmed');
+        expect(await check(client)).toContain('age_confirm_failed');
+        holder.pool = {
+          query: async (text: string, params?: unknown[]) => {
+            await client.query('SAVEPOINT probe');
+            try {
+              return await client.query(text, params);
+            } catch (err) {
+              await client.query('ROLLBACK TO SAVEPOINT probe');
+              throw err;
+            }
+          },
+        };
+        // The write is refused and logged, not thrown.
+        expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('lost');
+        expect(spy.mock.calls.some((c) => /FAILED to record 'ladder_not_confirmed'/.test(String(c[0])))).toBe(true);
+        // The flag is "not recorded", the others read, and "clean" still filters.
+        expect((await getSessionIntegrityFlags([s]))!.get(s)).toMatchObject({
+          ladder_not_confirmed: null,
+          risk_check_undelivered: false,
+        });
+        const clean = await client.query(
+          `SELECT 1 FROM therapy_sessions ts WHERE ts.session_id = $1 AND ${integrityFilterSql('clean', 'ts.session_id')}`,
+          [s],
+        );
+        expect(clean.rowCount).toBe(1);
+        // Applied again, and once more: the same view and the same kinds.
+        for (let i = 0; i < 2; i++) await client.query(file('162_ladder_not_confirmed.sql'));
+        expect(await view(client)).toBe(headView);
+        const kinds = (def: string) => [...def.matchAll(/'([a-z0-9_]+)'/g)].map((m) => m[1]).sort();
+        expect(kinds(await check(client))).toEqual(kinds(headCheck));
+        expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('written');
+      } finally {
+        holder.pool = real;
+        await client.query('ROLLBACK');
+        client.release();
+        spy.mockRestore();
+      }
     });
 
     it('the reasons this work adds are accepted by the kinds they are written under', async () => {

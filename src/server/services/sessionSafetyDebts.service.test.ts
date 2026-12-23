@@ -13,6 +13,8 @@ const m = vi.hoisted(() => ({
 vi.mock('../db/harnessState.queries.js', () => ({
   getSteerDebt: m.getSteerDebt,
   insertIntegrityEventOnce: m.insertIntegrityEventOnce,
+  insertIntegrityEventOnceOutcome: async (e: unknown) =>
+    (await m.insertIntegrityEventOnce(e)) ? 'written' : 'already',
   getLadderRequirementEvidence: m.getLadderRequirementEvidence,
   getLadderSteps: m.getLadderSteps,
 }));
@@ -206,7 +208,7 @@ describe('a ladder logged as complete that the server cannot confirm (ladder_com
   it('on: the ladder reads complete as before, and the ending record adds what the check found', async () => {
     _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, true);
     expect(await closeOutSafetyDebts('unconfirmed-on')).toEqual({ ...COMPLETE, ladder_server_check: 'no_answer' });
-    expect(m.insertIntegrityEventOnce.mock.calls.map((c) => c[0].reason)).toEqual(['ladder_not_confirmed']);
+    expect(m.insertIntegrityEventOnce.mock.calls.map((c) => c[0].kind)).toEqual(['ladder_not_confirmed']);
   });
 
   it('off: the ending record is what it was', async () => {
