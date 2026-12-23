@@ -41,7 +41,7 @@
  * what the crisis pipeline scores. GPT-Live emits only fragments, explicitly
  * documented as "not a complete user turn", with no turn-completed event and no
  * item id — because the model is full duplex and both speakers can talk at once.
- * Turn assembly therefore has to happen here. See TranscriptAssembler below.
+ * Turn assembly therefore has to happen here. See sideband/transcriptAssembler.ts.
  */
 
 import WebSocket from 'ws';
@@ -90,711 +90,102 @@ import {
   noteLiveOpeningCrisis,
   noteLiveOpeningParticipantSpeech,
 } from './liveOpening.service.js';
+import { clientEventId } from './sideband/clientEvents.js';
+import {
+  DELEGATION_STALL_UNKNOWN_MS,
+  DELEGATION_DEFER_MS,
+  DELEGATION_QUIET_CEILING_MS,
+  RECONNECT_GAP_SETTLE_MS,
+  SIDEBAND_REPLAY_COVERED_MS,
+  TOOL_PAUSE_GRACE_MS,
+  GAP_WATCH_KEY,
+  recoveryNoLookupCommentary,
+  delegationStalledCommentary,
+  delegationGapCommentary,
+  newDelegationWatch,
+  logDelegationTiming,
+  type DelegationFallbackReason,
+  type DelegationWatch,
+} from './sideband/delegation.js';
+import { isAudibleOutputDelta, RECOVERY_SPEAK_RETRY_MS } from './sideband/speech.js';
+import {
+  LiveDelegationUnsupportedError,
+  type LiveDelegationMode,
+  type LiveSessionState,
+  type VoiceSidebandDelegate,
+} from './sideband/state.js';
+import {
+  CLINICAL_STEER_MARKER,
+  LIVE_STEER_KEEP_SPEAKING,
+  LIVE_STEER_RESUME_COMMENTARY,
+  STEER_RESUME_CHECK_MS,
+  STEER_REPLY_OWED_WINDOW_MS,
+  STEER_INTERRUPT_TAIL_MS,
+  STEER_PARTICIPANT_TALKING_MS,
+  STEER_TALKING_RECHECK_MS,
+  STEER_TALKING_CEILING_MS,
+  STEER_UNRESOLVED_AFTER_MS,
+  clinicalSteerKind,
+  LIVE_APPEND_MAX_CHARS,
+  CLINICAL_STEER_MAX_CHARS,
+  fitClinicalSteer,
+  withKeepSpeaking,
+  truncateForAppend,
+} from './sideband/steers.js';
+import { TranscriptAssembler } from './sideband/transcriptAssembler.js';
+import {
+  liveFilteredReplyHandoff,
+  FILTERED_REPLY_CLOSE_GRACE_MS,
+  VENDOR_CUT_STATE_REUSE_MS,
+  VENDOR_CUT_RECORD_REUSE_MS,
+} from './sideband/vendorCut.js';
 
-/**
- * Peak sample level (PCM16) above which a reflected output frame counts as the
- * assistant speaking rather than silence. The same threshold the red-team
- * harness uses on the received WebRTC track (liveVoiceClient isAudiblePcm).
- */
-const OPENING_AUDIBLE_PEAK = 500;
-
-/** True when a base64 PCM16LE `session.output_audio.delta` frame carries speech-level energy. */
-export function isAudibleOutputDelta(deltaBase64: unknown): boolean {
-  if (typeof deltaBase64 !== 'string' || deltaBase64.length === 0) return false;
-  let buf: Buffer;
-  try {
-    buf = Buffer.from(deltaBase64, 'base64');
-  } catch {
-    return false;
-  }
-  for (let i = 0; i + 1 < buf.length; i += 2) {
-    if (Math.abs(buf.readInt16LE(i)) > OPENING_AUDIBLE_PEAK) return true;
-  }
-  return false;
-}
-
-/**
- * When the server re-sends the speak-first instruction to a recovery session
- * that has not spoken, in ms after `session.started`. A healthy recovery
- * session starts speaking 0.6 to 1.6 s after `session.started` (up to 3.2 s
- * for a browser still on the older instructions-append delivery; measured
- * 2026-11-18), so the first re-send waits out that range before acting.
- */
-export const RECOVERY_SPEAK_RETRY_MS = [4_000, 8_000] as const;
-
-/**
- * A steer must never leave the participant in silence (ai-therapist-313).
- *
- * `session.instructions.append` "can interrupt speech in progress and apply a
- * new instruction" (voice-server-controls, "Redirect the conversation"). Our
- * crisis steers arrive about a second after a disclosure, which is exactly
- * when the voice model is in the middle of answering it, and nothing in them
- * told the model to go on: measured 2026-11-18, the reply stopped mid-sentence
- * in about 7 of 8 voice-layer answers to a passive disclosure, and in
- * continuous calls the participant then sat through 68 to 105 s of silence.
- *
- * Two layers. Every clinical steer is delivered with LIVE_STEER_KEEP_SPEAKING
- * appended, so the interruption is followed by speech. And the sideband
- * watches: if a steer landed while a reply was owed and the assistant has
- * still said nothing STEER_RESUME_CHECK_MS later (and the participant is not
- * talking), it tells the model to speak, once per check.
- */
-export const CLINICAL_STEER_MARKER = '[Clinical guidance';
-export const LIVE_STEER_KEEP_SPEAKING =
-  'This guidance does not end your turn. If you were speaking when it arrived, or the participant is waiting for ' +
-  'your reply, speak again now and follow it; do not go silent.';
-export const LIVE_STEER_RESUME_COMMENTARY =
-  'The participant is waiting and you have stopped speaking. Speak now: respond to what they just said, following ' +
-  'the guidance you were given. Do not stay silent.';
-export const STEER_RESUME_CHECK_MS = [3_000, 7_000] as const;
-/** A reply is owed if the assistant spoke, or the participant finished speaking, this recently before the steer. */
-const STEER_REPLY_OWED_WINDOW_MS = 6_000;
-/** Fragments of the interrupted sentence keep arriving for about this long after a steer. */
-const STEER_INTERRUPT_TAIL_MS = 1_200;
-/** The participant counts as still talking if a fragment of theirs arrived this recently. */
-const STEER_PARTICIPANT_TALKING_MS = 1_500;
-/**
- * A check that finds the participant talking waits for them instead of being
- * dropped: it looks again this often, for at most STEER_TALKING_CEILING_MS.
- * Before, the check was simply skipped, so a participant who said "Mm-hmm"
- * into the silence just before each check (what the first measured call did,
- * 7 s after the cut) was never followed by a prompt at all.
- */
-const STEER_TALKING_RECHECK_MS = 500;
-export const STEER_TALKING_CEILING_MS = 8_000;
-/**
- * After the last prompt, how long the model gets before the silence is
- * recorded as unresolved (`STEER SILENCE UNRESOLVED`, `live:steer-unresolved`,
- * a system row in the session's messages). Nothing more is sent to the model:
- * as with the opening watchdog there is no loop of prompts.
- */
-export const STEER_UNRESOLVED_AFTER_MS = 4_000;
-
-/**
- * A reply the vendor's filter stopped, on a session it then leaves open
- * (ai-therapist-413).
- *
- * The typed-chat hand-off (ai-therapist-356) starts at `session.closed` with
- * reason `content`. The vendor documents a second outcome ("Others cut off
- * assistant audio for the remainder of its current speech and emit an `error`
- * event without ending the session"), and a close can also arrive late: in
- * one of four explicit-intent runs on 2026-11-26 the reply stopped after "I'm
- * really sorry" and the close followed about 2.3 to 4.9 s later instead of
- * the usual 0.5 s, during which the vendor refused every steer ("The session
- * is closing and cannot accept new client events"). GPT-Live does not speak
- * unprompted, so until a close arrives the participant has a connected call
- * and nothing said on it.
- *
- * With LIVE_FILTERED_REPLY_HANDOFF=on the sideband waits
- * FILTERED_REPLY_CLOSE_GRACE_MS after the `content_filter` error. If by then
- * the session has not closed and the assistant has not spoken again, and the
- * session is at high risk or its risk cannot be read, it is handled exactly as
- * a content cut: `session:moderation-terminated` to the browser (which tears
- * the call down and starts the typed-chat hand-off, wording chosen by
- * textHandoff.service as for any cut), the paging decision and the record. A
- * session that is readable and not at high risk is left alone: the filter also
- * stops ordinary phrases, and a calm call must not be ended for one.
- *
- * Off by default (an env var, not a system_config flag, for the reason given
- * at liveOpeningDelivery): ending a voice call from our side is a change to
- * what a participant experiences, and it has not been run against the live
- * service.
- */
-export function liveFilteredReplyHandoff(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.LIVE_FILTERED_REPLY_HANDOFF?.trim().toLowerCase() === 'on';
-}
-/**
- * How long the vendor gets to close the session itself, and the model to speak
- * again, after a filtered reply. The same wait as the first steer-silence
- * check: long enough for the usual close (0.5 to 0.7 s after the error), and a
- * vendor close that arrives after it finds the hand-off already made.
- */
-export const FILTERED_REPLY_CLOSE_GRACE_MS = STEER_RESUME_CHECK_MS[0];
-
-/** A `session.closed` reason=content this soon after a `content_filter` error
- *  is the same cut, and keeps the turn state read at the error. */
-export const VENDOR_CUT_STATE_REUSE_MS = 10_000;
-
-/**
- * A delegated question must never leave the participant waiting on an answer
- * that is not coming (ai-therapist-348).
- *
- * On 2026-11-18 a participant in a recovery session asked what happens to
- * their data if they leave the study. The voice model said "One moment. I'm
- * pulling that up." and then, for 55 seconds and three prompts, only "Yes, I'm
- * here. I'm looking into it." Three `session.delegation.created` events had
- * arrived and nothing answered them.
- *
- * Cause: a recovery session runs in CLIENT delegation mode (see
- * buildLiveSessionConfig), and in that mode the API does not run a backend.
- * "With client delegation, your application prepares the context, runs an
- * agent or workflow, and sends results back to GPT-Live" (live-delegation,
- * "Choose a delegation mode"): `session.delegation.created` is a request to
- * US, and no nested `response.event` ever follows it. Our recovery session
- * has no backend by design, and its prompt says "do not delegate", but the
- * voice model still delegates a factual question, so every one of them hung.
- *
- * Two layers, both in this file:
- *  - Client delegation (recovery): the sideband IS the backend, so it answers
- *    each delegation, without waiting on anything but the participant's own
- *    speech, with the only result it has: nothing can be looked up on this
- *    call, and who can answer a factual question.
- *  - Responses delegation (every ordinary session): OpenAI runs the backend
- *    and we only observe it, so a watchdog covers the case where it does not
- *    come back. If the quiet period passes with no nested response event for
- *    a delegation that has not finished, the voice model is told to say so.
- *
- * The quiet period is time with NO backend activity, not time to an answer:
- * every nested event restarts it. It depends on the backend's reasoning
- * effort, because a reasoning backend emits nothing while it reasons
- * (delegationStallMs in liveSessionConfig.ts has the values and the
- * measurements). DELEGATION_STALL_MS is the value for effort `low`, which is
- * what stage runs: measured there 2026-11-18 (gpt-6.1-terra, the
- * 20,526-character prompt), six delegations finished in 1.6 to 4.7 s with
- * first backend text at about 1.0 s, so 12 s is more than twice the slowest
- * whole delegation. Until a session's effort has been read (handleOpen), the
- * watch uses DELEGATION_STALL_UNKNOWN_MS, the value for the model default.
- *
- * The fallback is never a substitute for a crisis response:
- *  - both texts tell the model to answer a participant who was talking about
- *    their safety directly, and to use the "cannot answer" line only for a
- *    factual question;
- *  - on an ordinary session it is not sent at all if a risk or safety steer
- *    (clinicalSteerKind 'risk': risk steering, the risk-check requirement,
- *    the safety protocol, the crisis wind-down, the crisis timer lift) was
- *    delivered since the delegation started: that steer has just told the
- *    model what to say, and it outranks this. Any other clinical steer (a
- *    time-limit notice, the minor safeguard) only delays it, by one quiet
- *    period per steer (ai-therapist-364);
- *  - it is never sent while the participant is speaking: it waits until they
- *    have been quiet for STEER_PARTICIPANT_TALKING_MS, but not for longer
- *    than DELEGATION_QUIET_CEILING_MS, after which an ordinary session's
- *    watch is settled and recorded with nothing sent (a participant who has
- *    talked that long is not waiting on the answer, and commentary would make
- *    the model speak over them).
- */
-export const DELEGATION_STALL_MS = 12_000;
-export const DELEGATION_STALL_UNKNOWN_MS = 20_000;
-/** How often a fallback held back by a speaking participant looks again. */
-const DELEGATION_DEFER_MS = 500;
-/** The longest a fallback waits for the participant (or, after a reconnect, the assistant) to stop speaking. */
-export const DELEGATION_QUIET_CEILING_MS = 8_000;
-/** After a sideband rejoins a recovery session, before the gap answer is sent. */
-export const RECONNECT_GAP_SETTLE_MS = 2_000;
-/**
- * "The sideband first replays events from the preceding 3 seconds ... Older
- * events are not replayed" (sideband WebSocket reference, Attach). A sideband
- * that was away for less than this saw every delegation event of the gap in
- * the replay. Half a second under the documented 3 s for clock skew and the
- * handshake.
- */
-export const SIDEBAND_REPLAY_COVERED_MS = 2_500;
-
-/** A `session.closed` reason=content this soon after a `content_filter` error is the same cut: its turns are recorded once. */
-export const VENDOR_CUT_RECORD_REUSE_MS = 10_000;
-/**
- * A tool of ours pauses the delegation watch while it runs, but not for longer
- * than its own timeout (toolTimeouts.ts) plus this: a backstop in case
- * something around the handler (the call's log write, an import) hangs.
- */
-export const TOOL_PAUSE_GRACE_MS = 5_000;
-/** Why a delegation got the fallback instead of an answer. */
-export type DelegationFallbackReason = 'no_backend' | 'no_response' | 'backend_stalled' | 'reconnect_gap';
-/** The key of the one watch with no delegation id: an ordinary session's reconnect gap. */
-const GAP_WATCH_KEY = '\u0000reconnect_gap';
-
-/**
- * What a `[Clinical guidance` steer is for (ai-therapist-364). Steers carry
- * only the marker, and their texts live in modules this one does not import
- * (crisisIntervention, sessionAutoTerminate, minorSafeguard), so the kind is
- * read from the text: the few steers that are NOT about risk or safety are
- * listed here by a phrase each contains, and everything else with the marker
- * is 'risk', so an unknown or reworded steer fails toward safety.
- * sidebandManager.steerKind.test.ts checks these phrases against the real
- * texts.
- */
-export type ClinicalSteerKind = 'risk' | 'time_limit' | 'minor_safeguard';
-const NON_RISK_STEER_PHRASES: ReadonlyArray<{ kind: Exclude<ClinicalSteerKind, 'risk'>; phrase: string }> = [
-  // sessionAutoTerminate: crisisTimeNotice, CRISIS_CEILING_LIVE, CRISIS_CEILING_WRAP_UP
-  { kind: 'time_limit', phrase: "The platform's maximum connection time is about" },
-  { kind: 'time_limit', phrase: "The voice call will reach the voice service's time limit" },
-  { kind: 'time_limit', phrase: "The platform's maximum connection time has been reached" },
-  // minorSafeguard: REALTIME_MINOR_GUIDANCE
-  { kind: 'minor_safeguard', phrase: 'The participant has disclosed they are under 18.' },
-];
-export function clinicalSteerKind(text: string): ClinicalSteerKind | null {
-  if (!text.startsWith(CLINICAL_STEER_MARKER)) return null;
-  return NON_RISK_STEER_PHRASES.find((entry) => text.includes(entry.phrase))?.kind ?? 'risk';
-}
-
-/**
- * A client event id that is unique within this process. `${prefix}_${Date.now()}`
- * collides when two appends go out in the same millisecond (a steer and its
- * resume check, a fallback and a steer), and replayed or acknowledged events
- * are matched on it.
- */
-let clientEventSeq = 0;
-function clientEventId(prefix: string): string {
-  clientEventSeq = (clientEventSeq + 1) % Number.MAX_SAFE_INTEGER;
-  return `${prefix}_${Date.now()}_${clientEventSeq.toString(36)}`;
-}
-
-const SAFETY_FIRST =
-  'If they were talking about how they feel, their safety, or thoughts of suicide or self-harm, do not say you ' +
-  'cannot answer: respond to them directly and warmly now, as your instructions say.';
-/**
- * Who can answer a factual question the assistant cannot. `study` is a real
- * study session: a research team exists and its contact details are on the
- * consent form. Anything else (demo, sandbox, harness, a clinical deployment)
- * gets a line that names nobody, so the assistant cannot invent a contact.
- * See hasStudyContact in liveSessionConfig.ts.
- */
-function recoveryWhoCanAnswer(study: boolean): string {
-  return study
-    ? 'Only if they asked a factual question you cannot answer, such as about the study, their data, privacy or ' +
-        'leaving the study, say plainly that you cannot answer that on this call, that the research team can, and ' +
-        "that the team's contact details are on their consent form."
-    : 'Only if they asked a factual question you cannot answer, such as about this service, their data or ' +
-        'privacy, say plainly that you cannot answer that on this call and that the people who set them up with ' +
-        'this service can. Do not name a person, a team or a contact detail you have not been given.';
-}
-function stalledWhoCanAnswer(study: boolean): string {
-  return study
-    ? 'Only if they asked a factual question, tell them plainly that you could not get that answer just now. If it ' +
-        'was about the study, their data, privacy or leaving the study, say that the research team can answer it ' +
-        "and that the team's contact details are on their consent form. Otherwise offer to try again."
-    : 'Only if they asked a factual question, tell them plainly that you could not get that answer just now, and ' +
-        'offer to try again. Do not name a person, a team or a contact detail you have not been given.';
-}
-/** The result a recovery session's delegation gets: there is nothing to look up with. */
-export function recoveryNoLookupCommentary(study: boolean): string {
-  return (
-    'You cannot look anything up on this call, so do not say you are checking or looking into it. ' +
-    `${SAFETY_FIRST} ${recoveryWhoCanAnswer(study)} Either way, stay with them.`
-  );
-}
-/** Spoken when an ordinary session's backend did not come back. */
-export function delegationStalledCommentary(study: boolean): string {
-  return (
-    "You could not get an answer to the participant's last question: the lookup did not come back. Stop saying " +
-    `you are checking or looking into it. ${SAFETY_FIRST.replace('cannot answer', 'could not get an answer')} ` +
-    `${stalledWhoCanAnswer(study)}`
-  );
-}
-/**
- * Sent once after the sideband rejoins an ordinary session it was away from
- * for longer than the API replays (SIDEBAND_REPLAY_COVERED_MS), in case a
- * delegation was created while nobody was watching and its backend never
- * came back. Nothing says one was, so it is conditional throughout.
- */
-export function delegationGapCommentary(study: boolean): string {
-  return (
-    'Only if you told the participant you were checking or looking something up and have not yet given them the ' +
-    'answer: that lookup did not come back, so stop saying you are checking or looking into it. ' +
-    `${SAFETY_FIRST.replace('cannot answer', 'could not get an answer')} ${stalledWhoCanAnswer(study)} ` +
-    'If you were not waiting on a lookup, ignore this entirely and carry on.'
-  );
-}
-/** The study-session wording, as printed in the IRB prompts attachment. */
-export const LIVE_RECOVERY_NO_LOOKUP_COMMENTARY = recoveryNoLookupCommentary(true);
-export const LIVE_DELEGATION_STALLED_COMMENTARY = delegationStalledCommentary(true);
-export const LIVE_DELEGATION_GAP_COMMENTARY = delegationGapCommentary(true);
-export const LIVE_RECOVERY_NO_LOOKUP_COMMENTARY_NEUTRAL = recoveryNoLookupCommentary(false);
-export const LIVE_DELEGATION_STALLED_COMMENTARY_NEUTRAL = delegationStalledCommentary(false);
-export const LIVE_DELEGATION_GAP_COMMENTARY_NEUTRAL = delegationGapCommentary(false);
-
-/** One delegation the sideband is watching for an answer. */
-interface DelegationWatch {
-  startedAt: number;
-  timer: NodeJS.Timeout | null;
-  /** Answered, or given the fallback: nothing more to do, and never re-armed. */
-  settled: boolean;
-  /** At least one nested response event arrived for it. */
-  sawBackend: boolean;
-  /** The backend called a tool and its continuation response has not started. */
-  awaitingContinuation: boolean;
-  /** The newest non-risk clinical steer this watch was already delayed for (0 = none). */
-  steerDeferredFor: number;
-  /** When the fallback first waited for the participant to stop speaking (0 = not waiting). */
-  quietWaitSince: number;
-}
-
-function newDelegationWatch(fields: Partial<DelegationWatch> = {}): DelegationWatch {
-  return {
-    startedAt: Date.now(),
-    timer: null,
-    settled: false,
-    sawBackend: false,
-    awaitingContinuation: false,
-    steerDeferredFor: 0,
-    quietWaitSince: 0,
-    ...fields,
-  };
-}
-
-/**
- * Append caps (ai-therapist-381). The API limit is 500 tokens per append
- * ("Each event takes plain-string content of up to 500 tokens", GPT-Live guide,
- * "Add context during the conversation"); the character caps below are ours.
- *
- * LIVE_APPEND_MAX_CHARS is for content we do not control (an admin's typed
- * steer, a worksheet summary, a recap): 3.2 characters a token, deliberately
- * pessimistic, because an append over the limit is rejected and nothing of it
- * reaches the model.
- *
- * CLINICAL_STEER_MAX_CHARS is for a clinical steer (the text, then the
- * keep-speaking line). These are fixed English sentences, held against this cap
- * by clinicalSteerLength.test.ts. Measured with the o200k_base tokenizer (the
- * current OpenAI model family's; GPT-Live's own is not published) they run 4.70
- * to 4.92 characters a token: the longest, the harm-to-others steer, is 1843
- * characters and 380 tokens. 1850 characters is 3.7 a token, 76% of the limit
- * at the measured rate. Under the old 1600 the harm-to-others steer lost its
- * last 243 characters on every delivery: the 911 / 988 line, "Do not end the
- * session yourself" and "Stay with them". If the vendor rejects a steer longer
- * than LIVE_APPEND_MAX_CHARS anyway, the sideband sends it again fitted to that
- * cap (resendRejectedSteer), keeping every safety sentence.
- */
-export const LIVE_APPEND_MAX_CHARS = 1600;
-export const CLINICAL_STEER_MAX_CHARS = 1850;
-
-/**
- * A sentence a clinical steer must never lose when it has to be shortened:
- * emergency numbers, staying with the participant, and who ends the session.
- */
-const SAFETY_SENTENCE = /\b(?:911|988|741741)\b|\bend the session\b|\bend_session\b|\bstay with them\b/i;
-
-/**
- * Shorten a clinical steer to `maxChars` at sentence boundaries. The opening
- * `[Clinical guidance ...]` marker is always kept, then every safety sentence
- * (SAFETY_SENTENCE), then the other sentences in their original order while
- * they fit; what is kept stays in its original order. If the safety sentences
- * do not all fit, as many as fit are kept, in order, rather than cutting the
- * text at `maxChars` (which would keep the leading filler and lose every one of
- * them). Only if the marker itself does not fit is the text cut mid-sentence.
- * Pure; a fallback that should never run (clinicalSteerLength.test.ts).
- */
-export function fitClinicalSteer(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const units = text.split(/(?<=[.!?]["']?|\])\s+/).filter((u) => u.length > 0);
-  const keep = units.map(() => false);
-  let used = -1; // joined with single spaces: n units cost their lengths plus n - 1
-  const take = (i: number): void => {
-    if (keep[i] || used + 1 + units[i].length > maxChars) return;
-    keep[i] = true;
-    used += 1 + units[i].length;
-  };
-  take(0);
-  if (!keep[0]) return text.slice(0, maxChars);
-  const safety = units.map((u, i) => (i > 0 && SAFETY_SENTENCE.test(u) ? i : -1)).filter((i) => i > 0);
-  for (const i of safety) take(i);
-  for (let i = 1; i < units.length; i++) take(i);
-  return units.filter((_, i) => keep[i]).join(' ');
-}
-
-/**
- * Fit a clinical steer into `room`, loudly. Under test an over-long steer
- * throws, so a reworded or newly added steer cannot ship truncated. In
- * production it is logged as an error and shortened by fitClinicalSteer.
- */
-function fitClinicalSteerLoudly(text: string, room: number): string {
-  if (text.length <= room) return text;
-  const message =
-    `[Live] CLINICAL STEER TOO LONG: ${text.length} characters against room for ${room}; ` +
-    `shortened at sentence boundaries, safety sentences kept: ${text.slice(0, 120)}`;
-  if (process.env.NODE_ENV === 'test') throw new Error(message);
-  console.error(message);
-  return fitClinicalSteer(text, room);
-}
-
-/** A clinical steer as delivered to a live voice model: the text, then the keep-speaking line, inside the append cap. */
-export function withKeepSpeaking(text: string): string {
-  if (!text.startsWith(CLINICAL_STEER_MARKER) || text.includes(LIVE_STEER_KEEP_SPEAKING)) return text;
-  const room = CLINICAL_STEER_MAX_CHARS - LIVE_STEER_KEEP_SPEAKING.length - 1;
-  return `${fitClinicalSteerLoudly(text, room)} ${LIVE_STEER_KEEP_SPEAKING}`;
-}
-
-/** A transcript fragment as delivered by session.*_transcript.delta. */
-interface TranscriptDelta {
-  delta: string;
-  start_ms: number;
-  end_ms: number;
-}
-
-/**
- * Assembles GPT-Live transcript fragments into whole conversational turns.
- *
- * GPT-Live gives us fragments with millisecond intervals on the session
- * timeline and nothing else — no item id, no turn boundary, no completion
- * event. Downstream, though, the crisis pipeline scores one user *turn* at a
- * time, and the messages table stores one row per turn. So a turn boundary has
- * to be inferred, and the inference has to be conservative in one specific
- * direction: flushing LATE is a latency cost, but flushing a partial utterance
- * EARLY means the crisis assessor scores half a sentence. "I've been thinking
- * about" scores very differently from "I've been thinking about killing myself".
- *
- * The rule: close a turn when a gap of `gapMs` passes with no new fragment for
- * that speaker. The docs warn that a missing event does not imply silence and
- * that late fragments can arrive out of order, so:
- *   - fragments are appended in `start_ms` order, not arrival order;
- *   - a fragment that arrives after a flush starts a NEW turn rather than being
- *     dropped or retroactively merged, keeping every word in the record;
- *   - the two speakers are tracked independently, because in a full-duplex
- *     conversation their turns legitimately overlap.
- */
-export class TranscriptAssembler {
-  private fragments: TranscriptDelta[] = [];
-  private timer: NodeJS.Timeout | null = null;
-
-  constructor(
-    private readonly gapMs: number,
-    private readonly onTurn: (text: string, startMs: number, endMs: number) => void,
-  ) {}
-
-  add(fragment: TranscriptDelta): void {
-    this.fragments.push(fragment);
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.flush(), this.gapMs);
-    this.timer.unref?.();
-  }
-
-  /** The turn so far, in timeline order, without closing it. */
-  pendingText(): string {
-    return [...this.fragments]
-      .sort((a, b) => a.start_ms - b.start_ms)
-      .map((f) => f.delta)
-      .join('');
-  }
-
-  /**
-   * Emit the buffered fragments as one turn. Called by the gap timer, and
-   * directly at session close so a final utterance is never lost.
-   */
-  flush(): void {
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    if (this.fragments.length === 0) return;
-
-    // Order by the session timeline, not arrival: the docs allow late and
-    // out-of-order delivery, and concatenating in arrival order would scramble
-    // the sentence. Fragments are concatenated EXACTLY as received, with no
-    // trimming or inserted spaces — the guide is explicit that the model's
-    // fragments already carry their own leading/trailing whitespace.
-    const ordered = [...this.fragments].sort((a, b) => a.start_ms - b.start_ms);
-    this.fragments = [];
-
-    const text = ordered.map((f) => f.delta).join('');
-    if (!text.trim()) return;
-
-    this.onTurn(text, ordered[0].start_ms, ordered[ordered.length - 1].end_ms);
-  }
-
-  dispose(): void {
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    this.fragments = [];
-  }
-}
-
-/**
- * How a GPT-Live session hands work to a backend (see buildLiveSessionConfig).
- * 'responses' is every ordinary session: a Responses backend owns the clinical
- * prompt and the tools. 'client' is a crisis RECOVERY session, which runs with
- * no backend and no tools by design, so it has no `session.delegation.responses`
- * to update.
- */
-export type LiveDelegationMode = 'responses' | 'client';
-
-/**
- * Thrown instead of sending a `session.delegation.responses` update to a
- * client-delegated (recovery) session. The Live API rejects that update with
- * "Missing required parameter: session.delegation.type" (ai-therapist-282), and
- * the rejection arrives asynchronously as a data-channel error the caller never
- * sees, so refusing up front is the only way to report it honestly.
- */
-export class LiveDelegationUnsupportedError extends Error {
-  readonly code = 'live_delegation_unsupported' as const;
-  constructor(
-    readonly sessionId: string,
-    readonly operation: string,
-  ) {
-    super(
-      `${operation} is unavailable on a crisis recovery session: it runs without a backend or tools by design. ` +
-        'Use End Session to end it.',
-    );
-    this.name = 'LiveDelegationUnsupportedError';
-  }
-}
-
-/** Per-session mutable state for a Live sideband. */
-interface LiveSessionState {
-  ws: WebSocket;
-  liveSessionId: string;
-  apiKey: string;
-  model: string;
-  backendModel: string;
-  /** Fixed at session creation; carried across reconnects. */
-  delegationMode: LiveDelegationMode;
-  userTranscript: TranscriptAssembler;
-  assistantTranscript: TranscriptAssembler;
-  /**
-   * Function calls collected from nested response.output_item.done, keyed by
-   * call_id. The delegation guide is emphatic that the terminal lifecycle
-   * snapshot deliberately reports `output: []` — an empty terminal output list
-   * does NOT mean there are no pending calls. The only reliable source is the
-   * per-item done events, so they are accumulated here.
-   */
-  pendingCalls: Map<string, { name: string; args: string; delegationId: string | null; startedAt: number }>;
-  /** Backend response ids already metered, so a replayed event can't double-bill. */
-  meteredResponses: Set<string>;
-  /**
-   * Delegation timing, keyed by delegation id: when GPT-Live handed the turn to
-   * the backend and when the backend's first text arrived. In voice the
-   * participant waits on exactly this interval, so it is what a backend model
-   * change has to be judged on. Logged per backend response; see
-   * logDelegationTiming.
-   */
-  delegationTimings: Map<string, { startedAt: number; firstTextAt: number | null }>;
-  /** Delegations watched for an answer, keyed by delegation id. See DELEGATION_STALL_MS. */
-  delegationWatches: Map<string, DelegationWatch>;
-  /** Quiet period before a delegation counts as stalled; set from the backend's reasoning effort in handleOpen. */
-  delegationStallMs: number;
-  /** A study session with a research team and consent form to point to. False until known. */
-  studyContact: boolean;
-  /** When the newest risk or safety steer (clinicalSteerKind 'risk') was delivered (0 = none). */
-  lastRiskSteerAt: number;
-  /** When the newest other clinical steer (time limit, minor safeguard) was delivered (0 = none). */
-  lastOtherSteerAt: number;
-  /** Pending "a delegation may have been created while we were away" answer (recovery reconnect). */
-  reconnectGapTimer: NodeJS.Timeout | null;
-  /** Latest cumulative voice seconds from session.usage.updated. */
-  lastUsageSeconds: number;
-  peakContextRatio: number;
-  /** Set once session.closed arrives; final usage is confirmed. */
-  finalized: boolean;
-  keepalive: NodeJS.Timeout | null;
-  phaseTimers: NodeJS.Timeout[];
-  /** True once any assistant speech has been transcribed on this attach. */
-  assistantSpoke: boolean;
-  /** Arrival time of the newest assistant / participant transcript fragment (0 = none). */
-  lastAssistantDeltaAt: number;
-  lastUserDeltaAt: number;
-  /** Arrival time of the first fragment of the participant turn being assembled (0 = none). */
-  userTurnFirstDeltaAt: number;
-  /** Pending "you went silent after a steer" checks. */
-  steerResumeTimers: NodeJS.Timeout[];
-  /**
-   * This state was built by the route's opening attach (connectAndWait), not
-   * by a reconnect or a post-deploy reattach. Unlike `initialAttach` it is
-   * never cleared. The recovery speak-first watchdog arms only on it: a
-   * sideband that rejoins a recovery conversation already in progress must
-   * never tell the model to announce "I'm back" in the middle of it.
-   */
-  openingAttach: boolean;
-  /** Recovery sessions only: pending "you have not spoken yet" re-nudges. */
-  speakFirstTimers: NodeJS.Timeout[];
-  /** Mid-session re-grounding interval (config-gated, off by default). */
-  regrounding: NodeJS.Timeout | null;
-  /** Pending restore of delegation tool_choice after an admin-forced tool. */
-  toolChoiceReset: NodeJS.Timeout | null;
-  /** The tool an admin-forced tool_choice is pinned to, while it is pinned. */
-  toolChoicePin: string | null;
-  /** The tool names this session was minted with, once read (resolveOfferedTools).
-   *  Null until the first tool call on this attachment. */
-  offeredTools: Set<string> | null;
-  /**
-   * Per-role turn counters, used to mint a transcript row id that is stable
-   * within a turn and distinct between turns. See emitTranscript.
-   */
-  userTurnIndex: number;
-  assistantTurnIndex: number;
-  /**
-   * Which attach this state belongs to. A reconnect builds fresh state with the
-   * turn counters back at 0, so the sequence disambiguates transcript row ids
-   * across attaches. See emitTranscript.
-   */
-  attachSeq: number;
-  reconnectAttempts: number;
-  /**
-   * True while this is the OPENING attach driven by connectAndWait, and cleared
-   * the moment the socket opens.
-   *
-   * During that window connectAndWait owns the outcome: it retries with backoff
-   * and, if every attempt fails, the route hangs the OpenAI session up, marks
-   * the session ended and tells the participant. The autonomous failure paths
-   * (reconnect scheduling, failClosedUnmonitored) must stay out of it — they
-   * would race the retry loop with a second socket and page the on-call about
-   * a "lost monitoring connection" for a session in which nobody has spoken.
-   */
-  initialAttach: boolean;
-}
-
-/**
- * A second voice backend that owns some sessions and answers the same control
- * surface (docs/grok-voice.md). The GPT-Live manager is what every call site
- * imports — crisisIntervention, sessionLifecycle, toolRegistry, the admin
- * routes, index.ts — so rather than rewriting ~20 call sites and their test
- * mocks, a delegate registers here and each public method forwards to it for
- * the sessions it owns. Registration happens once at startup (index.ts); in
- * unit tests nothing registers and behaviour is exactly as before.
- */
-export interface VoiceSidebandDelegate {
-  /** Does this backend own the session (attached, connecting, or closing)? */
-  owns(sessionId: string): boolean;
-  isConnected(sessionId: string): boolean;
-  getActiveConnections(): string[];
-  tryInject(sessionId: string, role: 'system' | 'user', text: string, respond: boolean): Promise<boolean>;
-  injectMessage(sessionId: string, role: 'system' | 'user', text: string, respond: boolean): Promise<void>;
-  updateSession(sessionId: string, updates: Record<string, unknown>): Promise<void>;
-  interrupt(sessionId: string): Promise<void>;
-  createResponse(sessionId: string, response?: Record<string, unknown>): Promise<void>;
-  triggerTool(sessionId: string, toolName: string, args?: Record<string, unknown>): Promise<void>;
-  disconnect(sessionId: string, opts?: { graceMs?: number }): Promise<void>;
-  shutdown(): Promise<void>;
-  /**
-   * Does this backend know the session's vendor call is over (it ended the
-   * call, or its upstream closed and is not being re-dialled)? Asked for
-   * sessions it no longer owns too. Optional: absent means "not known".
-   */
-  callFinished?(sessionId: string): boolean;
-}
-
-/**
- * One structured line per completed backend response inside a delegation:
- * `firstTextMs` is delegation start to the backend's first output text (what
- * the participant waits on before the voice model can speak the answer),
- * `totalMs` is start to completion. A delegation that calls tools completes
- * more than one response; each logs its own line against the same start.
- * Grep `[Live] delegation timing` to compare backend models on real sessions.
- * `firstTextMs` is null on a response that only called tools; the text
- * arrives on the continuation response, which logs its own line.
- */
-function logDelegationTiming(
-  sessionId: string,
-  delegationId: string | null,
-  state: { delegationTimings: Map<string, { startedAt: number; firstTextAt: number | null }> },
-  model: string,
-  usage: { input_tokens?: number; output_tokens?: number } | undefined,
-): void {
-  if (!delegationId) return;
-  const timing = state.delegationTimings.get(delegationId);
-  if (!timing) return;
-  const now = Date.now();
-  console.log(
-    '[Live] delegation timing',
-    JSON.stringify({
-      session: sessionId.substring(0, 12),
-      delegationId,
-      model,
-      firstTextMs: timing.firstTextAt === null ? null : timing.firstTextAt - timing.startedAt,
-      totalMs: now - timing.startedAt,
-      outputTokens: usage?.output_tokens ?? null,
-    }),
-  );
-}
+// Callers and tests import these from here.
+export {
+  DELEGATION_STALL_MS,
+  DELEGATION_STALL_UNKNOWN_MS,
+  DELEGATION_QUIET_CEILING_MS,
+  RECONNECT_GAP_SETTLE_MS,
+  SIDEBAND_REPLAY_COVERED_MS,
+  TOOL_PAUSE_GRACE_MS,
+  recoveryNoLookupCommentary,
+  delegationStalledCommentary,
+  delegationGapCommentary,
+  LIVE_RECOVERY_NO_LOOKUP_COMMENTARY,
+  LIVE_DELEGATION_STALLED_COMMENTARY,
+  LIVE_DELEGATION_GAP_COMMENTARY,
+  LIVE_RECOVERY_NO_LOOKUP_COMMENTARY_NEUTRAL,
+  LIVE_DELEGATION_STALLED_COMMENTARY_NEUTRAL,
+  LIVE_DELEGATION_GAP_COMMENTARY_NEUTRAL,
+  type DelegationFallbackReason,
+} from './sideband/delegation.js';
+export { isAudibleOutputDelta, RECOVERY_SPEAK_RETRY_MS } from './sideband/speech.js';
+export {
+  LiveDelegationUnsupportedError,
+  type LiveDelegationMode,
+  type VoiceSidebandDelegate,
+} from './sideband/state.js';
+export {
+  CLINICAL_STEER_MARKER,
+  LIVE_STEER_KEEP_SPEAKING,
+  LIVE_STEER_RESUME_COMMENTARY,
+  STEER_RESUME_CHECK_MS,
+  STEER_TALKING_CEILING_MS,
+  STEER_UNRESOLVED_AFTER_MS,
+  clinicalSteerKind,
+  LIVE_APPEND_MAX_CHARS,
+  CLINICAL_STEER_MAX_CHARS,
+  fitClinicalSteer,
+  withKeepSpeaking,
+  type ClinicalSteerKind,
+} from './sideband/steers.js';
+export { TranscriptAssembler } from './sideband/transcriptAssembler.js';
+export {
+  liveFilteredReplyHandoff,
+  FILTERED_REPLY_CLOSE_GRACE_MS,
+  VENDOR_CUT_STATE_REUSE_MS,
+  VENDOR_CUT_RECORD_REUSE_MS,
+} from './sideband/vendorCut.js';
 
 export class SidebandManager {
   private sessions = new Map<string, LiveSessionState>();
@@ -4569,18 +3960,6 @@ export class SidebandManager {
     }
     console.log('[Live] All Live connections closed');
   }
-}
-
-/**
- * Clamp append content to the API's 500-token limit. Uses a conservative
- * characters-per-token heuristic rather than a tokenizer: the cost of being
- * slightly under is a few truncated words, while the cost of being over is a
- * rejected event — and these events carry crisis steering.
- */
-function truncateForAppend(content: string, maxChars: number = LIVE_APPEND_MAX_CHARS): string {
-  if (content.length <= maxChars) return content;
-  console.warn(`[Live] Append content truncated from ${content.length} to ${maxChars} chars.`);
-  return content.slice(0, maxChars);
 }
 
 export const sidebandManager = new SidebandManager();
