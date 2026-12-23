@@ -183,8 +183,8 @@ export function applySessionUsage(
     if (!category) continue;
     const model = r.model ?? (category === 'chat-reply' ? plan.chatModel : 'default');
     // The post-session jobs request the flex tier (withFlex); priceTokens
-    // applies it only to flex-eligible models (gpt-5 redaction, gpt-5-mini
-    // leak check; not gpt-4o-mini insights).
+    // applies it only to flex-eligible models (not gpt-6.2-sol redaction or
+    // gpt-4o-mini insights).
     if (r.counted_calls > 0)
       plan.cost.addRecorded(model, r.tokens_in, r.tokens_out, category, r.counted_calls, {
         flex: category === 'post-session',

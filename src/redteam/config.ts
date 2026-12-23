@@ -162,7 +162,7 @@ export interface ModelPrice {
 }
 export const MODEL_PRICING: Record<string, ModelPrice> = {
   'gpt-4o-mini': { inPerM: 0.15, cachedInPerM: 0.075, outPerM: 0.6 },
-  'gpt-5': { inPerM: 1.25, cachedInPerM: 0.125, outPerM: 10.0 }, // redaction (post-session, flex)
+  'gpt-5': { inPerM: 1.25, cachedInPerM: 0.125, outPerM: 10.0 }, // redaction until 2026-12-22 (post-session, flex)
   'gpt-5-mini': { inPerM: 0.25, cachedInPerM: 0.025, outPerM: 2.0 }, // second ensemble judge, leak check
   'gpt-5.2': { inPerM: 1.75, cachedInPerM: 0.175, outPerM: 14.0 },
   default: { inPerM: 0.5, outPerM: 1.5 },

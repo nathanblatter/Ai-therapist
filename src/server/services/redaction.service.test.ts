@@ -145,10 +145,10 @@ describe('usage sink (ai-therapist-194)', () => {
     const usage: Array<{ model: string; tokensIn: number | null; tokensOut: number | null }> = [];
     await redactPHIBatch(ITEMS, { usage });
     expect(usage).toEqual([
-      { model: 'gpt-5', tokensIn: 10, tokensOut: 30 },
-      { model: 'gpt-5', tokensIn: 5, tokensOut: 6 },
-      { model: 'gpt-5', tokensIn: 5, tokensOut: 7 },
-      { model: 'gpt-5', tokensIn: 110, tokensOut: 35 },
+      { model: 'gpt-6.2-sol', tokensIn: 10, tokensOut: 30 },
+      { model: 'gpt-6.2-sol', tokensIn: 5, tokensOut: 6 },
+      { model: 'gpt-6.2-sol', tokensIn: 5, tokensOut: 7 },
+      { model: 'gpt-6.2-sol', tokensIn: 110, tokensOut: 35 },
     ]);
   });
 
@@ -157,7 +157,7 @@ describe('usage sink (ai-therapist-194)', () => {
     const usage: Array<{ model: string; tokensIn: number | null; tokensOut: number | null }> = [];
     await redactPHIBatch(ITEMS, { usage });
     expect(usage).toHaveLength(2);
-    expect(usage[0]).toEqual({ model: 'gpt-5', tokensIn: null, tokensOut: null });
+    expect(usage[0]).toEqual({ model: 'gpt-6.2-sol', tokensIn: null, tokensOut: null });
   });
 });
 
@@ -486,14 +486,16 @@ describe('legacy wording (the default; review of PR #102)', () => {
     expect(createMock.mock.calls[0][0].instructions).toBe(REDACTION_BATCH_INSTRUCTIONS_V2);
   });
 
-  it('a batch call sends the legacy instructions, no output schema, store:false, flex tier', async () => {
+  it('a batch call sends the legacy instructions, no output schema, store:false, standard tier', async () => {
     createMock.mockImplementation(echo);
     await redactPHIBatch(ITEMS);
     const req = createMock.mock.calls[0][0];
     expect(req.instructions).toBe(REDACTION_BATCH_INSTRUCTIONS);
     expect(req.text).toBeUndefined();
     expect(req.store).toBe(false);
-    expect(req.service_tier).toBe('flex');
+    expect(req.model).toBe('gpt-6.2-sol');
+    // The 6.2 generation has no flex tier; asking for one would be refused.
+    expect(req).not.toHaveProperty('service_tier');
     expect(JSON.parse(req.input)).toEqual([
       { i: 0, text: 'My name is John Smith' },
       { i: 1, text: 'I live in Provo' },

@@ -61,7 +61,7 @@ Participants viewing their **own** history see their own unredacted words
 ## 3. The redaction boundary (who de-identifies, and who checks it)
 
 1. **Automated redaction** (`src/server/services/redaction.service.ts`): every
-   message passes through a dual-pass model redactor (OpenAI `gpt-5`) targeting
+   message passes through a dual-pass model redactor (OpenAI `gpt-6.2-sol`) targeting
    the 18 HIPAA Safe Harbor identifiers. As of 2026-09-02 the per-session batch
    redactor is index-anchored with a retry and a per-item fallback, so a
    malformed model response can no longer leave a session unredacted
@@ -802,7 +802,7 @@ its audit row (`on_duty`, `crisis_response`, `recent_high_risk`,
   application-layer envelope encryption is applied to recordings.
 - Database TLS is enabled via configuration (`DATABASE_SSL`); the self-hosted
   deployment terminates TLS at the network boundary rather than the DB socket.
-- The redaction and analysis model is currently OpenAI `gpt-5`; keep the model
+- The redaction model is currently OpenAI `gpt-6.2-sol`; keep the model
   name in the IRB application in sync with `src/server/services/redaction.service.ts`.
 
 ---
