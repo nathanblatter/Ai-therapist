@@ -108,7 +108,7 @@ describe('GET /api/config/crisis when the config cannot be read', () => {
     expect(await crisis()).toEqual(DEFAULT_CRISIS_CONTACT);
   });
 
-  it.each([[{}], [[]], ['988'], [{ hotline: 'Example Line', phone: ' ' }], [{ phone: 988, hotline: 'Example Line' }]])(
+  it.each([[{}], [[]], ['988'], [{ hotline: 'Example Line', phone: ' ' }], [{ hotline: 'Example Line' }]])(
     'serves the built-in default when what is stored is not a contact: %j',
     async (stored) => {
       query.mockResolvedValue({ rows: [{ config_key: 'crisis_contact', config_value: stored }] });
@@ -123,6 +123,20 @@ describe('GET /api/config/crisis when the config cannot be read', () => {
       }
     },
   );
+
+  it.each([
+    ['a blank name', { hotline: '', phone: '801-555-0100' }, { hotline: 'Crisis Resources', phone: '801-555-0100' }],
+    [
+      'no name',
+      { phone: '801-555-0100', enabled: true },
+      { hotline: 'Crisis Resources', phone: '801-555-0100', enabled: true },
+    ],
+    ['a number', { hotline: 'Example Line', phone: 8015550100 }, { hotline: 'Example Line', phone: '8015550100' }],
+    ['988 without a name', { hotline: '', phone: '988' }, { hotline: DEFAULT_CRISIS_CONTACT.hotline, phone: '988' }],
+  ])('keeps the stored phone: %s', async (_case, stored, served) => {
+    query.mockResolvedValue({ rows: [{ config_key: 'crisis_contact', config_value: stored }] });
+    expect(await crisis()).toEqual(served);
+  });
 
   it('does not wait for a read that never finishes', async () => {
     query.mockReturnValue(new Promise(() => undefined));

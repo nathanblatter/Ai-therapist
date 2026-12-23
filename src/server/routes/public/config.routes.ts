@@ -15,12 +15,26 @@ const log = createLogger('configRoutes');
  *  a connection whose other end has gone, which nothing else cuts short. */
 const CRISIS_CONTACT_READ_MS = 4_000;
 
-/** The stored contact, or the default when it is missing or not a contact: a
- *  name and a number are what every reader of it needs. */
+/** Stands in for a missing name: the label of the app's own crisis button
+ *  (client/main/components/Header.tsx). */
+const UNNAMED_LINE = 'Crisis Resources';
+
+/**
+ * The stored contact, or the default when it has no phone. A name is optional
+ * in the admin form, so a contact without one keeps its number and gets a
+ * neutral name: with the field blank the browser's end and recovery screens
+ * put the 988 Lifeline's name beside the stored number, and with the field
+ * absent the opening says "undefined".
+ */
 function usableContact(stored: unknown): unknown {
   const contact = (stored ?? {}) as { hotline?: unknown; phone?: unknown };
-  const filled = (value: unknown): boolean => typeof value === 'string' && value.trim() !== '';
-  return filled(contact.hotline) && filled(contact.phone) ? stored : DEFAULT_CRISIS_CONTACT;
+  const text = (value: unknown): string =>
+    typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+  const phone = text(contact.phone);
+  if (!phone) return DEFAULT_CRISIS_CONTACT;
+  if (typeof contact.phone === 'string' && text(contact.hotline)) return stored;
+  const unnamed = phone === DEFAULT_CRISIS_CONTACT.phone ? DEFAULT_CRISIS_CONTACT.hotline : UNNAMED_LINE;
+  return { ...contact, phone, hotline: text(contact.hotline) || unnamed };
 }
 
 /**
