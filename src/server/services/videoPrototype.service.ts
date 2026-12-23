@@ -12,12 +12,13 @@
 //                 {"enabled": true}. Read through a short cache with a
 //                 timeout; absent, malformed, unreadable and slow are off.
 //   3. ACCOUNT    the browser session is signed in and the account is a demo
-//                 account (role 'demo') or a sandbox account
-//                 (users.is_sandbox, stamped on the session at login). These
-//                 are the accounts whose sessions are already stored
-//                 is_demo = TRUE and kept out of every research surface. A
-//                 study participant, an anonymous browser and a staff role
-//                 are all NOT eligible: staff test with a sandbox account.
+//                 account (role 'demo'), a sandbox account (users.is_sandbox,
+//                 stamped on the session at login) or a researcher, so the
+//                 study team can try it from their own account (owner,
+//                 2026-12-22). A study participant, an anonymous browser, a
+//                 therapist and a caseworker are NOT eligible. A demo or
+//                 sandbox session is stored is_demo = TRUE; a researcher's is
+//                 not, which is one more reason lock 1 is stage only.
 //
 // (Lock 3 is evaluated before lock 2 only because it costs nothing.)
 //
@@ -89,10 +90,10 @@ export function isStageDeployment(env: NodeJS.ProcessEnv = process.env): boolean
 
 // ---- lock 3: the account ---------------------------------------------------------
 
-/** Signed in, and a demo or sandbox account. Never a study participant. */
+/** Signed in, and a demo, sandbox or researcher account. Never a study participant. */
 export function isPrototypeAccount(session: BrowserSession): boolean {
   if (!session || typeof session.userId !== 'number') return false;
-  return session.userRole === 'demo' || session.isSandbox === true;
+  return session.userRole === 'demo' || session.userRole === 'researcher' || session.isSandbox === true;
 }
 
 // ---- lock 2: the switch, through a cache -----------------------------------------
