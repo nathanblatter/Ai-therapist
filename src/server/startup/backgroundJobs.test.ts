@@ -148,7 +148,7 @@ describe('startBackgroundJobs', () => {
     expect(m.logError).toHaveBeenCalledTimes(1);
   });
 
-  it('it is tried again until it has run once (Postgres up after the app), and then never again', async () => {
+  it('it is tried again until it has run once (Postgres up after the app), and then looks again for 5 minutes', async () => {
     m.reattach.mockRejectedValueOnce(new Error('ECONNREFUSED')).mockRejectedValueOnce(new Error('starting up'));
     await startBackgroundJobs();
     await vi.advanceTimersByTimeAsync(5_000);
@@ -156,9 +156,16 @@ describe('startBackgroundJobs', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(m.reattach).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(m.reattach).toHaveBeenCalledTimes(3);
+    expect(m.reattach.mock.calls).toEqual([['test-key'], ['test-key'], ['test-key']]);
+    m.reattach.mockClear().mockRejectedValueOnce(new Error('down'));
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    // Only ever as a further look, one that failed included.
+    const again = m.reattach.mock.calls;
+    expect(again.length).toBeGreaterThan(140);
+    expect(again.every(([, opts]) => opts?.again === true)).toBe(true);
+    const n = again.length;
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    expect(m.reattach).toHaveBeenCalledTimes(3);
+    expect(m.reattach).toHaveBeenCalledTimes(n);
   });
 
   it('calls offered by a stopping instance are looked for every 2 s, one look at a time, through failures', async () => {

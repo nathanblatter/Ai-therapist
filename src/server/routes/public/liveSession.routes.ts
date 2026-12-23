@@ -113,6 +113,8 @@ const log = createLogger('liveSessionRoutes');
 // still ending the participant's "Connecting..." state in bounded time (the
 // client does not time this request out itself).
 const LIVE_MINT_TIMEOUT_MS = 20_000;
+/** The same for ending a call whose start failed. */
+const HANGUP_TIMEOUT_MS = 3_000;
 
 /**
  * What the participant is told when the voice provider cannot start a session
@@ -633,9 +635,12 @@ export default function liveSessionRoutes(): Router {
           // Hang up the OpenAI side so the participant's browser cannot keep
           // talking to a session we are not watching, and so we stop paying
           // for it.
-          await fetch(`https://api.openai.com/v1/live/sessions/${encodeURIComponent(liveSessionId)}/hangup`, {
+          // Bounded, and what follows does not wait for it: a container that is
+          // stopping has seconds to mark the session ended.
+          const hungUp = fetch(`https://api.openai.com/v1/live/sessions/${encodeURIComponent(liveSessionId)}/hangup`, {
             method: 'POST',
             headers: { Authorization: `Bearer ${apiKey}` },
+            signal: AbortSignal.timeout(HANGUP_TIMEOUT_MS),
           }).catch((e: unknown) => log.error({ err: e }, 'hangup after failed attach also failed'));
 
           await updateSessionStatus(sessionId, 'ended', 'system').catch((e: unknown) =>
@@ -646,6 +651,7 @@ export default function liveSessionRoutes(): Router {
           await import('../../services/sessionEnding.service.js')
             .then((m) => m.recordServerEnding(sessionId, 'start_failed', { endedBy: 'system' }))
             .catch((e: unknown) => log.error({ err: e }, 'could not record how the session ended'));
+          await hungUp;
 
           return res.status(503).json({
             error: 'monitoring_unavailable',

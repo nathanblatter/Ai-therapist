@@ -86,7 +86,7 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
   });
   const vendor = createServer();
   /** A call is created after this long, under the id the offer carries; and the calls that were asked for and hung up. */
-  const mint = { delayMs: 0, asked: [] as string[], hungUp: [] as string[] };
+  const mint = { delayMs: 0, hangUpAnswers: true, asked: [] as string[], hungUp: [] as string[] };
   vendor.on('request', (req, res) => {
     let body = '';
     req.on('data', (chunk) => (body += chunk));
@@ -95,7 +95,8 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
         const id = decodeURIComponent(req.url!.split('/')[1]);
         mint.hungUp.push(id);
         for (const a of open(id)) a.ws.close();
-        return res.end('{}');
+        if (mint.hangUpAnswers) res.end('{}');
+        return;
       }
       const id = (JSON.parse(body) as { transport: { sdp: string } }).transport.sdp;
       mint.asked.push(id);
@@ -121,8 +122,11 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
     });
   });
 
-  /** A server process that is past its start-up look (5 s), which takes every live call there is. */
-  async function container(): Promise<Container> {
+  /**
+   * A server process that is past its first start-up look (5 s) and, unless
+   * `lookAgainMs` says otherwise ('': as long as in production), its last one.
+   */
+  async function container({ host = `c${processes.length}`, lookAgainMs = 0 as number | '' } = {}): Promise<Container> {
     const target = new URL(URL_);
     const through = new Set<net.Socket>();
     let up = true;
@@ -164,6 +168,8 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
         CRISIS_SMS_AWS_REGION: '',
         CRISIS_SMS_ORIGINATION_IDENTITY: '',
         OPENAI_API_KEY: 'stand-in',
+        HOST_NAME: host,
+        LOOK_AGAIN_MS: String(lookAgainMs),
         VENDOR_PORT: String((vendor.address() as AddressInfo).port),
       },
       stdio: ['ignore', logs, logs, 'ipc'],
@@ -288,6 +294,7 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
   // The next test's processes look for live calls when they start.
   afterEach(async () => {
     Object.assign(bridge, { status: 200, delayMs: 0 });
+    Object.assign(mint, { delayMs: 0, hangUpAnswers: true });
     await db.query(`UPDATE therapy_sessions SET status = 'ended' WHERE session_id LIKE $1`, [`${RUN}%`]);
   });
   afterAll(async () => {
@@ -382,6 +389,84 @@ describe.skipIf(!LIVE)('who monitors a voice call when its container stops', () 
     await neitherEndedNorPaged([kept.id]);
     await monitoredOnce([kept.id]);
   }, 60_000);
+
+  it('a start that is ended because the process stops: the session is marked ended although the hang-up is never answered', async () => {
+    const old = await container();
+    const id = `${RUN}_hangup`;
+    Object.assign(mint, { delayMs: 1_000, hangUpAnswers: false });
+    void fetch(`http://127.0.0.1:${old.port}/api/live/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-user': String(await participant('hangup')) },
+      body: JSON.stringify({ sdp: id }),
+    }).catch(() => undefined);
+    await vi.waitFor(() => expect(mint.asked).toContain(id), { timeout: 5_000 });
+    const from = Date.now();
+    old.process.kill('SIGTERM');
+    await vi.waitFor(() => expect(old.process.exitCode).toBe(0), { timeout: 10_000 });
+    note(`the process was gone ${Date.now() - from} ms after it was told to stop`);
+    expect(mint.hungUp).toContain(id);
+    const status = await db.query('SELECT status FROM therapy_sessions WHERE session_id = $1', [id]);
+    expect(status.rows).toEqual([{ status: 'ended' }]);
+    expect(Date.now() - from).toBeLessThan(6_000);
+  }, 30_000);
+
+  it('a container that starts takes the calls nobody has, and leaves the others to the one that has them', async () => {
+    const names = ['healthy', 'crashed', 'dies', 'paused', 'nodb', 'restarts'] as const;
+    const old = Object.fromEntries(
+      await Promise.all(names.map(async (name) => [name, await container({ host: name })] as const)),
+    ) as Record<(typeof names)[number], Container>;
+    const id = {} as Record<(typeof names)[number], string>;
+    for (const name of names) id[name] = await call(old[name], name, { high: name !== 'crashed' });
+    // Every row has a beat of its holder.
+    await sleep(1_000);
+    // The vendor refuses every further attach to these two.
+    refuse.set(id.healthy, 503);
+    refuse.set(id.paused, 503);
+    old.crashed.process.kill('SIGKILL');
+    old.restarts.process.kill('SIGKILL');
+    old.paused.process.kill('SIGSTOP');
+    old.nodb.database.cut();
+    const lost = Date.now();
+    const at = { restarts: lost, crashed: lost, dies: 0 };
+    // The same container again (the restart policy, or the restart of the host), and a new one.
+    const [restarted, fresh] = await Promise.all([
+      container({ host: 'restarts', lookAgainMs: '' }),
+      container({ lookAgainMs: '' }),
+    ]);
+    old.dies.process.kill('SIGKILL');
+    at.dies = Date.now();
+    for (const name of ['restarts', 'crashed', 'dies'] as const) {
+      await vi.waitFor(() => expect(open(id[name]), name).toHaveLength(1), { timeout: 25_000, interval: 100 });
+      await vi.waitFor(() => expect(of(id[name]).length, name).toBe(2), { timeout: 25_000, interval: 100 });
+      note(`${name}: attached to ${of(id[name])[1].at - at[name]} ms after its holder died`);
+    }
+    // Whoever is only silent goes on, and is the only one again soon after.
+    old.paused.process.kill('SIGCONT');
+    old.nodb.database.restore();
+    await sleep(25_000);
+    expect(fresh.process.exitCode).toBeNull();
+    expect(dials.filter((d) => d.call === id.healthy)).toHaveLength(1);
+    note(`dials to the refused, paused one: ${dials.filter((d) => d.call === id.paused).length - 1}`);
+    await neitherEndedNorPaged(Object.values(id));
+    for (const name of ['healthy', 'paused', 'nodb'] as const) {
+      expect(open(id[name]), name).toHaveLength(1);
+      expect(open(id[name])[0], name).toBe(of(id[name])[0]);
+    }
+    await monitoredOnce(Object.values(id));
+
+    // The database is away for everybody, and back for the one that has just started first.
+    const others = [old.healthy, old.paused, old.nodb, restarted];
+    for (const c of [...others, fresh]) c.database.cut();
+    await sleep(20_000);
+    const before = dials.length;
+    fresh.database.restore();
+    await sleep(3_000);
+    for (const c of others) c.database.restore();
+    await sleep(25_000);
+    expect(dials.slice(before).map((d) => d.call)).toEqual([]);
+    await neitherEndedNorPaged(Object.values(id));
+    for (const c of [...others, fresh]) c.process.kill('SIGKILL');
+  }, 200_000);
 
   describe('pages to the on-call when the process is told to stop', () => {
     const DISCLOSURE = 'I am going to kill myself tonight';

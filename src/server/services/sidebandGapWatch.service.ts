@@ -685,6 +685,10 @@ export async function runSidebandGapWatch(opts: { judge?: boolean } = {}): Promi
     //    (getDelegationMode is null for another backend's session): a Grok
     //    voice call is proxied through this server, so when its socket is
     //    gone there is no call left to be unmonitored, and it is never judged.
+    // A call taken from an instance that has beaten since is that one's.
+    await sidebandManager.letGoOfHeldElsewhere().catch((err: unknown) => {
+      log.warn({ err }, '[gap-watch] could not look whether a call is monitored elsewhere; asked again');
+    });
     const mine = sidebandManager.getActiveConnections().filter((id) => sidebandManager.getDelegationMode(id) !== null);
     out.beat = mine.length;
     const recovered = await beatSidebandWatch(mine, INSTANCE);
