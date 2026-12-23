@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CHAT_OPENING, HANDOFF_OPENING, StubServer, Vendor, type Reply, type Scenario } from './harness';
-import { HANDOFF_CRISIS_FIRST_MESSAGE } from '../../src/shared/textHandoff';
+import { HANDOFF_CRISIS_FIRST_MESSAGE, VOICE_RETURN_FAILED_NOTICE } from '../../src/shared/textHandoff';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-smoke-'));
@@ -143,6 +143,14 @@ function expectClean(): void {
   expect(stub.unknown, 'requests to endpoints the stub does not know').toEqual([]);
   expect(pageErrors, 'uncaught errors on the page').toEqual([]);
 }
+
+/** Have the browser say this call's connection failed, the state a dead network ends in. */
+const failConnection = (call: number) =>
+  page.evaluate(`{
+    const pc = window.opened.calls[${call}];
+    Object.defineProperty(pc, 'connectionState', { value: 'failed', configurable: true });
+    pc.dispatchEvent(new Event('connectionstatechange'));
+  }`);
 
 /** The session let go of the microphone and hung up: `calls` calls were made, none is open. */
 async function expectReleased(calls: number): Promise<void> {
@@ -316,6 +324,11 @@ describe('GPT-Live', () => {
       expect.objectContaining({ sessionId: id, role: 'user', type: 'chat', message: 'typed in a call' }),
     );
     await expectReleased(1);
+    // A finished call is over: its connection failing now is not news.
+    await failConnection(0);
+    await page.waitForTimeout(300);
+    const events = stub.to('POST', '/api/client-events').map((r) => String(r.body.kind));
+    expect(events.filter((kind) => kind.startsWith('webrtc_'))).toEqual([]);
     expectClean();
   });
 
@@ -397,6 +410,55 @@ describe('GPT-Live', () => {
     expectClean();
   });
 
+  it('goes back to voice from a hand-off chat, and stays in the chat when that call fails', async () => {
+    let chats = 0;
+    await start({
+      replies: {
+        'POST /api/chat/start': () => ({
+          json: {
+            sessionId: `smoke_chat_back_${++chats}`,
+            opening: HANDOFF_OPENING,
+            handoff: { kind: 'neutral', quickReplies: [], voiceReturnAllowed: true, spokenBridge: 'Hi.' },
+          },
+        }),
+        'POST /api/chat/voice-return': () => ({ json: { allowed: true } }),
+      },
+    });
+    await disconnectButton().waitFor();
+    const cut = await sessionStartId();
+    await vendor.send(cut, { type: 'session.closed', reason: 'content' });
+    await text(HANDOFF_OPENING);
+    const chat = 'smoke_chat_back_1';
+    const goBack = page.getByRole('button', { name: 'Go back to voice' });
+
+    // The connection dies before the new call is up: the chat is still the session.
+    await vendor.neverStart(true);
+    await goBack.click();
+    await until(async () => expect(await page.evaluate('window.opened.calls.length')).toBe(2));
+    await until(() => expect(stub.socketEvents.filter((e) => e.event === 'session:join')).toHaveLength(3));
+    await failConnection(1);
+    await text(VOICE_RETURN_FAILED_NOTICE);
+    expect(stub.to('POST', '/api/chat/end')).toEqual([]);
+    expect(await page.getByText('Session complete').count()).toBe(0);
+    await expectReleased(2);
+    await sendTyped('still writing');
+    await text('Smoke reply to: still writing');
+
+    await vendor.neverStart(false);
+    await goBack.click();
+    await until(() =>
+      expect(stub.to('POST', '/api/chat/end').map((r) => r.body)).toMatchObject([
+        { sessionId: chat, cause: 'continued_in_voice' },
+      ]),
+    );
+    expect(stub.to('POST', '/api/live/session').map((r) => r.body.resume_from)).toEqual([undefined, chat, chat]);
+    expect(await page.getByText('Session complete').count()).toBe(0);
+    await disconnectButton().click();
+    await text('Session complete');
+    await expectReleased(3);
+    expectClean();
+  });
+
   it('starts a recovery call, microphone live, when typed chat is switched off', async () => {
     await start({ features: { chat_enabled: false } });
     await disconnectButton().waitFor();
@@ -459,6 +521,65 @@ describe('GPT-Live', () => {
     await expectReleased(stub.to('POST', '/api/live/session').length);
     expect(await page.getByRole('dialog').getByText(/988/).first().isVisible()).toBe(true);
     expect(await page.evaluate('window.sawError')).toBe(false);
+    expectClean();
+  });
+
+  it('ends the session, recording kept, when the connection is lost', async () => {
+    await start();
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await micOn();
+    await until(() => expect(stub.uploadedPeak(id, 'participant')).toBeGreaterThan(AUDIBLE));
+    await vendor.hangUp(id);
+    await page.getByText('Session complete').first().waitFor({ timeout: 40_000 });
+    // Given its grace period to come back first.
+    expect(stub.to('POST', '/api/client-events').map((r) => r.body)).toContainEqual(
+      expect.objectContaining({
+        kind: 'webrtc_disconnected',
+        sessionId: id,
+        detail: { stage: 'grace-period-expired', state: 'disconnected' },
+      }),
+    );
+    await expectVoiceEnd(id, 'connection_lost');
+    await expectReleased(1);
+    expectClean();
+  }, 60_000);
+
+  it('starts the assistant’s sound on the next touch when the browser refuses to start it', async () => {
+    await page.addInitScript(`
+      window.plays = 0;
+      const play = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        window.plays += 1;
+        if (window.plays < 3) return Promise.reject(new DOMException('no gesture', 'NotAllowedError'));
+        return play.call(this).then(() => void (window.playing = true));
+      };
+    `);
+    await start();
+    await disconnectButton().waitFor();
+    const id = await sessionStartId();
+    await until(() =>
+      expect(stub.to('POST', '/api/client-events').map((r) => r.body)).toContainEqual(
+        expect.objectContaining({
+          kind: 'audio_play_refused',
+          sessionId: id,
+          detail: { name: 'NotAllowedError', recovery: false },
+        }),
+      ),
+    );
+    const plays = () => page.evaluate('window.plays');
+    expect(await plays()).toBe(1);
+    await page.keyboard.press('Shift'); // refused again: still listening
+    await until(async () => expect(await plays()).toBe(2));
+    await page.keyboard.press('Shift'); // this one plays
+    await until(async () => expect(await page.evaluate('window.playing')).toBe(true));
+    expect(await plays()).toBe(3);
+    await page.keyboard.press('Shift'); // and nothing is listening any more
+    await page.keyboard.press('Shift');
+    expect(await plays()).toBe(3);
+    await disconnectButton().click();
+    await text('Session complete');
+    await expectReleased(1);
     expectClean();
   });
 

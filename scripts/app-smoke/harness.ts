@@ -309,6 +309,8 @@ const VENDOR_SCRIPT = `
     pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && resolve();
   });
   window.vendor = {
+    mute: false,
+    neverStart(on) { window.vendor.mute = on; },
     async answer(id, sdp) {
       const ctx = new AudioContext();
       const voice = ctx.createMediaStreamDestination();
@@ -326,7 +328,7 @@ const VENDOR_SCRIPT = `
           call.received.push(event);
           if (event.type === 'session.close') window.vendor.send(id, { type: 'session.closed', reason: 'client', usage: { seconds: 5 } });
         };
-        const started = () => window.vendor.send(id, { type: 'session.started', session: { id } });
+        const started = () => window.vendor.mute || window.vendor.send(id, { type: 'session.started', session: { id } });
         if (e.channel.readyState === 'open') started(); else e.channel.onopen = started;
       };
       pc.ontrack = (e) => {
@@ -349,6 +351,7 @@ const VENDOR_SCRIPT = `
       await gathered(pc);
       return pc.localDescription.sdp;
     },
+    hangUp(id) { calls[id].pc.close(); },
     send(id, event) { calls[id].channel.send(JSON.stringify(event)); },
     state(id) {
       const c = calls[id];
@@ -380,5 +383,9 @@ export class Vendor {
 
   answer = (sessionId: string, sdp: string) => this.call<string>('answer', sessionId, sdp);
   send = (sessionId: string, event: Json) => this.call<void>('send', sessionId, event);
+  /** Answer calls from now on without ever saying they started. */
+  neverStart = (on: boolean) => this.call<void>('neverStart', on);
+  /** Gone without a word: no session.closed, the connection just stops. */
+  hangUp = (sessionId: string) => this.call<void>('hangUp', sessionId);
   state = (sessionId: string) => this.call<VendorState>('state', sessionId);
 }

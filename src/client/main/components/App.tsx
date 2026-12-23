@@ -84,6 +84,7 @@ import { VIDEO_GRANT_END_EVENT, VIDEO_GRANT_LEASE_EVENT, isVideoGrantReason } fr
 import OpeningContractScreen, { HowThisWorksLink } from './OpeningContractScreen';
 import SessionEndingHeader, { StartFailedNotice } from './SessionEndingScreen';
 import { createParticipantSocket } from '../lib/participantSocket';
+import { playAssistantAudio, watchConnection, type ConnectionWatch } from '../lib/liveConnection';
 import { createCallOffer, requestLiveSession } from '../lib/liveStart';
 import {
   mayReturnToVoice,
@@ -668,8 +669,8 @@ export default function App() {
     limited: false,
     resetsAt: null,
   });
-  // Debounce for WebRTC 'disconnected' (it can self-heal); 'failed' acts immediately.
-  const disconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The current GPT-Live call's watch for a lost connection (lib/liveConnection.ts).
+  const connectionWatchRef = useRef<ConnectionWatch | null>(null);
   // Quiet hours (ai-therapist-152): when the server reports the overnight
   // window active for this participant, a blocking screen with crisis
   // resources replaces session start. Re-polled so it lifts at 6:00 AM
@@ -1915,10 +1916,6 @@ export default function App() {
     const pc = new RTCPeerConnection();
     peerConnection.current = pc;
 
-    // Surface connection drops (ai-therapist-117): 'failed' ends the session
-    // right away; 'disconnected' can self-heal, so give it a short grace
-    // period before treating it as a drop. Either way the participant gets an
-    // explanation and the post-session screen instead of a frozen orb.
     // A return to voice that has not come up yet: the hand-off chat is still
     // the participant's session, so a failure here is reported to
     // returnToVoice (which stays in the chat) instead of running the teardown,
@@ -1929,48 +1926,28 @@ export default function App() {
       pending.failed = true;
       return true;
     };
-    pc.onconnectionstatechange = () => {
-      const state = pc.connectionState;
-      if ((state === 'failed' || state === 'disconnected') && failPendingVoiceReturn()) return;
-      if (state === 'connected') {
-        if (disconnectTimerRef.current) {
-          clearTimeout(disconnectTimerRef.current);
-          disconnectTimerRef.current = null;
-        }
-      } else if (state === 'failed') {
-        if (disconnectTimerRef.current) {
-          clearTimeout(disconnectTimerRef.current);
-          disconnectTimerRef.current = null;
-        }
+    // A lost connection ends the session with an explanation and the
+    // post-session screen, instead of a frozen orb (ai-therapist-117).
+    connectionWatchRef.current = watchConnection(pc, {
+      intercept: failPendingVoiceReturn,
+      lost: (loss) => {
         legacyEndToast(
           'error',
           'The connection to your session was lost. The session has ended — you can start a new one whenever you are ready.',
         );
-        reportClientEvent('webrtc_failed', { stage: 'connectionstatechange' }, liveSessionIdRef.current);
+        if (loss.kind === 'failed') {
+          reportClientEvent('webrtc_failed', { stage: 'connectionstatechange' }, liveSessionIdRef.current);
+        } else {
+          reportClientEvent(
+            'webrtc_disconnected',
+            { stage: 'grace-period-expired', state: loss.state },
+            liveSessionIdRef.current,
+          );
+        }
         endCauseRef.current.note('connection_lost');
         void stopSessionRef.current();
-      } else if (state === 'disconnected') {
-        if (!disconnectTimerRef.current) {
-          disconnectTimerRef.current = setTimeout(() => {
-            disconnectTimerRef.current = null;
-            const s = pc.connectionState;
-            if (s === 'disconnected' || s === 'failed') {
-              legacyEndToast(
-                'error',
-                'The connection to your session was lost. The session has ended — you can start a new one whenever you are ready.',
-              );
-              reportClientEvent(
-                'webrtc_disconnected',
-                { stage: 'grace-period-expired', state: s },
-                liveSessionIdRef.current,
-              );
-              endCauseRef.current.note('connection_lost');
-              void stopSessionRef.current();
-            }
-          }, 7000);
-        }
-      }
-    };
+      },
+    });
 
     // Set up to play remote audio from the model
     const audioEl = document.createElement('audio');
@@ -2257,7 +2234,7 @@ export default function App() {
       pendingVideoRef.current = null;
       dataChannelRef.current = null;
       dc.close();
-      pc.onconnectionstatechange = null;
+      connectionWatchRef.current?.stop();
       pc.getSenders().forEach((sender) => sender.track?.stop());
       pc.close();
       peerConnection.current = null;
@@ -2365,36 +2342,9 @@ export default function App() {
     pc.ontrack = (e) => {
       audioEl.srcObject = e.streams[0];
       setRemoteStream(e.streams[0]);
-      // Start playback explicitly instead of relying on `autoplay` alone
-      // (ai-therapist-348). A recovery session starts with no click, on a new
-      // audio element, and on 2026-11-18 a participant on an iPhone said "I
-      // cannot hear you" for the first 25 seconds of one while the transcript
-      // shows the assistant speaking. A browser that refuses to start sound
-      // without a gesture refuses silently with `autoplay`; play() rejects, so
-      // a refusal is reported and retried on the participant's next touch.
-      void audioEl.play().catch((err: unknown) => {
-        const name = err instanceof Error ? err.name : String(err);
-        // AbortError is a play() overtaken by a newer source, not a refusal.
-        if (name === 'AbortError') return;
-        reportClientEvent('audio_play_refused', { name, recovery }, newSessionId);
-        // Retried on the events that actually unlock sound. On a touch screen
-        // that is the END of a touch (pointerup, touchend, click), not
-        // pointerdown, which grants no activation there: a single
-        // pointerdown-only retry would be refused again on exactly the phone
-        // this is for. The listeners stay until one play() succeeds, the call
-        // has ended or this element is no longer the session's, then all of
-        // them are removed.
-        const gestures = ['pointerup', 'touchend', 'click', 'keydown'] as const;
-        const remoteTrack = e.track;
-        const stopRetrying = () => gestures.forEach((g) => window.removeEventListener(g, retry, true));
-        function retry() {
-          if (audioElement.current !== audioEl || remoteTrack.readyState === 'ended') {
-            stopRetrying();
-            return;
-          }
-          void audioEl.play().then(stopRetrying, () => {});
-        }
-        gestures.forEach((g) => window.addEventListener(g, retry, true));
+      playAssistantAudio(audioEl, e.track, {
+        isCurrent: () => audioElement.current === audioEl,
+        onRefused: (name) => reportClientEvent('audio_play_refused', { name, recovery }, newSessionId),
       });
       // Capture the whole conversation: mix mic + assistant audio into one PCM
       // stream and upload it over HTTP for the entire session, so the server can
@@ -3113,13 +3063,7 @@ export default function App() {
       clearTimeout(wrapUpFailsafeRef.current);
       wrapUpFailsafeRef.current = null;
     }
-    if (disconnectTimerRef.current) {
-      clearTimeout(disconnectTimerRef.current);
-      disconnectTimerRef.current = null;
-    }
-    if (peerConnection.current) {
-      peerConnection.current.onconnectionstatechange = null;
-    }
+    connectionWatchRef.current?.stop();
 
     // Snapshot what the participant chose to keep/share before clearing
     // per-session state, so the post-session screen (recap + safety plan +
