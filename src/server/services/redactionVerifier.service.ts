@@ -1,7 +1,7 @@
 // Redaction leak-check (ai-therapist-262): a bounded-choice second opinion on
 // every redacted message.
 //
-// The redaction pipeline (redaction.service.ts) is a generative rewrite: gpt-5
+// The redaction pipeline (redaction.service.ts) is a generative rewrite: a model
 // rewrites each message with the 18 Safe Harbor identifiers replaced. Nothing
 // afterwards asks whether it worked. Human review (RedactionReview) samples
 // 20 random messages, so a leaked name is found only by luck, and the IRB

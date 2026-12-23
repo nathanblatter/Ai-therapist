@@ -391,6 +391,31 @@ describe('switch ON: the session is treated as unmonitored', () => {
     }
   });
 
+  // ai-therapist-507: nothing was sent for the gap, so nothing is being retried.
+  it.each([
+    ['the gap is in the queue', true],
+    ['this process keeps the retry', false],
+  ])('an ending that never got as far as the page: the next attempt is not a retry (%s)', async (_name, queued) => {
+    vi.useFakeTimers();
+    try {
+      m.requeueEnforcement.mockResolvedValue(queued ? 'queued' : 'failed');
+      m.sideband.endUnmonitoredSession
+        .mockResolvedValueOnce({ result: 'failed', page: 'not_attempted', failure: 'status_unreadable' })
+        .mockResolvedValue({ result: 'failed', page: 'delivered', failure: 'end_failed' });
+      await declareUnmonitored(candidate(), sideband);
+      if (queued) m.getEnforcementPending.mockResolvedValue([{ session_id: 'sess_gap_1', gap_ms: 400_000 }]);
+      for (let i = 0; i < 2; i++) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        if (queued) await runSidebandGapWatch({ judge: true });
+      }
+      const retries = m.sideband.endUnmonitoredSession.mock.calls.map((c) => c[2]?.retry);
+      expect(retries.slice(0, 3)).toEqual([false, false, true]);
+    } finally {
+      _resetUnmonitoredEndingsForTests();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     [true, '(not back after a server restart)'],
     [false, '(monitoring did not come back)'],
