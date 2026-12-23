@@ -3,7 +3,7 @@
 // assessment question — the single most sensitive free text in the crisis
 // surface — so the caseworker (summary-tier) scrub is the load-bearing test
 // here, alongside role and ownership enforcement.
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 
@@ -28,6 +28,11 @@ const dbMocks = vi.hoisted(() => ({
 }));
 vi.mock('../../db/index.js', () => dbMocks);
 
+const recordDb = vi.hoisted(() => ({ getLadderRecord: vi.fn() }));
+vi.mock('../../db/ladderAnswer.queries.js', () => recordDb);
+const { _forceHarnessStateSwitchForTests, LADDER_COMPLETION_CONFIG_KEY } = await import(
+  '../../services/harnessStateSwitches.js'
+);
 const { default: crisisRoutes } = await import('./crisis.routes.js');
 
 function appAs(role: string, userId = 1, orgId?: number) {
@@ -184,5 +189,55 @@ describe('GET /admin/api/crisis/events?sessionId (researcher org scope)', () => 
     expect((await request(appAs('researcher', 1, 1)).get('/admin/api/crisis/events?sessionId=sess_1')).status).toBe(
       200,
     );
+  });
+});
+
+describe('a ladder logged as complete: does the record confirm it? (ladder_completion_enforced)', () => {
+  const NO = { ...LADDER, steps: [{ ...LADDER.steps[0], risk_band: 'none' }], ladder_complete_by_code: true };
+  const RECORD = { lastLoggedAt: 0, readAt: 90_000, turns: [], requirements: [] };
+  const one = async () => (await request(appAs('caseworker')).get('/admin/api/sessions/sess_1/risk-check')).body.ladder;
+  const all = async () => (await request(appAs('therapist')).get('/admin/api/users/42/risk-checks')).body.ladders;
+  beforeEach(() => {
+    dbMocks.getSessionRiskCheckLadder.mockResolvedValue(NO);
+    dbMocks.getParticipantRiskCheckLadders.mockResolvedValue([NO, NO, LADDER, NO]);
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, true);
+  });
+  afterEach(() => _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, null));
+
+  it('on: said beside the ladder, for one session and for a participant, one ladder at a time', async () => {
+    let running = 0;
+    let most = 0;
+    recordDb.getLadderRecord.mockImplementation(async () => {
+      most = Math.max(most, ++running);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      running--;
+      return RECORD;
+    });
+    expect((await one()).server_check).toBe('no_answer');
+    expect((await all()).map((l: { server_check?: string }) => l.server_check)).toEqual([
+      'no_answer',
+      'no_answer',
+      undefined,
+      'no_answer',
+    ]);
+    expect(most).toBe(1);
+  });
+
+  it('one that cannot be read: not known, and the rest are not tried in turn', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    recordDb.getLadderRecord.mockRejectedValue(new Error('down'));
+    expect((await all()).map((l: { server_check?: string }) => l.server_check)).toEqual([
+      'unknown',
+      'unknown',
+      undefined,
+      'unknown',
+    ]);
+    expect(recordDb.getLadderRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it('off: the response is what it was', async () => {
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, false);
+    expect(await one()).not.toHaveProperty('server_check');
+    expect(recordDb.getLadderRecord).not.toHaveBeenCalled();
   });
 });

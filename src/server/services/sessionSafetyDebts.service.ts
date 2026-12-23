@@ -27,6 +27,7 @@ import { trackBackground } from '../utils/backgroundWork.js';
 import { getSteerDebt, insertIntegrityEventOnce } from '../db/harnessState.queries.js';
 import { closeOwedSteersAtEnd } from './owedSteers.service.js';
 import { ladderOwed, readLadderState } from './riskLadderState.service.js';
+import { checkLadderAfterEnd } from './ladderCheck.service.js';
 import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
 import { clearLadderOwed } from '../utils/ladderRequirementMemory.js';
 
@@ -129,6 +130,8 @@ async function steerFacts(sessionId: string): Promise<EndingDebtDetail> {
  */
 export async function closeOutSafetyDebts(sessionId: string): Promise<EndingDebtDetail> {
   if (process.env.VITEST && !readInTests) return {};
+  // Later, and waited for by nothing here (ladderCheck.service).
+  checkLadderAfterEnd(sessionId);
   const work = Promise.all([ladderFacts(sessionId), steerFacts(sessionId)]).then(
     ([ladder, steers]): EndingDebtDetail => ({ ...ladder, ...steers }),
     (err: unknown): EndingDebtDetail => {

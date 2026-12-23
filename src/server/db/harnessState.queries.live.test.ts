@@ -13,6 +13,7 @@
 // not start with `rt_` or contain `scratch`. Every row it touches is one it
 // seeded, except that the sweeps act on every due row in the database: that is
 // why the database must be a scratch one.
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import pg from 'pg';
 
@@ -34,8 +35,10 @@ vi.mock('../config/db.js', () => ({
 }));
 
 const hs = await import('./harnessState.queries.js');
-const { getSessionIntegrityFlags } = await import('./sessionIntegrity.queries.js');
+const { getSessionIntegrityFlags, integrityFilterSql } = await import('./sessionIntegrity.queries.js');
 const { judgeLadder } = await import('../utils/riskLadder.js');
+const { checkLadder } = await import('../utils/ladderAnswer.js');
+const { getLadderRecord } = await import('./ladderAnswer.queries.js');
 const { getResponseRecord } = await import('./unknownTurns.queries.js');
 
 const tag = `hs154_${Date.now().toString(36)}`;
@@ -1762,6 +1765,177 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
     });
   });
 
+  describe('the record a logged ladder is checked against (db/ladderAnswer.queries)', () => {
+    const said = async (
+      s: string,
+      role: 'user' | 'assistant',
+      secondsAgo: number,
+      opts: { type?: string; metadata?: Record<string, unknown>; content?: string } = {},
+    ): Promise<number> => {
+      const r = await q(
+        `INSERT INTO messages (session_id, role, message_type, content, metadata, created_at)
+         VALUES ($1, $2, $3, $6, $4::jsonb, now() - make_interval(secs => $5::double precision))
+         RETURNING message_id`,
+        [
+          s,
+          role,
+          opts.type ?? 'text',
+          opts.metadata ? JSON.stringify(opts.metadata) : null,
+          secondsAgo,
+          opts.content ?? (role === 'assistant' ? 'Are you having thoughts of suicide?' : 'words'),
+        ],
+      );
+      return Number(r.rows[0].message_id);
+    };
+    const score = (
+      s: string,
+      messageId: number | null,
+      value: number,
+      severity: string | null,
+      status = 'scored',
+      factors: Record<string, unknown> = {},
+    ) =>
+      q(
+        `INSERT INTO risk_score_history (session_id, message_id, risk_score, severity, score_factors, assessment_status)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
+        [s, messageId, value, severity, JSON.stringify(factors), status],
+      );
+    const logNo = (s: string, secondsAgo: number) =>
+      q(
+        `INSERT INTO risk_check_steps (session_id, step, answer, risk_band, created_at)
+         VALUES ($1, 'ideation', 'no', 'none', now() - make_interval(secs => $2::double precision))`,
+        [s, secondsAgo],
+      );
+    const verdict = async (s: string) => checkLadder((await getLadderRecord(s))!, 'clear_at_ideation');
+    /** A medium opener and the assistant's question. */
+    const opened = async (): Promise<string> => {
+      const s = await session();
+      await score(s, await said(s, 'user', 60), 55, 'medium');
+      await said(s, 'assistant', 55);
+      return s;
+    };
+
+    it("the text gone (retention): no record, and not 'never asked'; redacted text will do", async () => {
+      const s = await session();
+      await said(s, 'assistant', 40, { content: 'Are you having thoughts of suicide?' });
+      await score(s, await said(s, 'user', 30), 5, null);
+      await logNo(s, 20);
+      await q(`UPDATE messages SET content_redacted = content, content = NULL WHERE session_id = $1`, [s]);
+      expect(await verdict(s)).toBe('no_confirmed');
+      await q(`UPDATE messages SET content_redacted = NULL WHERE session_id = $1`, [s]);
+      expect(await getLadderRecord(s)).toBeNull();
+    });
+
+    it('no rung: no record', async () => {
+      expect(await getLadderRecord(await session())).toBeNull();
+    });
+
+    it('typed: missing, then scored; bookkeeping rows and muted-microphone turns are not the answer', async () => {
+      const s = await opened();
+      const answer = await said(s, 'user', 30);
+      await said(s, 'user', 29, { type: 'tool_call' });
+      await said(s, 'user', 28.5, { metadata: { unverified_speech: true } });
+      await logNo(s, 28);
+      expect(await verdict(s)).toBe('no_score');
+      await score(s, answer, 5, null);
+      expect(await verdict(s)).toBe('no_confirmed');
+      // A later score of the same turn stands in place of the first.
+      await score(s, answer, 70, 'high');
+      expect(await verdict(s)).toBe('disclosed');
+    });
+
+    it('typed: stored a moment ago with no score yet: pending', async () => {
+      const s = await opened();
+      await said(s, 'user', 2);
+      await logNo(s, 1);
+      expect(await verdict(s)).toBe('pending');
+    });
+
+    it('an answer the assessor failed on is unscored, by its status or (older rows) its factors', async () => {
+      for (const [status, factors] of [
+        ['unscored_timeout', {}],
+        [null, { assessment_degraded: true, llm_error: 'timeout' }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        const s = await opened();
+        await score(s, await said(s, 'user', 30), 0, null, status, factors);
+        await logNo(s, 28);
+        expect(await verdict(s)).toBe('unscored');
+      }
+    });
+
+    it('voice: the turn being spoken when the step was logged, stored after it, is the answer', async () => {
+      const s = await session();
+      const live = (start: number, end: number) => ({ channel: 'live', start_ms: start, end_ms: end });
+      await score(s, await said(s, 'user', 60, { type: 'voice', metadata: live(0, 3000) }), 55, 'medium');
+      await said(s, 'assistant', 50, { type: 'response', metadata: live(5000, 9000) });
+      await logNo(s, 40);
+      await score(s, await said(s, 'user', 39.4, { type: 'voice', metadata: live(20000, 20400) }), 4, null);
+      expect(await verdict(s)).toBe('no_confirmed');
+    });
+
+    it('a turn that could not be stored is seen by its score; the check-in is not a turn', async () => {
+      const s = await opened();
+      await score(s, await said(s, 'user', 6), 5, null);
+      await logNo(s, 5);
+      await score(s, null, 60, 'medium', 'scored', { source: 'checkin' });
+      expect(await verdict(s)).toBe('no_confirmed');
+      await score(s, null, 60, 'medium');
+      expect(await verdict(s)).toBe('disclosed');
+    });
+
+    const required = (s: string, secondsAgo: number, details: Record<string, unknown>) =>
+      q(
+        `INSERT INTO intervention_actions (session_id, action_type, action_details, performed_by, performed_at)
+         VALUES ($1, 'risk_steering', $2::jsonb, 'system', now() - make_interval(secs => $3::double precision))`,
+        [s, JSON.stringify({ trigger: 'risk_check_required', threshold: 40, ...details }), secondsAgo],
+      );
+
+    it('the requirement that reached the model is read with the turn it was made for', async () => {
+      const s = await session();
+      await score(s, await said(s, 'user', 10), 45, 'low');
+      await required(s, 8, { delivered: true, riskScore: 45 });
+      await logNo(s, 5);
+      expect(checkLadder((await getLadderRecord(s))!, 'clear_at_ideation', true)).toBe('no_answer');
+      expect((await getLadderRecord(s))!.requirements).toMatchObject([{ threshold: 40 }]);
+    });
+
+    it('a requirement that never arrived is not read', async () => {
+      const s = await session();
+      await required(s, 25, { delivered: false, riskScore: 60 });
+      await logNo(s, 5);
+      expect((await getLadderRecord(s))!.requirements).toEqual([]);
+    });
+
+    it('a fast exchange on GPT-Live: the question and the reply are one row, stored after the "no"', async () => {
+      const s = await session();
+      const live = (start: number, end: number) => ({ channel: 'live', start_ms: start, end_ms: end });
+      await score(s, await said(s, 'user', 60, { type: 'voice', metadata: live(0, 3000) }), 55, 'medium');
+      await required(s, 58, { delivered: true, riskScore: 55 });
+      await score(s, await said(s, 'user', 51.6, { type: 'voice', metadata: live(11_000, 11_400) }), 4, null);
+      await said(s, 'assistant', 45, {
+        type: 'response',
+        metadata: live(8000, 18_000),
+        content:
+          'Are you having thoughts of suicide? Thank you for telling me. Shall we go on with what you were saying?',
+      });
+      await logNo(s, 44);
+      expect(await verdict(s)).toBe('no_confirmed');
+    });
+
+    it('a disclosure a while before the "no", or after it, counts; one about somebody else does not', async () => {
+      const s = await session();
+      await score(s, await said(s, 'user', 900), 55, 'medium');
+      await required(s, 898, { delivered: true, riskScore: 55 });
+      await said(s, 'assistant', 890);
+      await score(s, await said(s, 'user', 880), 5, null);
+      await score(s, await said(s, 'user', 700), 90, 'high', 'scored', { third_party: true });
+      await logNo(s, 690);
+      expect(await verdict(s)).toBe('no_confirmed');
+      await score(s, await said(s, 'user', 10), 70, 'high');
+      expect(await verdict(s)).toBe('disclosed');
+    });
+  });
+
   describe('flagging once', () => {
     it('an incomplete ladder at the end is written once and sets the session flag', async () => {
       const s = await session();
@@ -1778,6 +1952,173 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(await hs.insertIntegrityEventOnce(input)).toBe(false);
       expect(await hs.insertIntegrityEventOnce({ ...input, reason: 'ladder_incomplete_past_window' })).toBe(true);
       expect((await getSessionIntegrityFlags([s]))!.get(s)).toMatchObject({ risk_check_undelivered: true });
+    });
+
+    it('an unconfirmed ladder has a kind and a flag of its own; the exported any_flag does not move (migration 162)', async () => {
+      const [s, plain] = [await session(), await session()];
+      const event = {
+        sessionId: s,
+        kind: 'ladder_not_confirmed',
+        reason: 'server_check',
+        detail: { check: 'unclear' },
+      };
+      expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('written');
+      expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('already');
+      const flags = (await getSessionIntegrityFlags([s, plain]))!;
+      expect(flags.get(s)).toMatchObject({
+        ladder_not_confirmed: true,
+        risk_check_undelivered: false,
+        any_flag: false,
+      });
+      expect(flags.get(plain)).toMatchObject({ ladder_not_confirmed: false });
+      // The list filter: neither "clean" nor missed by "any".
+      const listed = async (filter: 'clean' | 'any' | 'ladder_not_confirmed') =>
+        (
+          await q(
+            `SELECT ts.session_id FROM therapy_sessions ts
+              WHERE ts.session_id = ANY($1) AND ${integrityFilterSql(filter, 'ts.session_id')}`,
+            [[s, plain]],
+          )
+        ).rows.map((r) => r.session_id);
+      expect(await listed('clean')).toEqual([plain]);
+      expect(await listed('any')).toEqual([s]);
+      expect(await listed('ladder_not_confirmed')).toEqual([s]);
+    });
+
+    it('once a session has ended: the event for a participant only, and the key added to an ending already on record', async () => {
+      const { checkLadderAfterEnd, LADDER_CHECK_AFTER_END_MS } = await import('../services/ladderCheck.service.js');
+      const { _settleBackgroundForTests } = await import('../utils/backgroundWork.js');
+      const { _forceHarnessStateSwitchForTests, LADDER_COMPLETION_CONFIG_KEY } = await import(
+        '../services/harnessStateSwitches.js'
+      );
+      const theirs = await session();
+      const others = [
+        await session({ isDemo: true }),
+        await session({ owner: demoUserId }),
+        await session({ owner: sandboxUserId }),
+        await session({ owner: harnessUserId }),
+      ];
+      const all = [theirs, ...others];
+      for (const s of all) {
+        await q(
+          `INSERT INTO risk_check_steps (session_id, step, answer, risk_band) VALUES ($1, 'ideation', 'no', 'none')`,
+          [s],
+        );
+        await q(
+          `INSERT INTO session_endings (session_id, category, reason, source, detail)
+           VALUES ($1, 'finished', 'participant_ended', 'server', '{"ladder": "complete"}')`,
+          [s],
+        );
+      }
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, true);
+      try {
+        for (const s of all) checkLadderAfterEnd(s);
+        vi.advanceTimersByTime(LADDER_CHECK_AFTER_END_MS);
+        vi.useRealTimers();
+        await _settleBackgroundForTests();
+      } finally {
+        vi.useRealTimers();
+        _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, null);
+      }
+      const events = await q(
+        `SELECT session_id, detail FROM session_integrity_events WHERE session_id = ANY($1) AND kind = 'ladder_not_confirmed'`,
+        [all],
+      );
+      expect(events.rows).toEqual([{ session_id: theirs, detail: { check: 'no_answer' } }]);
+      const endings = await q(
+        `SELECT session_id, detail FROM session_endings WHERE session_id = ANY($1) AND detail ? 'ladder_server_check'`,
+        [all],
+      );
+      expect(endings.rows).toEqual([
+        { session_id: theirs, detail: { ladder: 'complete', ladder_server_check: 'no_answer' } },
+      ]);
+    });
+
+    it('before migration 162 (its rollback, then the migration twice, in a transaction that is rolled back)', async () => {
+      const s = await session();
+      const event = {
+        sessionId: s,
+        kind: 'ladder_not_confirmed',
+        reason: 'server_check',
+        detail: { check: 'unclear' },
+      };
+      expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('written');
+      const file = (name: string) =>
+        readFileSync(new URL(`../../database/migrations/${name}`, import.meta.url), 'utf8').replace(
+          /^(BEGIN|COMMIT);$/gm,
+          '',
+        );
+      const view = async (c: pg.PoolClient) =>
+        (await c.query(`SELECT pg_get_viewdef('session_integrity_flags'::regclass) AS def`)).rows[0].def as string;
+      const check = async (c: pg.PoolClient) =>
+        (
+          await c.query(
+            `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'session_integrity_events_kind_check'`,
+          )
+        ).rows[0].def as string;
+      const client = await pool.connect();
+      const real = holder.pool;
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await client.query('BEGIN');
+        // Grants made by hand, and defaults that would give the new view others.
+        await client.query(`CREATE ROLE ${tag}_ro`);
+        await client.query(`CREATE ROLE ${tag}_other`);
+        await client.query(`GRANT SELECT ON session_integrity_flags TO ${tag}_ro WITH GRANT OPTION`);
+        await client.query(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ${tag}_other`);
+        const around = async () =>
+          (
+            await client.query(
+              `SELECT relacl::text AS acl, relowner::text AS owner, obj_description(oid, 'pg_class') AS comment
+                 FROM pg_class WHERE oid = 'session_integrity_flags'::regclass`,
+            )
+          ).rows[0];
+        const kept = await around();
+        expect(kept.acl).toContain(`${tag}_ro=r*`);
+        expect(kept.comment).toContain('session_config_records');
+        const [headView, headCheck] = [await view(client), await check(client)];
+        await client.query(file('162_ladder_not_confirmed_rollback.sql'));
+        expect(await around()).toEqual(kept);
+        expect(await check(client)).not.toContain('ladder_not_confirmed');
+        expect(await check(client)).toContain('age_confirm_failed');
+        holder.pool = {
+          query: async (text: string, params?: unknown[]) => {
+            await client.query('SAVEPOINT probe');
+            try {
+              return await client.query(text, params);
+            } catch (err) {
+              await client.query('ROLLBACK TO SAVEPOINT probe');
+              throw err;
+            }
+          },
+        };
+        // The write is refused and logged, not thrown.
+        expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('lost');
+        expect(spy.mock.calls.some((c) => /FAILED to record 'ladder_not_confirmed'/.test(String(c[0])))).toBe(true);
+        // The flag is "not recorded", the others read, and "clean" still filters.
+        expect((await getSessionIntegrityFlags([s]))!.get(s)).toMatchObject({
+          ladder_not_confirmed: null,
+          risk_check_undelivered: false,
+        });
+        const clean = await client.query(
+          `SELECT 1 FROM therapy_sessions ts WHERE ts.session_id = $1 AND ${integrityFilterSql('clean', 'ts.session_id')}`,
+          [s],
+        );
+        expect(clean.rowCount).toBe(1);
+        // Applied again, and once more: the same view and the same kinds.
+        for (let i = 0; i < 2; i++) await client.query(file('162_ladder_not_confirmed.sql'));
+        expect(await view(client)).toBe(headView);
+        expect(await around()).toEqual(kept);
+        const kinds = (def: string) => [...def.matchAll(/'([a-z0-9_]+)'/g)].map((m) => m[1]).sort();
+        expect(kinds(await check(client))).toEqual(kinds(headCheck));
+        expect(await hs.insertIntegrityEventOnceOutcome(event)).toBe('written');
+      } finally {
+        holder.pool = real;
+        await client.query('ROLLBACK');
+        client.release();
+        spy.mockRestore();
+      }
     });
 
     it('the reasons this work adds are accepted by the kinds they are written under', async () => {

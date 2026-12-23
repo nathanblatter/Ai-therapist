@@ -8,7 +8,7 @@ vi.mock('../config/db.js', () => ({ pool: { query: queryMock } }));
 
 import { getSessionsExport, INTEGRITY_EXPORT_COLUMNS } from '../db/datasetExport.queries.js';
 import { DATASET_FILES, toCsv } from './datasetExport.service.js';
-import { INTEGRITY_FLAGS } from '../../shared/sessionIntegrity.js';
+import { ADMIN_ONLY_INTEGRITY_FLAGS, INTEGRITY_FLAGS } from '../../shared/sessionIntegrity.js';
 import { _resetIntegrityLogThrottleForTests } from '../db/sessionIntegrity.queries.js';
 
 const sessionsSpec = DATASET_FILES.find((f) => f.file === 'sessions.csv')!;
@@ -18,6 +18,7 @@ const SESSIONS = [
   { session_pseudo_id: 'S0001', participant_id: 'P001', is_anonymous: false },
   { session_pseudo_id: 'S0002', participant_id: 'P001', is_anonymous: false },
 ];
+const adminOnly = (flag: string) => (ADMIN_ONLY_INTEGRITY_FLAGS as readonly string[]).includes(flag);
 const flagsRow = (pseudo: string, over: Record<string, unknown> = {}) => ({
   session_pseudo_id: pseudo,
   ...Object.fromEntries(INTEGRITY_EXPORT_COLUMNS.map((c) => [c, c.includes('_n_') ? 0 : false])),
@@ -56,9 +57,12 @@ describe('the codebook', () => {
     }
   });
 
-  it('has one boolean per shared flag, plus the one-filter column', () => {
+  it('has one boolean per shared flag (the admin-only ones have no column), plus the one-filter column', () => {
     const bools = integrityColumns.filter((c) => c.type === 'bool').map((c) => c.name);
-    expect(bools).toEqual(expect.arrayContaining(INTEGRITY_FLAGS.map((f) => `integrity_${f}`)));
+    expect(bools).toEqual(
+      expect.arrayContaining(INTEGRITY_FLAGS.filter((f) => !adminOnly(f)).map((f) => `integrity_${f}`)),
+    );
+    for (const flag of ADMIN_ONLY_INTEGRITY_FLAGS) expect(bools).not.toContain(`integrity_${flag}`);
     expect(bools).toContain('integrity_any_flag');
     expect(integrityColumns.find((c) => c.name === 'integrity_any_flag')!.notes).toMatch(
       /integrity_any_flag = false to exclude every affected session/,

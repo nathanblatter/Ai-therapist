@@ -34,6 +34,13 @@ describe('integritySummary', () => {
     expect(flagged.badges[0].label).toBe('No version record');
   });
 
+  it('an unconfirmed ladder has a badge of its own, not "Risk check undelivered"', () => {
+    const flagged = integritySummary({ ...none, ladder_not_confirmed: true, any_flag: false });
+    expect(flagged.badges.map((b) => b.label)).toEqual(['Risk ladder not confirmed']);
+    // Before migration 162: said as not recorded, never as clean.
+    expect(integritySummary({ ...none, ladder_not_confirmed: null }).notRecorded).toEqual(['ladder_not_confirmed']);
+  });
+
   it('a flag whose column is not on this database (null) is "not recorded" for that flag, and the session is not clean', () => {
     expect(integritySummary({ ...none, version_record_missing: null })).toEqual({
       state: 'partly_recorded',

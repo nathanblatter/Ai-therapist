@@ -45,6 +45,8 @@ import {
   type AdjudicationVerdict,
 } from '../../db/index.js';
 import type { RiskCheckLadder } from '../../db/index.js';
+import { checkLoggedLadder } from '../../services/ladderCheck.service.js';
+import type { LadderCheck } from '../../../shared/ladderCheck.js';
 
 import { createLogger } from '../../utils/logger.js';
 import { clearCrisisRaised, noteCrisisRaised } from '../../utils/modelEndAuthorization.js';
@@ -77,6 +79,27 @@ async function callerOrgOrDenied(req: Request): Promise<number | null> {
     if (isAccountGone(err)) return null;
     throw err;
   }
+}
+
+// With ladder_completion_enforced on, a ladder logged as complete also says
+// whether the server could confirm it (services/ladderCheck.service). One at a
+// time: a participant can have twenty, and each check is several reads. After
+// one that cannot be read the rest are 'unknown' too, not tried in turn. Off:
+// the response is what it was.
+async function withServerCheck(
+  ladders: RiskCheckLadder[],
+): Promise<Array<RiskCheckLadder & { server_check?: LadderCheck }>> {
+  const out: Array<RiskCheckLadder & { server_check?: LadderCheck }> = [];
+  let unreadable = false;
+  for (const ladder of ladders) {
+    const check: LadderCheck | null =
+      unreadable && ladder.ladder_complete_by_code
+        ? 'unknown'
+        : await checkLoggedLadder(ladder.session_id, ladder.steps);
+    unreadable ||= check === 'unknown';
+    out.push(check ? { ...ladder, server_check: check } : ladder);
+  }
+  return out;
 }
 
 // Summary-tier projection for a risk-check ladder: the summary shape (bands,
@@ -537,7 +560,7 @@ export default function crisisRoutes(): Router {
     requireSessionClientAccess(),
     async (req, res) => {
       try {
-        const ladder = await getSessionRiskCheckLadder(req.params.sessionId);
+        const [ladder] = await withServerCheck([await getSessionRiskCheckLadder(req.params.sessionId)]);
         if (dataTierFor(req.session.userRole) !== 'summary' && (await sessionIsGated(req, req.params.sessionId))) {
           return res.json({ ladder: gateRiskCheckLadder(ladder) });
         }
@@ -581,7 +604,7 @@ export default function crisisRoutes(): Router {
         return res.status(400).json({ error: 'Invalid user id' });
       }
       try {
-        const ladders = await getParticipantRiskCheckLadders(userId);
+        const ladders = await withServerCheck(await getParticipantRiskCheckLadders(userId));
         if (dataTierFor(req.session.userRole) !== 'summary') {
           const gate = await gatedSessionPredicate(
             gateCaller(req),

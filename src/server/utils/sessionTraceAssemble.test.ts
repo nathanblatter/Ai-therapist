@@ -250,6 +250,7 @@ const CLEAN_FLAGS: SessionIntegrityFlags = {
   sideband_gap: false,
   pipeline_error: false,
   version_record_missing: false,
+  ladder_not_confirmed: false,
   any_flag: false,
   n_unscored_turns: 0,
   n_degraded_turns: 0,

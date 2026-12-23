@@ -470,7 +470,8 @@ apart.
 - **`session_integrity_flags`** (view): one row per `therapy_sessions` row; booleans
   `vendor_cut`, `unscored_turn`, `assessor_degraded`, `redaction_failed`,
   `handoff_incomplete`, `risk_check_undelivered`, `sideband_gap`, `pipeline_error`, `any_flag`,
-  `version_record_missing` (appended by migration 147, see "Per-session version record"; optional: null until 147 is applied)
+  `version_record_missing` (appended by migration 147, see "Per-session version record"; optional: null until 147 is applied),
+  `ladder_not_confirmed` (appended by migration 162; optional in the same way; for the admin pages only)
   and counts `n_unscored_turns`, `n_degraded_turns`, `n_redaction_failed_messages`. Read by
   `getSessionIntegrityFlags`, by the session-list filter (`integrityFilterSql`) and by the
   dataset export. It repeats two SQL predicates from the code (`redactableRowsSql`,
@@ -498,6 +499,15 @@ one of these kinds is refused by the CHECK, logged and counted as a lost safety 
 staff notices that go with them are sent regardless. Rollback:
 `160_wave4_ending_and_output_integrity_kinds_rollback.sql` deletes the rows of those three
 kinds (they cannot be regenerated) and restores the CHECK without them.
+
+**Migration 162** adds the kind `ladder_not_confirmed`, built from the live CHECK in the same
+way, and appends the view column of the same name (`docs/crisis.md`). The column is **not** in
+`any_flag` and not in `sessions.csv`: the export's columns are documented, and
+`integrity_any_flag` means "any exported integrity column". Needs 141, 147 and 154. Until it is
+applied a write of the kind is refused by the CHECK, logged and counted as a lost safety write;
+the staff notice is sent regardless, and the flag reads "not recorded". Rollback:
+`162_ladder_not_confirmed_rollback.sql` deletes the rows of the kind and puts 154's view and the
+CHECK back; roll it back before 154 or 147.
 
 `session_endings` gains no column in wave 4. Its `reason` may now be `server_restarted`
 (the column has no CHECK), and `detail` may carry `safety_path_from`,
