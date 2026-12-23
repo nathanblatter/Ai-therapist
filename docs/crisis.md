@@ -3152,7 +3152,9 @@ the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts
   wrappers. None of them makes or waits for a database read. A change takes effect within about
   5 s per app instance (the camera prototype keeps its own 10 s cache on top: about 15 s).
 - **Read before traffic.** `index.ts` awaits `bootSafetySwitches()` (bounded at 5 s) before
-  `listen`. If that read fails the server still starts.
+  `listen`. If that read fails the server still starts. A refresh may take 1 s; until the
+  first good read it gets the boot limit of 5 s, so a slow database is still read. Nobody who
+  waits for a refresh waits longer for it.
 - **Last known good.** Each successful read is written to a small file (values of the
   registered fields only; a phone number is stored as "set", never the number) at
   `os.tmpdir()/ai-therapist/safety-switches-<hash of DATABASE_URL>.json`
@@ -3190,9 +3192,12 @@ the code it was recording. Now there is one: `src/server/utils/safetySwitches.ts
   upgrade until its first successful read, then accepts by itself; a later failed read never
   closes it again (`src/server/middleware/switchReadinessGate.ts`; it uses the same latched
   readiness). It is an environment variable because a database switch could not be read when it
-  is needed. Still answered: the health routes (`GET /admin/api/health` included), static
-  assets, `/tutorial`, CSP reports, `GET /api/config/crisis` and the two crisis-card delivery
-  routes. A page load gets a small page with the crisis lines that reloads itself; other
+  is needed. Always answered: `/health`,
+  `/health/deep` and CSP reports. Let through to their ordinary handlers:
+  `GET /admin/api/health`, static assets, `/tutorial`, `GET /api/config/crisis` and the two
+  crisis-card delivery routes. Those sit behind the session middleware, which reads the
+  database, so while the database is down a request that carries a session cookie gets a 500
+  from them, as it does with the variable off. A page load gets a small page with the crisis lines that reloads itself; other
   callers get `{ error: "database_unavailable", reason: "safety_switches_not_read", message }`,
   which the chat already shows as a notice without ending the session. Refused on purpose: the
   Qualtrics webhook (it retries on 503, and the scheduled sync catches the rest), sign-in

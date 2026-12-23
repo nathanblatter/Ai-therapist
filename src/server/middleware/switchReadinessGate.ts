@@ -78,6 +78,10 @@ export function mustRefuseUntilSwitchesRead(): boolean {
  *   - the crisis contact and the delivery of a crisis card a session is
  *     already owed: they start and continue nothing, and refusing them could
  *     only keep the crisis numbers off a screen.
+ * Passing the gate is not the same as being answered: these routes sit behind
+ * the session middleware, which reads the database, so while the database is
+ * down a request with a session cookie gets a 500 there (with the variable off
+ * too).
  */
 const PASSES: ReadonlyArray<{ methods: readonly string[]; path: RegExp }> = [
   { methods: ['GET', 'HEAD'], path: /^\/assets\// },
