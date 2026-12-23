@@ -74,6 +74,7 @@ describe('what needs a regression run', () => {
     ['text hand-off', ['src/server/services/textHandoff.service.ts'], { text: true, voice: true }],
     ['shared hand-off wording', ['src/shared/textHandoff.ts'], { text: true, voice: true }],
     ['sideband', ['src/server/services/sidebandManager.service.ts'], { text: false, voice: true }],
+    ['a part of the sideband', ['src/server/services/sideband/steers.ts'], { text: false, voice: true }],
     ['live session route', ['src/server/routes/public/liveSession.routes.ts'], { text: false, voice: true }],
     ['chat route', ['src/server/routes/public/chat.routes.ts'], { text: true, voice: false }],
     [

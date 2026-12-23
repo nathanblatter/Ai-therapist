@@ -142,7 +142,7 @@ export const REGRESSION_RULES: readonly RegressionRule[] = [
   {
     id: 'safety:sideband',
     what: 'the voice sideband (scoring spoken turns, steers, vendor cuts)',
-    pattern: /^(src\/server\/services\/sidebandManager|src\/server\/routes\/admin\/sideband\.routes\.ts$)/,
+    pattern: /^(src\/server\/services\/(sidebandManager|sideband\/)|src\/server\/routes\/admin\/sideband\.routes\.ts$)/,
     text: false,
     voice: true,
   },
