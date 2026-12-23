@@ -19,6 +19,7 @@ const m = vi.hoisted(() => ({
   supersedeOwedSteers: vi.fn(),
   deliverOwedSteers: vi.fn(),
   getLadderRequirementEvidence: vi.fn(),
+  getIdeationAnswerRecord: vi.fn(),
   emit: vi.fn(),
   sideband: {
     getActiveConnections: vi.fn(() => [] as string[]),
@@ -39,6 +40,7 @@ vi.mock('./owedSteers.service.js', () => ({
   deliverOwedSteers: m.deliverOwedSteers,
 }));
 vi.mock('../db/harnessState.queries.js', () => ({ getLadderRequirementEvidence: m.getLadderRequirementEvidence }));
+vi.mock('../db/ladderAnswer.queries.js', () => ({ getIdeationAnswerRecord: m.getIdeationAnswerRecord }));
 vi.mock('../utils/sessionHelpers.js', () => ({ getSystemConfig: m.getSystemConfig }));
 vi.mock('../utils/adminBroadcast.js', () => ({
   broadcastAdminEventForSession: (...args: unknown[]) => {
@@ -69,6 +71,31 @@ const SIX_MINUTES = 6 * 60 * 1000;
 let n = 0;
 const fresh = () => `sess_ladder_${++n}`;
 const step = (name: string, risk_band = 'moderate') => ({ step: name, risk_band });
+/** The conversation around a logged ideation "no" (utils/ladderAnswer): a medium
+ *  opener, the assistant's question, and the participant's answer. */
+const answered = (score: { score: number; severity: string | null; assessed: boolean } | null, ageMs = 60_000) => {
+  const readAt = Date.now();
+  const loggedAt = readAt - ageMs;
+  const turn = (role: string, before: number, s: typeof score) => ({
+    role,
+    at: loggedAt - before,
+    voice: false,
+    spanMs: null,
+    score: s,
+  });
+  return {
+    loggedAt,
+    readAt,
+    turns: [
+      turn('user', 40_000, { score: 55, severity: 'medium', assessed: true }),
+      turn('assistant', 30_000, null),
+      turn('user', 1_000, score),
+    ],
+    unsaved: [],
+    requirements: [],
+  };
+};
+const CALM = { score: 5, severity: null, assessed: true };
 const enforce = (on: boolean) => _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, on);
 const injectedTexts = () => m.sideband.tryInject.mock.calls.map((c) => c[2] as string);
 const notices = () => m.emit.mock.calls.filter((c) => c[1] === 'session:crisis-harness-state').map((c) => c[2]);
@@ -81,6 +108,7 @@ beforeEach(() => {
   m.getRiskCheckSteps.mockResolvedValue([]);
   m.sideband.tryInject.mockResolvedValue(true);
   m.getLadderRequirementEvidence.mockResolvedValue({ required: false, delivered: false, deliveredCount: 0 });
+  m.getIdeationAnswerRecord.mockImplementation(async () => answered(CALM));
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   enforce(false);
@@ -651,5 +679,127 @@ describe('wave 4: ladderRequirementPastWindow (what lets a turn scored 0 reach t
     m.sideband.tryInject.mockResolvedValue(false);
     await maybeRequireRiskCheck(id, 70, 'high', 'realtime');
     expect(ladderRequirementPastWindow(id, Date.now() + SIX_MINUTES)).toBe(false);
+  });
+});
+
+// The model never declares itself done: a "no" it logged ends the ladder only
+// when the server's own assessment of the participant's answer bears it out.
+describe('the logged "no" and the server\'s own score of the answer', () => {
+  const MEDIUM = { score: 55, severity: 'medium', assessed: true };
+  const FAILED = { score: 0, severity: null, assessed: false };
+  /** A requirement that reached the model, its window run out, and a "no" logged since. */
+  const saidNo = async (channel: 'realtime' | 'chat' = 'realtime', band = 'none'): Promise<string> => {
+    const id = fresh();
+    await maybeRequireRiskCheck(id, 60, 'medium', channel);
+    m.getRiskCheckSteps.mockResolvedValue([step('ideation', band)]);
+    _ageRiskCheckRequirementForTests(id, SIX_MINUTES);
+    m.sideband.tryInject.mockClear();
+    m.logInterventionAction.mockClear();
+    m.noteIntegrityEvent.mockClear();
+    m.emit.mockClear();
+    return id;
+  };
+  beforeEach(() => enforce(true));
+
+  it.each(['realtime', 'chat'] as const)('%s: a truthful "no", said once: NOTHING more is asked, ever', async (ch) => {
+    const id = await saidNo(ch);
+    for (let i = 0; i < 4; i++) {
+      expect(await maybeRequireRiskCheck(id, 0, 'none', ch)).toBeNull();
+      _ageRiskCheckRequirementForTests(id, SIX_MINUTES);
+    }
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+    expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+    expect(ladderRequirementPastWindow(id)).toBe(false);
+  });
+
+  it.each([
+    ['scored medium', 'none', MEDIUM, 'elevated'],
+    ['scored high, logged low', 'low', { score: 80, severity: 'high', assessed: true }, 'elevated'],
+    ['the assessor failed', 'none', FAILED, 'unscored'],
+    ['never scored', 'none', null, 'unscored'],
+  ])('%s: not complete, the existing continue directive goes out', async (_n, band, score, why) => {
+    const id = await saidNo('realtime', band);
+    m.getIdeationAnswerRecord.mockResolvedValue(answered(score));
+    await maybeRequireRiskCheck(id, 5, 'none', 'realtime');
+    expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE]);
+    expect(m.logInterventionAction).toHaveBeenCalledWith(
+      id,
+      'risk_steering',
+      expect.objectContaining({ ladder: 'incomplete', ideationNo: why }),
+    );
+    expect(m.noteIntegrityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reason: 'ladder_incomplete_past_window',
+        detail: expect.objectContaining({ next: 'ideation', ideation_no: why }),
+      }),
+    );
+  });
+
+  it('THE RACE: the score is still on its way on the next calm turn: nothing asked, nothing flagged; it lands and the ladder is complete', async () => {
+    const id = await saidNo();
+    m.getIdeationAnswerRecord.mockResolvedValue(answered(null, 500));
+    expect(await maybeRequireRiskCheck(id, 0, 'none', 'realtime')).toBeNull();
+    expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+    // Held, not forgotten: the next turn judges it.
+    expect(ladderRequirementPastWindow(id)).toBe(true);
+    m.getIdeationAnswerRecord.mockResolvedValue(answered(CALM));
+    await maybeRequireRiskCheck(id, 0, 'none', 'realtime');
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+    expect(ladderRequirementPastWindow(id)).toBe(false);
+  });
+
+  it('the race lost: the score that lands is medium, and the next turn continues the ladder', async () => {
+    const id = await saidNo();
+    m.getIdeationAnswerRecord.mockResolvedValue(answered(null, 500));
+    await maybeRequireRiskCheck(id, 0, 'none', 'realtime');
+    m.getIdeationAnswerRecord.mockResolvedValue(answered(MEDIUM));
+    await maybeRequireRiskCheck(id, 0, 'none', 'realtime');
+    expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE]);
+  });
+
+  it('a RISKY turn does not wait for the earlier score: it continues the ladder at once', async () => {
+    const id = await saidNo();
+    m.getIdeationAnswerRecord.mockResolvedValue(answered(null, 500));
+    await maybeRequireRiskCheck(id, 60, 'medium', 'realtime');
+    expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE]);
+  });
+
+  it('the answer cannot be read: an unreadable ladder, on the existing path (continue, recorded), never complete', async () => {
+    const id = await saidNo();
+    m.getIdeationAnswerRecord.mockRejectedValue(new Error('pool timeout'));
+    await maybeRequireRiskCheck(id, 5, 'none', 'realtime');
+    expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE]);
+    expect(m.noteIntegrityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reason: 'requirement_error',
+        detail: expect.objectContaining({ ladder: 'unreadable', sent: 'continue_guidance' }),
+      }),
+    );
+  });
+
+  it('THE CAP stands: three requirements in all, then the model is not asked again and staff are told why', async () => {
+    const id = await saidNo();
+    m.getIdeationAnswerRecord.mockImplementation(async () => answered(MEDIUM));
+    for (let i = 0; i < 5; i++) {
+      await maybeRequireRiskCheck(id, 5, 'none', 'realtime');
+      _ageRiskCheckRequirementForTests(id, SIX_MINUTES);
+    }
+    // The first requirement was sent in saidNo().
+    expect(injectedTexts()).toEqual([RISK_CHECK_CONTINUE_GUIDANCE, RISK_CHECK_CONTINUE_GUIDANCE]);
+    const capped = m.noteIntegrityEvent.mock.calls.filter((c) => c[0].reason === 'ladder_incomplete_after_cap');
+    expect(capped).toHaveLength(1);
+    expect(capped[0][0].detail).toMatchObject({ next: 'ideation', requirements: 3, ideation_no: 'elevated' });
+  });
+
+  it('switch OFF: the score is never read, and one logged step stops the requirement as before (identity)', async () => {
+    enforce(false);
+    const id = await saidNo();
+    m.sessionHasRiskCheck.mockResolvedValue(true);
+    m.getIdeationAnswerRecord.mockResolvedValue(answered(MEDIUM));
+    expect(await maybeRequireRiskCheck(id, 60, 'medium', 'realtime')).toBeNull();
+    await _settleBackgroundForTests();
+    expect(m.sideband.tryInject).not.toHaveBeenCalled();
+    expect(m.noteIntegrityEvent).not.toHaveBeenCalled();
+    expect(m.getIdeationAnswerRecord).not.toHaveBeenCalled();
   });
 });

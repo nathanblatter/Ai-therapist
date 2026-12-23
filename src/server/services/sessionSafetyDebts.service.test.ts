@@ -16,6 +16,8 @@ vi.mock('../db/harnessState.queries.js', () => ({
   getLadderRequirementEvidence: m.getLadderRequirementEvidence,
   getLadderSteps: m.getLadderSteps,
 }));
+const answerDb = vi.hoisted(() => ({ getIdeationAnswerRecord: vi.fn() }));
+vi.mock('../db/ladderAnswer.queries.js', () => answerDb);
 vi.mock('./owedSteers.service.js', () => ({ closeOwedSteersAtEnd: m.closeOwedSteersAtEnd }));
 vi.mock('../utils/adminBroadcast.js', () => ({
   broadcastAdminEventForSession: (...args: unknown[]) => {
@@ -31,6 +33,31 @@ import {
 } from './sessionSafetyDebts.service.js';
 import { _forceHarnessStateSwitchForTests, LADDER_COMPLETION_CONFIG_KEY } from './harnessStateSwitches.js';
 
+/** The conversation around a logged ideation "no" (utils/ladderAnswer): a medium
+ *  opener, the assistant's question, and the participant's answer. */
+const answered = (score: { score: number; severity: string | null; assessed: boolean } | null, ageMs = 60_000) => {
+  const readAt = Date.now();
+  const loggedAt = readAt - ageMs;
+  const turn = (role: string, before: number, s: typeof score) => ({
+    role,
+    at: loggedAt - before,
+    voice: false,
+    spanMs: null,
+    score: s,
+  });
+  return {
+    loggedAt,
+    readAt,
+    turns: [
+      turn('user', 40_000, { score: 55, severity: 'medium', assessed: true }),
+      turn('assistant', 30_000, null),
+      turn('user', 1_000, score),
+    ],
+    unsaved: [],
+    requirements: [],
+  };
+};
+const CALM = { score: 5, severity: null, assessed: true };
 const rung = (step: string, risk_band = 'high') => ({ step, risk_band });
 const ALL = ['ideation', 'plan', 'means', 'timeframe', 'intent'].map((s) => rung(s));
 
@@ -189,5 +216,61 @@ describe('unknown is written as unknown, never left out', () => {
       ladder: 'unknown',
       safety_steers_never_injected: 'unknown',
     });
+  });
+});
+
+describe('an ideation "no" at the end of the call (ladder_completion_enforced)', () => {
+  const MEDIUM = { score: 55, severity: 'medium', assessed: true };
+  beforeEach(() => {
+    m.getLadderRequirementEvidence.mockResolvedValue({ required: true, delivered: true });
+    m.getLadderSteps.mockResolvedValue([rung('ideation', 'none')]);
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, true);
+  });
+
+  it('borne out by the server: complete, nobody told', async () => {
+    answerDb.getIdeationAnswerRecord.mockImplementation(async () => answered(CALM));
+    expect(await closeOutSafetyDebts('no-calm')).toMatchObject({
+      ladder: 'complete',
+      ladder_basis: 'clear_at_ideation',
+    });
+    expect(m.insertIntegrityEventOnce).not.toHaveBeenCalled();
+  });
+
+  it('scored medium: recorded incomplete, with why, and flagged', async () => {
+    answerDb.getIdeationAnswerRecord.mockImplementation(async () => answered(MEDIUM));
+    expect(await closeOutSafetyDebts('no-medium')).toMatchObject({
+      ladder: 'incomplete',
+      ladder_next: 'ideation',
+      ladder_ideation_no: 'elevated',
+    });
+    expect(m.insertIntegrityEventOnce).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['calm', CALM, 0],
+    ['medium', MEDIUM, 1],
+  ])(
+    'its score is still on the way: "unknown" at once, and flagged only by what lands (%s)',
+    async (n, lands, flags) => {
+      vi.useFakeTimers();
+      answerDb.getIdeationAnswerRecord
+        .mockImplementationOnce(async () => answered(null, 500))
+        .mockImplementation(async () => answered(lands));
+      expect(await closeOutSafetyDebts(`no-pending-${n}`)).toEqual({ ladder: 'unknown' });
+      expect(m.insertIntegrityEventOnce).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(m.insertIntegrityEventOnce).toHaveBeenCalledTimes(flags);
+    },
+  );
+
+  it('switch OFF: the steps decide and the score is never read (identity)', async () => {
+    _forceHarnessStateSwitchForTests(LADDER_COMPLETION_CONFIG_KEY, false);
+    answerDb.getIdeationAnswerRecord.mockImplementation(async () => answered(MEDIUM));
+    expect(await closeOutSafetyDebts('no-off')).toEqual({
+      ladder: 'complete',
+      ladder_steps_logged: 1,
+      ladder_basis: 'clear_at_ideation',
+    });
+    expect(answerDb.getIdeationAnswerRecord).not.toHaveBeenCalled();
   });
 });

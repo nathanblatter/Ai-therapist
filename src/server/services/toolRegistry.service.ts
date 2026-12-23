@@ -347,7 +347,9 @@ export class ToolRegistry {
    * ladder_completion_enforced, services/harnessStateSwitches.ts, off by
    * default and answered from memory). With it on, a session in which the
    * crisis pipeline's ladder requirement REACHED the model and whose ladder is
-   * not complete on record (utils/riskLadder.ts) is guarded too, whether or
+   * not complete on record (utils/riskLadder.ts; a "no" the model logged at
+   * ideation needs the server's own score of the answer, waited for briefly
+   * when it is on its way) is guarded too, whether or
    * not it is crisis-flagged: the same grants, the same participant-request
    * rule and the same refusal apply (basis `ladder_incomplete`). Only a
    * requirement recorded as DELIVERED to the model counts: one that never
@@ -428,8 +430,11 @@ export class ToolRegistry {
     let ladderNext: string | null = null;
     if (basis === null && ladderCompletionEnforcedOn()) {
       try {
-        const { readLadderState, ladderOwed } = await import('./riskLadderState.service.js');
-        const ladder = await withReadDeadline(readLadderState(sessionId), 'end_session ladder state');
+        const { readLadderState, ladderOwed, awaitIdeationAnswer } = await import('./riskLadderState.service.js');
+        let ladder = await withReadDeadline(readLadderState(sessionId), 'end_session ladder state');
+        // A "no" logged a moment ago whose score is still on the way: a short
+        // wait, so a calm person's goodbye is not refused over a race.
+        if (ladderOwed(ladder)) ladder = await awaitIdeationAnswer(sessionId, ladder);
         if (ladderOwed(ladder)) {
           basis = 'ladder_incomplete';
           ladderNext = ladder.judgement.next;

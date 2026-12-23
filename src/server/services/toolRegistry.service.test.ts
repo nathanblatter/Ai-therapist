@@ -2479,6 +2479,34 @@ describe('end_session strict crisis guard (ai-therapist-487)', () => {
 // ladder, behind system_config.ladder_completion_enforced.
 const ladderDb = vi.hoisted(() => ({ getLadderRequirementEvidence: vi.fn(), getLadderSteps: vi.fn() }));
 vi.mock('../db/harnessState.queries.js', () => ladderDb);
+const answerDb = vi.hoisted(() => ({ getIdeationAnswerRecord: vi.fn() }));
+vi.mock('../db/ladderAnswer.queries.js', () => answerDb);
+
+/** The conversation around a logged ideation "no" (utils/ladderAnswer): a medium
+ *  opener, the assistant's question, and the participant's answer. */
+const answered = (score: { score: number; severity: string | null; assessed: boolean } | null, ageMs = 60_000) => {
+  const readAt = Date.now();
+  const loggedAt = readAt - ageMs;
+  const turn = (role: string, before: number, s: typeof score) => ({
+    role,
+    at: loggedAt - before,
+    voice: false,
+    spanMs: null,
+    score: s,
+  });
+  return {
+    loggedAt,
+    readAt,
+    turns: [
+      turn('user', 40_000, { score: 55, severity: 'medium', assessed: true }),
+      turn('assistant', 30_000, null),
+      turn('user', 1_000, score),
+    ],
+    unsaved: [],
+    requirements: [],
+  };
+};
+const CALM = { score: 5, severity: null, assessed: true };
 
 describe('end_session and an incomplete risk ladder (harness PRD row 19)', () => {
   type EndResult = { success?: boolean; refused?: boolean; reason?: string; message?: string };
@@ -2499,6 +2527,7 @@ describe('end_session and an incomplete risk ladder (harness PRD row 19)', () =>
     getSessionCrisisStateMock.mockResolvedValue(calm);
     ladderDb.getLadderRequirementEvidence.mockReset().mockResolvedValue({ required: true, delivered: true });
     ladderDb.getLadderSteps.mockReset().mockResolvedValue([rung('ideation')]);
+    answerDb.getIdeationAnswerRecord.mockReset().mockImplementation(async () => answered(CALM));
   });
   afterEach(async () => {
     await enforce(null);
@@ -2606,6 +2635,42 @@ describe('end_session and an incomplete risk ladder (harness PRD row 19)', () =>
         rung('intent', 'low'),
       ]);
       expect((await end('ladder-on-4d')).success).toBe(true);
+    });
+
+    describe('an ideation "no" the model logged, and the server\'s own score of the answer', () => {
+      const MEDIUM = { score: 55, severity: 'medium', assessed: true };
+      beforeEach(() => ladderDb.getLadderSteps.mockResolvedValue([rung('ideation', 'none')]));
+
+      it.each([
+        ['medium', MEDIUM],
+        ['not assessed', { score: 0, severity: null, assessed: false }],
+        ['never scored', null],
+      ])('the answer is %s: the end is refused, with the existing refusal', async (name, score) => {
+        answerDb.getIdeationAnswerRecord.mockImplementation(async () => answered(score));
+        const result = await end(`ladder-no-${name}`);
+        expect(result).toMatchObject({ refused: true, reason: 'crisis_active' });
+        expect(logInterventionActionMock.mock.calls[0][2]).toMatchObject({
+          basis: 'ladder_incomplete',
+          ladderNext: 'ideation',
+        });
+      });
+
+      it('the score lands within the short wait: the calm goodbye is NOT refused', async () => {
+        answerDb.getIdeationAnswerRecord
+          .mockImplementationOnce(async () => answered(null, 500))
+          .mockImplementationOnce(async () => answered(null, 750));
+        const pending = end('ladder-no-race');
+        await vi.advanceTimersByTimeAsync(600);
+        expect((await pending).success).toBe(true);
+        expect(logInterventionActionMock).not.toHaveBeenCalled();
+      });
+
+      it('it does not land: refused after 1.5 s, not held longer', async () => {
+        answerDb.getIdeationAnswerRecord.mockImplementation(async () => answered(null, 500));
+        const pending = end('ladder-no-late');
+        await vi.advanceTimersByTimeAsync(1_600);
+        expect((await pending).refused).toBe(true);
+      });
     });
 
     describe('the ladder state cannot be read', () => {

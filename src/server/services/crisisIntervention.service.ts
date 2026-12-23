@@ -33,7 +33,7 @@ import {
   type OwedDeliveryTrigger,
 } from './owedSteers.service.js';
 import { clearLadderOwed, ladderOwedHere, noteLadderOwed } from '../utils/ladderRequirementMemory.js';
-import { judgeLadder, type LadderJudgement } from '../utils/riskLadder.js';
+import { judgeLadder, type LadderJudgement, type LadderStepLike } from '../utils/riskLadder.js';
 
 // ============================================
 // RISK-ADAPTIVE LIVE STEERING (ai-therapist-42)
@@ -166,6 +166,13 @@ function countLadderRequirement(sessionId: string): void {
   }
 }
 
+/** The stored steps, judged as the end guard judges them (riskLadderState
+ *  judgeStoredLadder). Throws when the participant's answer cannot be read. */
+async function judgeSteps(sessionId: string, steps: readonly LadderStepLike[]): Promise<LadderJudgement> {
+  const { judgeStoredLadder } = await import('./riskLadderState.service.js');
+  return judgeStoredLadder(sessionId, steps);
+}
+
 /**
  * How many times the requirement has reached the model in this session: the
  * stored rows (so a restart or the other app instance does not start the
@@ -215,6 +222,7 @@ function flagLadderCapReached(sessionId: string, judgement: LadderJudgement, cha
       next: judgement.next,
       steps_logged: judgement.stepsLogged,
       requirements: LADDER_REQUIREMENT_MAX,
+      ...(judgement.ideationNo ? { ideation_no: judgement.ideationNo } : {}),
     },
   });
   console.warn(
@@ -293,6 +301,7 @@ function flagLadderPastWindow(sessionId: string, judgement: LadderJudgement, cha
       next: judgement.next,
       steps_logged: judgement.stepsLogged,
       enforced: ladderCompletionEnforcedOn(),
+      ...(judgement.ideationNo ? { ideation_no: judgement.ideationNo } : {}),
     },
   });
   console.warn(
@@ -363,7 +372,10 @@ function checkLadderPastWindowInBackground(sessionId: string, channel: 'realtime
  *  - Behind system_config.ladder_completion_enforced (off by default; with
  *    it off the requirement is decided exactly as before): the requirement
  *    stops only when the ladder is COMPLETE as code judges the stored steps
- *    (utils/riskLadder.ts), not at the first step; while steps are on record
+ *    (utils/riskLadder.ts), not at the first step, and an ideation "no" the
+ *    model logged counts only when the server's own assessment of the
+ *    participant's answer bears it out (utils/ladderAnswer.ts); while steps
+ *    are on record
  *    and it is not complete the requirement is the existing run_risk_check
  *    directive (RISK_CHECK_CONTINUE_GUIDANCE); and once a requirement's
  *    window has run out with the ladder incomplete it is repeated on the
@@ -412,13 +424,15 @@ export async function maybeRequireRiskCheck(
 
     /** Steps are on record and the ladder is not complete (enforced only). */
     let continuing = false;
+    /** Why a logged "no" did not complete the ladder (enforced only). */
+    let ideationNo: LadderJudgement['ideationNo'];
     /** Enforced, a requirement is owed here, and the ladder could not be read. */
     let unreadable = false;
     if (enforce) {
       const { getRiskCheckSteps } = await import('../db/index.js');
       let judgement: LadderJudgement | null = null;
       try {
-        judgement = judgeLadder(await getRiskCheckSteps(sessionId));
+        judgement = await judgeSteps(sessionId, await getRiskCheckSteps(sessionId));
       } catch (readError) {
         // Audit row 19: the ladder could not be read. Nothing known of a
         // requirement here: as before (the catch below records it). A
@@ -452,7 +466,15 @@ export async function maybeRequireRiskCheck(
         return null;
       }
       if (judgement !== null) {
+        // The participant's answer was logged as a no and its score is still
+        // on the way (a few seconds: utils/ladderAnswer). On a turn that
+        // itself asks for nothing, nothing is asked: not complete, not
+        // repeated, the window left as it is, so the next turn judges it with
+        // the score on record. A person who has just said no is not asked
+        // again over a race. A risky turn does not wait for it.
+        if (judgement.ideationNo === 'pending' && riskScore < minScore) return null;
         continuing = judgement.status === 'incomplete';
+        ideationNo = judgement.ideationNo;
         // The cap: asked LADDER_REQUIREMENT_MAX times and still incomplete.
         // Flag it for staff (that one notice, not the past-window one as
         // well) and stop asking.
@@ -554,6 +576,7 @@ export async function maybeRequireRiskCheck(
       threshold: minScore,
       ...(restateCrisisLine ? { crisisLine: 'restated' } : {}),
       ...(continuing ? { ladder: unreadable ? 'unreadable' : 'incomplete' } : {}),
+      ...(ideationNo ? { ideationNo } : {}),
       ...(callOver ? { reason: 'not_applicable_call_closed' } : {}),
     });
 
@@ -959,7 +982,7 @@ export function sessionsWithHeldSteer(): string[] {
 /** Is the ladder requirement still owed (the ladder has not moved on since)? Throws when unreadable. */
 async function ladderStillOwedFor(sessionId: string): Promise<boolean> {
   const { getRiskCheckSteps } = await import('../db/index.js');
-  const judgement = judgeLadder(await getRiskCheckSteps(sessionId));
+  const judgement = await judgeSteps(sessionId, await getRiskCheckSteps(sessionId));
   return ladderCompletionEnforcedOn() ? judgement.status !== 'complete' : judgement.status === 'not_started';
 }
 

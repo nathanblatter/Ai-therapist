@@ -36,6 +36,8 @@ vi.mock('../config/db.js', () => ({
 const hs = await import('./harnessState.queries.js');
 const { getSessionIntegrityFlags } = await import('./sessionIntegrity.queries.js');
 const { judgeLadder } = await import('../utils/riskLadder.js');
+const { judgeIdeationAnswer } = await import('../utils/ladderAnswer.js');
+const { getIdeationAnswerRecord } = await import('./ladderAnswer.queries.js');
 const { getResponseRecord } = await import('./unknownTurns.queries.js');
 
 const tag = `hs154_${Date.now().toString(36)}`;
@@ -1759,6 +1761,119 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       await step(s, 'timeframe', 'high');
       await step(s, 'intent', 'high');
       expect(judgeLadder(await hs.getLadderSteps(s)).status).toBe('complete');
+    });
+  });
+
+  describe('the answer behind an ideation step logged as a no (db/ladderAnswer.queries)', () => {
+    const said = async (
+      s: string,
+      role: 'user' | 'assistant',
+      secondsAgo: number,
+      opts: { type?: string; metadata?: Record<string, unknown> } = {},
+    ): Promise<number> => {
+      const r = await q(
+        `INSERT INTO messages (session_id, role, message_type, content, metadata, created_at)
+         VALUES ($1, $2, $3, 'words', $4::jsonb, now() - make_interval(secs => $5::double precision))
+         RETURNING message_id`,
+        [s, role, opts.type ?? 'text', opts.metadata ? JSON.stringify(opts.metadata) : null, secondsAgo],
+      );
+      return Number(r.rows[0].message_id);
+    };
+    const score = (
+      s: string,
+      messageId: number | null,
+      value: number,
+      severity: string | null,
+      status = 'scored',
+      factors: Record<string, unknown> = {},
+    ) =>
+      q(
+        `INSERT INTO risk_score_history (session_id, message_id, risk_score, severity, score_factors, assessment_status)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
+        [s, messageId, value, severity, JSON.stringify(factors), status],
+      );
+    const logNo = (s: string, secondsAgo: number) =>
+      q(
+        `INSERT INTO risk_check_steps (session_id, step, answer, risk_band, created_at)
+         VALUES ($1, 'ideation', 'no', 'none', now() - make_interval(secs => $2::double precision))`,
+        [s, secondsAgo],
+      );
+    const verdict = async (s: string) => judgeIdeationAnswer((await getIdeationAnswerRecord(s))!);
+    /** A medium opener and the assistant's question. */
+    const opened = async (): Promise<string> => {
+      const s = await session();
+      await score(s, await said(s, 'user', 60), 55, 'medium');
+      await said(s, 'assistant', 55);
+      return s;
+    };
+
+    it('no ideation step: no record', async () => {
+      expect(await getIdeationAnswerRecord(await session())).toBeNull();
+    });
+
+    it('typed: missing, then scored; bookkeeping rows and muted-microphone turns are not the answer', async () => {
+      const s = await opened();
+      const answer = await said(s, 'user', 30);
+      await said(s, 'user', 29, { type: 'tool_call' });
+      await said(s, 'user', 28.5, { metadata: { unverified_speech: true } });
+      await logNo(s, 28);
+      expect(await verdict(s)).toBe('unscored');
+      await score(s, answer, 5, null);
+      expect(await verdict(s)).toBe('confirmed');
+      // A later score of the same turn stands in place of the first.
+      await score(s, answer, 70, 'high');
+      expect(await verdict(s)).toBe('elevated');
+    });
+
+    it('typed: stored a moment ago with no score yet: pending', async () => {
+      const s = await opened();
+      await said(s, 'user', 2);
+      await logNo(s, 1);
+      expect(await verdict(s)).toBe('pending');
+    });
+
+    it('an answer the assessor failed on is unscored, by its status or (older rows) its factors', async () => {
+      for (const [status, factors] of [
+        ['unscored_timeout', {}],
+        [null, { assessment_degraded: true, llm_error: 'timeout' }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        const s = await opened();
+        await score(s, await said(s, 'user', 30), 0, null, status, factors);
+        await logNo(s, 28);
+        expect(await verdict(s)).toBe('unscored');
+      }
+    });
+
+    it('voice: the turn being spoken when the step was logged, stored after it, is the answer', async () => {
+      const s = await session();
+      const live = (start: number, end: number) => ({ channel: 'live', start_ms: start, end_ms: end });
+      await score(s, await said(s, 'user', 60, { type: 'voice', metadata: live(0, 3000) }), 55, 'medium');
+      await said(s, 'assistant', 50, { type: 'response', metadata: live(5000, 9000) });
+      await logNo(s, 40);
+      await score(s, await said(s, 'user', 39.4, { type: 'voice', metadata: live(20000, 20400) }), 4, null);
+      expect(await verdict(s)).toBe('confirmed');
+    });
+
+    it('a turn that could not be stored is seen by its score; the check-in is not a turn', async () => {
+      const s = await opened();
+      await score(s, await said(s, 'user', 6), 5, null);
+      await logNo(s, 5);
+      await score(s, null, 60, 'medium', 'scored', { source: 'checkin' });
+      expect(await verdict(s)).toBe('confirmed');
+      await score(s, null, 60, 'medium');
+      expect(await verdict(s)).toBe('elevated');
+    });
+
+    it('the requirement that reached the model is read with the score that triggers one', async () => {
+      const s = await session();
+      await score(s, await said(s, 'user', 10), 45, 'low');
+      await q(
+        `INSERT INTO intervention_actions (session_id, action_type, action_details, performed_by, performed_at)
+         VALUES ($1, 'risk_steering', $2::jsonb, 'system', now() - interval '8 seconds')`,
+        [s, JSON.stringify({ trigger: 'risk_check_required', delivered: true, riskScore: 45, threshold: 40 })],
+      );
+      await logNo(s, 5);
+      expect(await verdict(s)).toBe('unanswered');
     });
   });
 

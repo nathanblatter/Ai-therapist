@@ -3,9 +3,10 @@
 // model, no wording.
 //
 // ONE DEFINITION FOR CODE. The end_session guard, the ladder requirement,
-// the ending record and the staff flags all call judgeLadder, so they cannot
-// disagree. The admin risk-check panel and the trace show its answer as a
-// SEPARATE field (`ladder_complete_by_code`, `ladder_owed_rungs`) beside
+// the ending record and the staff flags all call judgeLadder (through
+// services/riskLadderState judgeStoredLadder), so they cannot disagree. The
+// admin risk-check panel and the trace show its reading of the steps alone as
+// a SEPARATE field (`ladder_complete_by_code`, `ladder_owed_rungs`) beside
 // the measure the panel has always recorded (db/riskCheck.queries
 // summarizeRiskCheckSteps `completed`: an intent step is logged), which is a
 // research measure and keeps its meaning exactly. `intentStepLogged` below is
@@ -41,9 +42,17 @@
 //           is no method, and `means` is not owed. Timeframe and intent stay
 //           owed: the text does not make them depend on a method.
 //
+//   4. The model never declares itself done. With ladder_completion_enforced
+//      on, the caller passes what the server's own assessment of that ideation
+//      answer says (utils/ladderAnswer.ts): only 'confirmed' (scored, below
+//      medium) lets clause 3 "(2) if yes" end the ladder. Otherwise ideation is
+//      still owed. Without that argument (the switch off, and the admin and
+//      trace readings of the steps alone) the steps decide, as before.
+//
 // NOT DECIDED HERE (owner: see the PR, "definition needs owner"): whether a
-// band of none or low is a reliable "no" (it is the model's risk rating, not
-// the participant's answer); whether timeframe and intent are owed when there
+// plan logged as a no needs the same confirmation before `means` is waived
+// (after a yes at ideation an honest "no plan" can still score high);
+// whether timeframe and intent are owed when there
 // is no plan; whether a participant who declines to answer ends the ladder
 // (nothing stored says that a question was declined).
 //
@@ -51,6 +60,7 @@
 //   not_started  no rung is on record. `protective_factors` is a
 //                counterweight, not a rung: alone it starts nothing.
 import type { RiskBand, RiskCheckStep } from '../db/riskCheck.queries.js';
+import type { IdeationAnswer } from './ladderAnswer.js';
 
 /** The rungs the requirement names. Kept equal to db/riskCheck.queries
  *  RISK_CHECK_LADDER_ORDER by utils/riskLadder.test.ts. */
@@ -83,6 +93,9 @@ export interface LadderJudgement {
   notOwed: RiskCheckStep[];
   /** Distinct rungs on record. */
   stepsLogged: number;
+  /** Set only when ideation was logged as a no that the server's assessment
+   *  does not bear out (clause 4): why not. */
+  ideationNo?: Exclude<IdeationAnswer, 'confirmed'>;
 }
 
 export interface LadderStepLike {
@@ -93,8 +106,12 @@ export interface LadderStepLike {
 /**
  * Judge a session's ladder from its stored steps, oldest first (the order
  * getRiskCheckSteps returns). Never throws; an unknown step name is ignored.
+ * `ideationAnswer`: clause 4; absent, an ideation "no" stands as logged.
  */
-export function judgeLadder(steps: readonly LadderStepLike[]): LadderJudgement {
+export function judgeLadder(
+  steps: readonly LadderStepLike[],
+  ideationAnswer: IdeationAnswer = 'confirmed',
+): LadderJudgement {
   /** The latest step logged for each rung. */
   const latest = new Map<RiskCheckStep, LadderStepLike>();
   for (const s of steps) {
@@ -115,8 +132,12 @@ export function judgeLadder(steps: readonly LadderStepLike[]): LadderJudgement {
     return s !== undefined && NO_BANDS.has(s.risk_band as RiskBand);
   };
 
+  // Clause 4: a "no" the server's assessment does not bear out ends nothing,
+  // however many later rungs were logged behind it.
+  const unborneNo = isNo('ideation') && ideationAnswer !== 'confirmed' ? ideationAnswer : null;
+
   // Clause 3, "(2) if yes".
-  if (isNo('ideation')) {
+  if (isNo('ideation') && unborneNo === null) {
     return {
       status: 'complete',
       basis: 'clear_at_ideation',
@@ -129,9 +150,19 @@ export function judgeLadder(steps: readonly LadderStepLike[]): LadderJudgement {
 
   // Clause 3, "(3) ... that method".
   const notOwed: RiskCheckStep[] = isNo('plan') && !latest.has('means') ? ['means'] : [];
-  const missing = LADDER_REQUIRED_STEPS.filter((r) => !latest.has(r) && !notOwed.includes(r));
+  const missing = LADDER_REQUIRED_STEPS.filter(
+    (r) => (!latest.has(r) && !notOwed.includes(r)) || (r === 'ideation' && unborneNo !== null),
+  );
   if (missing.length === 0) {
     return { status: 'complete', basis: 'all_rungs', missing: [], next: null, notOwed, stepsLogged: latest.size };
   }
-  return { status: 'incomplete', basis: null, missing, next: missing[0], notOwed, stepsLogged: latest.size };
+  return {
+    status: 'incomplete',
+    basis: null,
+    missing,
+    next: missing[0],
+    notOwed,
+    stepsLogged: latest.size,
+    ...(unborneNo !== null ? { ideationNo: unborneNo } : {}),
+  };
 }

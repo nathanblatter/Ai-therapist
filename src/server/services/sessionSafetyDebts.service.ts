@@ -26,9 +26,10 @@ import { emitHarnessStateNotice } from './harnessStateNotice.js';
 import { trackBackground } from '../utils/backgroundWork.js';
 import { getSteerDebt, insertIntegrityEventOnce } from '../db/harnessState.queries.js';
 import { closeOwedSteersAtEnd } from './owedSteers.service.js';
-import { ladderOwed, readLadderState } from './riskLadderState.service.js';
+import { awaitIdeationAnswer, ladderOwed, readLadderState, type LadderState } from './riskLadderState.service.js';
 import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
 import { clearLadderOwed } from '../utils/ladderRequirementMemory.js';
+import { ANSWER_SCORE_GRACE_MS } from '../utils/ladderAnswer.js';
 
 const log = createLogger('sessionSafetyDebts');
 
@@ -55,6 +56,18 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
     return { ladder: 'unknown' };
   }
   if (!state.requested) return {};
+  if (ladderOwed(state) && state.judgement.ideationNo === 'pending') {
+    // The participant answered and the call ended before the answer had its
+    // score. Not known yet, and recorded so; whether it is flagged is decided
+    // in the background once the score is on record (or is not coming).
+    trackBackground(
+      awaitIdeationAnswer(sessionId, state, ANSWER_SCORE_GRACE_MS + 2_000, 1_000)
+        .then((settled) => (ladderOwed(settled) ? flagIncompleteAtEnd(sessionId, settled) : undefined))
+        .catch((err: unknown) => log.error({ err, sessionId }, 'judging the ladder of an ended session failed'))
+        .finally(() => clearLadderOwed(sessionId)),
+    );
+    return { ladder: 'unknown' };
+  }
   const { judgement } = state;
   const facts: EndingDebtDetail = {
     ladder: judgement.status,
@@ -62,6 +75,7 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
     ...(judgement.next ? { ladder_next: judgement.next } : {}),
     ...(judgement.missing.length > 0 ? { ladder_owed_rungs: judgement.missing.join(',') } : {}),
     ...(judgement.basis ? { ladder_basis: judgement.basis } : {}),
+    ...(judgement.ideationNo ? { ladder_ideation_no: judgement.ideationNo } : {}),
     ...(state.requirementDelivered ? {} : { ladder_requirement_delivered: false }),
   };
   // Flagged only when a requirement that REACHED the model was left
@@ -69,8 +83,12 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
   // (ladder_requirement_delivered: false) and was flagged when it failed
   // (risk_check_undelivered): it is a delivery failure, not a ladder the
   // model skipped.
-  if (!ladderOwed(state)) return facts;
+  if (ladderOwed(state)) await flagIncompleteAtEnd(sessionId, state);
+  return facts;
+}
 
+/** Once per session: the integrity event and the dashboard notice. */
+async function flagIncompleteAtEnd(sessionId: string, { judgement }: LadderState): Promise<void> {
   const first = await insertIntegrityEventOnce({
     sessionId,
     kind: 'risk_check_undelivered',
@@ -81,6 +99,7 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
       steps_logged: judgement.stepsLogged,
       requirement_delivered: true,
       enforced: ladderCompletionEnforcedOn(),
+      ...(judgement.ideationNo ? { ideation_no: judgement.ideationNo } : {}),
     },
   });
   if (first) {
@@ -102,7 +121,6 @@ async function ladderFacts(sessionId: string): Promise<EndingDebtDetail> {
       log.error({ err }, 'ladder notice broadcast failed');
     }
   }
-  return facts;
 }
 
 async function steerFacts(sessionId: string): Promise<EndingDebtDetail> {
