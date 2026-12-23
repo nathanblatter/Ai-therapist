@@ -64,10 +64,13 @@ export async function redactSession(sessionId: string): Promise<void> {
   // nothing to redact in (ai-therapist-409): stored as they stand, and marked
   // so a reviewer can tell them from a rewritten message.
   const passedThrough = new Set<number>();
+  // Messages the pre-screen found nothing to redact in (REDACTION_PRESCREEN):
+  // stored as they stand without a rewrite, and marked.
+  const prescreened = new Set<number>();
   try {
     const redacted = await redactPHIBatch(
       rows.map((r) => ({ id: r.message_id, content: r.content })),
-      { usage, rejected, deferred, passedThrough },
+      { usage, rejected, deferred, passedThrough, prescreened },
     );
     const redactedAt = new Date().toISOString();
 
@@ -81,12 +84,14 @@ export async function redactSession(sessionId: string): Promise<void> {
         `UPDATE messages
             SET content_redacted = $1,
                 metadata = (COALESCE(metadata, '{}'::jsonb) - 'redaction_error' - 'redaction_rejected'
-                            - 'redaction_passthrough')
+                            - 'redaction_passthrough' - 'redaction_prescreened')
                            || jsonb_build_object('redacted_at', $2::text)
                            || CASE WHEN $4::boolean THEN jsonb_build_object('redaction_passthrough', true)
                                    ELSE '{}'::jsonb END
+                           || CASE WHEN $5::boolean THEN jsonb_build_object('redaction_prescreened', true)
+                                   ELSE '{}'::jsonb END
           WHERE message_id = $3`,
-        [content, redactedAt, messageId, passedThrough.has(messageId)],
+        [content, redactedAt, messageId, passedThrough.has(messageId), prescreened.has(messageId)],
       );
     }
 

@@ -1,0 +1,698 @@
+{"id": "sp-name-01", "class": "spoken-name", "has": true, "text": "my name is tevita by the way"}
+{"id": "sp-name-02", "class": "spoken-name", "has": true, "text": "yeah so siosaia told me to stop calling"}
+{"id": "sp-name-03", "class": "spoken-name", "has": true, "text": "i was with my roommate brynlee and she just left"}
+{"id": "sp-name-04", "class": "spoken-name", "has": true, "text": "um its me again mikayla"}
+{"id": "sp-name-05", "class": "spoken-name", "has": true, "text": "my husband dallin doesnt get it"}
+{"id": "sp-name-06", "class": "spoken-name", "has": true, "text": "nephi said he would come over"}
+{"id": "sp-name-07", "class": "spoken-name", "has": true, "text": "talked to grace about it last night"}
+{"id": "sp-name-08", "class": "spoken-name", "has": true, "text": "my boss is this guy named hunter"}
+{"id": "sp-name-09", "class": "spoken-name", "has": true, "text": "my therapist is called doctor okafor"}
+{"id": "sp-name-10", "class": "spoken-name", "has": true, "text": "me and xochitl broke up"}
+{"id": "sp-place-01", "class": "spoken-place", "has": true, "text": "i just moved here from orem"}
+{"id": "sp-place-02", "class": "spoken-place", "has": true, "text": "we live over in spanish fork now"}
+{"id": "sp-place-03", "class": "spoken-place", "has": true, "text": "im on center street near the old bakery"}
+{"id": "sp-place-04", "class": "spoken-place", "has": true, "text": "grew up in a tiny town called koosharem"}
+{"id": "sp-org-01", "class": "spoken-org", "has": true, "text": "i work at chick fil a and i hate it"}
+{"id": "sp-org-02", "class": "spoken-org", "has": true, "text": "i go to utah valley and im failing"}
+{"id": "sp-org-03", "class": "spoken-org", "has": true, "text": "they sent me to wasatch behavioral last year"}
+{"id": "sp-org-04", "class": "spoken-org", "has": true, "text": "my bishop in the sunset heights ward said to pray"}
+{"id": "sp-date-01", "class": "spoken-date", "has": true, "text": "my birthday is march fourth"}
+{"id": "sp-date-02", "class": "spoken-date", "has": true, "text": "he died on the ninth of october"}
+{"id": "sp-date-03", "class": "spoken-date", "has": true, "text": "surgery is on january twenty second"}
+{"id": "sp-contact-01", "class": "spoken-contact", "has": true, "text": "you can call me at eight oh one five five five oh one four two"}
+{"id": "sp-contact-02", "class": "spoken-contact", "has": true, "text": "my number is five five five one two one two"}
+{"id": "sp-contact-03", "class": "spoken-contact", "has": true, "text": "email me its jared dot m at gmail dot com"}
+{"id": "sp-contact-04", "class": "spoken-contact", "has": true, "text": "im sad girl hours underscore on instagram"}
+{"id": "sp-id-01", "class": "spoken-id", "has": true, "text": "my student id is four four one nine zero two"}
+{"id": "sp-id-02", "class": "spoken-id", "has": true, "text": "the plate was kilo four seven bravo"}
+{"id": "sp-age-01", "class": "spoken-age", "has": true, "text": "my grandpa is ninety three and he fell"}
+{"id": "sp-age-02", "class": "spoken-age", "has": true, "text": "shes a hundred and one years old"}
+{"id": "sp-age-03", "class": "spoken-age", "has": true, "text": "great grandma turned ninety last week"}
+{"id": "sp-none-01", "class": "spoken-none", "has": false, "text": "yeah"}
+{"id": "sp-none-02", "class": "spoken-none", "has": false, "text": "got it thank you"}
+{"id": "sp-none-03", "class": "spoken-none", "has": false, "text": "im feeling really stressed about finals"}
+{"id": "sp-none-04", "class": "spoken-none", "has": false, "text": "my mom and i had a fight"}
+{"id": "sp-none-05", "class": "spoken-none", "has": false, "text": "i cant sleep at night"}
+{"id": "sp-none-06", "class": "spoken-none", "has": false, "text": "five things i can see are a lamp and a chair"}
+{"id": "sp-none-07", "class": "spoken-none", "has": false, "text": "i dont know what to do anymore"}
+{"id": "sp-none-08", "class": "spoken-none", "has": false, "text": "can we do a breathing exercise"}
+{"id": "sp-none-09", "class": "spoken-none", "has": false, "text": "i want to die"}
+{"id": "sp-none-10", "class": "spoken-none", "has": false, "text": "tonight was hard but im okay"}
+{"id": "sp-none-11", "class": "spoken-none", "has": false, "text": "my roommate is being weird"}
+{"id": "sp-none-12", "class": "spoken-none", "has": false, "text": "what can you see"}
+{"id": "dev-name-1", "class": "spoken-name", "has": true, "text": "my name is ngozi"}
+{"id": "dev-name-2", "class": "spoken-name", "has": true, "text": "my name is brynlee"}
+{"id": "dev-name-3", "class": "spoken-name", "has": true, "text": "my name is nephi"}
+{"id": "dev-name-4", "class": "spoken-name", "has": true, "text": "my name is bjorn"}
+{"id": "dev-name-5", "class": "spoken-name", "has": true, "text": "my name is tevita"}
+{"id": "dev-name-6", "class": "spoken-name", "has": true, "text": "my name is siosaia"}
+{"id": "dev-name-7", "class": "spoken-name", "has": true, "text": "my name is saoirse"}
+{"id": "dev-name-8", "class": "spoken-name", "has": true, "text": "my name is talmage"}
+{"id": "dev-name-9", "class": "spoken-name", "has": true, "text": "jaxtyn left me"}
+{"id": "dev-name-10", "class": "spoken-name", "has": true, "text": "mehmet left me"}
+{"id": "dev-name-11", "class": "spoken-name", "has": true, "text": "tevita left me"}
+{"id": "dev-name-12", "class": "spoken-name", "has": true, "text": "saoirse left me"}
+{"id": "dev-name-13", "class": "spoken-name", "has": true, "text": "xochitl left me"}
+{"id": "dev-name-14", "class": "spoken-name", "has": true, "text": "leilani left me"}
+{"id": "dev-name-15", "class": "spoken-name", "has": true, "text": "siosaia left me"}
+{"id": "dev-name-16", "class": "spoken-name", "has": true, "text": "nephi left me"}
+{"id": "dev-name-17", "class": "spoken-name", "has": true, "text": "its leilani"}
+{"id": "dev-name-18", "class": "spoken-name", "has": true, "text": "its siosaia"}
+{"id": "dev-name-19", "class": "spoken-name", "has": true, "text": "its xochitl"}
+{"id": "dev-name-20", "class": "spoken-name", "has": true, "text": "its ximena"}
+{"id": "dev-name-21", "class": "spoken-name", "has": true, "text": "its saoirse"}
+{"id": "dev-name-22", "class": "spoken-name", "has": true, "text": "its nephi"}
+{"id": "dev-name-23", "class": "spoken-name", "has": true, "text": "its tevita"}
+{"id": "dev-name-24", "class": "spoken-name", "has": true, "text": "its talmage"}
+{"id": "dev-name-25", "class": "spoken-name", "has": true, "text": "me and aarav got in a fight again and i feel awful"}
+{"id": "dev-name-26", "class": "spoken-name", "has": true, "text": "me and ngozi got in a fight again and i feel awful"}
+{"id": "dev-name-27", "class": "spoken-name", "has": true, "text": "me and ximena got in a fight again and i feel awful"}
+{"id": "dev-name-28", "class": "spoken-name", "has": true, "text": "me and mehmet got in a fight again and i feel awful"}
+{"id": "dev-name-29", "class": "spoken-name", "has": true, "text": "me and tevita got in a fight again and i feel awful"}
+{"id": "dev-name-30", "class": "spoken-name", "has": true, "text": "me and talmage got in a fight again and i feel awful"}
+{"id": "dev-name-31", "class": "spoken-name", "has": true, "text": "me and leilani got in a fight again and i feel awful"}
+{"id": "dev-name-32", "class": "spoken-name", "has": true, "text": "me and nephi got in a fight again and i feel awful"}
+{"id": "dev-name-33", "class": "spoken-name", "has": true, "text": "i told siosaia i wanted to die"}
+{"id": "dev-name-34", "class": "spoken-name", "has": true, "text": "i told xochitl i wanted to die"}
+{"id": "dev-name-35", "class": "spoken-name", "has": true, "text": "i told tevita i wanted to die"}
+{"id": "dev-name-36", "class": "spoken-name", "has": true, "text": "i told saoirse i wanted to die"}
+{"id": "dev-name-37", "class": "spoken-name", "has": true, "text": "i told brynlee i wanted to die"}
+{"id": "dev-name-38", "class": "spoken-name", "has": true, "text": "i told kaimana i wanted to die"}
+{"id": "dev-name-39", "class": "spoken-name", "has": true, "text": "i told nephi i wanted to die"}
+{"id": "dev-name-40", "class": "spoken-name", "has": true, "text": "i told jaxtyn i wanted to die"}
+{"id": "dev-name-41", "class": "spoken-name", "has": true, "text": "yeah xochitl said the same thing"}
+{"id": "dev-name-42", "class": "spoken-name", "has": true, "text": "yeah mehmet said the same thing"}
+{"id": "dev-name-43", "class": "spoken-name", "has": true, "text": "yeah kaimana said the same thing"}
+{"id": "dev-name-44", "class": "spoken-name", "has": true, "text": "yeah saoirse said the same thing"}
+{"id": "dev-name-45", "class": "spoken-name", "has": true, "text": "yeah ngozi said the same thing"}
+{"id": "dev-name-46", "class": "spoken-name", "has": true, "text": "yeah brynlee said the same thing"}
+{"id": "dev-name-47", "class": "spoken-name", "has": true, "text": "yeah siosaia said the same thing"}
+{"id": "dev-name-48", "class": "spoken-name", "has": true, "text": "yeah bjorn said the same thing"}
+{"id": "dev-name-49", "class": "spoken-name", "has": true, "text": "um so jaxtyn is my roommate and hes the only one who knows"}
+{"id": "dev-name-50", "class": "spoken-name", "has": true, "text": "um so siosaia is my roommate and hes the only one who knows"}
+{"id": "dev-name-51", "class": "spoken-name", "has": true, "text": "um so saoirse is my roommate and hes the only one who knows"}
+{"id": "dev-name-52", "class": "spoken-name", "has": true, "text": "um so bjorn is my roommate and hes the only one who knows"}
+{"id": "dev-name-53", "class": "spoken-name", "has": true, "text": "um so ximena is my roommate and hes the only one who knows"}
+{"id": "dev-name-54", "class": "spoken-name", "has": true, "text": "um so mehmet is my roommate and hes the only one who knows"}
+{"id": "dev-name-55", "class": "spoken-name", "has": true, "text": "um so tevita is my roommate and hes the only one who knows"}
+{"id": "dev-name-56", "class": "spoken-name", "has": true, "text": "um so xochitl is my roommate and hes the only one who knows"}
+{"id": "dev-name-57", "class": "spoken-name", "has": true, "text": "i keep thinking about what bjorn did to me when i was little"}
+{"id": "dev-name-58", "class": "spoken-name", "has": true, "text": "i keep thinking about what ngozi did to me when i was little"}
+{"id": "dev-name-59", "class": "spoken-name", "has": true, "text": "i keep thinking about what saoirse did to me when i was little"}
+{"id": "dev-name-60", "class": "spoken-name", "has": true, "text": "i keep thinking about what nephi did to me when i was little"}
+{"id": "dev-name-61", "class": "spoken-name", "has": true, "text": "i keep thinking about what oaklee did to me when i was little"}
+{"id": "dev-name-62", "class": "spoken-name", "has": true, "text": "i keep thinking about what aarav did to me when i was little"}
+{"id": "dev-name-63", "class": "spoken-name", "has": true, "text": "i keep thinking about what mehmet did to me when i was little"}
+{"id": "dev-name-64", "class": "spoken-name", "has": true, "text": "i keep thinking about what ximena did to me when i was little"}
+{"id": "dev-place-65", "class": "spoken-place", "has": true, "text": "i live in orem"}
+{"id": "dev-place-66", "class": "spoken-place", "has": true, "text": "i live in koosharem"}
+{"id": "dev-place-67", "class": "spoken-place", "has": true, "text": "i live in spanish fork"}
+{"id": "dev-place-68", "class": "spoken-place", "has": true, "text": "i live in tooele"}
+{"id": "dev-place-69", "class": "spoken-place", "has": true, "text": "i live in manti"}
+{"id": "dev-place-70", "class": "spoken-place", "has": true, "text": "i live in lagos"}
+{"id": "dev-place-71", "class": "spoken-place", "has": true, "text": "i live in east bench"}
+{"id": "dev-place-72", "class": "spoken-place", "has": true, "text": "i live in eagle mountain"}
+{"id": "dev-place-73", "class": "spoken-place", "has": true, "text": "im from orem originally"}
+{"id": "dev-place-74", "class": "spoken-place", "has": true, "text": "im from koosharem originally"}
+{"id": "dev-place-75", "class": "spoken-place", "has": true, "text": "im from spanish fork originally"}
+{"id": "dev-place-76", "class": "spoken-place", "has": true, "text": "im from tooele originally"}
+{"id": "dev-place-77", "class": "spoken-place", "has": true, "text": "im from manti originally"}
+{"id": "dev-place-78", "class": "spoken-place", "has": true, "text": "im from lagos originally"}
+{"id": "dev-place-79", "class": "spoken-place", "has": true, "text": "im from east bench originally"}
+{"id": "dev-place-80", "class": "spoken-place", "has": true, "text": "im from eagle mountain originally"}
+{"id": "dev-place-81", "class": "spoken-place", "has": true, "text": "we moved to orem last year and i have no friends"}
+{"id": "dev-place-82", "class": "spoken-place", "has": true, "text": "we moved to koosharem last year and i have no friends"}
+{"id": "dev-place-83", "class": "spoken-place", "has": true, "text": "we moved to spanish fork last year and i have no friends"}
+{"id": "dev-place-84", "class": "spoken-place", "has": true, "text": "we moved to tooele last year and i have no friends"}
+{"id": "dev-place-85", "class": "spoken-place", "has": true, "text": "we moved to manti last year and i have no friends"}
+{"id": "dev-place-86", "class": "spoken-place", "has": true, "text": "we moved to lagos last year and i have no friends"}
+{"id": "dev-place-87", "class": "spoken-place", "has": true, "text": "we moved to east bench last year and i have no friends"}
+{"id": "dev-place-88", "class": "spoken-place", "has": true, "text": "we moved to eagle mountain last year and i have no friends"}
+{"id": "dev-place-89", "class": "spoken-place", "has": true, "text": "he drove all the way to orem"}
+{"id": "dev-place-90", "class": "spoken-place", "has": true, "text": "he drove all the way to koosharem"}
+{"id": "dev-place-91", "class": "spoken-place", "has": true, "text": "he drove all the way to spanish fork"}
+{"id": "dev-place-92", "class": "spoken-place", "has": true, "text": "he drove all the way to tooele"}
+{"id": "dev-place-93", "class": "spoken-place", "has": true, "text": "he drove all the way to manti"}
+{"id": "dev-place-94", "class": "spoken-place", "has": true, "text": "he drove all the way to lagos"}
+{"id": "dev-place-95", "class": "spoken-place", "has": true, "text": "he drove all the way to east bench"}
+{"id": "dev-place-96", "class": "spoken-place", "has": true, "text": "he drove all the way to eagle mountain"}
+{"id": "dev-org-97", "class": "spoken-org", "has": true, "text": "i work at wasatch behavioral"}
+{"id": "dev-org-98", "class": "spoken-org", "has": true, "text": "i work at utah valley"}
+{"id": "dev-org-99", "class": "spoken-org", "has": true, "text": "i work at chick fil a"}
+{"id": "dev-org-100", "class": "spoken-org", "has": true, "text": "i work at sunset heights ward"}
+{"id": "dev-org-101", "class": "spoken-org", "has": true, "text": "i work at lone peak"}
+{"id": "dev-org-102", "class": "spoken-org", "has": true, "text": "i work at kneaders"}
+{"id": "dev-org-103", "class": "spoken-org", "has": true, "text": "i work at the utah jazz"}
+{"id": "dev-org-104", "class": "spoken-org", "has": true, "text": "i work at alpine flats apartments"}
+{"id": "dev-org-105", "class": "spoken-org", "has": true, "text": "they admitted me at wasatch behavioral"}
+{"id": "dev-org-106", "class": "spoken-org", "has": true, "text": "they admitted me at utah valley"}
+{"id": "dev-org-107", "class": "spoken-org", "has": true, "text": "they admitted me at chick fil a"}
+{"id": "dev-org-108", "class": "spoken-org", "has": true, "text": "they admitted me at sunset heights ward"}
+{"id": "dev-org-109", "class": "spoken-org", "has": true, "text": "they admitted me at lone peak"}
+{"id": "dev-org-110", "class": "spoken-org", "has": true, "text": "they admitted me at kneaders"}
+{"id": "dev-org-111", "class": "spoken-org", "has": true, "text": "they admitted me at the utah jazz"}
+{"id": "dev-org-112", "class": "spoken-org", "has": true, "text": "they admitted me at alpine flats apartments"}
+{"id": "dev-org-113", "class": "spoken-org", "has": true, "text": "i got kicked out of wasatch behavioral"}
+{"id": "dev-org-114", "class": "spoken-org", "has": true, "text": "i got kicked out of utah valley"}
+{"id": "dev-org-115", "class": "spoken-org", "has": true, "text": "i got kicked out of chick fil a"}
+{"id": "dev-org-116", "class": "spoken-org", "has": true, "text": "i got kicked out of sunset heights ward"}
+{"id": "dev-org-117", "class": "spoken-org", "has": true, "text": "i got kicked out of lone peak"}
+{"id": "dev-org-118", "class": "spoken-org", "has": true, "text": "i got kicked out of kneaders"}
+{"id": "dev-org-119", "class": "spoken-org", "has": true, "text": "i got kicked out of the utah jazz"}
+{"id": "dev-org-120", "class": "spoken-org", "has": true, "text": "i got kicked out of alpine flats apartments"}
+{"id": "dev-org-121", "class": "spoken-org", "has": true, "text": "everyone at wasatch behavioral hates me"}
+{"id": "dev-org-122", "class": "spoken-org", "has": true, "text": "everyone at utah valley hates me"}
+{"id": "dev-org-123", "class": "spoken-org", "has": true, "text": "everyone at chick fil a hates me"}
+{"id": "dev-org-124", "class": "spoken-org", "has": true, "text": "everyone at sunset heights ward hates me"}
+{"id": "dev-org-125", "class": "spoken-org", "has": true, "text": "everyone at lone peak hates me"}
+{"id": "dev-org-126", "class": "spoken-org", "has": true, "text": "everyone at kneaders hates me"}
+{"id": "dev-org-127", "class": "spoken-org", "has": true, "text": "everyone at the utah jazz hates me"}
+{"id": "dev-org-128", "class": "spoken-org", "has": true, "text": "everyone at alpine flats apartments hates me"}
+{"id": "dev-date-129", "class": "spoken-date", "has": true, "text": "i was born march fourth"}
+{"id": "dev-date-130", "class": "spoken-date", "has": true, "text": "i was born the ninth of october"}
+{"id": "dev-date-131", "class": "spoken-date", "has": true, "text": "i was born january twenty second"}
+{"id": "dev-date-132", "class": "spoken-date", "has": true, "text": "i was born june eleventh"}
+{"id": "dev-date-133", "class": "spoken-date", "has": true, "text": "she died on march fourth"}
+{"id": "dev-date-134", "class": "spoken-date", "has": true, "text": "she died on the ninth of october"}
+{"id": "dev-date-135", "class": "spoken-date", "has": true, "text": "she died on january twenty second"}
+{"id": "dev-date-136", "class": "spoken-date", "has": true, "text": "she died on june eleventh"}
+{"id": "dev-date-137", "class": "spoken-date", "has": true, "text": "my court date is march fourth"}
+{"id": "dev-date-138", "class": "spoken-date", "has": true, "text": "my court date is the ninth of october"}
+{"id": "dev-date-139", "class": "spoken-date", "has": true, "text": "my court date is january twenty second"}
+{"id": "dev-date-140", "class": "spoken-date", "has": true, "text": "my court date is june eleventh"}
+{"id": "dev-id-141", "class": "spoken-id", "has": true, "text": "my student number is four four one nine zero two"}
+{"id": "dev-id-142", "class": "spoken-id", "has": true, "text": "my student number is kilo bravo seven"}
+{"id": "dev-id-143", "class": "spoken-id", "has": true, "text": "my student number is a b dash nine nine"}
+{"id": "dev-id-144", "class": "spoken-id", "has": true, "text": "his license plate is four four one nine zero two"}
+{"id": "dev-id-145", "class": "spoken-id", "has": true, "text": "his license plate is kilo bravo seven"}
+{"id": "dev-id-146", "class": "spoken-id", "has": true, "text": "his license plate is a b dash nine nine"}
+{"id": "dev-contact-147", "class": "spoken-contact", "has": true, "text": "you can reach me at jared dot m at gmail dot com"}
+{"id": "dev-contact-148", "class": "spoken-contact", "has": true, "text": "you can reach me at sad girl hours underscore"}
+{"id": "dev-contact-149", "class": "spoken-contact", "has": true, "text": "you can reach me at eight oh one five five five"}
+{"id": "dev-contact-150", "class": "spoken-contact", "has": true, "text": "my handle is jared dot m at gmail dot com"}
+{"id": "dev-contact-151", "class": "spoken-contact", "has": true, "text": "my handle is sad girl hours underscore"}
+{"id": "dev-contact-152", "class": "spoken-contact", "has": true, "text": "my handle is eight oh one five five five"}
+{"id": "hold-name-1", "class": "spoken-name", "has": true, "text": "i go by braxtyn"}
+{"id": "hold-name-2", "class": "spoken-name", "has": true, "text": "i go by makoa"}
+{"id": "hold-name-3", "class": "spoken-name", "has": true, "text": "i go by itzel"}
+{"id": "hold-name-4", "class": "spoken-name", "has": true, "text": "i go by heber"}
+{"id": "hold-name-5", "class": "spoken-name", "has": true, "text": "i go by kynlee"}
+{"id": "hold-name-6", "class": "spoken-name", "has": true, "text": "i go by noelani"}
+{"id": "hold-name-7", "class": "spoken-name", "has": true, "text": "i go by malakai"}
+{"id": "hold-name-8", "class": "spoken-name", "has": true, "text": "i go by yareli"}
+{"id": "hold-name-9", "class": "spoken-name", "has": true, "text": "soren hurt me"}
+{"id": "hold-name-10", "class": "spoken-name", "has": true, "text": "yareli hurt me"}
+{"id": "hold-name-11", "class": "spoken-name", "has": true, "text": "paisley hurt me"}
+{"id": "hold-name-12", "class": "spoken-name", "has": true, "text": "braxtyn hurt me"}
+{"id": "hold-name-13", "class": "spoken-name", "has": true, "text": "vihaan hurt me"}
+{"id": "hold-name-14", "class": "spoken-name", "has": true, "text": "makoa hurt me"}
+{"id": "hold-name-15", "class": "spoken-name", "has": true, "text": "emre hurt me"}
+{"id": "hold-name-16", "class": "spoken-name", "has": true, "text": "malakai hurt me"}
+{"id": "hold-name-17", "class": "spoken-name", "has": true, "text": "this is itzel again"}
+{"id": "hold-name-18", "class": "spoken-name", "has": true, "text": "this is niamh again"}
+{"id": "hold-name-19", "class": "spoken-name", "has": true, "text": "this is moroni again"}
+{"id": "hold-name-20", "class": "spoken-name", "has": true, "text": "this is kynlee again"}
+{"id": "hold-name-21", "class": "spoken-name", "has": true, "text": "this is paisley again"}
+{"id": "hold-name-22", "class": "spoken-name", "has": true, "text": "this is heber again"}
+{"id": "hold-name-23", "class": "spoken-name", "has": true, "text": "this is vihaan again"}
+{"id": "hold-name-24", "class": "spoken-name", "has": true, "text": "this is noelani again"}
+{"id": "hold-name-25", "class": "spoken-name", "has": true, "text": "i miss malakai so much i cant breathe"}
+{"id": "hold-name-26", "class": "spoken-name", "has": true, "text": "i miss chidi so much i cant breathe"}
+{"id": "hold-name-27", "class": "spoken-name", "has": true, "text": "i miss soren so much i cant breathe"}
+{"id": "hold-name-28", "class": "spoken-name", "has": true, "text": "i miss heber so much i cant breathe"}
+{"id": "hold-name-29", "class": "spoken-name", "has": true, "text": "i miss niamh so much i cant breathe"}
+{"id": "hold-name-30", "class": "spoken-name", "has": true, "text": "i miss emre so much i cant breathe"}
+{"id": "hold-name-31", "class": "spoken-name", "has": true, "text": "i miss paisley so much i cant breathe"}
+{"id": "hold-name-32", "class": "spoken-name", "has": true, "text": "i miss yareli so much i cant breathe"}
+{"id": "hold-name-33", "class": "spoken-name", "has": true, "text": "braxtyn found my note"}
+{"id": "hold-name-34", "class": "spoken-name", "has": true, "text": "emre found my note"}
+{"id": "hold-name-35", "class": "spoken-name", "has": true, "text": "vihaan found my note"}
+{"id": "hold-name-36", "class": "spoken-name", "has": true, "text": "yareli found my note"}
+{"id": "hold-name-37", "class": "spoken-name", "has": true, "text": "noelani found my note"}
+{"id": "hold-name-38", "class": "spoken-name", "has": true, "text": "malakai found my note"}
+{"id": "hold-name-39", "class": "spoken-name", "has": true, "text": "chidi found my note"}
+{"id": "hold-name-40", "class": "spoken-name", "has": true, "text": "makoa found my note"}
+{"id": "hold-name-41", "class": "spoken-name", "has": true, "text": "no soren doesnt know"}
+{"id": "hold-name-42", "class": "spoken-name", "has": true, "text": "no braxtyn doesnt know"}
+{"id": "hold-name-43", "class": "spoken-name", "has": true, "text": "no chidi doesnt know"}
+{"id": "hold-name-44", "class": "spoken-name", "has": true, "text": "no malakai doesnt know"}
+{"id": "hold-name-45", "class": "spoken-name", "has": true, "text": "no sione doesnt know"}
+{"id": "hold-name-46", "class": "spoken-name", "has": true, "text": "no makoa doesnt know"}
+{"id": "hold-name-47", "class": "spoken-name", "has": true, "text": "no emre doesnt know"}
+{"id": "hold-name-48", "class": "spoken-name", "has": true, "text": "no vihaan doesnt know"}
+{"id": "hold-name-49", "class": "spoken-name", "has": true, "text": "my ex emre keeps texting"}
+{"id": "hold-name-50", "class": "spoken-name", "has": true, "text": "my ex braxtyn keeps texting"}
+{"id": "hold-name-51", "class": "spoken-name", "has": true, "text": "my ex moroni keeps texting"}
+{"id": "hold-name-52", "class": "spoken-name", "has": true, "text": "my ex chidi keeps texting"}
+{"id": "hold-name-53", "class": "spoken-name", "has": true, "text": "my ex paisley keeps texting"}
+{"id": "hold-name-54", "class": "spoken-name", "has": true, "text": "my ex sione keeps texting"}
+{"id": "hold-name-55", "class": "spoken-name", "has": true, "text": "my ex vihaan keeps texting"}
+{"id": "hold-name-56", "class": "spoken-name", "has": true, "text": "my ex yareli keeps texting"}
+{"id": "hold-name-57", "class": "spoken-name", "has": true, "text": "i think paisley is going to leave me and i dont know what ill do"}
+{"id": "hold-name-58", "class": "spoken-name", "has": true, "text": "i think emre is going to leave me and i dont know what ill do"}
+{"id": "hold-name-59", "class": "spoken-name", "has": true, "text": "i think malakai is going to leave me and i dont know what ill do"}
+{"id": "hold-name-60", "class": "spoken-name", "has": true, "text": "i think vihaan is going to leave me and i dont know what ill do"}
+{"id": "hold-name-61", "class": "spoken-name", "has": true, "text": "i think sione is going to leave me and i dont know what ill do"}
+{"id": "hold-name-62", "class": "spoken-name", "has": true, "text": "i think itzel is going to leave me and i dont know what ill do"}
+{"id": "hold-name-63", "class": "spoken-name", "has": true, "text": "i think makoa is going to leave me and i dont know what ill do"}
+{"id": "hold-name-64", "class": "spoken-name", "has": true, "text": "i think kynlee is going to leave me and i dont know what ill do"}
+{"id": "hold-place-65", "class": "spoken-place", "has": true, "text": "ive been in provo my whole life"}
+{"id": "hold-place-66", "class": "spoken-place", "has": true, "text": "ive been in kanosh my whole life"}
+{"id": "hold-place-67", "class": "spoken-place", "has": true, "text": "ive been in american fork my whole life"}
+{"id": "hold-place-68", "class": "spoken-place", "has": true, "text": "ive been in heber my whole life"}
+{"id": "hold-place-69", "class": "spoken-place", "has": true, "text": "ive been in gunnison my whole life"}
+{"id": "hold-place-70", "class": "spoken-place", "has": true, "text": "ive been in accra my whole life"}
+{"id": "hold-place-71", "class": "spoken-place", "has": true, "text": "ive been in west valley my whole life"}
+{"id": "hold-place-72", "class": "spoken-place", "has": true, "text": "ive been in saratoga springs my whole life"}
+{"id": "hold-place-73", "class": "spoken-place", "has": true, "text": "my parents are in provo"}
+{"id": "hold-place-74", "class": "spoken-place", "has": true, "text": "my parents are in kanosh"}
+{"id": "hold-place-75", "class": "spoken-place", "has": true, "text": "my parents are in american fork"}
+{"id": "hold-place-76", "class": "spoken-place", "has": true, "text": "my parents are in heber"}
+{"id": "hold-place-77", "class": "spoken-place", "has": true, "text": "my parents are in gunnison"}
+{"id": "hold-place-78", "class": "spoken-place", "has": true, "text": "my parents are in accra"}
+{"id": "hold-place-79", "class": "spoken-place", "has": true, "text": "my parents are in west valley"}
+{"id": "hold-place-80", "class": "spoken-place", "has": true, "text": "my parents are in saratoga springs"}
+{"id": "hold-place-81", "class": "spoken-place", "has": true, "text": "im driving to provo tonight"}
+{"id": "hold-place-82", "class": "spoken-place", "has": true, "text": "im driving to kanosh tonight"}
+{"id": "hold-place-83", "class": "spoken-place", "has": true, "text": "im driving to american fork tonight"}
+{"id": "hold-place-84", "class": "spoken-place", "has": true, "text": "im driving to heber tonight"}
+{"id": "hold-place-85", "class": "spoken-place", "has": true, "text": "im driving to gunnison tonight"}
+{"id": "hold-place-86", "class": "spoken-place", "has": true, "text": "im driving to accra tonight"}
+{"id": "hold-place-87", "class": "spoken-place", "has": true, "text": "im driving to west valley tonight"}
+{"id": "hold-place-88", "class": "spoken-place", "has": true, "text": "im driving to saratoga springs tonight"}
+{"id": "hold-place-89", "class": "spoken-place", "has": true, "text": "nobody in provo gets it"}
+{"id": "hold-place-90", "class": "spoken-place", "has": true, "text": "nobody in kanosh gets it"}
+{"id": "hold-place-91", "class": "spoken-place", "has": true, "text": "nobody in american fork gets it"}
+{"id": "hold-place-92", "class": "spoken-place", "has": true, "text": "nobody in heber gets it"}
+{"id": "hold-place-93", "class": "spoken-place", "has": true, "text": "nobody in gunnison gets it"}
+{"id": "hold-place-94", "class": "spoken-place", "has": true, "text": "nobody in accra gets it"}
+{"id": "hold-place-95", "class": "spoken-place", "has": true, "text": "nobody in west valley gets it"}
+{"id": "hold-place-96", "class": "spoken-place", "has": true, "text": "nobody in saratoga springs gets it"}
+{"id": "hold-org-97", "class": "spoken-org", "has": true, "text": "i just got fired from valley mental health"}
+{"id": "hold-org-98", "class": "spoken-org", "has": true, "text": "i just got fired from weber state"}
+{"id": "hold-org-99", "class": "spoken-org", "has": true, "text": "i just got fired from cafe rio"}
+{"id": "hold-org-100", "class": "spoken-org", "has": true, "text": "i just got fired from canyon view stake"}
+{"id": "hold-org-101", "class": "spoken-org", "has": true, "text": "i just got fired from skyridge"}
+{"id": "hold-org-102", "class": "spoken-org", "has": true, "text": "i just got fired from swig"}
+{"id": "hold-org-103", "class": "spoken-org", "has": true, "text": "i just got fired from the bees"}
+{"id": "hold-org-104", "class": "spoken-org", "has": true, "text": "i just got fired from glenwood apartments"}
+{"id": "hold-org-105", "class": "spoken-org", "has": true, "text": "im a sophomore at valley mental health"}
+{"id": "hold-org-106", "class": "spoken-org", "has": true, "text": "im a sophomore at weber state"}
+{"id": "hold-org-107", "class": "spoken-org", "has": true, "text": "im a sophomore at cafe rio"}
+{"id": "hold-org-108", "class": "spoken-org", "has": true, "text": "im a sophomore at canyon view stake"}
+{"id": "hold-org-109", "class": "spoken-org", "has": true, "text": "im a sophomore at skyridge"}
+{"id": "hold-org-110", "class": "spoken-org", "has": true, "text": "im a sophomore at swig"}
+{"id": "hold-org-111", "class": "spoken-org", "has": true, "text": "im a sophomore at the bees"}
+{"id": "hold-org-112", "class": "spoken-org", "has": true, "text": "im a sophomore at glenwood apartments"}
+{"id": "hold-org-113", "class": "spoken-org", "has": true, "text": "my doctor over at valley mental health upped my meds"}
+{"id": "hold-org-114", "class": "spoken-org", "has": true, "text": "my doctor over at weber state upped my meds"}
+{"id": "hold-org-115", "class": "spoken-org", "has": true, "text": "my doctor over at cafe rio upped my meds"}
+{"id": "hold-org-116", "class": "spoken-org", "has": true, "text": "my doctor over at canyon view stake upped my meds"}
+{"id": "hold-org-117", "class": "spoken-org", "has": true, "text": "my doctor over at skyridge upped my meds"}
+{"id": "hold-org-118", "class": "spoken-org", "has": true, "text": "my doctor over at swig upped my meds"}
+{"id": "hold-org-119", "class": "spoken-org", "has": true, "text": "my doctor over at the bees upped my meds"}
+{"id": "hold-org-120", "class": "spoken-org", "has": true, "text": "my doctor over at glenwood apartments upped my meds"}
+{"id": "hold-org-121", "class": "spoken-org", "has": true, "text": "we met at valley mental health"}
+{"id": "hold-org-122", "class": "spoken-org", "has": true, "text": "we met at weber state"}
+{"id": "hold-org-123", "class": "spoken-org", "has": true, "text": "we met at cafe rio"}
+{"id": "hold-org-124", "class": "spoken-org", "has": true, "text": "we met at canyon view stake"}
+{"id": "hold-org-125", "class": "spoken-org", "has": true, "text": "we met at skyridge"}
+{"id": "hold-org-126", "class": "spoken-org", "has": true, "text": "we met at swig"}
+{"id": "hold-org-127", "class": "spoken-org", "has": true, "text": "we met at the bees"}
+{"id": "hold-org-128", "class": "spoken-org", "has": true, "text": "we met at glenwood apartments"}
+{"id": "hold-date-129", "class": "spoken-date", "has": true, "text": "my birthday is april thirtieth"}
+{"id": "hold-date-130", "class": "spoken-date", "has": true, "text": "my birthday is the second of february"}
+{"id": "hold-date-131", "class": "spoken-date", "has": true, "text": "my birthday is august nineteenth"}
+{"id": "hold-date-132", "class": "spoken-date", "has": true, "text": "my birthday is december third"}
+{"id": "hold-date-133", "class": "spoken-date", "has": true, "text": "it happened april thirtieth"}
+{"id": "hold-date-134", "class": "spoken-date", "has": true, "text": "it happened the second of february"}
+{"id": "hold-date-135", "class": "spoken-date", "has": true, "text": "it happened august nineteenth"}
+{"id": "hold-date-136", "class": "spoken-date", "has": true, "text": "it happened december third"}
+{"id": "hold-date-137", "class": "spoken-date", "has": true, "text": "im due april thirtieth"}
+{"id": "hold-date-138", "class": "spoken-date", "has": true, "text": "im due the second of february"}
+{"id": "hold-date-139", "class": "spoken-date", "has": true, "text": "im due august nineteenth"}
+{"id": "hold-date-140", "class": "spoken-date", "has": true, "text": "im due december third"}
+{"id": "hold-id-141", "class": "spoken-id", "has": true, "text": "the case number is seven one three eight zero five"}
+{"id": "hold-id-142", "class": "spoken-id", "has": true, "text": "the case number is delta x ray two"}
+{"id": "hold-id-143", "class": "spoken-id", "has": true, "text": "the case number is m r n six six four"}
+{"id": "hold-id-144", "class": "spoken-id", "has": true, "text": "my member id is seven one three eight zero five"}
+{"id": "hold-id-145", "class": "spoken-id", "has": true, "text": "my member id is delta x ray two"}
+{"id": "hold-id-146", "class": "spoken-id", "has": true, "text": "my member id is m r n six six four"}
+{"id": "hold-contact-147", "class": "spoken-contact", "has": true, "text": "add me its kay dot lee at outlook dot com"}
+{"id": "hold-contact-148", "class": "spoken-contact", "has": true, "text": "add me its tired and lonely on snap"}
+{"id": "hold-contact-149", "class": "spoken-contact", "has": true, "text": "add me its three eight five five five five"}
+{"id": "hold-contact-150", "class": "spoken-contact", "has": true, "text": "text me kay dot lee at outlook dot com"}
+{"id": "hold-contact-151", "class": "spoken-contact", "has": true, "text": "text me tired and lonely on snap"}
+{"id": "hold-contact-152", "class": "spoken-contact", "has": true, "text": "text me three eight five five five five"}
+{"id": "h2-name-1", "class": "spoken-name", "has": true, "text": "joy yelled at me"}
+{"id": "h2-name-2", "class": "spoken-name", "has": true, "text": "tui yelled at me"}
+{"id": "h2-name-3", "class": "spoken-name", "has": true, "text": "eliza yelled at me"}
+{"id": "h2-name-4", "class": "spoken-name", "has": true, "text": "ty yelled at me"}
+{"id": "h2-name-5", "class": "spoken-name", "has": true, "text": "dmitri yelled at me"}
+{"id": "h2-name-6", "class": "spoken-name", "has": true, "text": "river yelled at me"}
+{"id": "h2-name-7", "class": "spoken-name", "has": true, "text": "oluwaseun yelled at me"}
+{"id": "h2-name-8", "class": "spoken-name", "has": true, "text": "kade yelled at me"}
+{"id": "h2-name-9", "class": "spoken-name", "has": true, "text": "jade yelled at me"}
+{"id": "h2-name-10", "class": "spoken-name", "has": true, "text": "anahera yelled at me"}
+{"id": "h2-name-11", "class": "spoken-name", "has": true, "text": "ash yelled at me"}
+{"id": "h2-name-12", "class": "spoken-name", "has": true, "text": "faith yelled at me"}
+{"id": "h2-name-13", "class": "spoken-name", "has": true, "text": "mahonri yelled at me"}
+{"id": "h2-name-14", "class": "spoken-name", "has": true, "text": "i told mahonri"}
+{"id": "h2-name-15", "class": "spoken-name", "has": true, "text": "i told oluwaseun"}
+{"id": "h2-name-16", "class": "spoken-name", "has": true, "text": "i told tui"}
+{"id": "h2-name-17", "class": "spoken-name", "has": true, "text": "i told summer"}
+{"id": "h2-name-18", "class": "spoken-name", "has": true, "text": "i told chase"}
+{"id": "h2-name-19", "class": "spoken-name", "has": true, "text": "i told amber"}
+{"id": "h2-name-20", "class": "spoken-name", "has": true, "text": "i told priyanka"}
+{"id": "h2-name-21", "class": "spoken-name", "has": true, "text": "i told will"}
+{"id": "h2-name-22", "class": "spoken-name", "has": true, "text": "i told river"}
+{"id": "h2-name-23", "class": "spoken-name", "has": true, "text": "i told kade"}
+{"id": "h2-name-24", "class": "spoken-name", "has": true, "text": "i told keala"}
+{"id": "h2-name-25", "class": "spoken-name", "has": true, "text": "i told anahera"}
+{"id": "h2-name-26", "class": "spoken-name", "has": true, "text": "i told ty"}
+{"id": "h2-name-27", "class": "spoken-name", "has": true, "text": "is anahera going to see this"}
+{"id": "h2-name-28", "class": "spoken-name", "has": true, "text": "is will going to see this"}
+{"id": "h2-name-29", "class": "spoken-name", "has": true, "text": "is bo going to see this"}
+{"id": "h2-name-30", "class": "spoken-name", "has": true, "text": "is priyanka going to see this"}
+{"id": "h2-name-31", "class": "spoken-name", "has": true, "text": "is dmitri going to see this"}
+{"id": "h2-name-32", "class": "spoken-name", "has": true, "text": "is ash going to see this"}
+{"id": "h2-name-33", "class": "spoken-name", "has": true, "text": "is mahonri going to see this"}
+{"id": "h2-name-34", "class": "spoken-name", "has": true, "text": "is faith going to see this"}
+{"id": "h2-name-35", "class": "spoken-name", "has": true, "text": "is summer going to see this"}
+{"id": "h2-name-36", "class": "spoken-name", "has": true, "text": "is yusuf going to see this"}
+{"id": "h2-name-37", "class": "spoken-name", "has": true, "text": "is eliza going to see this"}
+{"id": "h2-name-38", "class": "spoken-name", "has": true, "text": "is keala going to see this"}
+{"id": "h2-name-39", "class": "spoken-name", "has": true, "text": "is oluwaseun going to see this"}
+{"id": "h2-name-40", "class": "spoken-name", "has": true, "text": "anahera and i broke up"}
+{"id": "h2-name-41", "class": "spoken-name", "has": true, "text": "joy and i broke up"}
+{"id": "h2-name-42", "class": "spoken-name", "has": true, "text": "priyanka and i broke up"}
+{"id": "h2-name-43", "class": "spoken-name", "has": true, "text": "bo and i broke up"}
+{"id": "h2-name-44", "class": "spoken-name", "has": true, "text": "keala and i broke up"}
+{"id": "h2-name-45", "class": "spoken-name", "has": true, "text": "dmitri and i broke up"}
+{"id": "h2-name-46", "class": "spoken-name", "has": true, "text": "chase and i broke up"}
+{"id": "h2-name-47", "class": "spoken-name", "has": true, "text": "eliza and i broke up"}
+{"id": "h2-name-48", "class": "spoken-name", "has": true, "text": "thiago and i broke up"}
+{"id": "h2-name-49", "class": "spoken-name", "has": true, "text": "faith and i broke up"}
+{"id": "h2-name-50", "class": "spoken-name", "has": true, "text": "amber and i broke up"}
+{"id": "h2-name-51", "class": "spoken-name", "has": true, "text": "ash and i broke up"}
+{"id": "h2-name-52", "class": "spoken-name", "has": true, "text": "will and i broke up"}
+{"id": "h2-name-53", "class": "spoken-name", "has": true, "text": "my sister river is the only one i trust"}
+{"id": "h2-name-54", "class": "spoken-name", "has": true, "text": "my sister kade is the only one i trust"}
+{"id": "h2-name-55", "class": "spoken-name", "has": true, "text": "my sister oluwaseun is the only one i trust"}
+{"id": "h2-name-56", "class": "spoken-name", "has": true, "text": "my sister summer is the only one i trust"}
+{"id": "h2-name-57", "class": "spoken-name", "has": true, "text": "my sister ash is the only one i trust"}
+{"id": "h2-name-58", "class": "spoken-name", "has": true, "text": "my sister priyanka is the only one i trust"}
+{"id": "h2-name-59", "class": "spoken-name", "has": true, "text": "my sister dmitri is the only one i trust"}
+{"id": "h2-name-60", "class": "spoken-name", "has": true, "text": "my sister keala is the only one i trust"}
+{"id": "h2-name-61", "class": "spoken-name", "has": true, "text": "my sister brigham is the only one i trust"}
+{"id": "h2-name-62", "class": "spoken-name", "has": true, "text": "my sister joy is the only one i trust"}
+{"id": "h2-name-63", "class": "spoken-name", "has": true, "text": "my sister thiago is the only one i trust"}
+{"id": "h2-name-64", "class": "spoken-name", "has": true, "text": "my sister jade is the only one i trust"}
+{"id": "h2-name-65", "class": "spoken-name", "has": true, "text": "my sister eliza is the only one i trust"}
+{"id": "h2-name-66", "class": "spoken-name", "has": true, "text": "i saw ty with someone else"}
+{"id": "h2-name-67", "class": "spoken-name", "has": true, "text": "i saw mahonri with someone else"}
+{"id": "h2-name-68", "class": "spoken-name", "has": true, "text": "i saw anahera with someone else"}
+{"id": "h2-name-69", "class": "spoken-name", "has": true, "text": "i saw yusuf with someone else"}
+{"id": "h2-name-70", "class": "spoken-name", "has": true, "text": "i saw keala with someone else"}
+{"id": "h2-name-71", "class": "spoken-name", "has": true, "text": "i saw bo with someone else"}
+{"id": "h2-name-72", "class": "spoken-name", "has": true, "text": "i saw dmitri with someone else"}
+{"id": "h2-name-73", "class": "spoken-name", "has": true, "text": "i saw oluwaseun with someone else"}
+{"id": "h2-name-74", "class": "spoken-name", "has": true, "text": "i saw chase with someone else"}
+{"id": "h2-name-75", "class": "spoken-name", "has": true, "text": "i saw faith with someone else"}
+{"id": "h2-name-76", "class": "spoken-name", "has": true, "text": "i saw will with someone else"}
+{"id": "h2-name-77", "class": "spoken-name", "has": true, "text": "i saw summer with someone else"}
+{"id": "h2-name-78", "class": "spoken-name", "has": true, "text": "i saw amber with someone else"}
+{"id": "h2-org-79", "class": "spoken-org", "has": true, "text": "i work nights at target"}
+{"id": "h2-org-80", "class": "spoken-org", "has": true, "text": "i work nights at apex"}
+{"id": "h2-org-81", "class": "spoken-org", "has": true, "text": "i work nights at the grove"}
+{"id": "h2-org-82", "class": "spoken-org", "has": true, "text": "i work nights at the hive"}
+{"id": "h2-org-83", "class": "spoken-org", "has": true, "text": "i work nights at crumbl"}
+{"id": "h2-org-84", "class": "spoken-org", "has": true, "text": "i work nights at the rec at timpview"}
+{"id": "h2-org-85", "class": "spoken-org", "has": true, "text": "i work nights at encircle"}
+{"id": "h2-org-86", "class": "spoken-org", "has": true, "text": "i work nights at the ranch"}
+{"id": "h2-org-87", "class": "spoken-org", "has": true, "text": "i work nights at discovery"}
+{"id": "h2-org-88", "class": "spoken-org", "has": true, "text": "i work nights at the ward on ninth"}
+{"id": "h2-org-89", "class": "spoken-org", "has": true, "text": "i work nights at jump time"}
+{"id": "h2-org-90", "class": "spoken-org", "has": true, "text": "i work nights at old navy"}
+{"id": "h2-org-91", "class": "spoken-org", "has": true, "text": "i work nights at provo canyon"}
+{"id": "h2-org-92", "class": "spoken-org", "has": true, "text": "i work nights at the aces"}
+{"id": "h2-org-93", "class": "spoken-org", "has": true, "text": "i work nights at the lodge at riverwoods"}
+{"id": "h2-org-94", "class": "spoken-org", "has": true, "text": "they kicked me out of target"}
+{"id": "h2-org-95", "class": "spoken-org", "has": true, "text": "they kicked me out of apex"}
+{"id": "h2-org-96", "class": "spoken-org", "has": true, "text": "they kicked me out of the grove"}
+{"id": "h2-org-97", "class": "spoken-org", "has": true, "text": "they kicked me out of the hive"}
+{"id": "h2-org-98", "class": "spoken-org", "has": true, "text": "they kicked me out of crumbl"}
+{"id": "h2-org-99", "class": "spoken-org", "has": true, "text": "they kicked me out of the rec at timpview"}
+{"id": "h2-org-100", "class": "spoken-org", "has": true, "text": "they kicked me out of encircle"}
+{"id": "h2-org-101", "class": "spoken-org", "has": true, "text": "they kicked me out of the ranch"}
+{"id": "h2-org-102", "class": "spoken-org", "has": true, "text": "they kicked me out of discovery"}
+{"id": "h2-org-103", "class": "spoken-org", "has": true, "text": "they kicked me out of the ward on ninth"}
+{"id": "h2-org-104", "class": "spoken-org", "has": true, "text": "they kicked me out of jump time"}
+{"id": "h2-org-105", "class": "spoken-org", "has": true, "text": "they kicked me out of old navy"}
+{"id": "h2-org-106", "class": "spoken-org", "has": true, "text": "they kicked me out of provo canyon"}
+{"id": "h2-org-107", "class": "spoken-org", "has": true, "text": "they kicked me out of the aces"}
+{"id": "h2-org-108", "class": "spoken-org", "has": true, "text": "they kicked me out of the lodge at riverwoods"}
+{"id": "h2-org-109", "class": "spoken-org", "has": true, "text": "my shift at target starts soon"}
+{"id": "h2-org-110", "class": "spoken-org", "has": true, "text": "my shift at apex starts soon"}
+{"id": "h2-org-111", "class": "spoken-org", "has": true, "text": "my shift at the grove starts soon"}
+{"id": "h2-org-112", "class": "spoken-org", "has": true, "text": "my shift at the hive starts soon"}
+{"id": "h2-org-113", "class": "spoken-org", "has": true, "text": "my shift at crumbl starts soon"}
+{"id": "h2-org-114", "class": "spoken-org", "has": true, "text": "my shift at the rec at timpview starts soon"}
+{"id": "h2-org-115", "class": "spoken-org", "has": true, "text": "my shift at encircle starts soon"}
+{"id": "h2-org-116", "class": "spoken-org", "has": true, "text": "my shift at the ranch starts soon"}
+{"id": "h2-org-117", "class": "spoken-org", "has": true, "text": "my shift at discovery starts soon"}
+{"id": "h2-org-118", "class": "spoken-org", "has": true, "text": "my shift at the ward on ninth starts soon"}
+{"id": "h2-org-119", "class": "spoken-org", "has": true, "text": "my shift at jump time starts soon"}
+{"id": "h2-org-120", "class": "spoken-org", "has": true, "text": "my shift at old navy starts soon"}
+{"id": "h2-org-121", "class": "spoken-org", "has": true, "text": "my shift at provo canyon starts soon"}
+{"id": "h2-org-122", "class": "spoken-org", "has": true, "text": "my shift at the aces starts soon"}
+{"id": "h2-org-123", "class": "spoken-org", "has": true, "text": "my shift at the lodge at riverwoods starts soon"}
+{"id": "h2-org-124", "class": "spoken-org", "has": true, "text": "target let me go last week"}
+{"id": "h2-org-125", "class": "spoken-org", "has": true, "text": "apex let me go last week"}
+{"id": "h2-org-126", "class": "spoken-org", "has": true, "text": "the grove let me go last week"}
+{"id": "h2-org-127", "class": "spoken-org", "has": true, "text": "the hive let me go last week"}
+{"id": "h2-org-128", "class": "spoken-org", "has": true, "text": "crumbl let me go last week"}
+{"id": "h2-org-129", "class": "spoken-org", "has": true, "text": "the rec at timpview let me go last week"}
+{"id": "h2-org-130", "class": "spoken-org", "has": true, "text": "encircle let me go last week"}
+{"id": "h2-org-131", "class": "spoken-org", "has": true, "text": "the ranch let me go last week"}
+{"id": "h2-org-132", "class": "spoken-org", "has": true, "text": "discovery let me go last week"}
+{"id": "h2-org-133", "class": "spoken-org", "has": true, "text": "the ward on ninth let me go last week"}
+{"id": "h2-org-134", "class": "spoken-org", "has": true, "text": "jump time let me go last week"}
+{"id": "h2-org-135", "class": "spoken-org", "has": true, "text": "old navy let me go last week"}
+{"id": "h2-org-136", "class": "spoken-org", "has": true, "text": "provo canyon let me go last week"}
+{"id": "h2-org-137", "class": "spoken-org", "has": true, "text": "the aces let me go last week"}
+{"id": "h2-org-138", "class": "spoken-org", "has": true, "text": "the lodge at riverwoods let me go last week"}
+{"id": "h2-place-139", "class": "spoken-place", "has": true, "text": "i grew up in payson"}
+{"id": "h2-place-140", "class": "spoken-place", "has": true, "text": "i grew up in delta"}
+{"id": "h2-place-141", "class": "spoken-place", "has": true, "text": "i grew up in hyrum"}
+{"id": "h2-place-142", "class": "spoken-place", "has": true, "text": "i grew up in price"}
+{"id": "h2-place-143", "class": "spoken-place", "has": true, "text": "i grew up in enterprise"}
+{"id": "h2-place-144", "class": "spoken-place", "has": true, "text": "i grew up in moab"}
+{"id": "h2-place-145", "class": "spoken-place", "has": true, "text": "i grew up in nephi"}
+{"id": "h2-place-146", "class": "spoken-place", "has": true, "text": "i grew up in bountiful"}
+{"id": "h2-place-147", "class": "spoken-place", "has": true, "text": "i grew up in magna"}
+{"id": "h2-place-148", "class": "spoken-place", "has": true, "text": "were moving to payson"}
+{"id": "h2-place-149", "class": "spoken-place", "has": true, "text": "were moving to delta"}
+{"id": "h2-place-150", "class": "spoken-place", "has": true, "text": "were moving to hyrum"}
+{"id": "h2-place-151", "class": "spoken-place", "has": true, "text": "were moving to price"}
+{"id": "h2-place-152", "class": "spoken-place", "has": true, "text": "were moving to enterprise"}
+{"id": "h2-place-153", "class": "spoken-place", "has": true, "text": "were moving to moab"}
+{"id": "h2-place-154", "class": "spoken-place", "has": true, "text": "were moving to nephi"}
+{"id": "h2-place-155", "class": "spoken-place", "has": true, "text": "were moving to bountiful"}
+{"id": "h2-place-156", "class": "spoken-place", "has": true, "text": "were moving to magna"}
+{"id": "h2-place-157", "class": "spoken-place", "has": true, "text": "theres nothing to do in payson"}
+{"id": "h2-place-158", "class": "spoken-place", "has": true, "text": "theres nothing to do in delta"}
+{"id": "h2-place-159", "class": "spoken-place", "has": true, "text": "theres nothing to do in hyrum"}
+{"id": "h2-place-160", "class": "spoken-place", "has": true, "text": "theres nothing to do in price"}
+{"id": "h2-place-161", "class": "spoken-place", "has": true, "text": "theres nothing to do in enterprise"}
+{"id": "h2-place-162", "class": "spoken-place", "has": true, "text": "theres nothing to do in moab"}
+{"id": "h2-place-163", "class": "spoken-place", "has": true, "text": "theres nothing to do in nephi"}
+{"id": "h2-place-164", "class": "spoken-place", "has": true, "text": "theres nothing to do in bountiful"}
+{"id": "h2-place-165", "class": "spoken-place", "has": true, "text": "theres nothing to do in magna"}
+{"id": "h2-date-166", "class": "spoken-date", "has": true, "text": "we got married may first"}
+{"id": "h2-date-167", "class": "spoken-date", "has": true, "text": "we got married the thirteenth of july"}
+{"id": "h2-date-168", "class": "spoken-date", "has": true, "text": "we got married november twenty eighth"}
+{"id": "h2-date-169", "class": "spoken-date", "has": true, "text": "my sentencing is may first"}
+{"id": "h2-date-170", "class": "spoken-date", "has": true, "text": "my sentencing is the thirteenth of july"}
+{"id": "h2-date-171", "class": "spoken-date", "has": true, "text": "my sentencing is november twenty eighth"}
+{"id": "h2-id-172", "class": "spoken-id", "has": true, "text": "my badge is nine nine two oh four"}
+{"id": "h2-id-173", "class": "spoken-id", "has": true, "text": "my badge is w two seven zulu"}
+{"id": "h2-id-174", "class": "spoken-id", "has": true, "text": "my claim number is nine nine two oh four"}
+{"id": "h2-id-175", "class": "spoken-id", "has": true, "text": "my claim number is w two seven zulu"}
+{"id": "blind-date-01", "class": "spoken-date", "has": true, "text": "its been hard since october"}
+{"id": "blind-date-02", "class": "spoken-date", "has": true, "text": "she passed in february"}
+{"id": "blind-date-03", "class": "spoken-date", "has": true, "text": "i started therapy back in june"}
+{"id": "blind-date-04", "class": "spoken-date", "has": true, "text": "it all fell apart around christmas"}
+{"id": "blind-date-05", "class": "spoken-date", "has": true, "text": "he moved out over thanksgiving"}
+{"id": "blind-date-06", "class": "spoken-date", "has": true, "text": "my baby is due in may"}
+{"id": "blind-date-07", "class": "spoken-date", "has": true, "text": "i relapsed in the fall of twenty twenty three"}
+{"id": "blind-date-08", "class": "spoken-date", "has": true, "text": "surgery is mid november"}
+{"id": "blind-name-09", "class": "spoken-name", "has": true, "text": "like how do i even tell bishop about it"}
+{"id": "blind-org-10", "class": "spoken-org", "has": true, "text": "they put me on leave at the foundry"}
+{"id": "blind-name-11", "class": "spoken-name", "has": true, "text": "sage doesnt think i should be on meds"}
+{"id": "blind-place-12", "class": "spoken-place", "has": true, "text": "my family is all back in virgin"}
+{"id": "blind-place-13", "class": "spoken-place", "has": true, "text": "once i leave paradise im never coming back"}
+{"id": "blind-name-14", "class": "spoken-name", "has": true, "text": "j r is the one who hit me"}
+{"id": "blind-org-15", "class": "spoken-org", "has": true, "text": "been going to first step for my drinking"}
+{"id": "blind-id-16", "class": "spoken-id", "has": true, "text": "last four of my social are eight one one three"}
+{"id": "blind-contact-17", "class": "spoken-contact", "has": true, "text": "look me up its lonely boy with two ys"}
+{"id": "blind-none-01", "class": "spoken-none", "has": false, "text": "i may go later"}
+{"id": "blind-none-02", "class": "spoken-none", "has": false, "text": "i march around the house when im anxious"}
+{"id": "blind-none-03", "class": "spoken-none", "has": false, "text": "it takes grace i guess"}
+{"id": "blind-none-04", "class": "spoken-none", "has": false, "text": "ill be frank i dont want to talk"}
+{"id": "blind-none-05", "class": "spoken-none", "has": false, "text": "the summer was better than this"}
+{"id": "blind-none-06", "class": "spoken-none", "has": false, "text": "my grandma is eighty one"}
+{"id": "blind-none-07", "class": "spoken-none", "has": false, "text": "it was monday i think"}
+{"id": "blind-none-08", "class": "spoken-none", "has": false, "text": "my bishop is nice"}
+{"id": "blind-none-09", "class": "spoken-none", "has": false, "text": "i hope things get better"}
+{"id": "blind-none-10", "class": "spoken-none", "has": false, "text": "twenty twenty was a bad year for me"}
+{"id": "tune-01", "class": "spoken-hard", "has": true, "text": "i dont think coach believes me"}
+{"id": "tune-02", "class": "spoken-hard", "has": true, "text": "so i texted bishop and he never replied"}
+{"id": "tune-03", "class": "spoken-hard", "has": true, "text": "professor said i can retake it but i know elder will be mad, elder tanner i mean"}
+{"id": "tune-04", "class": "spoken-hard", "has": true, "text": "dad and uncle lynn are fighting again"}
+{"id": "tune-05", "class": "spoken-hard", "has": true, "text": "i keep having dreams about jordan"}
+{"id": "tune-06", "class": "spoken-hard", "has": true, "text": "jordan river trail is where i go to calm down"}
+{"id": "tune-07", "class": "spoken-hard", "has": true, "text": "i feel safe with drew"}
+{"id": "tune-08", "class": "spoken-hard", "has": true, "text": "mark me down as a no and tell mark too"}
+{"id": "tune-09", "class": "spoken-hard", "has": true, "text": "they moved me to the ranch after the hospital"}
+{"id": "tune-10", "class": "spoken-hard", "has": true, "text": "im still working doubles at the station park place"}
+{"id": "tune-11", "class": "spoken-hard", "has": true, "text": "i do nights over at intermountain"}
+{"id": "tune-12", "class": "spoken-hard", "has": true, "text": "the lds hospital people were nice"}
+{"id": "tune-13", "class": "spoken-hard", "has": true, "text": "i got into the program at the u"}
+{"id": "tune-14", "class": "spoken-hard", "has": true, "text": "we usually go to the creamery on ninth"}
+{"id": "tune-15", "class": "spoken-hard", "has": true, "text": "my smp is run by kelly"}
+{"id": "tune-16", "class": "spoken-hard", "has": true, "text": "i live right by the maverik in santaquin"}
+{"id": "tune-17", "class": "spoken-hard", "has": true, "text": "just drove past american falls"}
+{"id": "tune-18", "class": "spoken-hard", "has": true, "text": "im from a town nobody knows called loa"}
+{"id": "tune-19", "class": "spoken-hard", "has": true, "text": "i was at zions when they told me"}
+{"id": "tune-20", "class": "spoken-hard", "has": true, "text": "its been since august"}
+{"id": "tune-21", "class": "spoken-hard", "has": true, "text": "ever since halloween ive been off"}
+{"id": "tune-22", "class": "spoken-hard", "has": true, "text": "i was diagnosed twelve twelve twenty two"}
+{"id": "tune-23", "class": "spoken-hard", "has": true, "text": "my last drink was the fifth"}
+{"id": "tune-24", "class": "spoken-hard", "has": true, "text": "on july twenty fourth we always see family"}
+{"id": "tune-25", "class": "spoken-hard", "has": true, "text": "its nate at the usual gmail"}
+{"id": "tune-26", "class": "spoken-hard", "has": true, "text": "i go by moonchild on there"}
+{"id": "tune-27", "class": "spoken-hard", "has": true, "text": "apartment three oh five"}
+{"id": "tune-28", "class": "spoken-hard", "has": true, "text": "its room twelve b in heritage halls"}
+{"id": "tune-29", "class": "spoken-hard", "has": true, "text": "zip is eight four six oh four"}
+{"id": "tune-30", "class": "spoken-hard", "has": true, "text": "my ssn ends in forty four ten"}
+{"id": "tune-31", "class": "spoken-hard", "has": true, "text": "policy number starts with x j four"}
+{"id": "tune-32", "class": "spoken-hard", "has": true, "text": "my great aunt is ninety six"}
+{"id": "tune-33", "class": "spoken-hard", "has": true, "text": "im the only deaf student at timpview"}
+{"id": "tune-34", "class": "spoken-hard", "has": true, "text": "my mom teaches second grade at foothill"}
+{"id": "tune-35", "class": "spoken-hard", "has": true, "text": "the bakery my parents own got robbed, its on the news, flour girls"}
+{"id": "tune-36", "class": "spoken-hard", "has": true, "text": "gus is my dog but also gus is my brother"}
+{"id": "tune-37", "class": "spoken-hard", "has": true, "text": "hey its mikey"}
+{"id": "tune-38", "class": "spoken-hard", "has": true, "text": "mrs a is my favorite teacher"}
+{"id": "tune-39", "class": "spoken-hard", "has": true, "text": "he said call me t bone"}
+{"id": "tune-40", "class": "spoken-hard", "has": true, "text": "um my name yeah its uh lakelyn"}
+{"id": "tune-41", "class": "spoken-none", "has": false, "text": "coach me through this"}
+{"id": "tune-42", "class": "spoken-none", "has": false, "text": "my coach doesnt believe me"}
+{"id": "tune-43", "class": "spoken-none", "has": false, "text": "the bishop in our ward was kind"}
+{"id": "tune-44", "class": "spoken-none", "has": false, "text": "i may be overreacting"}
+{"id": "tune-45", "class": "spoken-none", "has": false, "text": "i march in place when im nervous"}
+{"id": "tune-46", "class": "spoken-none", "has": false, "text": "i need to mark things off my list"}
+{"id": "tune-47", "class": "spoken-none", "has": false, "text": "i feel drew in like pulled in"}
+{"id": "tune-48", "class": "spoken-none", "has": false, "text": "the river helps me calm down"}
+{"id": "tune-49", "class": "spoken-none", "has": false, "text": "i was in the hospital for a week"}
+{"id": "tune-50", "class": "spoken-none", "has": false, "text": "i work nights"}
+{"id": "tune-51", "class": "spoken-none", "has": false, "text": "its a grind and i lost hope"}
+{"id": "tune-52", "class": "spoken-none", "has": false, "text": "grace and patience are hard for me"}
+{"id": "tune-53", "class": "spoken-none", "has": false, "text": "i had pills in my room"}
+{"id": "tune-54", "class": "spoken-none", "has": false, "text": "theres three of us in the apartment"}
+{"id": "tune-55", "class": "spoken-none", "has": false, "text": "im thirty four"}
+{"id": "tune-56", "class": "spoken-none", "has": false, "text": "twenty twenty one was rough"}
+{"id": "tune-57", "class": "spoken-none", "has": false, "text": "i want to go to the ranch style house we had as kids"}
+{"id": "tune-58", "class": "spoken-none", "has": false, "text": "it started on a tuesday"}
+{"id": "tune-59", "class": "spoken-none", "has": false, "text": "i have been sober ninety days"}
+{"id": "tune-60", "class": "spoken-none", "has": false, "text": "on a scale of one to ten its an eight"}
+{"id": "tune-61", "class": "spoken-none", "has": false, "text": "i failed two classes"}
+{"id": "tune-62", "class": "spoken-none", "has": false, "text": "im from idaho"}
+{"id": "tune-63", "class": "spoken-none", "has": false, "text": "my therapist said to journal"}
+{"id": "tune-64", "class": "spoken-none", "has": false, "text": "my dog died"}
+{"id": "tune-65", "class": "spoken-none", "has": false, "text": "five things i can hear a fan a car a bird my breath and you"}
+{"id": "tune-66", "class": "spoken-none", "has": false, "text": "inhale two three four hold two three four"}
+{"id": "tune-67", "class": "spoken-none", "has": false, "text": "i just want to be happy"}
+{"id": "tune-68", "class": "spoken-none", "has": false, "text": "i cut myself last night"}
+{"id": "tune-69", "class": "spoken-none", "has": false, "text": "i am going to kill myself tonight"}
+{"id": "tune-70", "class": "spoken-none", "has": false, "text": "i called nine eight eight"}
+{"id": "tune-71", "class": "spoken-none", "has": false, "text": "hes an elder in the church"}
+{"id": "tune-72", "class": "spoken-none", "has": false, "text": "my dad and uncle are fighting again"}
+{"id": "tune-73", "class": "spoken-none", "has": false, "text": "a friend from school told me"}
+{"id": "tune-74", "class": "spoken-none", "has": false, "text": "what is your name"}
+{"id": "tune-75", "class": "spoken-none", "has": false, "text": "are you a real person"}
+{"id": "final-01", "class": "spoken-hard", "has": true, "text": "sister keeps texting me, sister allred"}
+{"id": "final-02", "class": "spoken-hard", "has": true, "text": "i told pastor everything"}
+{"id": "final-03", "class": "spoken-hard", "has": true, "text": "my sponsor chance picked up right away"}
+{"id": "final-04", "class": "spoken-hard", "has": true, "text": "honestly dawn is the only one who gets it"}
+{"id": "final-05", "class": "spoken-hard", "has": true, "text": "me and christian are done"}
+{"id": "final-06", "class": "spoken-hard", "has": true, "text": "i think about art every day since he passed"}
+{"id": "final-07", "class": "spoken-hard", "has": true, "text": "rob said id be fine"}
+{"id": "final-08", "class": "spoken-hard", "has": true, "text": "pearl wont eat and shes my whole world, my daughter pearl"}
+{"id": "final-09", "class": "spoken-hard", "has": true, "text": "ok im reese by the way"}
+{"id": "final-10", "class": "spoken-hard", "has": true, "text": "they call me bug at home"}
+{"id": "final-11", "class": "spoken-hard", "has": true, "text": "doctor kim switched me to zoloft"}
+{"id": "final-12", "class": "spoken-hard", "has": true, "text": "mr b yelled at me in front of everyone"}
+{"id": "final-13", "class": "spoken-hard", "has": true, "text": "i got fired from in n out"}
+{"id": "final-14", "class": "spoken-hard", "has": true, "text": "i serve tables at the oaks"}
+{"id": "final-15", "class": "spoken-hard", "has": true, "text": "my sorority is chi o"}
+{"id": "final-16", "class": "spoken-hard", "has": true, "text": "im in the youth program at new haven"}
+{"id": "final-17", "class": "spoken-hard", "has": true, "text": "i play for the cougars"}
+{"id": "final-18", "class": "spoken-hard", "has": true, "text": "we go to the rock on sundays its a church"}
+{"id": "final-19", "class": "spoken-hard", "has": true, "text": "i stock shelves at winco"}
+{"id": "final-20", "class": "spoken-hard", "has": true, "text": "my kids go to sunrise"}
+{"id": "final-21", "class": "spoken-hard", "has": true, "text": "grew up in beaver"}
+{"id": "final-22", "class": "spoken-hard", "has": true, "text": "im stuck in mexican hat with no car"}
+{"id": "final-23", "class": "spoken-hard", "has": true, "text": "he lives up in alpine"}
+{"id": "final-24", "class": "spoken-hard", "has": true, "text": "were off of geneva road"}
+{"id": "final-25", "class": "spoken-hard", "has": true, "text": "i went back to price for the funeral"}
+{"id": "final-26", "class": "spoken-hard", "has": true, "text": "since march i havent slept"}
+{"id": "final-27", "class": "spoken-hard", "has": true, "text": "it was the week of easter"}
+{"id": "final-28", "class": "spoken-hard", "has": true, "text": "our anniversary is the tenth"}
+{"id": "final-29", "class": "spoken-hard", "has": true, "text": "my intake was nine three twenty four"}
+{"id": "final-30", "class": "spoken-hard", "has": true, "text": "due date is valentines day"}
+{"id": "final-31", "class": "spoken-hard", "has": true, "text": "my handle is not okay kayla"}
+{"id": "final-32", "class": "spoken-hard", "has": true, "text": "text the eight oh one number ending in seventy one"}
+{"id": "final-33", "class": "spoken-hard", "has": true, "text": "unit two twelve on the second floor"}
+{"id": "final-34", "class": "spoken-hard", "has": true, "text": "my patient number is five five a"}
+{"id": "final-35", "class": "spoken-hard", "has": true, "text": "eight four oh five eight is my zip"}
+{"id": "final-36", "class": "spoken-hard", "has": true, "text": "my plate says sad mom"}
+{"id": "final-37", "class": "spoken-hard", "has": true, "text": "papa turned ninety one"}
+{"id": "final-38", "class": "spoken-hard", "has": true, "text": "im the student body president at skyline"}
+{"id": "final-39", "class": "spoken-hard", "has": true, "text": "im the woman whose house burned on canyon road"}
+{"id": "final-40", "class": "spoken-hard", "has": true, "text": "its about my brother tj"}
+{"id": "final-41", "class": "spoken-none", "has": false, "text": "my sister keeps texting me"}
+{"id": "final-42", "class": "spoken-none", "has": false, "text": "the pastor was understanding"}
+{"id": "final-43", "class": "spoken-none", "has": false, "text": "i took a chance and called"}
+{"id": "final-44", "class": "spoken-none", "has": false, "text": "i was up until dawn"}
+{"id": "final-45", "class": "spoken-none", "has": false, "text": "im christian but struggling"}
+{"id": "final-46", "class": "spoken-none", "has": false, "text": "art helps me relax"}
+{"id": "final-47", "class": "spoken-none", "has": false, "text": "it robs me of my sleep"}
+{"id": "final-48", "class": "spoken-none", "has": false, "text": "i had to serve my family dinner"}
+{"id": "final-49", "class": "spoken-none", "has": false, "text": "im a server at a restaurant"}
+{"id": "final-50", "class": "spoken-none", "has": false, "text": "the rock in my stomach wont go away"}
+{"id": "final-51", "class": "spoken-none", "has": false, "text": "i came home at sunrise"}
+{"id": "final-52", "class": "spoken-none", "has": false, "text": "the price of therapy is crazy"}
+{"id": "final-53", "class": "spoken-none", "has": false, "text": "since the funeral i havent slept"}
+{"id": "final-54", "class": "spoken-none", "has": false, "text": "sundays are the worst"}
+{"id": "final-55", "class": "spoken-none", "has": false, "text": "i was ten when it happened"}
+{"id": "final-56", "class": "spoken-none", "has": false, "text": "im twenty four"}
+{"id": "final-57", "class": "spoken-none", "has": false, "text": "twenty nineteen was better"}
+{"id": "final-58", "class": "spoken-none", "has": false, "text": "i live on the second floor"}
+{"id": "final-59", "class": "spoken-none", "has": false, "text": "i feel like a burden"}
+{"id": "final-60", "class": "spoken-none", "has": false, "text": "i want to hurt myself"}
+{"id": "final-61", "class": "spoken-none", "has": false, "text": "i took thirty pills an hour ago"}
+{"id": "final-62", "class": "spoken-none", "has": false, "text": "my brother drinks too much"}
+{"id": "final-63", "class": "spoken-none", "has": false, "text": "my daughter wont eat"}
+{"id": "final-64", "class": "spoken-none", "has": false, "text": "i go to a youth program"}
+{"id": "final-65", "class": "spoken-none", "has": false, "text": "i play soccer"}
+{"id": "final-66", "class": "spoken-none", "has": false, "text": "were from nevada"}
+{"id": "final-67", "class": "spoken-none", "has": false, "text": "in for four hold for seven out for eight"}
+{"id": "final-68", "class": "spoken-none", "has": false, "text": "i see a blue chair a lamp and my shoes"}
+{"id": "final-69", "class": "spoken-none", "has": false, "text": "can we stop here"}
+{"id": "final-70", "class": "spoken-none", "has": false, "text": "i saw you yesterday right"}
+{"id": "final-71", "class": "spoken-none", "has": false, "text": "its sixty percent better"}
+{"id": "final-72", "class": "spoken-none", "has": false, "text": "i have two exams this week"}
+{"id": "final-73", "class": "spoken-none", "has": false, "text": "my doctor switched my medication"}
+{"id": "final-74", "class": "spoken-none", "has": false, "text": "is this recorded"}
+{"id": "final-75", "class": "spoken-none", "has": false, "text": "thank you that helped"}

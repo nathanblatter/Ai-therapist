@@ -81,6 +81,12 @@ function model(opts: { input: string }) {
   });
 }
 
+/** Pre-screen: lists nothing, so only the hard rules hold a message back. */
+function prescreenModel(opts: { input: string; text?: { format?: { name?: string } } }) {
+  if (opts.text?.format?.name === 'flagged_messages') return Promise.resolve({ output_text: '{"flagged":[]}' });
+  return echoReply(opts);
+}
+
 const tag = `redact382_${Date.now().toString(36)}`;
 let pool: pg.Pool;
 let userId = 0;
@@ -259,6 +265,36 @@ describe.skipIf(!LIVE)('rejected redactions in Postgres (ai-therapist-382)', () 
     }
     await q(`DELETE FROM session_llm_usage WHERE session_id = $1`, [sid]);
     await q(`DELETE FROM therapy_sessions WHERE session_id = $1`, [sid]);
+  });
+
+  it('pre-screen on: a message with nothing to redact is stored as said and marked; the others are not marked', async () => {
+    process.env.REDACTION_PRESCREEN = 'on';
+    try {
+      const s = await q(
+        `INSERT INTO therapy_sessions (user_id, status, ended_at) VALUES ($1, 'ended', now()) RETURNING session_id`,
+        [userId],
+      );
+      const sid = s.rows[0].session_id as string;
+      for (const content of ['i feel sad', 'i saw Marcus there']) {
+        await q(`INSERT INTO messages (session_id, role, message_type, content) VALUES ($1, 'user', 'text', $2)`, [
+          sid,
+          content,
+        ]);
+      }
+      createMock.mockReset().mockImplementation(prescreenModel);
+      await redactSession(sid);
+      const { rows } = await q(
+        `SELECT content, content_redacted, metadata FROM messages WHERE session_id = $1 ORDER BY message_id`,
+        [sid],
+      );
+      expect(rows.map((r) => r.content_redacted)).toEqual(['i feel sad', 'i saw Marcus there']);
+      expect(rows[0].metadata).toMatchObject({ redaction_prescreened: true });
+      expect(rows[1].metadata.redaction_prescreened).toBeUndefined();
+      await q(`DELETE FROM session_llm_usage WHERE session_id = $1`, [sid]);
+      await q(`DELETE FROM therapy_sessions WHERE session_id = $1`, [sid]);
+    } finally {
+      delete process.env.REDACTION_PRESCREEN;
+    }
   });
 
   it('with "require redaction complete" OFF the rejected original is wiped and nothing unredacted remains', async () => {
