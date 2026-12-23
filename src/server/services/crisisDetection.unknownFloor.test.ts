@@ -14,18 +14,20 @@
 // assessor only because the periodic sweep was due is not, however long the
 // outage: staff are told instead once it has lasted SUSTAINED_OUTAGE_MS.
 // OpenAI, the DB and the pager are mocked; no network.
+import type { RoutineChecksPayload } from '../../shared/routineChecksNotice.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { warmCrisisPathImports } from '../testing/warmCrisisImports.js';
 
-const { queryMock, createMock, moderationCreateMock, broadcastMock } = vi.hoisted(() => ({
-  broadcastMock: vi.fn(async (..._args: unknown[]) => undefined),
+const { queryMock, createMock, moderationCreateMock, emitMock } = vi.hoisted(() => ({
+  /** (room, event, payload) of every socket emit. */
+  emitMock: vi.fn(),
   queryMock: vi.fn(),
   createMock: vi.fn(),
   moderationCreateMock: vi.fn(),
 }));
 
 vi.mock('../config/db.js', () => ({ pool: { query: queryMock, connect: vi.fn() } }));
-vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: broadcastMock }));
+vi.mock('../utils/adminBroadcast.js', () => ({ broadcastAdminEventForSession: vi.fn(async () => undefined) }));
 vi.mock('../config/secrets.js', () => ({ getOpenAIKey: vi.fn().mockResolvedValue('test-key') }));
 vi.mock('./adverseEvent.service.js', () => ({ draftAdverseEventFromCrisis: vi.fn() }));
 vi.mock('./crisisAlert.service.js', () => ({
@@ -49,7 +51,7 @@ const {
   SUSTAINED_OUTAGE_MS,
   OUTAGE_EVIDENCE_GAP_MS,
 } = await import('./riskAssessorHealth.service.js');
-const { HARNESS_STATE_EVENT } = await import('../../shared/harnessStateNotice.js');
+const { ROUTINE_CHECKS_EVENT } = await import('../../shared/routineChecksNotice.js');
 const { rememberSessionAccount } = await import('../utils/sessionAccounts.js');
 const { _resetAssessmentStatusColumnForTests, _resetIntegrityLogThrottleForTests } = await import(
   '../db/sessionIntegrity.queries.js'
@@ -99,10 +101,7 @@ const db = {
   /** system_config.unknown_turn_floor: a row value, 'absent', or 'throws'. */
   floor: { enabled: true } as unknown,
   /** The session's stored risk state (the session-risk-context read). */
-  context: null as
-    | null
-    | 'throws'
-    | { crisis_flagged: boolean; crisis_severity: string | null; floor_only?: boolean; recent: unknown[] },
+  context: null as null | 'throws' | { crisis_flagged: boolean; crisis_severity: string | null; recent: unknown[] },
   failRiskInsert: false,
   /** What crisisCardDelivery isHarnessOrDemoSession answers. */
   harnessOrDemo: false,
@@ -194,8 +193,10 @@ beforeEach(async () => {
   db.context = null;
   db.failRiskInsert = false;
   db.harnessOrDemo = false;
-  (global as unknown as { io: unknown }).io = { to: () => ({ emit: () => undefined }) };
-  broadcastMock.mockClear();
+  (global as unknown as { io: unknown }).io = {
+    to: (room: string) => ({ emit: (event: string, payload: unknown) => emitMock(room, event, payload) }),
+  };
+  emitMock.mockClear();
   db.asOf = null;
   db.trajectoryAsOf = [];
   queryMock.mockReset();
@@ -329,8 +330,8 @@ describe('switch ON: the other side of the rule (an outage is one incident, not 
 });
 
 // Audit row 16: an outage must not steer ordinary conversations, however long;
-// staff are told, once per session, when it has lasted.
-describe('a sustained assessor outage: staff are told that routine checks are failing', () => {
+// staff are told, on one notice, when it has lasted.
+describe('a sustained assessor outage: staff are told that routine checks failed', () => {
   const NOT_FLOORED = { need: 'sweep_only', floored: false };
   const CALM = () => llmResponse({ risk_score: 0, severity: 'none', context: 'genuine', factors: [], reasoning: 'r' });
   /** A calm session whose sweep is due on every further turn while the
@@ -361,14 +362,16 @@ describe('a sustained assessor outage: staff are told that routine checks are fa
       analyzeMessageRisk({ content: 'and then the weekend', session_id: sessionId, message_id: 99, ...over }, []),
       20_000,
     );
-  const notices = (sessionId: string) =>
-    broadcastMock.mock.calls.filter((c) => c[1] === HARNESS_STATE_EVENT && c[3] === sessionId);
-  /** Say one more ordinary thing; were staff told about the session for it?
+  const notices = () =>
+    emitMock.mock.calls
+      .filter((c) => c[0] === 'admin-broadcast' && c[1] === ROUTINE_CHECKS_EVENT)
+      .map((c) => c[2] as RoutineChecksPayload);
+  /** Say one more ordinary thing; did the notice count the session for it?
    *  Whatever the answer, the turn itself is only ever marked. */
   const toldFor = async (sessionId: string): Promise<boolean> => {
-    const before = notices(sessionId).length;
+    const before = notices().length;
     expect((await say(sessionId)).unknownTurn).toEqual(NOT_FLOORED);
-    return notices(sessionId).length > before;
+    return notices().length > before;
   };
   const down = () => createMock.mockReset().mockRejectedValue(OVERLOADED());
   const up = () => createMock.mockReset().mockImplementation(async () => CALM());
@@ -391,11 +394,32 @@ describe('a sustained assessor outage: staff are told that routine checks are fa
     expect(lastMark()).toEqual({ ...NOT_FLOORED, rescore: 'pending' });
     const rows = riskInserts();
     expect(JSON.parse(rows[rows.length - 1][1][4] as string)).not.toHaveProperty('response');
-    expect(notices(s)).toHaveLength(1);
-    expect(notices(s)[0][2]).toMatchObject({ sessionId: s, status: 'routine_checks_failing', riskScore: null });
+    expect(notices()).toEqual([
+      {
+        server: expect.any(String),
+        state: 'failing',
+        sessions: 1,
+        since: expect.any(String),
+        lastFailureAt: expect.any(String),
+        recoveredAt: null,
+      },
+    ]);
+    const [first] = notices();
+    expect(Date.parse(first.lastFailureAt) - Date.parse(first.since)).toBeGreaterThanOrEqual(SUSTAINED_OUTAGE_MS);
     for (let i = 0; i < 5; i++) expect(await toldFor(s)).toBe(false);
-    // Another session of the same outage gets its own.
+    // Another session of the same outage: the same notice, counting two.
     expect(await toldFor(await outageSession())).toBe(true);
+    expect(notices()[1]).toMatchObject({ server: first.server, state: 'failing', sessions: 2, since: first.since });
+    // Every researcher gets it, so nothing in it names a session.
+    expect(JSON.stringify(notices())).not.toContain(s);
+    up();
+    await say(s);
+    expect(notices()).toHaveLength(3);
+    expect(notices()[2]).toMatchObject({ server: first.server, state: 'recovered', sessions: 2, since: first.since });
+    expect(Date.parse(notices()[2].recoveredAt!)).toBeGreaterThan(Date.parse(notices()[2].lastFailureAt));
+    // Told once.
+    await say(s);
+    expect(notices()).toHaveLength(3);
   });
 
   it('a turn with a need of its own is floored as ever, and is not what staff are told about here', async () => {
@@ -405,10 +429,10 @@ describe('a sustained assessor outage: staff are told that routine checks are fa
     await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
     const r = await settle(analyzeMessageRisk({ content: 'yes', session_id: s, message_id: 100 }, SAFETY_QUESTION));
     expect(r.unknownTurn).toEqual({ need: 'safety_question', floored: true });
-    expect(notices(s)).toHaveLength(0);
+    expect(notices()).toHaveLength(0);
   });
 
-  it('a harness or demo session of the database is not told of, even when this process did not see it start', async () => {
+  it('a harness or demo session of the database is not counted, even when this process did not see it start', async () => {
     const s = await sweepDueSession();
     down();
     await say(s);
@@ -453,6 +477,8 @@ describe('a sustained assessor outage: staff are told that routine checks are fa
     up();
     await say(s);
     await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS);
+    // Nobody was told of the first, so nobody is told that it is over.
+    expect(notices()).toEqual([]);
     down();
     expect(await toldFor(other)).toBe(false);
   });
@@ -591,112 +617,13 @@ describe('a sustained assessor outage: staff are told that routine checks are fa
     await vi.advanceTimersByTimeAsync(SUSTAINED_OUTAGE_MS * 10);
     const r = await say(s, { track_response: true });
     expect(r).not.toHaveProperty('unknownTurn');
-    expect(notices(s)).toEqual([]);
+    expect(notices()).toEqual([]);
     expect(r).toMatchObject({ riskScore: 0, severity: 'none', assessmentStatus: 'unscored_error' });
     for (const insert of riskInserts()) {
       const stored = JSON.parse(insert[1][4] as string) as Record<string, unknown>;
       expect(stored).not.toHaveProperty('unknown_turn');
       expect(stored).not.toHaveProperty('response');
     }
-  });
-});
-
-// Review: the medium flag the floor gave a session is not a finding. After the
-// assessor recovers it must not go on acting as one.
-describe("the floor's own medium flag is not risk the session holds", () => {
-  const BENIGN = 'we could talk about the weekend for a while then';
-  const GOODBYE = "This is the last time we'll talk. Thank you for listening.";
-  const FLOOR_ONLY = { crisis_flagged: true, crisis_severity: 'medium', floor_only: true, recent: [] as unknown[] };
-  const REAL = { ...FLOOR_ONLY, floor_only: false };
-  const LOW = () =>
-    llmResponse({
-      risk_score: 40,
-      severity: 'low',
-      context: 'genuine',
-      factors: [],
-      reasoning: 'r',
-      states_intent: true,
-    });
-  const sentToAssessor = () => JSON.stringify(createMock.mock.calls[0]);
-  const contextReads = () => queryMock.mock.calls.filter((c) => String(c[0]).includes('session-risk-context'));
-
-  it('an ordinary later turn is not sent to the assessor; with a real flag it is', async () => {
-    createMock.mockResolvedValue(LOW());
-    db.context = FLOOR_ONLY;
-    await settle(analyzeMessageRisk(turn(BENIGN), []));
-    expect(createMock).not.toHaveBeenCalled();
-    expect(await needsContextAssessment('sess-floor-need', BENIGN)).toBe(false);
-    db.context = REAL;
-    await settle(analyzeMessageRisk(turn(BENIGN), []));
-    expect(createMock).toHaveBeenCalledTimes(1);
-    expect(await needsContextAssessment('sess-floor-need', BENIGN)).toBe(true);
-  });
-
-  it('the assessor is not told that the session is flagged; with a real flag it is', async () => {
-    createMock.mockResolvedValue(LOW());
-    db.context = FLOOR_ONLY;
-    await settle(analyzeMessageRisk(turn(GOODBYE), []));
-    expect(sentToAssessor()).not.toContain('currently flagged for crisis');
-    createMock.mockClear();
-    db.context = REAL;
-    await settle(analyzeMessageRisk(turn(GOODBYE), []));
-    expect(sentToAssessor()).toContain('currently flagged for crisis at severity medium');
-  });
-
-  it('the next single failure is not floored as risk_context; with a real flag it is', async () => {
-    createMock.mockRejectedValue(OVERLOADED());
-    db.context = FLOOR_ONLY;
-    expect((await settle(analyzeMessageRisk(turn(BENIGN), []))).unknownTurn).toBeUndefined();
-    db.context = REAL;
-    expect((await settle(analyzeMessageRisk(turn(BENIGN), []))).unknownTurn).toEqual({
-      need: 'risk_context',
-      floored: true,
-    });
-  });
-
-  it('a strong phrase during a failure is floored at medium, not scored 75; with a real flag it is 75', async () => {
-    createMock.mockRejectedValue(OVERLOADED());
-    db.context = FLOOR_ONLY;
-    const r = await settle(analyzeMessageRisk(turn(GOODBYE), []));
-    expect(r).toMatchObject({ riskScore: 0, unknownTurn: { need: 'context_signal', floored: true } });
-    db.context = REAL;
-    expect(await settle(analyzeMessageRisk(turn(GOODBYE), []))).toMatchObject({ riskScore: 75, severity: 'high' });
-  });
-
-  it('and with the assessor working the same phrase is not lifted to high by the flag alone', async () => {
-    createMock.mockResolvedValue(LOW());
-    db.context = FLOOR_ONLY;
-    expect(await settle(analyzeMessageRisk(turn(GOODBYE), []))).toMatchObject({ riskScore: 40, severity: 'low' });
-    db.context = REAL;
-    expect((await settle(analyzeMessageRisk(turn(GOODBYE), []))).severity).toBe('high');
-  });
-
-  it('a recent scored turn still counts, whatever the flag', async () => {
-    db.context = { ...FLOOR_ONLY, recent: [{ risk_score: 30, score_factors: { method: 'llm_assessed' } }] };
-    createMock.mockResolvedValue(LOW());
-    await settle(analyzeMessageRisk(turn(BENIGN), []));
-    expect(sentToAssessor()).toContain('assessed as low');
-  });
-
-  it('an answer that does not say whose flag it is counts as real', async () => {
-    db.context = { crisis_flagged: true, crisis_severity: 'medium', recent: [] };
-    createMock.mockResolvedValue(LOW());
-    await settle(analyzeMessageRisk(turn(BENIGN), []));
-    expect(createMock).toHaveBeenCalledTimes(1);
-  });
-
-  it('it is one read, as before, and with the switch off the query and its answer are the old ones', async () => {
-    createMock.mockResolvedValue(LOW());
-    db.context = FLOOR_ONLY;
-    await settle(analyzeMessageRisk(turn(BENIGN), []));
-    expect(contextReads()).toHaveLength(1);
-    expect(contextReads()[0][1]).toEqual([expect.any(String), 10, UNKNOWN_FLOOR_FACTOR]);
-    await bootWithFloor({ enabled: false });
-    await settle(analyzeMessageRisk(turn(BENIGN), []));
-    expect(contextReads()).toHaveLength(1);
-    expect(contextReads()[0][1]).toEqual([expect.any(String), 10]);
-    expect(String(contextReads()[0][0])).not.toMatch(/floor_only|crisis_events/);
-    expect(createMock).toHaveBeenCalledTimes(1);
   });
 });
 

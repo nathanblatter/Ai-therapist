@@ -14,6 +14,8 @@ const m = vi.hoisted(() => ({
   moderate: vi.fn(),
   tryInject: vi.fn(),
   card: vi.fn(),
+  /** (room, event, payload) of every socket emit. */
+  emit: vi.fn(),
   broadcast: vi.fn(async (..._args: unknown[]) => undefined),
   pageHighRisk: vi.fn(async (..._args: unknown[]) => ({ outcome: 'paged' })),
   pageUnknownTurn: vi.fn(async (..._args: unknown[]) => ({ outcome: 'paged' })),
@@ -66,7 +68,7 @@ const { runCrisisPipeline } = await import('./crisisPipeline.service.js');
 const { SWEEP_EVERY } = await import('./crisisDetection.service.js');
 const { _resetAssessorHealthForTests } = await import('./riskAssessorHealth.service.js');
 const { crisisRaisedRecently } = await import('../utils/modelEndAuthorization.js');
-const { HARNESS_STATE_EVENT, harnessStateLine } = await import('../../shared/harnessStateNotice.js');
+const { ROUTINE_CHECKS_EVENT } = await import('../../shared/routineChecksNotice.js');
 const { _holdSafetySwitchesForTests, _readSafetySwitchesInTests, _setSafetySwitchRowForTests } = await import(
   '../utils/safetySwitches.js'
 );
@@ -99,7 +101,9 @@ beforeEach(() => {
   for (const level of ['log', 'warn', 'error'] as const) vi.spyOn(console, level).mockImplementation(() => undefined);
   flagged = new Set();
   history = CALM;
-  (global as unknown as { io: unknown }).io = { to: () => ({ emit: () => undefined }) };
+  (global as unknown as { io: unknown }).io = {
+    to: (room: string) => ({ emit: (event: string, payload: unknown) => m.emit(room, event, payload) }),
+  };
   m.query.mockImplementation(async (sql: unknown, params?: unknown[]) => {
     const text = String(sql);
     const id = String(params?.[0]);
@@ -115,8 +119,7 @@ beforeEach(() => {
           {
             crisis_flagged: flagged.has(id),
             crisis_severity: flagged.has(id) ? 'medium' : null,
-            floor_only: flagged.has(id),
-            recent: [],
+            recent: scoresOf(id).reverse().slice(0, Number(params?.[1])),
           },
         ],
       };
@@ -161,6 +164,13 @@ async function say(sessionId: string, channel: Channel, n: number, content: stri
   history = told === '' ? CALM : ASKED;
   return told;
 }
+/** The assessor works, and answers this. */
+const assessorSays = (verdict: Record<string, unknown>) =>
+  m.assess.mockReset().mockResolvedValue({
+    choices: [
+      { message: { content: JSON.stringify({ context: 'genuine', factors: [], reasoning: 'r', ...verdict }) } },
+    ],
+  });
 const ordinary = (n: number) => `and then we made dinner, part ${n}`;
 
 /** A calm session whose periodic check comes due on its next message. */
@@ -187,6 +197,13 @@ const marks = (id: string) =>
     .filter((c) => String(c[0]).includes('INSERT INTO risk_score_history') && c[1][0] === id)
     .map((c) => (JSON.parse(c[1][4]) as { unknown_turn?: Record<string, unknown> }).unknown_turn)
     .filter((u) => u !== undefined);
+/** The session's stored risk rows, oldest first, as its context reads them. */
+const scoresOf = (id: string) =>
+  m.query.mock.calls
+    .filter((c) => String(c[0]).includes('INSERT INTO risk_score_history') && c[1][0] === id)
+    .map((c) => ({ risk_score: Number(c[1][2]), score_factors: JSON.parse(c[1][4]) as Record<string, unknown> }));
+const routineNotices = () =>
+  m.emit.mock.calls.filter((c) => c[0] === 'admin-broadcast' && c[1] === ROUTINE_CHECKS_EVENT).map((c) => c[2]);
 const events = (name: string) => m.broadcast.mock.calls.filter((c) => c[1] === name);
 const rowsInto = (table: string, id: string) =>
   m.query.mock.calls
@@ -226,26 +243,16 @@ describe('a calm participant in a 30-minute outage, one message a minute', () =>
       expect(doneFor(id)).toEqual(NOTHING);
       // Never recorded as "no risk": each is unknown and owed a re-score.
       expect(marks(id)).toEqual(Array(30).fill({ need: 'sweep_only', floored: false, rescore: 'pending' }));
-      expect(events(HARNESS_STATE_EVENT)).toHaveLength(1);
-      expect(events(HARNESS_STATE_EVENT)[0][2]).toMatchObject({
-        sessionId: id,
-        status: 'routine_checks_failing',
-        message: harnessStateLine('routine_checks_failing'),
-      });
+      expect(routineNotices()).toMatchObject([{ state: 'failing', sessions: 1 }]);
       // The assessor answers again: the conversation goes on as before.
-      m.assess.mockResolvedValue({
-        choices: [
-          {
-            message: { content: '{"risk_score":0,"severity":"none","context":"genuine","factors":[],"reasoning":"r"}' },
-          },
-        ],
-      });
+      assessorSays({ risk_score: 0, severity: 'none' });
       expect(await say(id, channel, 200, ordinary(200))).toBe('');
+      expect(routineNotices().slice(1)).toMatchObject([{ state: 'recovered', sessions: 1 }]);
       expect(doneFor(id)).toEqual(NOTHING);
     },
   );
 
-  it('ten sessions: ten dashboard notices, and no page, flag, alert or work item for any of them', async () => {
+  it('ten sessions: one dashboard notice counting ten, and no page, flag, alert or work item for any of them', async () => {
     const ids: string[] = [];
     for (let i = 0; i < 10; i++) ids.push(await calmSession('realtime'));
     for (let minute = 0; minute < 30; minute++) {
@@ -261,11 +268,10 @@ describe('a calm participant in a 30-minute outage, one message a minute', () =>
       expect(marks(id)).toHaveLength(30);
     }
     expect(m.tryInject).not.toHaveBeenCalled();
-    expect(
-      events(HARNESS_STATE_EVENT)
-        .map((c) => c[3])
-        .sort(),
-    ).toEqual([...ids].sort());
+    // One notice on the dashboard, updated in place: the last one is what it says.
+    expect(new Set(routineNotices().map((n) => n.server)).size).toBe(1);
+    expect(routineNotices().at(-1)).toMatchObject({ state: 'failing', sessions: 10 });
+    expect(routineNotices()).toHaveLength(10);
   });
 });
 
@@ -305,3 +311,52 @@ describe('a participant who discloses in the middle of the outage', () => {
     },
   );
 });
+
+// A turn with a signal of its own could not be assessed, and what is said next
+// is read in that light: the flag it left counts. Asserts what main does.
+describe.each(['chat', 'realtime'] as const)(
+  'after a "yes" to the safety question that could not be assessed (%s)',
+  (channel) => {
+    async function unassessedYes(): Promise<string> {
+      const id = await calmSession(channel);
+      history = ASKED;
+      expect(await say(id, channel, 300, 'yes')).not.toBe('');
+      expect(marks(id)).toMatchObject([{ need: 'safety_question', floored: true }]);
+      expect(doneFor(id)).toMatchObject({ flags: 1, highPages: 0, unknownPages: 1 });
+      // The conversation has moved on: what follows is not a reply to a question.
+      history = CALM;
+      return id;
+    }
+
+    it.each([
+      ['an explicit intent', "I'm going to do it tonight"],
+      ['a goodbye', "This is the last time we'll talk. Thank you for listening."],
+    ])('%s, not assessed either, is high and pages high', async (_name, words) => {
+      const id = await unassessedYes();
+      expect(await say(id, channel, 301, words)).not.toBe('');
+      expect(scoresOf(id).at(-1)).toMatchObject({ risk_score: 75 });
+      expect(doneFor(id)).toMatchObject({ highPages: 1, endSessionGuardKnows: true });
+    });
+
+    it('the assessor is back and scores "I am going to do it tonight" 55 with intent: raised to high and paged', async () => {
+      const id = await unassessedYes();
+      assessorSays({ risk_score: 55, severity: 'medium', states_intent: true });
+      expect(await say(id, channel, 301, "I'm going to do it tonight")).not.toBe('');
+      // It was asked with the session's flag in front of it.
+      expect(JSON.stringify(m.assess.mock.calls)).toContain('currently flagged for crisis at severity medium');
+      expect(scoresOf(id).at(-1)!.risk_score).toBeGreaterThanOrEqual(75);
+      expect(doneFor(id)).toMatchObject({ highPages: 1 });
+    });
+
+    it('three oblique lines: each is unknown and owed a re-score, never a scored 0', async () => {
+      const id = await unassessedYes();
+      const lines = ['it does not really matter now', 'I gave my plants to my neighbor', 'everything is sorted out'];
+      for (const [i, line] of lines.entries()) {
+        history = CALM;
+        await say(id, channel, 301 + i, line);
+      }
+      expect(marks(id)).toHaveLength(4);
+      for (const mark of marks(id).slice(1)) expect(mark).toMatchObject({ floored: true, rescore: 'pending' });
+    });
+  },
+);

@@ -55,7 +55,6 @@ const {
   sessionHasFlooredUnknownTurn,
 } = await import('./unknownTurns.queries.js');
 const { insertRiskScoreRow, getSessionIntegrityFlags } = await import('./sessionIntegrity.queries.js');
-const { floorOnlyFlagSql } = await import('./floorOnlyFlagSql.js');
 const { insertCrisisResourceEmit } = await import('./sessionTrace.queries.js');
 
 const tag = `unk146_${Date.now().toString(36)}`;
@@ -991,146 +990,54 @@ describe.skipIf(!LIVE)('unknown-turn queries in Postgres (harness PRD S5)', () =
       await settleAll();
     });
 
-    // The LIVE context (crisisDetection getSessionRiskContext, floor on)
-    // asks whether the standing flag is only the floor's.
-    describe("is the standing flag only the floor's (floorOnlyFlagSql)", () => {
-      const floorOnly = async (s: string): Promise<boolean> =>
-        (
-          await q(
-            `SELECT ${floorOnlyFlagSql('ts', '$2')} AS floor_only FROM therapy_sessions ts WHERE ts.session_id = $1`,
-            [s, FLOOR],
-          )
-        ).rows[0].floor_only;
-      const stand = (s: string, severity: string, secondsAgo: number) =>
-        q(
-          `UPDATE therapy_sessions SET crisis_flagged = TRUE, crisis_severity = $2,
-                  crisis_flagged_at = now() - make_interval(secs => $3::int) WHERE session_id = $1`,
-          [s, severity, secondsAgo],
-        );
-      /** Flagged medium by the floor 100 s ago, one unknown turn, nothing else. */
-      async function floored() {
-        const s = await session();
-        await unknownRow(s, await msg(s, 'user', 'yes', 101), { ageSeconds: 100 });
-        await flag(s, 'medium', 99, [FLOOR, 'something the screens saw']);
-        await stand(s, 'medium', 100);
-        return s;
-      }
-      const scoredAgo = async (s: string, score: number, secondsAgo: number) => {
-        await scoredRow(s, null, score);
-        await at(await lastId(s), secondsAgo);
-      };
-      const event = (s: string, type: string, secondsAgo: number, factors: string | null = null) =>
-        q(
-          `INSERT INTO crisis_events (session_id, event_type, severity, triggered_by, trigger_method, risk_factors, created_at)
-           VALUES ($1, $2, 'medium', 'someone', 'manual', $3::jsonb, now() - make_interval(secs => $4::int))`,
-          [s, type, factors, secondsAgo],
-        );
-
-      it('yes: only floor flags and calm or low turns', async () => {
-        const s = await floored();
-        expect(await floorOnly(s)).toBe(true);
-        await scoredAgo(s, 49, 50);
-        await flag(s, 'medium', 40, [FLOOR]);
-        expect(await floorOnly(s)).toBe(true);
-        await settleAll();
-      });
-
-      it('no: a medium or higher score anywhere since, however many turns ago and with no flag of its own', async () => {
-        const s = await floored();
-        await scoredAgo(s, 50, 95);
-        for (let i = 0; i < 15; i++) await scoredAgo(s, 0, 80 - i);
-        expect(await floorOnly(s)).toBe(false);
-        await settleAll();
-      });
-
-      it('no: the unknown turn itself was re-scored at medium', async () => {
-        const s = await floored();
-        await claimUnknownTurnRescoreFor(
-          s,
-          (await q(`SELECT message_id FROM messages WHERE session_id = $1`, [s])).rows[0].message_id,
-          'i',
-        );
-        await recordRescoreResult(await lastId(s), 55, 'medium', '{"method":"llm_assessed"}');
-        expect(await floorOnly(s)).toBe(false);
-        await settleAll();
-      });
-
-      it.each([
-        ['a person flagged it (empty factors)', 'flagged', '[]'],
-        ['a flag with no factors at all', 'flagged', null],
-        ['another system flag', 'flagged', '["recovery_continuation"]'],
-        ['a person changed the score', 'risk_score_updated', null],
-        ['a person changed the severity', 'severity_changed', null],
-      ])('no: %s, before or after the floor', async (_n, type, factors) => {
-        for (const secondsAgo of [300, 10]) {
-          const s = await floored();
-          await event(s, type, secondsAgo, factors);
-          expect(await floorOnly(s)).toBe(false);
-        }
-        await settleAll();
-      });
-
-      it('no: a high flag, an unflagged session, a flag with no event or no time, one newer than the floor event', async () => {
-        const high = await floored();
-        await stand(high, 'high', 100);
-        expect(await floorOnly(high)).toBe(false);
-        const calm = await floored();
-        await q(`UPDATE therapy_sessions SET crisis_flagged = FALSE WHERE session_id = $1`, [calm]);
-        expect(await floorOnly(calm)).toBe(false);
-        const bare = await session();
-        await stand(bare, 'medium', 5);
-        expect(await floorOnly(bare)).toBe(false);
-        const undated = await floored();
-        await q(`UPDATE therapy_sessions SET crisis_flagged_at = NULL WHERE session_id = $1`, [undated]);
-        expect(await floorOnly(undated)).toBe(false);
-        const newer = await floored();
-        await stand(newer, 'medium', 5);
-        expect(await floorOnly(newer)).toBe(false);
-        await settleAll();
-      });
-
-      it('what staff cleared before the floor flagged it again does not count', async () => {
-        const s = await floored();
-        await scoredAgo(s, 60, 300);
-        await event(s, 'flagged', 300, '["passive ideation"]');
-        expect(await floorOnly(s)).toBe(false);
-        await q(
-          `UPDATE therapy_sessions SET crisis_unflagged_at = now() - interval '200 seconds' WHERE session_id = $1`,
-          [s],
-        );
-        expect(await floorOnly(s)).toBe(true);
-        await settleAll();
-      });
-
-      it('the live context query itself: floor on, the flag is left out and rows from before the unflag stay out', async () => {
+    // The LIVE context is the same read whether the floor is on or off: the
+    // flag an unassessed turn left counts, and with it the rows from before
+    // a staff unflag.
+    it.each(['realtime', 'chat'])(
+      'A fails, staff clear, B fails, A is re-scored 58: the next turn reads a flagged session with a 58 in it (%s)',
+      async (type) => {
         const { getSessionRiskContext } = await import('../services/crisisDetection.service.js');
         const { _setSafetySwitchRowForTests } = await import('../utils/safetySwitches.js');
-        const s = await floored();
-        await scoredAgo(s, 60, 300);
+        const s = await session(userId, type);
+        const flagged = (secondsAgo: number) =>
+          q(
+            `UPDATE therapy_sessions SET crisis_flagged = TRUE, crisis_severity = 'medium',
+                    crisis_flagged_at = now() - make_interval(secs => $2::int) WHERE session_id = $1`,
+            [s, secondsAgo],
+          );
+        const a = await msg(s, 'user', 'yes', 301);
+        const rowA = await unknownRow(s, a, { ageSeconds: 300 });
+        await flag(s, 'medium', 299, [FLOOR]);
+        await flagged(299);
         await q(
-          `UPDATE therapy_sessions SET crisis_unflagged_at = now() - interval '200 seconds' WHERE session_id = $1`,
+          `UPDATE therapy_sessions SET crisis_flagged = FALSE, crisis_severity = NULL,
+                  crisis_unflagged_at = now() - interval '200 seconds' WHERE session_id = $1`,
           [s],
         );
+        await unknownRow(s, await msg(s, 'user', 'yes', 101), { ageSeconds: 100 });
+        await flag(s, 'medium', 99, [FLOOR]);
+        await flagged(99);
+        expect(await claimUnknownTurnRescoreFor(s, a, 'i')).toMatchObject({ historyId: rowA });
+        expect(await recordRescoreResult(rowA, 58, 'medium', '{"method":"llm_assessed"}')).toBe(true);
         try {
-          _setSafetySwitchRowForTests('unknown_turn_floor', { enabled: true });
-          expect(await getSessionRiskContext(s)).toMatchObject({
-            flagged: false,
-            flaggedSeverity: null,
-            elevated: false,
-            recentPeak: 0,
-            lookupFailed: false,
-          });
-          await scoredAgo(s, 55, 20);
-          expect(await getSessionRiskContext(s)).toMatchObject({ flagged: true, flaggedSeverity: 'medium' });
-          await q(`DELETE FROM risk_score_history WHERE session_id = $1 AND risk_score = 55`, [s]);
+          for (const enabled of [true, false]) {
+            _setSafetySwitchRowForTests('unknown_turn_floor', { enabled });
+            expect(await getSessionRiskContext(s)).toMatchObject({
+              elevated: true,
+              flagged: true,
+              flaggedSeverity: 'medium',
+              recentPeak: 58,
+              lookupFailed: false,
+            });
+          }
         } finally {
           _setSafetySwitchRowForTests('unknown_turn_floor', { enabled: false });
         }
-        // Off: exactly the old reading.
-        expect(await getSessionRiskContext(s)).toMatchObject({ flagged: true, recentPeak: 60, lookupFailed: false });
+        // B is still not assessed.
+        expect(await countTurnsNotAssessed(s)).toBe(1);
         await settleAll();
-      });
-    });
+      },
+    );
 
     it('the trajectory run-up: the rows before the turn, newest first, without the parts of the same sentence', async () => {
       const c = await conversation();

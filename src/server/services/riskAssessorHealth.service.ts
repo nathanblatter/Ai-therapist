@@ -32,6 +32,7 @@
 // incident and the next two failures report it again, which is the safe
 // direction. Nothing here throws, and nothing here is awaited on a path that
 // produces a participant's score except the one small per-session insert.
+import { randomUUID } from 'crypto';
 import { createLogger } from '../utils/logger.js';
 import type { OpenAIErrorInfo } from '../utils/openaiErrors.js';
 import { broadcastSystemAlert } from '../utils/researcherRooms.js';
@@ -39,7 +40,7 @@ import { safetySwitchOnSince } from '../utils/safetySwitches.js';
 import { knownTestSession } from '../utils/sessionAccounts.js';
 import { readWithin } from '../utils/readDeadline.js';
 import { trackBackground } from '../utils/backgroundWork.js';
-import { HARNESS_STATE_STATUSES } from '../../shared/harnessStateNotice.js';
+import { ROUTINE_CHECKS_EVENT, type RoutineChecksPayload } from '../../shared/routineChecksNotice.js';
 
 const log = createLogger('riskAssessorHealth');
 
@@ -48,8 +49,8 @@ export const SUSTAINED_FAILURES = 2;
 
 /**
  * How long the assessor must have been failing for participants before staff
- * are told, once per session, that a calm session's routine risk checks are
- * failing (noteRoutineCheckFailed; only with unknown_turn_floor on).
+ * are told that calm sessions' routine risk checks failed
+ * (noteRoutineCheckFailed; only with unknown_turn_floor on).
  *
  * Three minutes, because everything that ends a blip has had its chance by
  * then: one call's own patient retries are over (three 10 s attempts and at
@@ -102,7 +103,7 @@ const startedAt = Date.now();
 // The clock of a sustained outage AS PARTICIPANTS SEE IT: the first failed
 // assessment of a participant's session turn since one last succeeded, or
 // null. Separate from the incident above, which counts every caller, because
-// this one decides whether staff hear about a participant's session:
+// this one decides whether staff hear about participants' sessions:
 //   - a session known to be test traffic (demo, sandbox, harness) neither
 //     starts nor ends it (utils/sessionAccounts knownTestSession; a session
 //     this process knows nothing about counts as a participant's);
@@ -120,8 +121,12 @@ const startedAt = Date.now();
 let participantOutageSince: number | null = null;
 /** The latest sign that the outage above goes on. */
 let participantOutageSeenAt: number | null = null;
-/** Sessions whose failing routine checks staff were told of in this outage. */
-const routineNoticeSessions = new Set<string>();
+/** The outage above as staff were told of it (noteRoutineCheckFailed):
+ *  `asked`, the sessions looked at; `sessions`, how many the notice counts. */
+let routineOutage: { asked: Set<string>; sessions: number } | null = null;
+/** Names this process on the notice, so that two servers do not overwrite
+ *  each other's. */
+const SERVER_ID = randomUUID();
 // Sessions already marked during the current run of failures.
 const markedSessions = new Set<string>();
 const MARKED_SESSIONS_MAX = 2000;
@@ -178,7 +183,7 @@ function outageStillCurrent(now: number): boolean {
 function noteParticipantOutage(now: number): void {
   if (!outageStillCurrent(now)) {
     participantOutageSince = now;
-    routineNoticeSessions.clear();
+    routineOutage = null;
   }
   participantOutageSeenAt = now;
 }
@@ -200,16 +205,20 @@ export function noteRescoreFailure(sessionId: string | null, info: OpenAIErrorIn
 /**
  * A turn that ONLY the periodic sweep sent to the assessor could not be
  * assessed (services/unknownTurnFloor SWEEP_ONLY_NEED; the caller has the
- * floor on). In a sustained outage staff are told, once per session and
- * outage, on the dashboards' harness-state list. Nothing reaches the
+ * floor on). In a sustained outage staff are told on ONE dashboard notice for
+ * the whole outage, which counts the sessions and says when an assessment
+ * completed again (shared/routineChecksNotice.ts). Nothing reaches the
  * participant or the model, and nobody is paged or flagged: the turn carried
- * no sign of risk, and the outage has its own page. Never for test traffic.
+ * no sign of risk, and the outage has its own page. Test traffic is not
+ * counted; a session that cannot be identified counts as a participant's.
  *
  * Decides synchronously, sends in the background, never throws.
  */
 export function noteRoutineCheckFailed(sessionId: string): void {
-  if (!isParticipantTurn(sessionId) || routineNoticeSessions.has(sessionId) || !assessorOutageSustained()) return;
-  routineNoticeSessions.add(sessionId);
+  if (!isParticipantTurn(sessionId) || !assessorOutageSustained()) return;
+  const outage = (routineOutage ??= { asked: new Set(), sessions: 0 });
+  if (outage.asked.has(sessionId)) return;
+  outage.asked.add(sessionId);
   trackBackground(
     (async () => {
       // The memory above does not know a session started before a restart.
@@ -218,21 +227,49 @@ export function noteRoutineCheckFailed(sessionId: string): void {
         null,
         'audience read',
       ).catch((err: unknown) => {
-        log.warn({ err }, '[risk] could not read whose session this is; telling staff');
+        log.warn({ err }, '[risk] could not read whose session this is; counting it as a participant session');
         return null;
       });
-      if (testSession === true) return;
-      const { emitHarnessStateNotice } = await import('./harnessStateNotice.js');
-      emitHarnessStateNotice(sessionId, 'routine_checks_failing', HARNESS_STATE_STATUSES.routine_checks_failing.line);
+      // Over, or another one, by now: this outage is not news any more.
+      if (testSession === true || routineOutage !== outage) return;
+      outage.sessions += 1;
+      sendRoutineChecks('failing', outage.sessions, null);
     })().catch((err: unknown) => log.error({ err }, '[risk] the failing routine checks could not be told to staff')),
   );
+}
+
+/** Update the one notice. Counts and times only: every researcher gets it. */
+function sendRoutineChecks(state: RoutineChecksPayload['state'], sessions: number, recoveredAt: number | null): void {
+  if (!global.io || participantOutageSince === null || participantOutageSeenAt === null) return;
+  const payload: RoutineChecksPayload = {
+    server: SERVER_ID,
+    state,
+    sessions,
+    since: new Date(participantOutageSince).toISOString(),
+    lastFailureAt: new Date(participantOutageSeenAt).toISOString(),
+    recoveredAt: recoveredAt === null ? null : new Date(recoveredAt).toISOString(),
+  };
+  broadcastSystemAlert(global.io, ROUTINE_CHECKS_EVENT, payload);
+}
+
+/** A participant's turn was assessed: the outage is over, and staff who were
+ *  told of it are told that too. */
+function endParticipantOutage(now: number): void {
+  const told = routineOutage?.sessions ?? 0;
+  try {
+    if (told > 0) sendRoutineChecks('recovered', told, now);
+  } catch (err) {
+    log.error({ err }, '[risk] the end of the failing routine checks could not be told to staff');
+  }
+  participantOutageSince = null;
+  routineOutage = null;
 }
 
 /** Test hook: forget all state. */
 export function _resetAssessorHealthForTests(): void {
   participantOutageSince = null;
   participantOutageSeenAt = null;
-  routineNoticeSessions.clear();
+  routineOutage = null;
   consecutiveFailures = 0;
   firstFailureAt = null;
   incidentReported = false;
@@ -276,10 +313,7 @@ export function assessorHealthSnapshot(): AssessorHealthSnapshot {
 export function noteAssessorSuccess(sessionId: string | null = null): void {
   try {
     const now = Date.now();
-    if (isParticipantTurn(sessionId)) {
-      participantOutageSince = null;
-      routineNoticeSessions.clear();
-    }
+    if (isParticipantTurn(sessionId)) endParticipantOutage(now);
     lastSuccessAt = now;
     if (okSince === null) okSince = now;
     if (consecutiveFailures === 0) return;

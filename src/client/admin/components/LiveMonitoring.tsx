@@ -14,6 +14,9 @@ import {
   Play,
   MicOff,
 } from 'react-feather';
+import { RoutineChecksNotices } from './RoutineChecksNotices';
+import { addRoutineChecks, dismissRoutineChecks, readRoutineChecks } from '../utils/routineChecksNotice';
+import { ROUTINE_CHECKS_EVENT, type RoutineChecksPayload } from '../../../shared/routineChecksNotice';
 import { useSocket } from '../hooks/useSocket';
 import { mergeTranscriptEvent, type TranscriptEvent, type TranscriptTurn } from '../lib/liveTranscriptTurns';
 import {
@@ -183,6 +186,9 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
   // required risk ladder left incomplete. Their own list, one per session and
   // topic, each dismissed on its own. Never the paging notice above.
   const [harnessNotices, setHarnessNotices] = useState<HarnessNotice[]>([]);
+  // Routine risk checks failed in an outage: one notice for all sessions, in
+  // a list of its own so that it never pushes out one of the above.
+  const [routineChecks, setRoutineChecks] = useState<RoutineChecksPayload[]>([]);
   // A voice session that went quiet (utils/voiceSilenceNotice.ts). A notice
   // that the server is still acting on clears itself; one it has given up on
   // stays until dismissed.
@@ -307,6 +313,11 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
     socket.on(STAFF_ALERT_RETRACTED_EVENT, handleAlertRetracted);
     socket.on(CARD_STAFF_EVENT, handleCardNotice);
     socket.on(HARNESS_STATE_EVENT, handleHarnessNotice);
+    const handleRoutineChecks = (data: unknown) => {
+      const notice = readRoutineChecks(data);
+      if (notice) setRoutineChecks((list) => addRoutineChecks(list, notice));
+    };
+    socket.on(ROUTINE_CHECKS_EVENT, handleRoutineChecks);
     const voiceHandlers = VOICE_SILENCE_EVENTS.map((event) => {
       const handler = (data: unknown) =>
         setVoiceNotice((prev) => nextVoiceNotice(prev, voiceSilenceNotice(event, data)));
@@ -338,6 +349,7 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
       socket.off(STAFF_ALERT_RETRACTED_EVENT, handleAlertRetracted);
       socket.off(CARD_STAFF_EVENT, handleCardNotice);
       socket.off(HARNESS_STATE_EVENT, handleHarnessNotice);
+      socket.off(ROUTINE_CHECKS_EVENT, handleRoutineChecks);
       for (const { event, handler } of voiceHandlers) socket.off(event, handler);
       socket.off('session:eligibility-violation', handleEligibilityViolation);
       socket.off('sideband:connected', handleSidebandConnected);
@@ -1180,6 +1192,12 @@ export default function LiveMonitoring({ onViewSession }: LiveMonitoringProps) {
           })}
         </ul>
       )}
+
+      {/* One notice for a whole outage, below the notices about one session */}
+      <RoutineChecksNotices
+        notices={routineChecks}
+        onDismiss={(server) => setRoutineChecks((list) => dismissRoutineChecks(list, server))}
+      />
 
       {/* Paging notice: vendor cuts and events folded into an earlier page */}
       {pageNotice && (

@@ -45,6 +45,8 @@ const INDIRECT: Record<string, string[]> = {
   CARD_STAFF_EVENT: ['session:crisis-card-status'],
   // shared/harnessStateNotice.ts: export const HARNESS_STATE_EVENT = 'session:crisis-harness-state'
   HARNESS_STATE_EVENT: ['session:crisis-harness-state'],
+  // shared/routineChecksNotice.ts: export const ROUTINE_CHECKS_EVENT = 'system:routine-checks'
+  ROUTINE_CHECKS_EVENT: ['system:routine-checks'],
   // The helpers' own parameters and pass-throughs (adminBroadcast.ts,
   // researcherRooms.ts, escalations.routes.ts emitEscalationEvent).
   event: [],

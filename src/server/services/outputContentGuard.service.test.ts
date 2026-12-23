@@ -14,7 +14,6 @@ const mocks = vi.hoisted(() => ({
   hasEmittedVoiceMediumResources: vi.fn(),
   hasEmittedHighRiskResources: vi.fn(),
   voiceMediumCrisisCardOn: vi.fn(),
-  unknownTurnFloorOn: vi.fn(() => false),
   shouldSteer: vi.fn(),
   maybeSteerSession: vi.fn(),
   injectGuidance: vi.fn(),
@@ -52,11 +51,7 @@ vi.mock('./crisisResources.js', () => ({
   hasEmittedVoiceMediumResources: mocks.hasEmittedVoiceMediumResources,
   hasEmittedHighRiskResources: mocks.hasEmittedHighRiskResources,
 }));
-vi.mock('./unknownTurnFloor.js', () => ({
-  voiceMediumCrisisCardOn: mocks.voiceMediumCrisisCardOn,
-  unknownTurnFloorOn: mocks.unknownTurnFloorOn,
-  UNKNOWN_FLOOR_FACTOR: 'FLOOR_FACTOR',
-}));
+vi.mock('./unknownTurnFloor.js', () => ({ voiceMediumCrisisCardOn: mocks.voiceMediumCrisisCardOn }));
 vi.mock('./crisisIntervention.service.js', () => ({
   shouldSteer: mocks.shouldSteer,
   maybeSteerSession: mocks.maybeSteerSession,
@@ -112,7 +107,6 @@ beforeEach(() => {
   mocks.hasEmittedVoiceMediumResources.mockReturnValue(false);
   mocks.hasEmittedHighRiskResources.mockReturnValue(false);
   mocks.voiceMediumCrisisCardOn.mockReturnValue(false);
-  mocks.unknownTurnFloorOn.mockReturnValue(false);
   mocks.shouldSteer.mockReturnValue(true);
   mocks.maybeSteerSession.mockResolvedValue(true);
   mocks.flagSessionAtLeastMedium.mockResolvedValue(true);
@@ -814,14 +808,6 @@ describe('raiseAtLeastMedium', () => {
     await guard.raiseAtLeastMedium(SESSION, 'voice');
     expect(mocks.flagSessionAtLeastMedium).toHaveBeenCalledTimes(1);
     expect(mocks.flagSessionCrisis).not.toHaveBeenCalled();
-  });
-
-  it('with the unknown-turn floor on, the write is told which flag does not stand in for this one; off, nothing is added', async () => {
-    await guard.raiseAtLeastMedium(SESSION, 'voice');
-    expect(mocks.flagSessionAtLeastMedium.mock.calls[0][0]).not.toHaveProperty('floorFactor');
-    mocks.unknownTurnFloorOn.mockReturnValue(true);
-    await guard.raiseAtLeastMedium(SESSION, 'voice');
-    expect(mocks.flagSessionAtLeastMedium.mock.calls[1][0]).toMatchObject({ floorFactor: 'FLOOR_FACTOR' });
   });
 
   it('an anonymous session has no care team: no work item', async () => {

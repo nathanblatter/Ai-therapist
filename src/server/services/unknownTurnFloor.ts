@@ -37,7 +37,7 @@
 // That holds however long the outage lasts: flooring them after three minutes
 // was built and measured, and a calm participant's assistant was told to ask
 // about their safety on 13 of 30 messages. In a sustained outage staff are
-// told instead, once per session (riskAssessorHealth.service
+// told instead, on one notice (riskAssessorHealth.service
 // noteRoutineCheckFailed), and the conversation is left alone.
 //
 // What flooring does is the existing medium behaviour, with existing
