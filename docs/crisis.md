@@ -923,7 +923,13 @@ without seeing anything: a call the vendor may still consider live.
 close with code 1000 and no `session.closed` is therefore "state unknown": main still
 schedules no reconnect for it (unchanged), and the gap watch, which is that call's only
 backstop, keeps judging it. Codes 1001, 1005, 1006 and 1011 with no `session.closed` take
-the reconnect path they always took and are judged if it fails. Another backend's call
+the reconnect path they always took and are judged if it fails. That path reads the session's
+status first (`sidebandCloseStatus.ts`): over, or no row, means no reconnect; a status that
+cannot be read within 1.9 s of the close is **unknown and handled as running**, so the
+reconnect goes ahead on its usual schedule (2, 4 and 6 s) and the failure path follows if it
+runs out. The status is then looked at again every 5 s for up to an hour, and an attach to a
+session that had in fact ended is closed without a page. A reconnect that could not make a
+socket counts as one of the three attempts. Another backend's call
 (Grok) is answered by that backend: its proxy knows when the upstream closed and is not
 being re-dialled (`grokVoiceManager.callFinished`), so a Grok turn scored after that is
 recorded `not_applicable_call_closed` and is not stored as a debt.

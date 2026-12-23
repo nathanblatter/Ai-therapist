@@ -58,6 +58,14 @@ import { noteVoiceHeadsUpSpeech, voiceHeadsUpPending } from './voiceHeadsUp.serv
 import { noteParticipantSpeechForQuietCheckIn, stopQuietCheckIn } from './liveQuietCheckIn.service.js';
 import { noteVendorFailure, noteVendorSuccess } from './vendorHealth.service.js';
 import {
+  CLOSE_STATUS_MS,
+  CLOSE_WRITES_MS,
+  END_STATUS_MS,
+  endQuietlyIfOver,
+  readStatusAtClose,
+  within,
+} from './sidebandCloseStatus.js';
+import {
   clearLiveOpening,
   liveOpeningAwaitingSpeech,
   noteLiveOpeningAssistantSpeech,
@@ -681,7 +689,7 @@ export class SidebandManager {
       const { getSessionAccessInfo } = await import('../db/index.js');
       let session: Awaited<ReturnType<typeof getSessionAccessInfo>>;
       try {
-        session = await getSessionAccessInfo(sessionId);
+        session = await within(getSessionAccessInfo(sessionId), END_STATUS_MS);
       } catch (err) {
         console.error(
           `[Live] failClosedUnmonitored could not read the status of ${sessionId.substring(0, 12)}...; it is NOT ended:`,
@@ -726,7 +734,7 @@ export class SidebandManager {
         console.error(`[Live] failClosedUnmonitored could not end ${sessionId.substring(0, 12)}...:`, err);
         // The ending threw. It may have got as far as the status change: only
         // a session that now reads as not active counts as ended.
-        const after = await getSessionAccessInfo(sessionId).catch(() => 'unreadable' as const);
+        const after = await within(getSessionAccessInfo(sessionId), END_STATUS_MS).catch(() => 'unreadable' as const);
         if (after === 'unreadable' || (after && after.status === 'active')) {
           return { result: 'failed', page, failure: 'end_failed' };
         }
@@ -1753,26 +1761,34 @@ export class SidebandManager {
     state?.userTranscript.flush();
     state?.assistantTranscript.flush();
 
+    // How long the next attach was away decides whether it must cover a gap
+    // the replay does not (armReconnectGapWatch). Taken before the database is
+    // used below, which is part of the gap: monitoring waits for none of it
+    // longer than sidebandCloseStatus allows.
+    const closedAt = Date.now();
+    const writesLeft = () => closedAt + CLOSE_WRITES_MS - Date.now();
+
     // If the socket dropped before session.closed, the duration we hold is the
     // last in-flight snapshot and is formally unconfirmed. Persist it anyway so
     // the session isn't billed as zero, but leave finalized = false so the cost
     // dashboard can report it as provisional.
     if (state && !state.finalized) {
-      await this.persistUsage(sessionId, { finalized: false });
+      await within(this.persistUsage(sessionId, { finalized: false }), writesLeft()).catch(() => {});
     }
 
     if (state) this.clearTimers(state);
     stopQuietCheckIn(sessionId);
     this.sessions.delete(sessionId);
 
-    await pool
-      .query(
+    await within(
+      pool.query(
         `UPDATE therapy_sessions
           SET sideband_connected = FALSE, sideband_disconnected_at = CURRENT_TIMESTAMP
         WHERE session_id = $1`,
         [sessionId],
-      )
-      .catch(() => {});
+      ),
+      writesLeft(),
+    ).catch(() => {});
 
     if (global.io) {
       void broadcastAdminEventForSession(
@@ -1798,43 +1814,56 @@ export class SidebandManager {
     // crisis page; after a content-filter termination it actively races the
     // crisis recovery the client is trying to start.
     if (this.endedSessions.has(sessionId) || code === 1000 || !state || state.finalized) return;
-    // How long the next attach was away decides whether it must cover a gap
-    // the replay does not (armReconnectGapWatch). Taken before the status
-    // read below, which is part of the gap.
-    const closedAt = Date.now();
 
-    const status = await pool
-      .query<{ status: string }>('SELECT status FROM therapy_sessions WHERE session_id = $1', [sessionId])
-      .catch(() => null);
-    if (status?.rows[0]?.status !== 'active') return;
+    /** Reconnect number `attempts` + 1, due from `since`. */
+    const reconnect = async (attempts: number, since: number): Promise<void> => {
+      const status = await readStatusAtClose(sessionId, since + CLOSE_STATUS_MS - Date.now());
+      if (status === 'over' || this.endedSessions.has(sessionId)) return;
+      if (status === 'unknown') {
+        // Not known is not over: monitoring comes first. If it had ended, the
+        // call is closed quietly once the status can be read.
+        endQuietlyIfOver(
+          sessionId,
+          () => this.endedSessions.has(sessionId),
+          () => this.disconnect(sessionId),
+        );
+      }
 
-    const attempts = state.reconnectAttempts;
-    if (attempts >= this.maxReconnectAttempts) {
-      console.error(`[Live] Max reconnection attempts reached for ${sessionId.substring(0, 12)}...`);
-      await this.failClosedOrRetry(
-        sessionId,
-        `sideband reconnect exhausted after ${this.maxReconnectAttempts} attempts`,
-      );
-      return;
-    }
-    this.sidebandClosedAt.set(sessionId, closedAt);
-    const timer = setTimeout(
-      () => {
-        this.connect(sessionId, state.liveSessionId, state.apiKey, {
-          model: state.model,
-          backendModel: state.backendModel,
-          delegationMode: state.delegationMode,
-        })
-          .then(() => {
-            const next = this.sessions.get(sessionId);
-            if (next) next.reconnectAttempts = attempts + 1;
-            if (next && next !== state) this.delegations.carryDelegationWatches(sessionId, state, next);
+      if (attempts >= this.maxReconnectAttempts) {
+        console.error(`[Live] Max reconnection attempts reached for ${sessionId.substring(0, 12)}...`);
+        await this.failClosedOrRetry(
+          sessionId,
+          `sideband reconnect exhausted after ${this.maxReconnectAttempts} attempts`,
+        );
+        return;
+      }
+      this.sidebandClosedAt.set(sessionId, closedAt);
+      const timer = setTimeout(
+        () => {
+          this.connect(sessionId, state.liveSessionId, state.apiKey, {
+            model: state.model,
+            backendModel: state.backendModel,
+            delegationMode: state.delegationMode,
           })
-          .catch((err) => console.error('[Live] Reconnection failed:', err));
-      },
-      this.reconnectDelayMs * (attempts + 1),
-    );
-    timer.unref?.();
+            .then(
+              () => {
+                const next = this.sessions.get(sessionId);
+                if (next) next.reconnectAttempts = attempts + 1;
+                if (next && next !== state) this.delegations.carryDelegationWatches(sessionId, state, next);
+              },
+              (err) => {
+                console.error('[Live] Reconnection failed:', err);
+                // No socket was made, so no close will follow: go on from here.
+                return reconnect(attempts + 1, Date.now());
+              },
+            )
+            .catch((err) => console.error('[Live] After the reconnect:', err));
+        },
+        Math.max(0, since + this.reconnectDelayMs * (attempts + 1) - Date.now()),
+      );
+      timer.unref?.();
+    };
+    await reconnect(state.reconnectAttempts, closedAt);
   }
 
   /**
