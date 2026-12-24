@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useSocket } from './useSocket';
 import useAdminFetch from './useAdminFetch';
 import { postJson } from '../../shared/http';
+import { AE_DRAFTS_MISSING_EVENT } from '../../../shared/aeDraftsMissing';
 
 // Work-queue data hook (caseworker portal): list + ack/resolve actions with
 // live refresh on work_item socket events. The server enforces visibility
@@ -43,9 +44,11 @@ export default function useWorkQueue(statuses: string[] = ['open', 'acked']) {
     const onChange = () => refetch();
     socket.on('work_item:new', onChange);
     socket.on('work_item:updated', onChange);
+    socket.on(AE_DRAFTS_MISSING_EVENT, onChange);
     return () => {
       socket.off('work_item:new', onChange);
       socket.off('work_item:updated', onChange);
+      socket.off(AE_DRAFTS_MISSING_EVENT, onChange);
     };
   }, [socket, refetch]);
 

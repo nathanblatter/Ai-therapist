@@ -3,6 +3,7 @@ import { pool } from '../config/db.js';
 import { notUnverifiedSpeechSql } from './unverifiedSpeech.js';
 import { ownerOrgScopeSql } from './organizations.queries.js';
 import { CRISIS_EVENT_ADJUDICATIONS_SQL } from './crisisAdjudications.queries.js';
+import { leakCheckFlaggedSql, leakCheckNeedsReviewSql } from './leakCheckSql.js';
 import { getIncidentChainSessionIds, INCIDENT_CHAIN_BACKSTOP_MS } from './paging.queries.js';
 
 /** Anything that can run a parameterized query (the pool, or a transaction's
@@ -144,6 +145,52 @@ export async function getRecentSessionMessages(sessionId: string, limit = 10): P
      ORDER BY created_at DESC
      LIMIT $2`,
     [sessionId, limit, BOOKKEEPING_MESSAGE_TYPES],
+  );
+  return result.rows.reverse();
+}
+
+export interface AeExcerptMessage {
+  role: string;
+  content: string | null;
+  content_redacted: string | null;
+  /** Set when the leak check flagged the redacted text, or could not run on
+   *  it, and nobody has reviewed it: it may still name somebody. */
+  hold: 'leak_flagged' | 'leak_check_errored' | null;
+}
+
+/**
+ * The messages an adverse-event excerpt is made of: the same window as
+ * getRecentSessionMessages, with the leak check's verdict on each.
+ *
+ * `upTo` is for a draft made late: the window then ends at the flag. At the
+ * flag's own message when it has one, by message id, because created_at can be
+ * the browser's clock (POST /logs/batch). Otherwise at the flag's time, to the
+ * end of its millisecond (a Date has lost the microseconds).
+ */
+export async function getAeExcerptMessages(
+  sessionId: string,
+  limit: number,
+  upTo?: { at: Date; messageId: number | null },
+): Promise<AeExcerptMessage[]> {
+  const byMessage = upTo !== undefined && upTo.messageId !== null;
+  const bound = !upTo
+    ? ''
+    : byMessage
+      ? 'AND message_id <= $4::bigint'
+      : "AND created_at < $4::timestamptz + interval '1 millisecond'";
+  const result = await pool.query<AeExcerptMessage>(
+    `SELECT role, content, content_redacted,
+            CASE WHEN NOT ${leakCheckNeedsReviewSql()} THEN NULL
+                 WHEN ${leakCheckFlaggedSql()} THEN 'leak_flagged'
+                 ELSE 'leak_check_errored' END AS hold
+       FROM messages
+      WHERE session_id = $1
+        AND role IN ('user', 'assistant')
+        AND message_type <> ALL($3::text[])
+        AND ${notUnverifiedSpeechSql()} ${bound}
+      ORDER BY ${byMessage ? 'message_id' : 'created_at'} DESC
+      LIMIT $2`,
+    [sessionId, limit, BOOKKEEPING_MESSAGE_TYPES, ...(upTo ? [byMessage ? upTo.messageId : upTo.at] : [])],
   );
   return result.rows.reverse();
 }
@@ -781,14 +828,24 @@ export async function recordRecoveryDisclosure(input: {
  * getIncidentChainSessionIds) already have an adverse-event report drafted
  * from a crisis flag? One incident, one report: it belongs to the session
  * where the participant was first flagged high.
+ *
+ * `asOf` asks the question late, about one crisis event (the check for missing
+ * drafts): only reports of EARLIER events count, and the chain is walked back
+ * from when that event happened.
  */
-export async function incidentHasCrisisAdverseEvent(sessionId: string): Promise<boolean> {
-  const chain = await getIncidentChainSessionIds(sessionId, new Date(Date.now() - INCIDENT_CHAIN_BACKSTOP_MS));
+export async function incidentHasCrisisAdverseEvent(
+  sessionId: string,
+  asOf?: { eventId: number; at: Date },
+): Promise<boolean> {
+  const from = asOf ? asOf.at.getTime() : Date.now();
+  const chain = await getIncidentChainSessionIds(sessionId, new Date(from - INCIDENT_CHAIN_BACKSTOP_MS));
   const result = await pool.query(
     `SELECT 1 FROM adverse_event_reports
-      WHERE session_id = ANY($1::text[]) AND trigger_source = 'auto_crisis_flag'
+      WHERE session_id = ANY($1::text[]) AND trigger_source = 'auto_crisis_flag'${
+        asOf ? ' AND crisis_event_id < $2::bigint' : ''
+      }
       LIMIT 1`,
-    [chain],
+    asOf ? [chain, asOf.eventId] : [chain],
   );
   return result.rows.length > 0;
 }

@@ -502,7 +502,7 @@ describe('flagSessionCrisis → adverse-event auto-draft hook', () => {
     await flagSessionCrisis('sess-hi', 'high', 90, 'system', 'auto', 1, ['plan'], null);
     // The draft is fire-and-forget after COMMIT; let the microtask run.
     await new Promise((r) => setTimeout(r, 0));
-    expect(draftAeMock).toHaveBeenCalledWith('sess-hi');
+    expect(draftAeMock).toHaveBeenCalledWith('sess-hi', { crisisEventId: 1 });
   });
 
   it('a server that is told to stop waits for the draft', async () => {
@@ -539,8 +539,8 @@ describe('flagSessionCrisis → adverse-event auto-draft hook', () => {
       null,
     );
     await new Promise((r) => setTimeout(r, 0));
-    expect(draftAeMock).toHaveBeenCalledWith('sess-3p', { subject: 'third_party' });
-    expect(draftAeMock).toHaveBeenCalledWith('sess-harm', { subject: 'harm_to_others' });
+    expect(draftAeMock).toHaveBeenCalledWith('sess-3p', { crisisEventId: 1, subject: 'third_party' });
+    expect(draftAeMock).toHaveBeenCalledWith('sess-harm', { crisisEventId: 1, subject: 'harm_to_others' });
   });
 
   it('does NOT schedule an AE draft on medium or low flags', async () => {

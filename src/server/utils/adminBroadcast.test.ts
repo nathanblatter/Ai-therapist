@@ -24,6 +24,7 @@ vi.mock('../db/index.js', () => mocks);
 import {
   ALL_RESEARCHER_ROOMS,
   broadcastAdminEvent,
+  broadcastAdminEventForOrg,
   broadcastAdminEventForSession,
   broadcastSystemAlert,
   clearSessionUserCache,
@@ -803,5 +804,25 @@ describe('a single-organization deployment behaves as before', () => {
     await broadcastAdminEventForSession(io, event, {}, 'sess-single-anon');
 
     expect(rooms().filter((r) => r !== 'researchers:unscoped')).toEqual(['admin-broadcast']);
+  });
+});
+
+describe('broadcastAdminEventForOrg', () => {
+  it.each([
+    [IRB_ORG, 'admin-broadcast'],
+    [OTHER_ORG, `researchers:org:${OTHER_ORG}`],
+  ])('organization %i: only the room of its own researchers', async (org, room) => {
+    mocks.getIrbStudyOrgId.mockResolvedValue(IRB_ORG);
+    const { io, rooms, emit } = makeIo();
+    await broadcastAdminEventForOrg(io, 'adverse-event:drafts-missing', { missing: 2 }, org);
+    expect(rooms()).toEqual([room]);
+    expect(emit).toHaveBeenCalledExactlyOnceWith('adverse-event:drafts-missing', { missing: 2 });
+  });
+
+  it('sends nothing when the room cannot be resolved', async () => {
+    mocks.getIrbStudyOrgId.mockResolvedValue(null);
+    const { io, to } = makeIo();
+    await expect(broadcastAdminEventForOrg(io, 'adverse-event:drafts-missing', {}, OTHER_ORG)).rejects.toThrow();
+    expect(to).not.toHaveBeenCalled();
   });
 });
