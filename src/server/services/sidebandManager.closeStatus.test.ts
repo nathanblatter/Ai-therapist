@@ -16,6 +16,9 @@ const h = vi.hoisted(() => ({
   dialFails: false,
   beatenElsewhere: false,
   claimReleased: vi.fn(),
+  /** What the start-up look finds: the active calls, and their watch rows. */
+  live: [] as object[],
+  signs: vi.fn(async (_ids: string[]): Promise<object[]> => []),
   putBack: vi.fn(async () => undefined),
   beat: vi.fn(async () => []),
   sendCrisisAlert: vi.fn(),
@@ -72,6 +75,7 @@ vi.mock('ws', () => {
 vi.mock('../config/db.js', () => ({
   pool: {
     query: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (/AS just_created/.test(sql)) return { rows: h.live };
       if (/^SELECT status FROM therapy_sessions/.test(sql)) {
         const row = await answer();
         return { rows: row ? [row] : [] };
@@ -116,6 +120,9 @@ vi.mock('../db/harnessState.queries.js', () => ({
 vi.mock('../db/sidebandHandover.queries.js', () => ({
   claimReleasedSidebands: h.claimReleased,
   putBackSideband: h.putBack,
+  readSidebandSigns: h.signs,
+  isHandoverMark: (by: string) => /^(released|reattach):/.test(by),
+  SILENT_S: 15,
 }));
 // The record of the pages cannot be read either: this process's memory stands in.
 vi.mock('../db/unmonitoredEnd.queries.js', () => ({
@@ -144,6 +151,7 @@ vi.mock('./sidebandGapWatch.service.js', () => ({
 }));
 
 import { noteEndRequested, SIDEBAND_HANDSHAKE_MS } from './sidebandCloseStatus.js';
+import os from 'node:os';
 import { runCrisisPipeline } from './crisisPipeline.service.js';
 import { sidebandManager } from './sidebandManager.service.js';
 import { _resetUnmonitoredEndingsForTests, pageUnmonitoredOnce } from './unmonitoredEnding.service.js';
@@ -437,6 +445,193 @@ describe('a call another instance has offered (takeOverReleased)', () => {
     await vi.advanceTimersByTimeAsync(20 * 60_000);
     expect(sockets()).toHaveLength(1);
     neitherEndedNorPaged();
+  });
+});
+
+describe('the start-up look (reattachActiveSessions)', () => {
+  const ME = `${os.hostname()}:1`;
+  /** Who the watch names, and whether they are silent; null: no row. */
+  let row: { seen_by: string; silent?: boolean; over?: boolean } | null;
+  let offers = false;
+  const found = (extra: object = {}) => ({
+    session_id: ID,
+    openai_live_session_id: 'live_1',
+    ai_model: 'gpt-live-1.2',
+    live_backend_model: 'm',
+    recovery: false,
+    ...extra,
+  });
+  const look = async (again = true) => {
+    await sidebandManager.reattachActiveSessions('sk-test', { again });
+    await settle();
+  };
+  /** Further looks every 2 s; whatever is dialled is refused. */
+  const refuseFor = async (ms: number) => {
+    for (let t = 0; t < ms; t += 2_000) {
+      const before = sockets().length;
+      await vi.advanceTimersByTimeAsync(2_000);
+      await look();
+      for (const ws of sockets().slice(before)) await reject(ws, 503);
+    }
+  };
+  const ended = () => [h.serverEndSession.mock.calls.length, h.sendCrisisAlert.mock.calls.length];
+
+  beforeEach(() => {
+    // vitest.config.ts says 'off', which is a harness child.
+    vi.stubEnv('SOCKET_PG_ADAPTER', '');
+    row = null;
+    offers = false;
+    h.live = [found()];
+    h.signs.mockImplementation(async () => (row ? [{ session_id: ID, silent: false, over: false, ...row }] : []));
+    // As the statement does: offered ones, and those named whose holder is silent.
+    h.claimReleased.mockImplementation(async (_me: string, skip: string[], silent: string[] = []) =>
+      (offers || silent.includes(ID)) && !skip.includes(ID) ? [{ ...found(), gap_ms: 16_000 }] : [],
+    );
+    h.putBack.mockImplementation(async () => void (row = { seen_by: `released:${ME}` }));
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    h.live = [];
+    h.signs.mockReset().mockResolvedValue([]);
+    h.claimReleased.mockReset();
+    h.putBack.mockReset();
+  });
+
+  it.each([
+    ['no watch row', null],
+    ['last held by this container before it restarted', { seen_by: ME, silent: false }],
+  ])('%s: attached to at once, and refused it is ended and paged, once', async (_name, is) => {
+    row = is;
+    await look(false);
+    expect(sockets()).toHaveLength(1);
+    await reject(sockets()[0], 503);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ended()).toEqual([1, 1]);
+    await refuseFor(60_000);
+    expect(sockets()).toHaveLength(1);
+  });
+
+  it('another instance beats for it: left alone, for as long as it does', async () => {
+    row = { seen_by: 'other:1' };
+    await look(false);
+    await refuseFor(120_000);
+    expect(sockets()).toHaveLength(0);
+    expect(ended()).toEqual([0, 0]);
+  });
+
+  it('its holder falls silent later: taken; the holder beats again: let go, and nothing is ended', async () => {
+    row = { seen_by: 'other:1' };
+    await look(false);
+    row.silent = true;
+    await look();
+    await open(sockets()[0]);
+    // Nobody but this instance has beaten: it stays.
+    row = { seen_by: ME };
+    await sidebandManager.letGoOfHeldElsewhere();
+    expect(sidebandManager.isConnected(ID)).toBe(true);
+    // A third instance is not the one it was taken from.
+    row = { seen_by: 'third:1' };
+    await sidebandManager.letGoOfHeldElsewhere();
+    expect(sidebandManager.isConnected(ID)).toBe(true);
+    row = { seen_by: 'other:1' };
+    await sidebandManager.letGoOfHeldElsewhere();
+    expect(sidebandManager.isConnected(ID)).toBe(false);
+    await refuseFor(60_000);
+    expect(sockets()).toHaveLength(1);
+    expect(ended()).toEqual([0, 0]);
+  });
+
+  it('the holder is silent and the vendor refuses: nothing for 30 s, then ended and paged as nobody has it', async () => {
+    row = { seen_by: 'other:1', silent: true };
+    await look(false);
+    await reject(sockets()[0], 503);
+    await refuseFor(26_000);
+    expect(ended()).toEqual([0, 0]);
+    await refuseFor(8_000);
+    expect(ended()).toEqual([1, 1]);
+  });
+
+  it('refused while the holder is silent, and then the holder beats: never ended', async () => {
+    row = { seen_by: 'other:1', silent: true };
+    await look(false);
+    await reject(sockets()[0], 503);
+    await refuseFor(20_000);
+    row = { seen_by: 'other:1' };
+    h.putBack.mockReset();
+    await refuseFor(120_000);
+    expect(ended()).toEqual([0, 0]);
+  });
+
+  it('the database was away: silence is believed again 15 s later, and the 30 s begin again', async () => {
+    row = { seen_by: 'other:1', silent: true };
+    await look(false);
+    await reject(sockets()[0], 503);
+    await refuseFor(10_000);
+    const before = sockets().length;
+    h.putBack.mockReset();
+    row = { seen_by: 'other:1', silent: true };
+    await vi.advanceTimersByTimeAsync(60_000);
+    await look();
+    await refuseFor(12_000);
+    expect(sockets()).toHaveLength(before);
+    await refuseFor(28_000);
+    expect(sockets().length).toBeGreaterThan(before);
+    expect(ended()).toEqual([0, 0]);
+    await refuseFor(12_000);
+    expect(ended()).toEqual([1, 1]);
+  });
+
+  it('the database was away after this instance had put the call back: still ended when nobody gets it, 30 s later', async () => {
+    row = { seen_by: 'other:1', silent: true };
+    await look(false);
+    await reject(sockets()[0], 503);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(row).toEqual({ seen_by: `released:${ME}` });
+    await refuseFor(28_000);
+    expect(ended()).toEqual([0, 0]);
+    await refuseFor(10_000);
+    expect(ended()).toEqual([1, 1]);
+  });
+
+  it('offered at the first look and refused: ended after 30 s; offered later: never ended from here', async () => {
+    row = { seen_by: 'other:1' };
+    await look(false);
+    row = { seen_by: 'released:other:1' };
+    offers = true;
+    await refuseFor(120_000);
+    expect(ended()).toEqual([0, 0]);
+    ID = `${ID}_b`;
+    h.live = [found()];
+    offers = false;
+    row = { seen_by: 'released:other:1' };
+    await look(false);
+    await refuseFor(36_000);
+    expect(ended()).toEqual([1, 1]);
+  });
+
+  it('a harness child takes nothing from another instance', async () => {
+    vi.stubEnv('SOCKET_PG_ADAPTER', 'off');
+    row = { seen_by: 'other:1', silent: true };
+    await look(false);
+    expect(h.claimReleased).not.toHaveBeenCalled();
+    expect(sockets()).toHaveLength(0);
+  });
+
+  it('a start under way elsewhere (created just now, no row yet): looked at again before it is attached to', async () => {
+    h.live = [found({ just_created: true })];
+    await look(false);
+    expect(sockets()).toHaveLength(0);
+    h.live = [found({ just_created: false })];
+    await look();
+    expect(sockets()).toHaveLength(1);
+  });
+
+  it('a call that started after the first look is never taken as nobody has it', async () => {
+    h.live = [];
+    await look(false);
+    h.live = [found()];
+    await refuseFor(60_000);
+    expect(sockets()).toHaveLength(0);
   });
 });
 

@@ -44,6 +44,7 @@
  * Turn assembly therefore has to happen here. See sideband/transcriptAssembler.ts.
  */
 
+import os from 'node:os';
 import WebSocket from 'ws';
 import { pool } from '../config/db.js';
 import { noteIntegrityEvent } from './sessionIntegrity.service.js';
@@ -57,7 +58,14 @@ import { buildRecoverySpeakFirstNudge, type RecoveryCrisisContact } from '../../
 import { noteVoiceHeadsUpSpeech, voiceHeadsUpPending } from './voiceHeadsUp.service.js';
 import { noteParticipantSpeechForQuietCheckIn, stopQuietCheckIn } from './liveQuietCheckIn.service.js';
 import { noteVendorFailure, noteVendorSuccess } from './vendorHealth.service.js';
-import { claimReleasedSidebands, putBackSideband, type ReleasedCall } from '../db/sidebandHandover.queries.js';
+import {
+  claimReleasedSidebands,
+  isHandoverMark,
+  putBackSideband,
+  readSidebandSigns,
+  SILENT_S,
+  type ReleasedCall,
+} from '../db/sidebandHandover.queries.js';
 import { INSTANCE } from '../utils/instanceId.js';
 import {
   CLOSE_STATUS_MS,
@@ -149,6 +157,10 @@ const TAKEOVER_ATTEMPT_MS = 6_000;
 /** Wait after a refused attempt: doubled each time up to the limit, give or take a quarter. */
 const TAKEOVER_RETRY_MS = 2_000;
 const TAKEOVER_RETRY_MAX_MS = 30_000;
+/** A call with a silent holder that nobody could be attached to for this long is handled as nobody's. */
+const SILENT_TRY_MS = 30_000;
+/** Further looks are 2 s apart: with none done for this long, this instance could not read the watch. */
+const LOOK_GAP_MS = 10_000;
 
 export class SidebandManager {
   private sessions = new Map<string, LiveSessionState>();
@@ -182,6 +194,15 @@ export class SidebandManager {
    * Absent after a process restart: the gap is then unknown.
    */
   private sidebandClosedAt = new Map<string, number>();
+  /** Calls taken from a holder that was silent, and that holder: if it beats after all, this instance lets go. */
+  private silentHolders = new Map<string, string>();
+  /** The first start-up look: the calls there were, and which of them have been attached to as nobody's. */
+  private startupCalls = new Map<string, { attached: boolean }>();
+  /** The last further look, and until when silence is not believed because the database was away: it was for the holders too. */
+  private lookedAt = 0;
+  private holdersMayBeatUntil = 0;
+  /** Since when this instance has tried to get a call whose holder is silent, or that was on offer at the first look. */
+  private silentSince = new Map<string, number>();
   /** Offered calls this instance could not attach to: failed attempts, and when the next is due. */
   private takeoverRetries = new Map<string, { failed: number; due: number }>();
   /**
@@ -2027,11 +2048,22 @@ export class SidebandManager {
   }
 
   /**
-   * Re-attach sidebands orphaned by a deploy. Mirrors the Realtime manager's
-   * reattachActiveSessions, keyed on openai_live_session_id so the two
-   * namespaces never cross.
+   * Re-attach the sidebands orphaned by a deploy or a restart, keyed on
+   * openai_live_session_id so the Realtime and Live namespaces never cross.
+   * Made 5 s after the start, and again for some minutes (backgroundJobs):
+   *
+   * - A call that nobody has (its last holder was this container, or it has no
+   *   watch row) is attached to at the first look, once. What follows if that
+   *   fails is what follows any lost sideband: the session is ended and paged.
+   * - A call another instance beats for is left alone.
+   * - A call whose holder is another instance that is silent is taken the way an
+   *   offered one is: a failure ends and pages nothing. Silent is not gone, so
+   *   it is let go again if that holder beats (letGoOfHeldElsewhere). Only when
+   *   nobody could attach to it for SILENT_TRY_MS is it handled as nobody's.
+   *   The same for one that was on offer at the first look; a later offer is
+   *   never ended from here.
    */
-  async reattachActiveSessions(apiKey: string): Promise<{ attempted: number }> {
+  async reattachActiveSessions(apiKey: string, { again = false } = {}): Promise<{ attempted: number }> {
     const { isLiveModel, LIVE_DEFAULT_BACKEND_MODEL } = await import('../utils/liveSessionConfig.js');
     const result = await pool.query<{
       session_id: string;
@@ -2039,6 +2071,7 @@ export class SidebandManager {
       ai_model: string | null;
       live_backend_model: string | null;
       recovery?: boolean | null;
+      just_created?: boolean | null;
     }>(
       // A recovery session's only durable marker is the crisis_events row
       // markSessionCrisisContinuation writes (risk factor recovery_continuation).
@@ -2049,7 +2082,8 @@ export class SidebandManager {
                 SELECT 1 FROM crisis_events ce
                  WHERE ce.session_id = ts.session_id
                    AND ce.risk_factors @> '["recovery_continuation"]'::jsonb
-              ) AS recovery
+              ) AS recovery,
+              ts.created_at > NOW() - make_interval(secs => ${SILENT_S}) AS just_created
          FROM therapy_sessions ts
          LEFT JOIN session_configurations sc ON sc.session_id = ts.session_id
         WHERE ts.status = 'active'
@@ -2057,9 +2091,54 @@ export class SidebandManager {
           AND ts.created_at > NOW() - INTERVAL '2 hours'`,
     );
 
+    const signs = new Map(
+      (await readSidebandSigns(result.rows.map((r) => r.session_id))).map((r) => [r.session_id, r]),
+    );
+    if (!again)
+      this.startupCalls = new Map(
+        result.rows.map((r) => [r.session_id, { attached: this.sessions.has(r.session_id) }]),
+      );
+    const now = Date.now();
+    if (!again) this.holdersMayBeatUntil = 0;
+    else if (now - this.lookedAt > LOOK_GAP_MS) {
+      this.holdersMayBeatUntil = now + SILENT_S * 1000;
+      for (const id of this.silentSince.keys()) this.silentSince.set(id, now);
+    }
+    this.lookedAt = now;
+    const silent: string[] = [];
+
     for (const row of result.rows) {
-      if (this.sessions.has(row.session_id)) continue;
+      const id = row.session_id;
+      // Held here, or this instance is reconnecting to it.
+      if (this.sessions.has(id) || this.sidebandClosedAt.has(id)) continue;
       if (!isLiveModel(row.ai_model)) continue;
+      const sign = signs.get(id);
+      const holder = sign?.seen_by ?? null;
+      const elsewhere = holder !== null && !holder.startsWith(`${os.hostname()}:`);
+      if (sign && elsewhere && !(sign.over && !this.silentSince.has(id))) {
+        const offered = isHandoverMark(holder);
+        if (!offered && (!sign.silent || now < this.holdersMayBeatUntil)) {
+          this.silentSince.delete(id);
+          continue;
+        }
+        // Offered since the first look: takeOverReleased alone sees to it.
+        if (offered && again && !this.silentSince.has(id)) continue;
+        const since = this.silentSince.get(id) ?? now;
+        this.silentSince.set(id, since);
+        if (now - since < SILENT_TRY_MS) {
+          silent.push(id);
+          if (!offered) this.silentHolders.set(id, holder);
+          continue;
+        }
+      } else if (sign ? again : row.just_created) {
+        // Finished, or taken and lost here, since the first look; or its start
+        // is under way and its first beat is still to come.
+        continue;
+      }
+      // One look has asked for it: from there on it is like any other call.
+      const known = this.startupCalls.get(id);
+      if (!known || known.attached) continue;
+      known.attached = true;
       console.log(`[Live] Re-attaching orphaned session ${row.session_id.substring(0, 12)}... after restart`);
       try {
         await this.connect(row.session_id, row.openai_live_session_id, apiKey, {
@@ -2077,6 +2156,8 @@ export class SidebandManager {
         );
       }
     }
+    // A harness child takes no calls from other instances.
+    if (silent.length > 0 && process.env.SOCKET_PG_ADAPTER !== 'off') await this.takeOverReleased(apiKey, silent);
     return { attempted: result.rows.length };
   }
 
@@ -2087,17 +2168,16 @@ export class SidebandManager {
    * has it the gap watch judges it like any other gap. Throws when the
    * database cannot be asked.
    */
-  async takeOverReleased(apiKey: string): Promise<void> {
+  async takeOverReleased(apiKey: string, silent: string[] = []): Promise<void> {
     const now = Date.now();
     for (const [id, r] of this.takeoverRetries) if (now - r.due > 60_000) this.takeoverRetries.delete(id);
     const waiting = [...this.takeoverRetries].filter(([, r]) => r.due > now).map(([id]) => id);
     const attaching = [...this.sessions.keys()].filter((id) => !this.isConnected(id));
-    const calls = await claimReleasedSidebands(INSTANCE, [
-      ...waiting,
-      ...attaching,
-      ...this.endedSessions,
-      ...this.finishedCalls.keys(),
-    ]);
+    const calls = await claimReleasedSidebands(
+      INSTANCE,
+      [...waiting, ...attaching, ...this.endedSessions, ...this.finishedCalls.keys()],
+      silent,
+    );
     const { isLiveModel, LIVE_DEFAULT_BACKEND_MODEL } = await import('../utils/liveSessionConfig.js');
     let wait = 0;
     for (const call of calls) {
@@ -2145,6 +2225,23 @@ export class SidebandManager {
       );
       // Not written: the claim runs out by itself.
       await putBackSideband(id, INSTANCE).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Before this instance beats: a call it took from a silent holder and that
+   * this holder has beaten for since is monitored there. Only the newcomer lets
+   * go, and only for that holder, so one of them always keeps the call.
+   */
+  async letGoOfHeldElsewhere(): Promise<void> {
+    const taken = [...this.silentHolders.keys()].filter((id) => this.isConnected(id));
+    if (taken.length === 0) return;
+    for (const { session_id: id, seen_by, silent, over } of await readSidebandSigns(taken)) {
+      if (seen_by !== this.silentHolders.get(id) || silent || over) continue;
+      console.log(`[Live] ${id.substring(0, 12)}... is monitored by the instance it was taken from; letting go`);
+      this.silentHolders.delete(id);
+      this.silentSince.delete(id);
+      this.letGo(id);
     }
   }
 

@@ -1404,9 +1404,29 @@ last 2 hours, and only when `ai_model` is a Live model, so the Realtime and Live
 namespaces never cross). A dropped socket retries up to 3 times with linear
 backoff, but never for a session already ended — the live session id is gone.
 
+**The start-up look** (`reattachActiveSessions`) is made 5 s after boot and, except in
+a harness child, again every 2 s for 5 minutes. What it does with a call depends on its
+`sideband_watch` row:
+
+| The row | What happens |
+| --- | --- |
+| none (demo, sandbox, red-team, migration 154 missing), or it names this same container before its restart, or the call is marked as finished or of unknown state | Attached to at the first look, once. If that fails for good, the session is ended as unmonitored and paged. With no row and created less than 15 s ago: at the first look after those 15 s, since its start may be under way elsewhere. |
+| another instance, last beat under 15 s old | Left alone. |
+| another instance, silent for 15 s | Taken like an offered call (below): a failure ends and pages nothing and is tried again. |
+| offered | Taken by the hand-over (below). |
+
+- When nobody could be attached to a silent call, or to one that was already on offer at
+  the first look, for 30 s, it is attached to once more as a call that nobody has, with the
+  same consequence if that fails.
+- Silent does not mean gone. Before each of its own beats the instance that took a silent
+  call reads the row, and if the earlier holder has beaten since, it lets go. So a call is
+  heard by both for as long as the holder cannot beat, and about 10 to 20 s more.
+- An instance that could not make its further looks for 10 s (the database was away) does not
+  believe silence for the next 15 s, and the 30 s begin again: the holders could not beat either.
+- After those 5 minutes a call whose holder dies without a SIGTERM is left to the gap watch.
+
 **A container that stops hands its calls over** (`services/sidebandHandover.service.ts`).
-The start-up look is made once, 5 s after boot, and the old container of a
-deploy takes calls until it is stopped. On SIGTERM it starts no new voice call
+The old container of a deploy takes calls until it is stopped. On SIGTERM it starts no new voice call
 (503, the ordinary "temporarily unavailable" answer), a crisis recovery included,
 and offers the ones whose browser has its answer on their `sideband_watch` rows
 (`seen_by = 'released:<instance>'`). Every other instance looks for offers every 2 s, claims a call (`reattach:<time>:<instance>`,
@@ -1427,9 +1447,10 @@ up and the session ended as in any start whose monitoring did not attach. The pr
 waits for that within the same limits. A call the vendor creates after the process
 has ended has no browser in it.
 
-- Only the holder can offer a call. An old heartbeat is never taken to mean that
-  nobody has it: an instance that is slow, paused or cut off from the database
-  keeps its calls.
+- Only the holder can offer a call. Between running instances an old heartbeat is
+  not taken to mean that nobody has it: one that is slow, paused or cut off from
+  the database keeps its calls. (An instance that has just started also takes calls
+  whose holder is silent, and gives them back: see the start-up look above.)
 - An attach to an offered call that fails, whatever the vendor answers, ends and
   pages nothing. The call is offered again and tried again after 2 s, doubling to
   30 s, and until somebody has it the gap watch judges it like any other gap.
@@ -1446,7 +1467,8 @@ has ended has no browser in it.
 - Not handed over: a session that is over, a call that finished or whose state is
   not known, a typed chat, a Grok call (it is proxied, and ends with its
   container), and a session with no watch row (demo, sandbox, red-team). Nor a
-  call whose container died without a SIGTERM: the gap watch judges that one.
+  call whose container died without a SIGTERM: the start-up look of a container
+  started in the last 5 minutes takes that one, and otherwise the gap watch judges it.
 - The signal has to reach the process. `npm start` runs its command in a shell
   that does not pass it on, so the `start` script says `exec`. It runs
   `node --import tsx`, not the `tsx` command: that one puts a second process in

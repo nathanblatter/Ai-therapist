@@ -47,6 +47,7 @@ const m = vi.hoisted(() => ({
     getActiveConnections: vi.fn(() => [] as string[]),
     getDelegationMode: vi.fn((_id: string): string | null => 'responses'),
     isConnected: vi.fn(() => false),
+    letGoOfHeldElsewhere: vi.fn(async () => undefined),
     callFinished: vi.fn((_id: string) => false),
     endUnmonitoredSession: vi.fn(
       async (_id: string, _reason: string, _opts?: { retry?: boolean }): Promise<unknown> => ({

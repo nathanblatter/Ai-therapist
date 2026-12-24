@@ -192,8 +192,15 @@ export async function startBackgroundJobs(): Promise<void> {
 /** How often this instance looks for calls that a stopping instance has offered. */
 const TAKEOVER_LOOK_MS = 2_000;
 
+/**
+ * After the first start-up look, further ones are made for this long: the
+ * container a deploy replaces is stopped up to 210 s later, and one that ends
+ * without offering its calls leaves them to this instance.
+ */
+const LOOK_AGAIN_MS = 5 * 60 * 1000;
+
 /** Exported for the test with real processes. */
-export function startSidebandReattach(): void {
+export function startSidebandReattach(lookAgainMs = LOOK_AGAIN_MS): void {
   if (process.env.SOCKET_PG_ADAPTER !== 'off') {
     installSidebandHandover();
     takeOverOfferedCalls();
@@ -206,6 +213,7 @@ export function startSidebandReattach(): void {
   // later than the app, and a re-attach that gave up left live calls
   // unmonitored and ended ones looking like gaps.
   const bootedAt = Date.now();
+  let firstLookAt: number | null = null;
   startupReattachPending(bootedAt);
   const reattach = async (attempt: number): Promise<void> => {
     // Its calls are being handed over: none is taken back.
@@ -213,9 +221,19 @@ export function startSidebandReattach(): void {
     try {
       const { getOpenAIKey } = await import('../config/secrets.js');
       const { sidebandManager } = await import('../services/sidebandManager.service.js');
-      await sidebandManager.reattachActiveSessions(await getOpenAIKey());
-      startupReattachDone();
+      const key = await getOpenAIKey();
+      if (firstLookAt === null) await sidebandManager.reattachActiveSessions(key);
+      else await sidebandManager.reattachActiveSessions(key, { again: true });
+      if (firstLookAt === null) {
+        firstLookAt = Date.now();
+        startupReattachDone();
+      }
+      lookAgain();
     } catch (err) {
+      if (firstLookAt !== null) {
+        log.warn({ err }, '[Sideband] a further look for voice calls nobody has failed; it is made again');
+        return lookAgain();
+      }
       const giveUp = Date.now() - bootedAt > REATTACH_GIVE_UP_MS;
       log.error(
         { err },
@@ -228,6 +246,11 @@ export function startSidebandReattach(): void {
       );
       timer.unref?.();
     }
+  };
+  const lookAgain = () => {
+    if (process.env.SOCKET_PG_ADAPTER === 'off') return;
+    if (Date.now() - (firstLookAt ?? 0) >= lookAgainMs) return;
+    setTimeout(() => void reattach(1), TAKEOVER_LOOK_MS).unref?.();
   };
   setTimeout(() => void reattach(1), REATTACH_DELAY_MS);
 }

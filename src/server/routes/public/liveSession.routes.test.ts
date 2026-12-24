@@ -332,6 +332,22 @@ describe('POST /api/live/session sideband delegation mode', () => {
       },
     );
 
+    it('the hang-up is never answered: the session is marked ended without waiting for it, and the wait has a limit', async () => {
+      const limit = vi.spyOn(AbortSignal, 'timeout');
+      mocks.upstreamFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (!String(url).endsWith('/hangup')) return healthy();
+        // Nothing comes before the limit, which the test reaches at once the mark is made.
+        await vi.waitFor(() => expect(dbMocks.updateSessionStatus).toHaveBeenCalled());
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+        throw new DOMException('timed out', 'TimeoutError');
+      });
+      handover.start.unlessStopping.mockRejectedValue(new Error('stopping'));
+      await start().expect(503);
+      expect(dbMocks.updateSessionStatus).toHaveBeenCalledExactlyOnceWith(expect.any(String), 'ended', 'system');
+      expect(limit).toHaveBeenCalledWith(3_000);
+      limit.mockRestore();
+    });
+
     it('a start is over for the handover when it has been answered, however it went', async () => {
       mocks.upstreamFetch.mockResolvedValue(healthy());
       await start().expect(201);

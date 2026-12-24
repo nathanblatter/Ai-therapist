@@ -1466,6 +1466,23 @@ describe.skipIf(!LIVE)('owed steers and the sideband watch in Postgres (migratio
       expect(await by(s)).toBe('old');
     });
 
+    it('a call named as silent is taken only if its holder is, and by one instance', async () => {
+      const [quiet, beating, closed] = [await liveCall(), await liveCall(), await liveCall()];
+      await lastSeen(quiet, 16);
+      await lastSeen(beating, 12);
+      await lastSeen(closed, 60);
+      await hs.closeSidebandWatch(closed, 'vendor_closed');
+      const named = [quiet, beating, closed];
+      const signs = await ho.readSidebandSigns(named);
+      const of = (s: string) => signs.find((r) => r.session_id === s);
+      expect(of(quiet)).toMatchObject({ seen_by: 'old', silent: true, over: false });
+      expect(of(beating)).toMatchObject({ seen_by: 'old', silent: false, over: false });
+      expect(of(closed)).toMatchObject({ over: true });
+      const got = (await Promise.all(['a', 'b'].map((i) => ho.claimReleasedSidebands(i, [], named)))).flat();
+      expect(got.filter((r) => named.includes(r.session_id)).map((r) => r.session_id)).toEqual([quiet]);
+      expect(await by(beating)).toBe('old');
+    });
+
     it('three instances ask at once: one gets it; put back, or not attached for 30 s, it can be taken again', async () => {
       const s = await liveCall();
       await offer(s);

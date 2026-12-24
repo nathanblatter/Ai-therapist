@@ -5,10 +5,13 @@
 //   seen_by = 'released:<instance>'             offered by the instance that had it
 //   seen_by = 'reattach:<epoch s>:<instance>'   being taken by that instance
 //
-// Nothing here is inferred from how old a heartbeat is: a holder that is
-// paused, or cut off from the database, has not offered its calls.
+// Between running instances nothing is inferred from how old a heartbeat is: a
+// holder that is paused, or cut off from the database, has not offered its
+// calls. Only an instance that has just started takes a call whose holder is
+// silent (sidebandManager reattachActiveSessions), and it lets go again when
+// that holder beats after all.
 import { pool } from '../config/db.js';
-import { GAP_MAX_AGE_SECONDS } from './harnessState.queries.js';
+import { GAP_MAX_AGE_SECONDS, harnessStateKnownMissing, isHarnessStateMissing } from './harnessState.queries.js';
 
 /** A claim whose maker has neither attached nor put the call back is void after this. */
 const CLAIM_S = 30;
@@ -31,6 +34,34 @@ export async function readSidebandHolders(sessionIds: string[]): Promise<Sideban
     [sessionIds],
   );
   return result.rows.map((r) => ({ ...r, age_ms: Number(r.age_ms) }));
+}
+
+/** No beat for this long (they come every 10 s): the holder is silent, which does not prove that it is gone. */
+export const SILENT_S = 15;
+
+export interface SidebandSign {
+  session_id: string;
+  seen_by: string | null;
+  silent: boolean;
+  /** The call was seen to finish, or whether it goes on is not known. */
+  over: boolean;
+}
+
+/** What the watch says about these calls, finished ones too. Without migration 154: nothing. Throws. */
+export async function readSidebandSigns(sessionIds: string[]): Promise<SidebandSign[]> {
+  if (sessionIds.length === 0 || harnessStateKnownMissing()) return [];
+  try {
+    const result = await pool.query<SidebandSign>(
+      `SELECT session_id, seen_by, seen_at < now() - make_interval(secs => ${SILENT_S}) AS silent,
+              (closed_at IS NOT NULL OR closed_reason IS NOT NULL) AS over
+         FROM sideband_watch WHERE session_id = ANY($1::text[])`,
+      [sessionIds],
+    );
+    return result.rows;
+  } catch (err) {
+    if (isHarnessStateMissing(err)) return [];
+    throw err;
+  }
 }
 
 /**
@@ -67,9 +98,15 @@ export interface ReleasedCall {
 /**
  * Take the calls that have been offered. One instance gets a call. Never a
  * session that is over, a call that finished or whose state is not known, or
- * one with no vendor call to attach to (a typed chat, a Grok call). Throws.
+ * one with no vendor call to attach to (a typed chat, a Grok call). `silent`:
+ * calls to take although nobody offers them, if their holder is still silent.
+ * Throws.
  */
-export async function claimReleasedSidebands(instance: string, skip: string[]): Promise<ReleasedCall[]> {
+export async function claimReleasedSidebands(
+  instance: string,
+  skip: string[],
+  silent: string[] = [],
+): Promise<ReleasedCall[]> {
   const result = await pool.query<Omit<ReleasedCall, 'gap_ms'> & { gap_ms: number | string }>(
     `WITH offered AS (
        SELECT w.session_id FROM sideband_watch w
@@ -79,7 +116,8 @@ export async function claimReleasedSidebands(instance: string, skip: string[]): 
           AND CASE WHEN w.seen_by LIKE 'released:%' THEN true
                    WHEN w.seen_by LIKE 'reattach:%'
                    THEN split_part(w.seen_by, ':', 2)::bigint < EXTRACT(EPOCH FROM now()) - ${CLAIM_S}
-                   ELSE false END
+                   ELSE w.session_id = ANY($3::text[])
+                        AND w.seen_at < now() - make_interval(secs => ${SILENT_S}) END
           AND ts.status = 'active' AND ts.session_type = 'realtime'
           AND ts.openai_live_session_id IS NOT NULL
           AND ts.created_at > now() - INTERVAL '2 hours'
@@ -100,7 +138,7 @@ export async function claimReleasedSidebands(instance: string, skip: string[]): 
        FROM claimed c
        JOIN therapy_sessions ts ON ts.session_id = c.session_id
        LEFT JOIN session_configurations sc ON sc.session_id = c.session_id`,
-    [instance, skip],
+    [instance, skip, silent],
   );
   return result.rows.map((r) => ({ ...r, gap_ms: Math.round(Number(r.gap_ms)) }));
 }

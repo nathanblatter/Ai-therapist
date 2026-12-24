@@ -9,6 +9,10 @@
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import os from 'node:os';
+
+// A container has a host name of its own.
+os.hostname = () => process.env.HOST_NAME ?? 'none';
 
 const vendorPort = Number(process.env.VENDOR_PORT);
 (https as { request: unknown }).request = (opts: http.RequestOptions) =>
@@ -43,8 +47,9 @@ async function main(): Promise<void> {
   await bootSafetySwitches();
   startSafetySwitchRefresh();
   (await import('../services/sidebandGapWatch.service.js')).startSidebandGapWatch();
-  const jobs = (await import('./backgroundJobs.js')) as { startSidebandReattach?: () => void };
-  if (jobs.startSidebandReattach) jobs.startSidebandReattach();
+  const jobs = (await import('./backgroundJobs.js')) as { startSidebandReattach?: (lookAgainMs?: number) => void };
+  const lookAgainMs = process.env.LOOK_AGAIN_MS ? Number(process.env.LOOK_AGAIN_MS) : undefined;
+  if (jobs.startSidebandReattach) jobs.startSidebandReattach(lookAgainMs);
   else setTimeout(() => void sidebandManager.reattachActiveSessions('sk-test'), 5_000);
   process.on('message', (m: { start?: string; chat?: string; text?: string; sweep?: boolean }) => {
     if (m.sweep) void import('../services/crisisPaging.service.js').then((p) => p.sweepPageRetries());
