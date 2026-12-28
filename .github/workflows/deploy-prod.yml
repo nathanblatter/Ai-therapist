@@ -193,8 +193,32 @@ jobs:
           echo "IMAGE_TAG=$IMAGE_TAG" > .deploy-env
           docker compose pull app caddy
 
-          # Caddy: create/refresh (config is bind-mounted; restart picks it up)
+          # Caddy: create it, or recreate it when its image changed. A changed
+          # Caddyfile alone is NOT applied by `up -d`: the container is left
+          # running and Caddy does not watch the file. So load it explicitly.
+          # `caddy reload` is graceful, does nothing when the config is
+          # unchanged, and when the file is invalid it fails here, before the
+          # app is touched, with Caddy still serving the old config. If the
+          # container cannot see the file just shipped (a bind mount of a
+          # replaced file), restart it so the mount is made again.
+          # `< /dev/null` matters: this script arrives on stdin, and `exec`
+          # would otherwise swallow the rest of it.
           docker compose up -d caddy
+          if docker compose exec -T caddy cat /etc/caddy/Caddyfile < /dev/null | cmp -s - Caddyfile; then
+            CADDY_LOADED=false
+            for i in 1 2 3 4 5 6; do
+              if docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile < /dev/null; then
+                CADDY_LOADED=true; break
+              fi
+              echo "  Caddy did not take the config ($i/6)..."; sleep 5
+            done
+            if [ "$CADDY_LOADED" != "true" ]; then
+              echo "ERROR: Caddy rejected the Caddyfile; it keeps serving the previous config"; exit 1
+            fi
+          else
+            echo "Caddy container does not see the shipped Caddyfile, restarting it..."
+            docker compose restart caddy
+          fi
 
           OLD_CONTAINER=$(docker compose ps -q app 2>/dev/null | head -1)
           if [ -z "$OLD_CONTAINER" ]; then

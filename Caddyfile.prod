@@ -4,5 +4,28 @@
 # covers both, and the deploy script only stops the old one after the new
 # passes its healthcheck.
 ai.byuisresearch.com {
+	# Compression (ai-therapist-477). There is no CDN in front of prod, and the
+	# app does not compress, so without this every script, stylesheet, page and
+	# JSON answer goes out at full size.
+	#
+	# What `encode` does, from https://caddyserver.com/docs/caddyfile/directives/encode
+	# (read 2026-12-21, Caddy 2.11): it only encodes responses whose Content-Type
+	# is on its default list (text/*, JavaScript, JSON, XML, SVG, fonts, wasm) and
+	# that are at least 512 bytes; a response that already has a Content-Encoding
+	# or says Cache-Control: no-transform is left alone. So audio (recordings,
+	# voice previews), video, images and the zip exports pass through untouched
+	# and keep Content-Length and Range support. An encoded response has no
+	# Content-Length and no Accept-Ranges.
+	#
+	# /socket.io/ is left out on purpose: it carries the chat replies and the
+	# voice and crisis events (a WebSocket, or long-polling when the WebSocket
+	# cannot be opened), and stays byte for byte what it was. The app has no
+	# other streamed response today. If one is added: the docs promise that
+	# server-sent events (text/event-stream) and `Incremental: ?1` responses are
+	# streamed as they are written; they promise nothing for other chunked text
+	# or JSON under 512 bytes, so give such a route its own exclusion here.
+	@compressible not path /socket.io/*
+	encode @compressible zstd gzip
+
 	reverse_proxy app:3067
 }
