@@ -6,7 +6,8 @@
 // progress are never cut off — this middleware sits only on session-start
 // routes (/api/chat/start, /api/live/session, /api/grok/session).
 import type { Request, Response, NextFunction } from 'express';
-import { getQuietHoursStatus } from '../utils/quietHours.js';
+import { getQuietHoursStatus, getQuietHoursStatusForOrgConfig } from '../utils/quietHours.js';
+import { getOrgConfig } from '../utils/orgConfig.js';
 
 import { createLogger } from '../utils/logger.js';
 
@@ -41,6 +42,35 @@ export function requireOutsideQuietHours(req: Request, res: Response, next: Next
     next();
     return;
   }
+
+  // Non-research orgs (e.g., service/welfare agencies) use their org-configured
+  // quiet hours (default off) rather than the IRB study's global Mountain Time
+  // overnight block. When req.session.orgId is absent (anonymous / tests), keep
+  // the synchronous global check unchanged.
+  const orgId = req.session?.orgId;
+  if (typeof orgId === 'number') {
+    void getOrgConfig(orgId)
+      .then((orgCfg) => {
+        const status =
+          orgCfg && !orgCfg.isResearchOrg ? getQuietHoursStatusForOrgConfig(orgCfg.quietHours) : getQuietHoursStatus();
+        if (!status.active) {
+          next();
+          return;
+        }
+        res.status(403).json({
+          error: 'quiet_hours',
+          message:
+            orgCfg && !orgCfg.isResearchOrg
+              ? 'This service is currently outside its scheduled support hours. If you need immediate help, please use the crisis resources shown.'
+              : 'The app is closed overnight (10:00 PM to 6:00 AM Mountain Time). ' +
+                'If you need support right now, please use the crisis resources shown.',
+          quietHours: status,
+        });
+      })
+      .catch(() => next());
+    return;
+  }
+
   const status = getQuietHoursStatus();
   if (!status.active) {
     next();

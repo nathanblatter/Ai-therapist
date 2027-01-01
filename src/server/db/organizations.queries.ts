@@ -1,20 +1,38 @@
-// Data-access for organizations (caseworker portal foundation, migration 069).
+// Data-access for organizations (caseworker portal foundation, migration 069;
+// program_type & kind='service' added in migration 163).
 // kind=research is the IRB study; kind=practice is a therapist practice;
+// kind=service is a live non-research agency/welfare program;
 // kind=sandbox orgs are demo-seeded, excluded from research/crisis pipelines,
 // and cascade-deleted at batch teardown.
 import { pool } from '../config/db.js';
+import type { ProgramType } from '../../shared/programProfiles.js';
 
-export type OrganizationKind = 'research' | 'practice' | 'sandbox';
+export type OrganizationKind = 'research' | 'practice' | 'service' | 'sandbox';
 
 export interface OrganizationRow {
   org_id: number;
   slug: string;
   name: string;
   kind: OrganizationKind;
+  program_type?: ProgramType;
   created_at: string;
 }
 
-const ORG_COLUMNS = 'org_id, slug, name, kind, created_at::text AS created_at';
+const ORG_COLUMNS = 'org_id, slug, name, kind, program_type, created_at::text AS created_at';
+const ORG_COLUMNS_PRE163 = 'org_id, slug, name, kind, created_at::text AS created_at';
+
+function isMissingProgramTypeColumn(err: unknown): boolean {
+  const e = err as { code?: string; message?: string };
+  return e?.code === '42703' && typeof e.message === 'string' && e.message.includes('program_type');
+}
+
+function normalizeOrgRow(row: OrganizationRow | undefined): OrganizationRow | null {
+  if (!row) return null;
+  return {
+    ...row,
+    program_type: row.program_type ?? 'therapy',
+  };
+}
 
 /** Slug for the backfill org every pre-069 user belongs to. */
 export const IRB_STUDY_SLUG = 'irb-study';
@@ -60,29 +78,99 @@ export async function createOrganization(input: {
   name: string;
   kind: OrganizationKind;
   slug?: string | null;
+  program_type?: ProgramType;
 }): Promise<OrganizationRow> {
   const slug = input.slug ?? `${slugify(input.name)}-${Math.random().toString(36).slice(2, 8)}`;
+  if (input.program_type !== undefined) {
+    const result = await pool.query<OrganizationRow>(
+      `INSERT INTO organizations (slug, name, kind, program_type)
+       VALUES ($1, $2, $3, $4)
+       RETURNING ${ORG_COLUMNS}`,
+      [slug, input.name, input.kind, input.program_type],
+    );
+    return normalizeOrgRow(result.rows[0])!;
+  }
+  try {
+    const result = await pool.query<OrganizationRow>(
+      `INSERT INTO organizations (slug, name, kind)
+       VALUES ($1, $2, $3)
+       RETURNING ${ORG_COLUMNS}`,
+      [slug, input.name, input.kind],
+    );
+    return normalizeOrgRow(result.rows[0])!;
+  } catch (err) {
+    if (!isMissingProgramTypeColumn(err)) throw err;
+    const result = await pool.query<OrganizationRow>(
+      `INSERT INTO organizations (slug, name, kind)
+       VALUES ($1, $2, $3)
+       RETURNING ${ORG_COLUMNS_PRE163}`,
+      [slug, input.name, input.kind],
+    );
+    return normalizeOrgRow(result.rows[0])!;
+  }
+}
+
+/** Update mutable metadata on an organization (name, program_type, kind). */
+export async function updateOrganization(
+  orgId: number,
+  patch: { name?: string; program_type?: ProgramType; kind?: OrganizationKind },
+): Promise<OrganizationRow | null> {
+  const sets: string[] = [];
+  const params: unknown[] = [];
+  let i = 1;
+  if (patch.name !== undefined) {
+    sets.push(`name = $${i++}`);
+    params.push(patch.name);
+  }
+  if (patch.program_type !== undefined) {
+    sets.push(`program_type = $${i++}`);
+    params.push(patch.program_type);
+  }
+  if (patch.kind !== undefined) {
+    sets.push(`kind = $${i++}`);
+    params.push(patch.kind);
+  }
+  if (sets.length === 0) return getOrganizationById(orgId);
+  params.push(orgId);
   const result = await pool.query<OrganizationRow>(
-    `INSERT INTO organizations (slug, name, kind)
-     VALUES ($1, $2, $3)
-     RETURNING ${ORG_COLUMNS}`,
-    [slug, input.name, input.kind],
+    `UPDATE organizations SET ${sets.join(', ')} WHERE org_id = $${i} RETURNING ${ORG_COLUMNS}`,
+    params,
   );
-  return result.rows[0];
+  return normalizeOrgRow(result.rows[0]);
 }
 
 /** One organization by id, or null. */
 export async function getOrganizationById(orgId: number): Promise<OrganizationRow | null> {
-  const result = await pool.query<OrganizationRow>(`SELECT ${ORG_COLUMNS} FROM organizations WHERE org_id = $1`, [
-    orgId,
-  ]);
-  return result.rows[0] ?? null;
+  try {
+    const result = await pool.query<OrganizationRow>(`SELECT ${ORG_COLUMNS} FROM organizations WHERE org_id = $1`, [
+      orgId,
+    ]);
+    return normalizeOrgRow(result.rows[0]);
+  } catch (err) {
+    if (!isMissingProgramTypeColumn(err)) throw err;
+    const result = await pool.query<OrganizationRow>(
+      `SELECT ${ORG_COLUMNS_PRE163} FROM organizations WHERE org_id = $1`,
+      [orgId],
+    );
+    return normalizeOrgRow(result.rows[0]);
+  }
 }
 
 /** One organization by slug, or null. */
 export async function getOrganizationBySlug(slug: string): Promise<OrganizationRow | null> {
-  const result = await pool.query<OrganizationRow>(`SELECT ${ORG_COLUMNS} FROM organizations WHERE slug = $1`, [slug]);
-  return result.rows[0] ?? null;
+  try {
+    const result = await pool.query<OrganizationRow>(`SELECT ${ORG_COLUMNS} FROM organizations WHERE slug = $1`, [
+      slug,
+    ]);
+    return normalizeOrgRow(result.rows[0]);
+  } catch (err) {
+    if (!isMissingProgramTypeColumn(err)) throw err;
+    const result = await pool.query<OrganizationRow>(
+      `SELECT ${ORG_COLUMNS_PRE163} FROM organizations WHERE slug = $1`,
+      [slug],
+    );
+    return normalizeOrgRow(result.rows[0]);
+  }
 }
 
 // The irb-study org id never changes once seeded (069), so cache it for the
@@ -136,12 +224,44 @@ export async function getUserOrgScope(userId: number): Promise<UserOrgScope | nu
   };
 }
 
+/** A user's organization row, or null when missing. */
+export async function getOrganizationForUser(userId: number): Promise<OrganizationRow | null> {
+  try {
+    const result = await pool.query<OrganizationRow>(
+      `SELECT o.org_id, o.slug, o.name, o.kind, o.program_type, o.created_at::text AS created_at
+         FROM users u
+         JOIN organizations o ON o.org_id = u.organization_id
+        WHERE u.userid = $1`,
+      [userId],
+    );
+    return normalizeOrgRow(result.rows[0]);
+  } catch (err) {
+    if (!isMissingProgramTypeColumn(err)) throw err;
+    const result = await pool.query<OrganizationRow>(
+      `SELECT o.org_id, o.slug, o.name, o.kind, o.created_at::text AS created_at
+         FROM users u
+         JOIN organizations o ON o.org_id = u.organization_id
+        WHERE u.userid = $1`,
+      [userId],
+    );
+    return normalizeOrgRow(result.rows[0]);
+  }
+}
+
 /** All organizations, newest first (researcher admin surface). */
 export async function listOrganizations(): Promise<OrganizationRow[]> {
-  const result = await pool.query<OrganizationRow>(
-    `SELECT ${ORG_COLUMNS} FROM organizations ORDER BY created_at DESC, org_id DESC`,
-  );
-  return result.rows;
+  try {
+    const result = await pool.query<OrganizationRow>(
+      `SELECT ${ORG_COLUMNS} FROM organizations ORDER BY created_at DESC, org_id DESC`,
+    );
+    return result.rows.map((r) => normalizeOrgRow(r)!);
+  } catch (err) {
+    if (!isMissingProgramTypeColumn(err)) throw err;
+    const result = await pool.query<OrganizationRow>(
+      `SELECT ${ORG_COLUMNS_PRE163} FROM organizations ORDER BY created_at DESC, org_id DESC`,
+    );
+    return result.rows.map((r) => normalizeOrgRow(r)!);
+  }
 }
 
 /**

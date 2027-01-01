@@ -435,9 +435,23 @@ export function requireEscalationAccess(paramName = 'escalationId'): RequestHand
       }
 
       if (role === 'caseworker') {
-        if (escalation.raised_by === userId || (await isAssigned(userId, escalation.client_id))) {
+        if (
+          escalation.raised_by === userId ||
+          escalation.assigned_to === userId ||
+          (await isAssigned(userId, escalation.client_id))
+        ) {
           res.locals.escalation = escalation;
           return next();
+        }
+        if (escalation.assigned_to === null) {
+          const orgId = await orgIdFor(req);
+          if (orgId !== null && orgId === escalation.org_id) {
+            const { isCaseworkerLedOrg } = await import('../utils/orgConfig.js');
+            if (await isCaseworkerLedOrg(orgId)) {
+              res.locals.escalation = escalation;
+              return next();
+            }
+          }
         }
         return res.status(404).json({ error: 'Not found' });
       }

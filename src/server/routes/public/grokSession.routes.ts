@@ -80,6 +80,8 @@ import { recordSessionConfigInBackground } from '../../services/sessionConfigRec
 import { GROK_SAMPLE_RATE, GROK_VOICE_WS_PATH } from '../../../shared/grokVoiceProtocol.js';
 
 import { createLogger } from '../../utils/logger.js';
+import { getOrgConfig, rememberSessionOrg, resolveOrgIdSafely } from '../../utils/orgConfig.js';
+import { buildWelfareOpeningPreamble } from '../../utils/welfarePrompt.js';
 
 const log = createLogger('grokSessionRoutes');
 
@@ -162,42 +164,39 @@ export default function grokSessionRoutes(): Router {
           );
         }
 
-        // The clinical prompt, assembled exactly as the GPT-Live route does so
-        // the two backends are comparable study conditions. Under Grok it goes
-        // to the ONE model rather than a delegated backend.
+        const resolvedOrgId = await resolveOrgIdSafely(req.session?.orgId, userId);
+        const orgCfg = await getOrgConfig(resolvedOrgId);
+        const isWelfareOrg = orgCfg?.isWelfareProgram === true;
+
         const { toolRegistry } = await import('../../services/toolRegistry.service.js');
-        const toolDefs = await toolRegistry.getEnabledToolDefinitions();
+        const toolDefs =
+          resolvedOrgId !== null
+            ? await toolRegistry.getEnabledToolDefinitions({ orgId: resolvedOrgId })
+            : await toolRegistry.getEnabledToolDefinitions();
         const checkin = sanitizeCheckin(req.body?.checkin);
-        // The check-in is the participant's free text and it goes into the
-        // system prompt (ai-therapist-489). With checkin_prompt_screen on, a
-        // field shaped like an instruction to the assistant is left out of the
-        // prompt; off (the default) the prompt is untouched and the screen
-        // only records what it would have dropped. Either way the stored
-        // check-in and what the crisis pipeline scores stay as typed. Both
-        // switches are read only when there is a check-in.
         const checkinScreen = applyCheckinScreen(checkin, checkin ? await checkinPromptScreenEnabled() : false);
         const checkinFraming = checkinScreen.forPrompt ? await checkinBlockFramingEnabled() : false;
-        // Memory block when opted in, else the screener cue alone (ai-therapist-345).
-        const memoryBlock = await buildParticipantContextBlock(userId);
-        // Psychoeducation retrieval cue (ai-therapist-202): resolved once per
-        // session and persisted below, like proactive_offering.
-        const psychoeducationCue = await resolvePsychoeducationCue();
+        const memoryBlock = orgCfg
+          ? await buildParticipantContextBlock(userId, null, { orgCfg })
+          : await buildParticipantContextBlock(userId);
+        const psychoeducationCue = isWelfareOrg ? null : await resolvePsychoeducationCue();
         const toolGuidance = buildToolGuidanceBlock(
           toolDefs.map((t) => t.name),
-          { psychoeducationCue: psychoeducationCue === true },
+          isWelfareOrg
+            ? { psychoeducationCue: psychoeducationCue === true, programType: orgCfg?.programType }
+            : { psychoeducationCue: psychoeducationCue === true },
         );
-        const proactiveOffering = await resolveProactiveOffering();
-        // Lead-conversation steering (features.lead_conversation_enabled, default off).
+        const proactiveOffering = isWelfareOrg ? false : await resolveProactiveOffering();
         const leadConversation = await resolveLeadConversation();
-        // Everything before the participant's own context, kept apart so the
-        // version record can store its wording (PRD R1): no memory, no check-in.
         const configuredPrompt =
-          (await getSystemPrompt(userLanguage, 'realtime', proactiveOffering)) +
+          (resolvedOrgId !== null
+            ? await getSystemPrompt(userLanguage, 'realtime', proactiveOffering, resolvedOrgId)
+            : await getSystemPrompt(userLanguage, 'realtime', proactiveOffering)) +
           toolGuidance +
           buildLeadConversationBlock(leadConversation);
         const systemPrompt =
           configuredPrompt + assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
-        const activeModality = await getActiveModality();
+        const activeModality = isWelfareOrg ? null : await getActiveModality();
         const systemConfig = await getSystemConfig();
 
         const { isNonStudyUser } = await import('../../utils/harness.js');
@@ -228,6 +227,9 @@ export default function grokSessionRoutes(): Router {
           systemPrompt,
           toolDefs,
           tuning,
+          ...(isWelfareOrg && orgCfg
+            ? { programType: orgCfg.programType, agencyName: orgCfg.welfareProfile.agency_name }
+            : {}),
         });
 
         // xAI issues no session id before the socket opens, and we need one
@@ -237,6 +239,7 @@ export default function grokSessionRoutes(): Router {
         const sessionId = `grok_${randomUUID()}`;
         const username = req.session?.username || null;
         recordSessionOwnership(req, sessionId);
+        rememberSessionOrg(sessionId, resolvedOrgId);
         // The crisis pipeline's demo check, known from now on without a read
         // (ai-therapist-369).
         rememberSessionAccount(sessionId, userRole, {
@@ -315,19 +318,30 @@ export default function grokSessionRoutes(): Router {
           sessionPrompt: configuredPrompt,
         });
 
+        const primaryOrgCrisis = orgCfg?.welfareProfile.crisis_contacts[0];
+        const effectiveCrisisContact: CrisisContactLike | undefined =
+          orgCfg && !orgCfg.isResearchOrg
+            ? primaryOrgCrisis
+              ? {
+                  hotline: primaryOrgCrisis.name,
+                  phone: primaryOrgCrisis.phone,
+                  text: primaryOrgCrisis.text,
+                  enabled: true,
+                }
+              : { enabled: false }
+            : (systemConfig.crisis_contact as CrisisContactLike | undefined);
+        const welfarePreamble = isWelfareOrg && orgCfg ? buildWelfareOpeningPreamble(orgCfg, true) : undefined;
+
         grokVoiceManager.registerPending(sessionId, {
           model: aiModel,
           apiKey: await getXaiKey(),
           sessionConfig,
-          openingPrompt: buildGrokOpeningPrompt(
-            userLanguage,
-            systemConfig.crisis_contact as CrisisContactLike | undefined,
-            { leadConversation },
-          ),
+          openingPrompt: buildGrokOpeningPrompt(userLanguage, effectiveCrisisContact, {
+            leadConversation,
+            ...(welfarePreamble ? { customPreamble: welfarePreamble } : {}),
+          }),
           refusalGuard,
-          recoveryLine: buildGrokRefusalRecoveryLine(
-            buildGrokCrisisPhrase(systemConfig.crisis_contact as CrisisContactLike | undefined),
-          ),
+          recoveryLine: buildGrokRefusalRecoveryLine(buildGrokCrisisPhrase(effectiveCrisisContact)),
           // How long a lost socket (browser or xAI) may be recovered before
           // the session fails closed (docs/grok-voice.md section 3).
           reconnectWindowMs: tuning.reconnect_window_s * 1000,

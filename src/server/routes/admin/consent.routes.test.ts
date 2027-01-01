@@ -137,7 +137,7 @@ describe('GET /admin/api/consent/versions', () => {
     const res = await request(appAs('researcher')).get('/admin/api/consent/versions');
     expect(res.status).toBe(200);
     expect(res.body.audienceInEffect).toBe('clinical');
-    expect(res.body.activeVersions).toEqual({ research: 'r9', clinical: '2026-08-27.c1' });
+    expect(res.body.activeVersions).toMatchObject({ research: 'r9', clinical: '2026-08-27.c1' });
   });
 
   it('403s a participant', async () => {

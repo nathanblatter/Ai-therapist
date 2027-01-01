@@ -119,6 +119,10 @@ export async function ensurePseudonyms(asOf: string): Promise<void> {
          AND u.is_sandbox IS NOT TRUE
          AND ${NOT_HARNESS_ACCOUNT_SQL}
          AND EXISTS (
+           SELECT 1 FROM organizations o
+           WHERE o.org_id = u.organization_id AND o.kind = 'research'
+         )
+         AND EXISTS (
            SELECT 1 FROM therapy_sessions ts
            WHERE ts.user_id = u.userid AND ${studySessionSql()} AND ts.created_at <= $1
          )
@@ -142,6 +146,14 @@ export async function ensurePseudonyms(asOf: string): Promise<void> {
          FROM research_pseudonyms WHERE entity_type = 'session'
        ) base
        WHERE ${studySessionSql()} AND ts.created_at <= $1
+         AND (
+           ts.user_id IS NULL
+           OR EXISTS (
+             SELECT 1 FROM users su
+             JOIN organizations so ON so.org_id = su.organization_id
+             WHERE su.userid = ts.user_id AND so.kind = 'research'
+           )
+         )
          AND NOT EXISTS (
            SELECT 1 FROM research_pseudonyms rp
            WHERE rp.entity_type = 'session' AND rp.entity_key = ts.session_id

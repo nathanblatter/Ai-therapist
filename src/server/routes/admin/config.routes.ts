@@ -199,11 +199,18 @@ export default function adminConfigRoutes(): Router {
     }
 
     try {
-      const interpolatedPrompt = await getSystemPrompt(language, sessionType);
+      const requestedOrgId =
+        typeof req.query.orgId === 'string' && /^\d+$/.test(req.query.orgId) ? Number(req.query.orgId) : null;
+      const effectiveOrgId = requestedOrgId ?? (typeof req.session?.orgId === 'number' ? req.session.orgId : null);
+      const interpolatedPrompt =
+        effectiveOrgId !== null
+          ? await getSystemPrompt(language, sessionType, undefined, effectiveOrgId)
+          : await getSystemPrompt(language, sessionType);
       res.json({
         success: true,
         sessionType,
         language,
+        ...(effectiveOrgId !== null ? { orgId: effectiveOrgId } : {}),
         prompt: interpolatedPrompt,
         characterCount: interpolatedPrompt.length,
       });

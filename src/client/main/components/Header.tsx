@@ -5,6 +5,7 @@ import { useNavigate } from 'react-router';
 import { Menu, X, ChevronUp, ChevronDown, MessageSquare } from 'react-feather';
 import CopyButton from '../../shared/components/CopyButton';
 import { afterLogout } from '../lib/signInMode';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 
 interface HeaderProps {
   sessionId: string | null;
@@ -14,6 +15,7 @@ interface HeaderProps {
   onOpenMessages?: () => void;
   messagesOpen?: boolean;
   messagesUnread?: number;
+  programConfig?: ProgramClientConfig;
   /**
    * One compact bar (title and Menu) instead of the full header. Only while a
    * text hand-off chat is on screen (ai-therapist-356): its pinned crisis card
@@ -36,10 +38,14 @@ const Header = ({
   onOpenMessages,
   messagesOpen = false,
   messagesUnread = 0,
+  programConfig,
   compact = false,
 }: HeaderProps) => {
   const [username, setUsername] = useState<string | null>(null);
   const [userRole, setUserRole] = useState<string | null>(null);
+  const appTitle = programConfig?.branding?.appName || 'AI Therapist Assistant';
+  const isWelfare = programConfig?.programType === 'welfare';
+  const canOpenAdmin = userRole === 'researcher' || userRole === 'therapist' || userRole === 'caseworker';
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   // Collapsed state. Start expanded so SSR and first client render agree, then
   // hydrate the persisted preference from localStorage in an effect (below).
@@ -161,7 +167,7 @@ const Header = ({
         data-testid="header-compact"
       >
         <div className="max-w-5xl mx-auto flex items-center gap-3">
-          <h1 className="text-base font-bold whitespace-nowrap truncate">AI Therapist Assistant</h1>
+          <h1 className="text-base font-bold whitespace-nowrap truncate">{appTitle}</h1>
           <nav className="ml-auto" role="navigation" aria-label="Main navigation">
             {renderMenu('', true)}
           </nav>
@@ -195,7 +201,7 @@ const Header = ({
         {isCollapsed ? (
           /* Slim collapsed bar: title + live timer + Call 988 stay reachable. */
           <div className="flex items-center gap-3 pr-12">
-            <h1 className="text-base font-bold whitespace-nowrap">AI Therapist Assistant</h1>
+            <h1 className="text-base font-bold whitespace-nowrap">{appTitle}</h1>
             {timeRemaining !== null && (
               <span
                 className={`text-sm font-mono ${getTimerColor(timeRemaining)}`}
@@ -217,7 +223,7 @@ const Header = ({
         ) : (
           <>
             <h1 className="text-2xl md:text-5xl [@media(max-height:500px)]:text-base font-bold text-center">
-              AI Therapist Assistant
+              {appTitle}
             </h1>
             {username && (
               <p
@@ -260,8 +266,9 @@ const Header = ({
               </div>
             )}
             <p className="mt-2 text-xs sm:text-sm md:text-base leading-relaxed [@media(max-height:500px)]:hidden">
-              If you experience emotional distress, crisis, or worsening mental health symptoms at any point during your
-              session please reach out immediately to the 988 Suicide & Crisis Lifeline at
+              {isWelfare
+                ? 'If you experience an emergency, safety concern, or crisis at any point during your conversation, call 911 for immediate danger or reach out to the 988 Suicide & Crisis Lifeline at'
+                : 'If you experience emotional distress, crisis, or worsening mental health symptoms at any point during your session please reach out immediately to the 988 Suicide & Crisis Lifeline at'}
               <a href="tel:988" className="text-blue-300 underline ml-1 py-3" title="988 Suicide & Crisis Lifeline">
                 988
               </a>{' '}
@@ -303,7 +310,7 @@ const Header = ({
                   Crisis Resources
                 </a>
 
-                {(userRole === 'researcher' || userRole === 'therapist') && (
+                {canOpenAdmin && (
                   <a
                     href="/admin/"
                     target="_blank"
@@ -397,7 +404,7 @@ const Header = ({
             >
               Crisis Resources
             </a>
-            {(userRole === 'researcher' || userRole === 'therapist') && (
+            {canOpenAdmin && (
               <a
                 href="/admin/"
                 target="_blank"

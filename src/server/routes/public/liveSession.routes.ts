@@ -47,6 +47,8 @@ import {
   getLanguageName,
 } from '../../utils/sessionHelpers.js';
 import { beginVoiceStart, isHandingOver, type VoiceStart } from '../../services/sidebandHandover.service.js';
+import { getOrgConfig, rememberSessionOrg, resolveOrgIdSafely } from '../../utils/orgConfig.js';
+import { buildWelfareOpeningPreamble } from '../../utils/welfarePrompt.js';
 import { recordSessionOwnership } from '../../utils/sessionOwnership.js';
 import { rememberSessionAccount } from '../../utils/sessionAccounts.js';
 import { rememberSessionStart } from '../../utils/recentTurns.js';
@@ -297,46 +299,40 @@ export default function liveSessionRoutes(): Router {
           );
         }
 
-        // Assemble the clinical prompt exactly as the Realtime path does, so the
-        // two backends run identical therapeutic content and remain comparable
-        // as study conditions. buildLiveSessionConfig routes it to the DELEGATED
-        // BACKEND rather than the voice model; see liveSessionConfig.ts.
+        const resolvedOrgId = await resolveOrgIdSafely(req.session?.orgId, userId);
+        const orgCfg = await getOrgConfig(resolvedOrgId);
+        const isWelfareOrg = orgCfg?.isWelfareProgram === true;
+
         const { toolRegistry } = await import('../../services/toolRegistry.service.js');
-        const toolDefs = await toolRegistry.getEnabledToolDefinitions();
+        const toolDefs =
+          resolvedOrgId !== null
+            ? await toolRegistry.getEnabledToolDefinitions({ orgId: resolvedOrgId })
+            : await toolRegistry.getEnabledToolDefinitions();
         const checkin = sanitizeCheckin(req.body?.checkin);
-        // The check-in is the participant's free text and it goes into the
-        // system prompt (ai-therapist-489). With checkin_prompt_screen on, a
-        // field shaped like an instruction to the assistant is left out of the
-        // prompt; off (the default) the prompt is untouched and the screen
-        // only records what it would have dropped. Either way the stored
-        // check-in and what the crisis pipeline scores stay as typed. Both
-        // switches are read only when there is a check-in.
         const checkinScreen = applyCheckinScreen(checkin, checkin ? await checkinPromptScreenEnabled() : false);
         const checkinFraming = checkinScreen.forPrompt ? await checkinBlockFramingEnabled() : false;
         // Memory block when opted in, else the screener cue alone (ai-therapist-345).
-        const memoryBlock = await buildParticipantContextBlock(userId);
-        // Psychoeducation retrieval cue (ai-therapist-202): resolved once per
-        // session and persisted below, like proactive_offering. A crisis
-        // recovery start is never enrolled: it runs with delegation off and
-        // its own narrow prompt, so it is recorded as not in the experiment.
-        const psychoeducationCue = isRecovery ? null : await resolvePsychoeducationCue();
+        const memoryBlock = orgCfg
+          ? await buildParticipantContextBlock(userId, null, { orgCfg })
+          : await buildParticipantContextBlock(userId);
+        const psychoeducationCue = isRecovery || isWelfareOrg ? null : await resolvePsychoeducationCue();
         const toolGuidance = buildToolGuidanceBlock(
           toolDefs.map((t) => t.name),
-          { psychoeducationCue: psychoeducationCue === true },
+          isWelfareOrg
+            ? { psychoeducationCue: psychoeducationCue === true, programType: orgCfg?.programType }
+            : { psychoeducationCue: psychoeducationCue === true },
         );
-        const proactiveOffering = await resolveProactiveOffering();
-        // Lead-conversation steering (features.lead_conversation_enabled,
-        // default off). A recovery start keeps its own narrow crisis prompt.
+        const proactiveOffering = isWelfareOrg ? false : await resolveProactiveOffering();
         const leadConversation = isRecovery ? false : await resolveLeadConversation();
-        // Everything before the participant's own context, kept apart so the
-        // version record can store its wording (PRD R1): no memory, no check-in.
         const configuredPrompt =
-          (await getSystemPrompt(userLanguage, 'realtime', proactiveOffering)) +
+          (resolvedOrgId !== null
+            ? await getSystemPrompt(userLanguage, 'realtime', proactiveOffering, resolvedOrgId)
+            : await getSystemPrompt(userLanguage, 'realtime', proactiveOffering)) +
           toolGuidance +
           buildLeadConversationBlock(leadConversation);
         const systemPrompt =
           configuredPrompt + assembleContextAndCheckin(memoryBlock, checkinScreen.forPrompt, checkinFraming);
-        const activeModality = await getActiveModality();
+        const activeModality = isWelfareOrg ? null : await getActiveModality();
 
         const systemConfig = await getSystemConfig();
         const backendModel =
@@ -422,14 +418,20 @@ export default function liveSessionRoutes(): Router {
             : undefined,
           psychoeducationCue: psychoeducationCue === true,
           leadConversation,
+          programType: orgCfg?.programType,
+          agencyName: orgCfg?.welfareProfile.agency_name || orgCfg?.org.name,
           allowClientSteering: !sidebandEnabled,
-          // The ordinary opening (the AI disclosure) in the startup input, the
-          // first half of the vendor's greeting recipe; the second half is the
-          // commentary the server sends at `session.started`. Same text,
-          // same builder (ai-therapist-315). Only with a sideband: without one
-          // the browser sends the opening itself and this would make it twice.
-          // Only under LIVE_OPENING_DELIVERY=recipe.
-          speakFirst: sidebandEnabled && !isRecovery && openingRecipe ? ordinaryOpening.text : undefined,
+          speakFirst:
+            sidebandEnabled && !isRecovery && openingRecipe
+              ? isWelfareOrg && orgCfg
+                ? liveOpeningInstruction(
+                    userLanguage,
+                    crisisContact as Parameters<typeof liveOpeningInstruction>[1],
+                    leadConversation,
+                    orgCfg.promptOverrides.opening_preamble || buildWelfareOpeningPreamble(orgCfg, true),
+                  ).text
+                : ordinaryOpening.text
+              : undefined,
         });
 
         const apiKey = await getOpenAIKey();
@@ -525,6 +527,7 @@ export default function liveSessionRoutes(): Router {
         start.sessionId = sessionId;
 
         recordSessionOwnership(req, sessionId);
+        rememberSessionOrg(sessionId, resolvedOrgId);
         // The crisis pipeline's demo check, known from now on without a read
         // (ai-therapist-369).
         rememberSessionAccount(sessionId, userRole, {

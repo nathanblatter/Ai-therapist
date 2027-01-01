@@ -437,16 +437,16 @@ export function buildLiveInstructions(opts: {
   psychoeducationCue?: boolean;
   /** features.lead_conversation_enabled: the voice model also guides, not only acknowledges. */
   leadConversation?: boolean;
+  /** Domain program type ('therapy' default; 'welfare' uses non-clinical case-support copy). */
+  programType?: 'therapy' | 'welfare';
+  agencyName?: string;
 }): string {
   const { languageName, toolNames } = opts;
-  const psychoeducationCue = opts.psychoeducationCue === true && toolNames.includes('retrieve_psychoeducation');
+  const isWelfare = opts.programType === 'welfare';
+  const psychoeducationCue =
+    !isWelfare && opts.psychoeducationCue === true && toolNames.includes('retrieve_psychoeducation');
 
   const languageLine = languageName ? `Speak ${languageName} unless the participant asks you to switch.\n` : '';
-  // Lead-conversation steering (features.lead_conversation_enabled). Without
-  // it the voice model answers greetings and short replies itself, without the
-  // clinical prompt, and the conversation stalls on acknowledgements. Two
-  // lines: one for how it speaks, one so stalls reach the backend, which holds
-  // the check-in, memory, and the lead-conversation block.
   const lead = opts.leadConversation === true;
   const leadLine = lead
     ? 'Guide the conversation: after greetings, help the participant name what they want to focus on today, and keep it moving with one specific follow-up at a time rather than only acknowledging. If they are upset or raise anything about their safety, follow them instead.\n'
@@ -455,12 +455,19 @@ export function buildLiveInstructions(opts: {
     ? '- The participant gives a short or stalled reply ("I don\'t know", "not much") and the conversation needs a next step.\n'
     : '';
 
-  // Describe backend CAPABILITIES, not tool call syntax — the guide is explicit
-  // that these lines tell the live model what help is available, and are not
-  // instructions for it to invoke anything itself.
-  const capabilities: string[] = [
-    "- Therapeutic response: reflective listening, and guidance grounded in the session's active approach.",
-  ];
+  const capabilities: string[] = isWelfare
+    ? ['- Case support & practical guidance: help navigate community services, benefits, paperwork, and next steps.']
+    : ["- Therapeutic response: reflective listening, and guidance grounded in the session's active approach."];
+  if (toolNames.includes('lookup_community_resources')) {
+    capabilities.push(
+      '- Community resources: look up vetted local programs, phone numbers, and eligibility notes for housing, food, benefits, employment, and support services.',
+    );
+  }
+  if (toolNames.includes('request_caseworker_followup')) {
+    capabilities.push(
+      '- Caseworker follow-up: send a structured follow-up or referral request to the human caseworker.',
+    );
+  }
   if (toolNames.includes('find_worksheet')) {
     capabilities.push(
       '- Worksheets and exercises: find and present a structured exercise that fits what the participant is working on.',
@@ -483,7 +490,20 @@ export function buildLiveInstructions(opts: {
     capabilities.push('- Ending the session: close the session when the participant is ready to finish.');
   }
 
-  return `You are a warm, attentive voice companion in a research study on AI support for mental health.
+  const personaLine = isWelfare
+    ? `You are a warm, grounded voice support assistant working alongside human caseworkers${opts.agencyName ? ` at ${opts.agencyName}` : ''}.`
+    : 'You are a warm, attentive voice companion in a research study on AI support for mental health.';
+  const substantiveLine = isWelfare
+    ? '- The person describes a practical need, asks about local programs/benefits/paperwork, wants to log an action step, or asks for their caseworker.'
+    : '- The participant describes something they are working through and needs a substantive therapeutic response.';
+  const actionLine = isWelfare
+    ? '- The person asks for community resources, an action item, a summary, a caseworker follow-up, or to end the session.'
+    : '- The participant asks for an exercise, a worksheet, a summary, or to end the session.';
+  const confidentialityLine = isWelfare
+    ? '- The person asks who can see, hear or read what they say, whether it is private, recorded or kept secret, or asks you to promise secrecy. Never answer that yourself or promise anything: the backend has the agency policy facts.'
+    : LIVE_CONFIDENTIALITY_DELEGATE_LINE;
+
+  return `${personaLine}
 Speak calmly and unhurriedly, in plain language. Be genuine and grounded, not chirpy or clinical.
 Leave room for silence. If the participant is upset, acknowledge it plainly before anything else.
 ${leadLine}${languageLine}
@@ -496,9 +516,9 @@ Backend tools:
 ${capabilities.join('\n')}
 
 Delegate to the backend when:
-- The participant describes something they are working through and needs a substantive therapeutic response.
-- The participant asks for an exercise, a worksheet, a summary, or to end the session.
-${LIVE_CONFIDENTIALITY_DELEGATE_LINE}
+${substantiveLine}
+${actionLine}
+${confidentialityLine}
 ${psychoeducationCue ? '- The participant asks what a condition is, why they might feel a certain way, or how a technique or therapy works.\n' : ''}${leadDelegateLine}- A correction changes work already in progress.
 
 Do not delegate to the backend when:
@@ -557,14 +577,22 @@ quietly: you will be told what to say next.`;
  * tool guidance + memory block + check-in block — so both channels run
  * clinically identical content.
  */
-export function buildLiveBackendInstructions(systemPrompt: string): string {
+export function buildLiveBackendInstructions(
+  systemPrompt: string,
+  programType: 'therapy' | 'welfare' = 'therapy',
+): string {
+  const roleDesc =
+    programType === 'welfare'
+      ? 'You are the reasoning backend for a live spoken case-support conversation. A separate voice model is talking with the client and hands you requests that need practical help or tool calls.'
+      : 'You are the reasoning backend for a live spoken therapy conversation. A separate voice model is\ntalking with the participant and hands you requests that need substantive work.';
+  const detailPhrase =
+    programType === 'welfare' ? 'a detail that matters practically or for safety' : 'a detail that matters clinically';
   return `## Voice conversation context
-You are the reasoning backend for a live spoken therapy conversation. A separate voice model is
-talking with the participant and hands you requests that need substantive work.
+${roleDesc}
 
 Transcripts arrive from speech recognition. They contain mistakes, unfinished phrases, filler, and
 later corrections. Use the most recent context and prefer the participant's own corrections over
-earlier text. If a detail that matters clinically is unclear, say so and name the detail to ask
+earlier text. If ${detailPhrase} is unclear, say so and name the detail to ask
 about rather than guessing at it.
 
 ${systemPrompt}
@@ -792,6 +820,9 @@ export interface LiveSessionConfigInput {
    * and on a session seeded with history, which resumes a conversation already
    * under way and has no opening.
    */
+  /** Optional domain program type ('therapy' default; 'welfare' for non-therapy case support). */
+  programType?: 'therapy' | 'welfare';
+  agencyName?: string;
   speakFirst?: string;
 }
 
@@ -882,6 +913,8 @@ export function buildLiveSessionConfig(input: LiveSessionConfigInput): Record<st
           toolNames: toolDefs.map((t) => t.name),
           psychoeducationCue,
           leadConversation,
+          programType: input.programType,
+          agencyName: input.agencyName,
         }),
     audio: {
       output: { voice: resolveLiveVoice(voice) },
@@ -897,7 +930,7 @@ export function buildLiveSessionConfig(input: LiveSessionConfigInput): Record<st
           type: 'responses',
           responses: {
             model: backendModel,
-            instructions: buildLiveBackendInstructions(systemPrompt),
+            instructions: buildLiveBackendInstructions(systemPrompt, input.programType),
             tools: toLiveDelegationTools(toolDefs),
             tool_choice: 'auto',
             // Sequential tool calls. Several of our tools mutate session state

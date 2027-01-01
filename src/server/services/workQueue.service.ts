@@ -69,6 +69,9 @@ export interface EnqueueWorkItemOptions {
    *  item's org (spec 072: emergency escalation with no assignee — a
    *  caseworker-only care team must still reach someone who can act). */
   notifyOrgTherapists?: boolean;
+  /** Notify all org care-team members (therapists + caseworkers), used for
+   *  emergency unassigned escalations in caseworker-led / welfare orgs. */
+  notifyOrgCareTeam?: boolean;
   /** Reactivate a resolved/expired item with the same source key instead of
    *  no-opping (crisis re-flag, escalation reopen, renewed inactivity). The
    *  reactivated item re-notifies; open/acked duplicates stay silent. */
@@ -190,6 +193,23 @@ export async function enqueueWorkItem(opts: EnqueueWorkItemOptions): Promise<Wor
       for (const therapistId of await getOrgTherapistIds(orgId)) {
         if (!seen.has(therapistId)) {
           recipients.push({ userId: therapistId, role: 'therapist' });
+        }
+      }
+    }
+    if (
+      opts.notifyOrgCareTeam ||
+      (recipients.length === 0 && (item.item_type === 'crisis_flag' || item.item_type === 'message_crisis'))
+    ) {
+      // Caseworker-led / unassigned-client safety net: never let a crisis flag
+      // or emergency escalation in a therapist-less welfare org drop to 0 staff.
+      const { isCaseworkerLedOrg } = await import('../utils/orgConfig.js');
+      if (opts.notifyOrgCareTeam || (await isCaseworkerLedOrg(orgId))) {
+        const { getOrgCareTeamIds } = await import('../db/index.js');
+        const seen = new Set(recipients.map((r) => r.userId));
+        for (const member of await getOrgCareTeamIds(orgId)) {
+          if (!seen.has(member.userid)) {
+            recipients.push({ userId: member.userid, role: member.role });
+          }
         }
       }
     }

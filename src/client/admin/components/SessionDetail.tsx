@@ -44,6 +44,7 @@ import { severityBadgeClass } from '../../shared/severity';
 import { LiveJoinDeniedNotice, RawDerivedWithheldNote, redactionGateBannerText } from './RedactionWithheld';
 import { MONITORING_DUTY_CHANGED_EVENT } from './MonitoringDutyToggle';
 import type { RedactionWithheldMarker, ResearcherGateInfo } from '../../../shared/researcherRedactionGate';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 
 interface Message {
   message_id: string;
@@ -184,6 +185,7 @@ interface SessionDetailProps {
   isEditMode?: boolean;
   /** Open the trace on this event (a deep link: #session=<id>&event=<event id>). */
   initialTraceEventId?: string | null;
+  orgProgram?: ProgramClientConfig | null;
 }
 
 interface NewMessagesData {
@@ -217,6 +219,7 @@ export default function SessionDetail({
   onClose,
   isEditMode = false,
   initialTraceEventId = null,
+  orgProgram = null,
 }: SessionDetailProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [session, setSession] = useState<Session | null>(null);
@@ -225,6 +228,11 @@ export default function SessionDetail({
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editedContent, setEditedContent] = useState('');
   const { role: userRole, isSandbox: viewerIsSandbox } = useAuth();
+  const caseworkerFullTranscript =
+    userRole === 'caseworker' &&
+    orgProgram?.staffModel === 'caseworker_led' &&
+    orgProgram?.caseworkerTranscriptAccess === 'full';
+  const caseworkerSummaryOnly = userRole === 'caseworker' && !caseworkerFullTranscript;
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [adminMessage, setAdminMessage] = useState('');
   const [messageType, setMessageType] = useState('visible'); // 'visible' or 'invisible'
@@ -440,10 +448,10 @@ export default function SessionDetail({
       if (data.sessionId === sessionId) {
         console.log(`Received ${data.messages.length} new messages`);
 
-        // Therapists always see raw content; researchers see raw content while
-        // the session is active (live monitoring is exempt from redaction) and
-        // the redacted column only once it has ended.
-        const showUnredacted = userRole === 'therapist' || session?.status === 'active';
+        // Therapists (and caseworkers in caseworker-led full-transcript orgs)
+        // see raw content; researchers see raw content while the session is
+        // active and the redacted column once it has ended.
+        const showUnredacted = userRole === 'therapist' || caseworkerFullTranscript || session?.status === 'active';
         const processedMessages: Message[] = data.messages.map((msg: Message) => ({
           ...msg,
           message: (showUnredacted ? msg.content : msg.content_redacted) ?? msg.message,
@@ -1043,6 +1051,7 @@ export default function SessionDetail({
               sessionStatus={session?.status}
               checkin={session?.checkin}
               participantUserId={session?.user_id}
+              orgProgram={orgProgram}
             />
           )}
 
@@ -1210,22 +1219,22 @@ export default function SessionDetail({
             </div>
           )}
 
-          {/* Caseworker tier: the session-detail transcript endpoint 404s for
-              caseworkers by design — show the summary-view card, not an error. */}
-          {!loading && userRole === 'caseworker' && <TranscriptNoticeCard variant="caseworker-summary" />}
+          {/* Caseworker summary tier: the session-detail transcript endpoint
+              refuses summary-only caseworkers — show the summary-view card, not an error. */}
+          {!loading && caseworkerSummaryOnly && <TranscriptNoticeCard variant="caseworker-summary" />}
 
           {/* Researcher redaction gate (harness PRD R3): say which view this is
               and why. Absent with the gate off. */}
           {gateNotices}
 
-          {error && userRole !== 'caseworker' && (
+          {error && !caseworkerSummaryOnly && (
             <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded">Error: {error}</div>
           )}
 
           {!loading &&
             !error &&
             messages.length === 0 &&
-            userRole !== 'caseworker' &&
+            !caseworkerSummaryOnly &&
             (session?.is_demo && viewerIsSandbox ? (
               <TranscriptNoticeCard variant="sandbox-empty" />
             ) : (

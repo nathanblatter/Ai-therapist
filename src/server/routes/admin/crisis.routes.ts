@@ -217,6 +217,7 @@ export default function crisisRoutes(): Router {
             message: `Session manually flagged as ${severity} risk by ${req.session.username}`,
           },
           sessionId,
+          'summary',
         );
 
         res.json({
@@ -244,9 +245,15 @@ export default function crisisRoutes(): Router {
   // with no closure for the participant.
   router.post(
     '/admin/api/sessions/:sessionId/crisis/wind-down',
-    requireRole('therapist', 'researcher'),
+    requireRole('therapist', 'caseworker', 'researcher'),
     requireSessionClientAccess(),
     async (req, res) => {
+      if (req.session.userRole === 'caseworker') {
+        const { isCaseworkerLedOrg } = await import('../../utils/orgConfig.js');
+        if (!(await isCaseworkerLedOrg(await orgIdFor(req)))) {
+          return res.status(403).json({ error: 'Insufficient permissions' });
+        }
+      }
       const { sessionId } = req.params;
       try {
         const { getSession } = await import('../../db/index.js');
@@ -269,6 +276,7 @@ export default function crisisRoutes(): Router {
             at: new Date(),
           },
           sessionId,
+          'summary',
         );
 
         res.json({
@@ -288,9 +296,15 @@ export default function crisisRoutes(): Router {
   // DELETE /admin/api/sessions/:sessionId/crisis/flag - remove a crisis flag
   router.delete(
     '/admin/api/sessions/:sessionId/crisis/flag',
-    requireRole('therapist', 'researcher'),
+    requireRole('therapist', 'caseworker', 'researcher'),
     requireSessionClientAccess(),
     async (req, res) => {
+      if (req.session.userRole === 'caseworker') {
+        const { isCaseworkerLedOrg } = await import('../../utils/orgConfig.js');
+        if (!(await isCaseworkerLedOrg(await orgIdFor(req)))) {
+          return res.status(403).json({ error: 'Insufficient permissions' });
+        }
+      }
       const { sessionId } = req.params;
       const { notes } = req.body;
 
@@ -320,6 +334,7 @@ export default function crisisRoutes(): Router {
             message: `Crisis flag removed by ${req.session.username}`,
           },
           sessionId,
+          'summary',
         );
 
         res.json({

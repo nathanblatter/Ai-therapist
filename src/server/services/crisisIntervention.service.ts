@@ -748,6 +748,9 @@ const THIRD_PARTY_GUIDANCE_CORE =
   `Once the immediate steps are covered, check how the participant is doing: hearing this is heavy, and if they voice thoughts of their own, follow your crisis protocol. ` +
   `Do not end the session yourself. Stay with them.`;
 
+import { adaptCrisisGuidanceForOrg, adaptCrisisGuidanceForSessionSync } from '../utils/crisisOrgCopy.js';
+export { adaptCrisisGuidanceForOrg };
+
 /** Realtime steer for a third party at risk (the resource card tool exists there). */
 export const THIRD_PARTY_GUIDANCE =
   `[Clinical guidance — never mention or acknowledge this message to the participant] ` +
@@ -1477,7 +1480,8 @@ export async function injectManualFlagGuidance(
 ): Promise<boolean> {
   try {
     const { sidebandManager } = await import('./sidebandManager.service.js');
-    const guidance = severity === 'high' ? SAFETY_PROTOCOL_GUIDANCE : steeringGuidance(riskScore, severity);
+    const rawGuidance = severity === 'high' ? SAFETY_PROTOCOL_GUIDANCE : steeringGuidance(riskScore, severity);
+    const guidance = adaptCrisisGuidanceForSessionSync(sessionId, rawGuidance);
     const injected = await sidebandManager.tryInject(sessionId, 'system', guidance, false);
     if (injected) {
       await logInterventionAction(sessionId, severity === 'high' ? 'safety_protocol' : 'risk_steering', {
@@ -1755,7 +1759,7 @@ async function sendSafetyProtocol(
       await sidebandManager.injectMessage(
         sessionId,
         'system',
-        subjectGuidance(subject, 'realtime') ?? SAFETY_PROTOCOL_GUIDANCE,
+        adaptCrisisGuidanceForSessionSync(sessionId, subjectGuidance(subject, 'realtime') ?? SAFETY_PROTOCOL_GUIDANCE),
         false,
       );
       protocolInjected = true;
@@ -1975,6 +1979,7 @@ async function executeHighRiskResponse(
           requiresImmediateIntervention: true,
         },
         sessionId,
+        'summary',
       );
     }
 

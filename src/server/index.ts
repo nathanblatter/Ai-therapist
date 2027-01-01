@@ -79,6 +79,7 @@ import videoPrototypeRoutes from './routes/public/videoPrototype.routes.js';
 import progressRoutes from './routes/public/progress.routes.js';
 import adminConsentRoutes from './routes/admin/consent.routes.js';
 import caseloadRoutes from './routes/admin/caseload.routes.js';
+import organizationsRoutes from './routes/admin/organizations.routes.js';
 import auditRoutes from './routes/admin/audit.routes.js';
 import invitesRoutes from './routes/admin/invites.routes.js';
 import joinRoutes from './routes/join.routes.js';
@@ -486,6 +487,9 @@ app.use(engagementEventsRoutes());
 app.use(adminSessionsRoutes());
 // Session trace: one timeline per session and its story (harness PRD S1) -> routes/admin/sessionTrace.routes.ts.
 app.use(sessionTraceRoutes());
+
+// Organizations & per-org program settings (migrations 163–164) -> routes/admin/organizations.routes.ts.
+app.use(organizationsRoutes());
 
 // Admin analytics dashboard -> routes/admin/analytics.routes.ts.
 app.use(analyticsRoutes());

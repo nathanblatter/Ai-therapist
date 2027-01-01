@@ -77,6 +77,27 @@ export default function caseloadRoutes(): Router {
     }
   });
 
+  // GET /admin/api/caseload/care-team - researcher-only care-team roster
+  // (both therapists and caseworkers in the caller's org, for welfare/casework
+  // and mixed-team caseload assignment).
+  router.get('/admin/api/caseload/care-team', requireRole('researcher'), async (req, res) => {
+    try {
+      const users = await getAllUsers(null, (await orgIdFor(req)) ?? undefined);
+      const members = users
+        .filter((u) => u.role === 'therapist' || u.role === 'caseworker')
+        .map((u) => ({
+          userid: u.userid,
+          username: u.username,
+          role: u.role as CareTeamRole,
+          created_at: u.created_at ?? null,
+        }));
+      res.json({ members });
+    } catch (err) {
+      log.error({ err }, 'Failed to fetch care-team members');
+      res.status(500).json({ error: 'Failed to fetch care-team members' });
+    }
+  });
+
   // POST /admin/api/caseload/:therapistId/:clientId - researcher-only assign
   // GET /admin/api/caseload/audit - append-only assignment/invite audit trail
   // (org-scoped, C13)

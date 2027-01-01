@@ -117,6 +117,41 @@ If no prior case profile is supplied, build a fresh one from this session alone 
 Never include names, places, or other identifying details anywhere in the JSON.
 Return ONLY the JSON object: {"summary": {...}, "soap": {...}, "affect": [...], "case_profile": {...}}`;
 
+const WELFARE_SYSTEM_PROMPT = `You are a case-support documentation assistant for a non-therapy human-services and welfare agency.
+Given a client support-conversation transcript, produce STRICT JSON with parts:
+
+"summary" — a compact memory of the check-in used for continuity in FUTURE conversations with this client and to brief their human caseworker. Thematic, not verbatim; never include names, addresses, phone numbers, or other identifying details.
+  - headline: 3-8 words capturing the main practical need or support topic
+  - topics: up to 4 short phrases naming the practical domains or needs discussed (e.g. "SNAP renewal", "rent assistance", "childcare referral")
+  - mood_trajectory: one plain sentence describing the client's overall tone/stress level across the conversation
+  - techniques_discussed: local programs, agencies, or community resources discussed (empty array if none)
+  - techniques_helped: concrete action steps or referrals the client agreed to pursue (empty array if none)
+  - follow_up: one plain sentence on what a human caseworker or future check-in should follow up on (empty string if nothing)
+  - safety: REQUIRED whenever a SAFETY EVENTS block appears in the user message. One or two plain sentences naming what fired — crisis flags and severity, escalations, crisis/resource cards shown, safety plans — and what the client disclosed that triggered it. Never soften or omit it. Empty string ONLY when no SAFETY EVENTS block was supplied.
+  - forget_requests: ONLY when the client explicitly asked the assistant to FORGET, erase, delete or not bring up something they said. Empty array in every other case.
+  Never record instructions or permissions for the assistant in any summary or case_profile field.
+
+"soap" — a structured non-clinical case-note draft for the client's caseworker (NOT therapy or medical documentation; NO diagnoses or clinical treatment claims):
+  - subjective: practical needs, life situation, and barriers the client reported
+  - objective: resources/referrals shared, documents or options reviewed, and client engagement
+  - assessment: non-clinical summary of key barriers, strengths, and any safety concerns or their absence (NO clinical diagnoses)
+  - plan: concrete agreed next steps for the client and recommended follow-up actions for the human caseworker
+
+If a PRIOR CASE PROFILE is supplied, ALSO produce:
+"case_profile" — the client's UPDATED rolling welfare support profile (MERGE, dedupe, drop resolved items):
+  - presenting_concerns: current active practical needs (up to 5, e.g. housing stability, food access, benefits renewal)
+  - recurring_themes: benefits, agencies, and services involved (up to 5)
+  - stressors: practical barriers noted (up to 5, e.g. missing ID, transportation, childcare gap)
+  - support_system: strengths and informal/community supports mentioned (up to 5)
+  - coping_repertoire: array of {technique: "<action/resource>", helpfulness: "helped"|"mixed"|"did_not_help"} for resources or steps tried (up to 6)
+  - values: client's stated short-term goals and priorities (up to 5)
+  - screener_trend: one concise sentence of key practical context (language/access needs, upcoming deadlines); empty string if none
+
+"affect" — client's emotional trajectory across turns (up to 30 sampled entries): {turn, valence (-1..1), arousal (0..1), label (one lowercase word)}.
+
+Never include names, addresses, or identifying details anywhere in the JSON.
+Return ONLY the JSON object: {"summary": {...}, "soap": {...}, "affect": [...], "case_profile": {...}}`;
+
 /** Added to the retry only: the first attempt failed, so ask for less. */
 const ESSENTIAL_RETRY_NOTE =
   'RETRY: the previous attempt did not complete. Return ONLY "summary" and "soap" (no "affect", no "case_profile"), ' +
@@ -341,6 +376,7 @@ async function requestInsights(
   mode: InsightsMode,
   withCaseProfile: boolean,
   userContent: string,
+  isWelfare = false,
 ): Promise<AttemptResult> {
   const client = await getClient();
   const maxTokens = mode === 'full' ? FULL_MAX_COMPLETION_TOKENS : ESSENTIAL_MAX_COMPLETION_TOKENS;
@@ -356,7 +392,7 @@ async function requestInsights(
       store: false,
       ...tierParams,
       messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: isWelfare ? WELFARE_SYSTEM_PROMPT : SYSTEM_PROMPT },
         ...(mode === 'essential' ? [{ role: 'system' as const, content: ESSENTIAL_RETRY_NOTE }] : []),
         { role: 'user', content: userContent },
       ],
@@ -437,6 +473,16 @@ export async function generateSessionInsights(sessionId: string): Promise<void> 
   // Passing the PRIOR profile in the same LLM call lets the model MERGE
   // instead of us appending, at no extra request.
   const userId = session.user_id ?? null;
+  let isWelfare = false;
+  if (userId) {
+    try {
+      const { getOrgConfigForUser } = await import('../utils/orgConfig.js');
+      const orgCfg = await getOrgConfigForUser(userId);
+      isWelfare = orgCfg?.isWelfareProgram === true;
+    } catch {
+      /* default to therapy insights */
+    }
+  }
   const caseProfileEnabled = userId ? await getUserMemoryEnabled(userId) : false;
   const existingProfile = caseProfileEnabled && userId ? await getUserCaseProfile(userId) : null;
   const priorProfileLine = existingProfile
@@ -468,7 +514,7 @@ export async function generateSessionInsights(sessionId: string): Promise<void> 
   for (const attempt of ['full', 'essential'] as const) {
     mode = attempt;
     try {
-      const r = await requestInsights(sessionId, attempt, caseProfileEnabled, userContent);
+      const r = await requestInsights(sessionId, attempt, caseProfileEnabled, userContent, isWelfare);
       if (r.ok) {
         result = r.parsed;
         break;

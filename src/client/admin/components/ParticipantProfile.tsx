@@ -40,6 +40,7 @@ import ParticipantAccessHistory from './ParticipantAccessHistory';
 import { formatDate, timeAgo } from '../../shared/format';
 import { severityBadgeClass } from '../../shared/severity';
 import { isCareTeamRole } from '../../../shared/roles';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 // Type-only imports from the server tree (erased at build time).
 import type { SessionSummary } from '../../../server/db/insights.queries';
 import type { CaseProfile } from '../../../server/db/caseProfile.queries';
@@ -103,6 +104,7 @@ interface UserSessionRow {
 interface ParticipantProfileProps {
   user: ProfileUser;
   userRole: string | null;
+  orgProgram?: ProgramClientConfig | null;
   onClose: () => void;
   onViewSession: (sessionId: string) => void;
   /** Navigate the admin shell (e.g. 'escalations'); closes the profile. */
@@ -614,10 +616,16 @@ function ChartDownloadButton({ userId }: { userId: number }) {
 export default function ParticipantProfile({
   user,
   userRole,
+  orgProgram,
   onClose,
   onViewSession,
   onNavigate,
 }: ParticipantProfileProps) {
+  const isWelfare = orgProgram?.programType === 'welfare';
+  const isResearchOrg = orgProgram ? orgProgram.isResearchOrg : true;
+  const isCaseworkerLed = orgProgram?.staffModel === 'caseworker_led';
+  const canManageCareItems =
+    userRole === 'therapist' || userRole === 'researcher' || (userRole === 'caseworker' && isCaseworkerLed);
   const profileFetch = useAdminFetch<ProfileBundle>(`/admin/api/users/${user.userid}/profile`);
   const sessionsFetch = useAdminFetch<{ sessions: UserSessionRow[] }>(
     `/admin/api/users/${user.userid}/sessions?limit=50`,
@@ -730,7 +738,7 @@ export default function ParticipantProfile({
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0 ml-auto">
-            {(userRole === 'therapist' || userRole === 'researcher') && <ChartDownloadButton userId={user.userid} />}
+            {canManageCareItems && <ChartDownloadButton userId={user.userid} />}
             <button
               onClick={onClose}
               className="p-2 text-gray-500 hover:text-gray-800 min-h-[44px] min-w-[44px] flex items-center justify-center shrink-0"
@@ -784,21 +792,28 @@ export default function ParticipantProfile({
 
         {/* ============ 1. Status strip — the 5-second read ============ */}
         {!loading && profile && (
-          <section aria-label="Status at a glance" className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-            <TrendTile
-              label="PHQ-2"
-              values={scaleSeries('phq2')}
-              max={6}
-              higherIsBetter={false}
-              empty="No screeners yet"
-            />
-            <TrendTile
-              label="GAD-2"
-              values={scaleSeries('gad2')}
-              max={6}
-              higherIsBetter={false}
-              empty="No screeners yet"
-            />
+          <section
+            aria-label="Status at a glance"
+            className={`grid grid-cols-2 sm:grid-cols-3 ${isWelfare ? 'lg:grid-cols-3' : 'lg:grid-cols-5'} gap-3`}
+          >
+            {!isWelfare && (
+              <>
+                <TrendTile
+                  label="PHQ-2"
+                  values={scaleSeries('phq2')}
+                  max={6}
+                  higherIsBetter={false}
+                  empty="No screeners yet"
+                />
+                <TrendTile
+                  label="GAD-2"
+                  values={scaleSeries('gad2')}
+                  max={6}
+                  higherIsBetter={false}
+                  empty="No screeners yet"
+                />
+              </>
+            )}
             <TrendTile
               label="Mood"
               values={moodSeries}
@@ -893,14 +908,15 @@ export default function ParticipantProfile({
           </section>
         )}
 
-        {/* Homework (ai-therapist-200): clinician-writable practice
-            assignments. Full-tier roles only; caseworkers are 403 server-side. */}
-        {(userRole === 'therapist' || userRole === 'researcher') && (
-          <section aria-label="Homework">
+        {/* Homework / Action Plan (ai-therapist-200): staff-writable practice or
+            welfare action items. Allowed for therapists, researchers, and
+            caseworkers in caseworker-led welfare orgs. */}
+        {canManageCareItems && (
+          <section aria-label={isWelfare ? 'Action Plan' : 'Homework'}>
             <h3 className="text-sm font-semibold text-gray-700 flex items-center gap-2 mb-3">
-              <Target size={15} className="text-gray-500" /> Homework
+              <Target size={15} className="text-gray-500" /> {isWelfare ? 'Action Plan' : 'Homework'}
             </h3>
-            <HomeworkPanel clientId={user.userid} />
+            <HomeworkPanel clientId={user.userid} programType={orgProgram?.programType} />
           </section>
         )}
 
@@ -917,8 +933,8 @@ export default function ParticipantProfile({
           </section>
         )}
 
-        {/* Researcher-only study-participation control (pause/resume/withdraw). */}
-        {userRole === 'researcher' && (
+        {/* Researcher-only study-participation control (pause/resume/withdraw) — research orgs only. */}
+        {userRole === 'researcher' && isResearchOrg && (
           <section aria-label="Study participation">
             <h3 className="text-sm font-semibold text-gray-700 flex items-center gap-2 mb-3">
               <Heart size={15} className="text-gray-500" /> Study participation
@@ -952,31 +968,49 @@ export default function ParticipantProfile({
           </section>
         )}
 
-        {/* ============ 4. Details drawer — memory and clinical model ============ */}
+        {/* ============ 4. Details drawer — memory and case model ============ */}
         {!loading && (profile || profileDenied) && (
-          <section aria-label="Memory and clinical model">
+          <section aria-label={isWelfare ? 'Memory and case support profile' : 'Memory and clinical model'}>
             <h3 className="text-sm font-semibold text-gray-700 flex items-center gap-2 mb-3">
-              <List size={15} className="text-gray-500" /> Memory and clinical model
+              <List size={15} className="text-gray-500" />{' '}
+              {isWelfare ? 'Memory and case support profile' : 'Memory and clinical model'}
             </h3>
             <Panel>
               {profile && !profile.memory_enabled && (
                 <p className="text-sm text-gray-500 mb-2">
-                  This participant has not opted into cross-session memory — nothing below is injected into their
-                  sessions. Data shown was stored before memory was turned off, or by tools during individual sessions.
+                  This {isWelfare ? 'client' : 'participant'} has not opted into cross-session memory — nothing below is
+                  injected into their sessions. Data shown was stored before memory was turned off, or by tools during
+                  individual sessions.
                 </p>
               )}
 
               {profile && (
-                <DrawerSection title="Clinical case profile" defaultOpen>
+                <DrawerSection title={isWelfare ? 'Case support profile' : 'Clinical case profile'} defaultOpen>
                   {caseProfile ? (
                     <div className="space-y-3">
                       {(
                         [
-                          ['Presenting concerns', caseProfile.presenting_concerns, 'bg-indigo-100 text-indigo-800'],
-                          ['Recurring themes', caseProfile.recurring_themes, 'bg-gray-100 text-gray-700'],
-                          ['Stressors', caseProfile.stressors, 'bg-amber-100 text-amber-800'],
-                          ['Support system', caseProfile.support_system, 'bg-emerald-100 text-emerald-800'],
-                          ['Values', caseProfile.values, 'bg-sky-100 text-sky-800'],
+                          [
+                            isWelfare ? 'Active practical needs' : 'Presenting concerns',
+                            caseProfile.presenting_concerns,
+                            'bg-indigo-100 text-indigo-800',
+                          ],
+                          [
+                            isWelfare ? 'Benefits & services involved' : 'Recurring themes',
+                            caseProfile.recurring_themes,
+                            'bg-gray-100 text-gray-700',
+                          ],
+                          [
+                            isWelfare ? 'Noted barriers' : 'Stressors',
+                            caseProfile.stressors,
+                            'bg-amber-100 text-amber-800',
+                          ],
+                          [
+                            isWelfare ? 'Strengths & support network' : 'Support system',
+                            caseProfile.support_system,
+                            'bg-emerald-100 text-emerald-800',
+                          ],
+                          [isWelfare ? 'Current goals' : 'Values', caseProfile.values, 'bg-sky-100 text-sky-800'],
                         ] as const
                       ).map(([label, items, tone]) =>
                         items?.length ? (
@@ -989,7 +1023,7 @@ export default function ParticipantProfile({
                       {caseProfile.coping_repertoire?.length ? (
                         <div>
                           <p className="text-xs font-medium text-gray-500 mb-1">
-                            Coping repertoire (most helpful first)
+                            {isWelfare ? 'Resources & steps tried' : 'Coping repertoire (most helpful first)'}
                           </p>
                           <ul className="space-y-1">
                             {caseProfile.coping_repertoire.map((c) => (
@@ -1005,7 +1039,8 @@ export default function ParticipantProfile({
                       ) : null}
                       {caseProfile.screener_trend && (
                         <p className="text-xs text-gray-500">
-                          Screener trend: <span className="text-gray-700">{caseProfile.screener_trend}</span>
+                          {isWelfare ? 'Key context' : 'Screener trend'}:{' '}
+                          <span className="text-gray-700">{caseProfile.screener_trend}</span>
                         </p>
                       )}
                       {profile.case_profile && (

@@ -6,6 +6,7 @@
 // note draft) excluded.
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
+import { orgIdFor } from '../../middleware/org.js';
 import { projectRow, SESSION_INSIGHTS_SUMMARY_FIELDS } from '../../utils/tierScrub.js';
 import { requireClientAccess, requireSessionClientAccess } from '../../middleware/caseload.js';
 import {
@@ -44,6 +45,15 @@ export default function insightsRoutes(): Router {
         }
 
         const isCaseworker = req.session.userRole === 'caseworker';
+        let caseworkerLed = false;
+        if (isCaseworker) {
+          try {
+            const { isCaseworkerLedOrg } = await import('../../utils/orgConfig.js');
+            caseworkerLed = await isCaseworkerLedOrg(await orgIdFor(req));
+          } catch {
+            caseworkerLed = false;
+          }
+        }
 
         // The therapist's live progress note for this session (seeded or
         // hand-written). Caseworkers only see it when it is a shared progress
@@ -64,13 +74,11 @@ export default function insightsRoutes(): Router {
           scale_responses: scaleResponses,
           authored_note,
         };
-        if (isCaseworker) {
+        if (isCaseworker && !caseworkerLed) {
           // Summaries-tier ALLOWLIST projection (ai-therapist-146): summary,
           // affect curve, safety plan, screeners, and the authored-note pointer
-          // only. The old delete-list approach silently forwarded any column a
-          // future migration added to session_insights (SELECT * feeds this
-          // payload); with the allowlist a new column stays therapist-only
-          // until deliberately added to SESSION_INSIGHTS_SUMMARY_FIELDS.
+          // only. In caseworker_led welfare orgs, caseworkers are the primary
+          // care lead and receive the full Case Support Note draft.
           return res.json(projectRow(payload, SESSION_INSIGHTS_SUMMARY_FIELDS));
         }
         res.json(payload);
@@ -81,12 +89,18 @@ export default function insightsRoutes(): Router {
     },
   );
 
-  // POST /admin/api/sessions/:sessionId/insights/review - mark SOAP note reviewed
+  // POST /admin/api/sessions/:sessionId/insights/review - mark SOAP / case note reviewed
   router.post(
     '/admin/api/sessions/:sessionId/insights/review',
-    requireRole('therapist'),
+    requireRole('therapist', 'caseworker'),
     requireSessionClientAccess(),
     async (req, res) => {
+      if (req.session.userRole === 'caseworker') {
+        const { isCaseworkerLedOrg } = await import('../../utils/orgConfig.js');
+        if (!(await isCaseworkerLedOrg(await orgIdFor(req)))) {
+          return res.status(403).json({ error: 'Insufficient permissions' });
+        }
+      }
       try {
         const ok = await markSoapReviewed(req.params.sessionId, req.session.username ?? 'unknown');
         if (!ok) {
@@ -103,9 +117,15 @@ export default function insightsRoutes(): Router {
   // POST /admin/api/sessions/:sessionId/insights/regenerate
   router.post(
     '/admin/api/sessions/:sessionId/insights/regenerate',
-    requireRole('therapist'),
+    requireRole('therapist', 'caseworker'),
     requireSessionClientAccess(),
     async (req, res) => {
+      if (req.session.userRole === 'caseworker') {
+        const { isCaseworkerLedOrg } = await import('../../utils/orgConfig.js');
+        if (!(await isCaseworkerLedOrg(await orgIdFor(req)))) {
+          return res.status(403).json({ error: 'Insufficient permissions' });
+        }
+      }
       try {
         const { generateSessionInsights } = await import('../../services/sessionInsights.service.js');
         // Force regeneration by bypassing the idempotency skip: clear first.
@@ -124,12 +144,18 @@ export default function insightsRoutes(): Router {
     },
   );
 
-  // POST /admin/api/sessions/:sessionId/insights/notes - therapist guidance for the participant's NEXT session
+  // POST /admin/api/sessions/:sessionId/insights/notes - guidance for the participant's NEXT session
   router.post(
     '/admin/api/sessions/:sessionId/insights/notes',
-    requireRole('therapist'),
+    requireRole('therapist', 'caseworker'),
     requireSessionClientAccess(),
     async (req, res) => {
+      if (req.session.userRole === 'caseworker') {
+        const { isCaseworkerLedOrg } = await import('../../utils/orgConfig.js');
+        if (!(await isCaseworkerLedOrg(await orgIdFor(req)))) {
+          return res.status(403).json({ error: 'Insufficient permissions' });
+        }
+      }
       try {
         const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().substring(0, 1000) : '';
         const ok = await setSessionNotesForNextSession(req.params.sessionId, notes, req.session.username ?? 'unknown');

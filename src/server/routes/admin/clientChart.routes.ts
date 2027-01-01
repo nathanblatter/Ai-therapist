@@ -66,14 +66,23 @@ export default function clientChartRoutes(): Router {
   // GET /admin/api/clients/:userId/chart.zip
   router.get(
     '/admin/api/clients/:userId/chart.zip',
-    requireRole('therapist', 'researcher'),
+    requireRole('therapist', 'caseworker', 'researcher'),
     requireClientAccess(),
     async (req, res) => {
       try {
+        let effectiveRole: ChartViewerRole = req.session.userRole as ChartViewerRole;
+        if (req.session.userRole === 'caseworker') {
+          const { isCaseworkerLedOrg, caseworkerHasFullTranscriptAccess } = await import('../../utils/orgConfig.js');
+          const callerOrg = await orgIdFor(req);
+          if (!(await isCaseworkerLedOrg(callerOrg))) {
+            return res.status(403).json({ error: 'Insufficient permissions' });
+          }
+          effectiveRole = (await caseworkerHasFullTranscriptAccess(callerOrg)) ? 'therapist' : 'researcher';
+        }
         const resolved = await resolveClient(req, res);
         if (!resolved) return;
 
-        const role = req.session.userRole as ChartViewerRole;
+        const role = effectiveRole;
         const chart = await buildClientChart(
           { userid: resolved.userid, username: resolved.username },
           { userId: req.session.userId as number, username: String(req.session.username ?? ''), role },

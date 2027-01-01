@@ -2,7 +2,19 @@
 // assign_practice tool, and the clinician Homework panel (ai-therapist-200),
 // so the kind/frequency options cannot drift between the two sides.
 
-export const PRACTICE_KINDS = ['worksheet', 'exercise', 'observation', 'custom'] as const;
+export const THERAPY_PRACTICE_KINDS = ['worksheet', 'exercise', 'observation', 'custom'] as const;
+export const WELFARE_PRACTICE_KINDS = ['action_step', 'referral', 'document_prep', 'appointment', 'custom'] as const;
+
+export const PRACTICE_KINDS = [
+  'worksheet',
+  'exercise',
+  'observation',
+  'custom',
+  'action_step',
+  'referral',
+  'document_prep',
+  'appointment',
+] as const;
 export type PracticeKind = (typeof PRACTICE_KINDS)[number];
 
 /** Clinician-selectable frequencies. The column stays free text because the

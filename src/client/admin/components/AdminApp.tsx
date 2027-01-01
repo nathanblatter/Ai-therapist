@@ -31,7 +31,9 @@ import {
   Eye,
   Mail,
   Search,
+  Briefcase,
 } from 'react-feather';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 import AdminHeader from './AdminHeader';
 import SandboxBanner from './SandboxBanner';
 import HealthStrip from './HealthStrip';
@@ -61,6 +63,7 @@ const ExportPanel = lazy(() => import('./ExportPanel'));
 const UserManagement = lazy(() => import('./UserManagement'));
 const LiveMonitoring = lazy(() => import('./LiveMonitoring'));
 const SystemConfig = lazy(() => import('./SystemConfig'));
+const OrgProgramSettings = lazy(() => import('./OrgProgramSettings'));
 const CostDashboard = lazy(() => import('./CostDashboard'));
 const SystemPrompts = lazy(() => import('./SystemPrompts'));
 const RateLimitedUsers = lazy(() => import('./RateLimitedUsers'));
@@ -142,6 +145,7 @@ export default function AdminApp() {
   // 'clinical' (therapist pilot) hides the research-only nav items. UI framing
   // only — server-side authorization is unchanged.
   const [deploymentMode, setDeploymentMode] = useState<'research' | 'clinical'>('research');
+  const [orgProgram, setOrgProgram] = useState<ProgramClientConfig | null>(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   // Adverse-event deadline reminder: count of overdue + due-soon drafts, shown
   // as a red badge on the Adverse Events nav item (ai-therapist-95).
@@ -199,6 +203,13 @@ export default function AdminApp() {
       })
       .catch(() => {
         /* keep research default */
+      });
+    getJson<{ program?: ProgramClientConfig }>('/admin/api/organizations/current')
+      .then((data) => {
+        if (data?.program) setOrgProgram(data.program);
+      })
+      .catch(() => {
+        /* keep default */
       });
   }, []);
 
@@ -307,17 +318,23 @@ export default function AdminApp() {
     demoVisible?: boolean;
     roles?: string[];
   };
+  const caseworkerFullTranscript =
+    orgProgram?.staffModel === 'caseworker_led' && orgProgram?.caseworkerTranscriptAccess === 'full';
+  const sessionListRoles = caseworkerFullTranscript
+    ? ['therapist', 'caseworker', 'researcher', 'demo']
+    : ['therapist', 'researcher', 'demo'];
+
   const navGroups: Array<{ label: string; items: NavItem[] }> = [
     {
       label: 'Operations',
       items: [
         // Caseworker portal: attention-ranked triage roster + care-team work
-        // queue. Caseworkers are summaries-tier — Live Monitoring, Sessions
-        // and Analytics stay hidden for them (roles allowlists below).
+        // queue. In clinical_two_tier orgs caseworkers stay summaries-tier;
+        // caseworker_led orgs with full transcript access also show Sessions.
         { id: 'triage', label: 'Triage', icon: Target, roles: ['caseworker', 'therapist', 'researcher'] },
         { id: 'work-queue', label: 'Work Queue', icon: Inbox, roles: ['caseworker', 'therapist', 'researcher'] },
         { id: 'live', label: 'Live Monitoring', icon: Activity, roles: ['therapist', 'researcher', 'demo'] },
-        { id: 'sessions', label: 'Sessions', icon: List, roles: ['therapist', 'researcher', 'demo'] },
+        { id: 'sessions', label: 'Sessions', icon: List, roles: sessionListRoles },
         // Historic id: 'dashboard' renders the Analytics view.
         { id: 'dashboard', label: 'Analytics', icon: BarChart2, roles: ['therapist', 'researcher', 'demo'] },
         { id: 'assistant', label: 'Assistant', icon: MessageCircle, roles: ['therapist', 'researcher', 'caseworker'] },
@@ -381,7 +398,7 @@ export default function AdminApp() {
         { id: 'transcript-search', label: 'Transcript Search', icon: Search, researcherOnly: true },
         // Audit-trail reads (ai-therapist-197): who has seen participant data.
         { id: 'data-access', label: 'Data Access', icon: Eye, researcherOnly: true },
-        { id: 'consent', label: 'Consent Versions', icon: Clipboard, researcherOnly: true, researchOnly: true },
+        { id: 'consent', label: 'Consent Versions', icon: Clipboard, researcherOnly: true },
         { id: 'study-ops', label: 'Study Ops', icon: Clipboard, researcherOnly: true, researchOnly: true },
         { id: 'sandbox', label: 'Sandbox Invites', icon: Box, researcherOnly: true, researchOnly: true },
         { id: 'qualtrics', label: 'Qualtrics Sync', icon: RefreshCw, researcherOnly: true, researchOnly: true },
@@ -395,6 +412,7 @@ export default function AdminApp() {
     {
       label: 'System',
       items: [
+        { id: 'organizations', label: 'Organizations & Programs', icon: Briefcase, researcherOnly: true },
         { id: 'costs', label: 'OpenAI Spend', icon: DollarSign, researcherOnly: true },
         { id: 'config', label: 'System Config', icon: Settings, researcherOnly: true },
         { id: 'retention', label: 'Data Retention', icon: Trash2, researcherOnly: true },
@@ -402,13 +420,16 @@ export default function AdminApp() {
     },
   ];
 
-  // Filter nav items based on user role and deployment posture; drop groups
-  // left empty for this user.
+  const hideResearchOnly = deploymentMode === 'clinical' || (orgProgram !== null && !orgProgram.isResearchOrg);
+
+  // Filter nav items based on user role, org kind, and deployment posture;
+  // drop groups left empty for this user.
   const visibleGroups = navGroups
     .map((group) => ({
       ...group,
+      label: group.label === 'Research' && hideResearchOnly ? 'Program & Tools' : group.label,
       items: group.items.filter((item) => {
-        if (item.researchOnly && deploymentMode === 'clinical') {
+        if (item.researchOnly && hideResearchOnly) {
           return false;
         }
         if (item.researcherOnly) {
@@ -435,6 +456,7 @@ export default function AdminApp() {
         onMenuClick={() => setIsSidebarOpen(true)}
         onMfaClick={() => setCurrentView('mfa')}
         onNotificationNavigate={() => setCurrentView('work-queue')}
+        portalTitle={orgProgram?.branding?.adminPortalTitle}
       />
       {/* Health strip (PRD S3): on every admin page, for every staff role.
           Demo accounts have a fixture-backed admin API and no health reading. */}
@@ -601,6 +623,7 @@ export default function AdminApp() {
               {currentView === 'data-access' && <DataAccessAudit onViewSession={handleViewSession} />}
               {currentView === 'retention' && <DataRetention />}
               {currentView === 'costs' && <CostDashboard />}
+              {currentView === 'organizations' && <OrgProgramSettings />}
               {currentView === 'config' && <SystemConfig />}
               {currentView === 'export' && <ExportPanel />}
             </Suspense>
@@ -613,6 +636,7 @@ export default function AdminApp() {
           <ParticipantProfile
             user={selectedUser}
             userRole={userRole}
+            orgProgram={orgProgram}
             onClose={() => setSelectedUser(null)}
             onViewSession={(sessionId) => handleViewSession(sessionId)}
             onNavigate={(view) => {
@@ -630,6 +654,7 @@ export default function AdminApp() {
             onClose={handleCloseSession}
             isEditMode={isEditMode}
             initialTraceEventId={selectedTraceEventId}
+            orgProgram={orgProgram}
           />
         </Suspense>
       )}
@@ -640,7 +665,9 @@ export default function AdminApp() {
       {userRole && (
         <BugReport
           buttonLabel="Report feedback"
-          heading="Feedback for the study team?"
+          heading={
+            orgProgram && !orgProgram.isResearchOrg ? 'Feedback for the support team?' : 'Feedback for the study team?'
+          }
           subheading="Bugs, rough edges, ideas — anything you notice lands directly in the work queue."
           extraMeta={{ surface: 'admin', reporter: username, reporter_role: userRole }}
         />

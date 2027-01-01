@@ -2,8 +2,10 @@
 import { Router, type RequestHandler } from 'express';
 import { getSystemConfig, peekCachedSystemConfig } from '../../utils/sessionHelpers.js';
 import { isSystemConfigUnavailable } from '../../utils/systemConfigFallback.js';
-import { getQuietHoursStatus } from '../../utils/quietHours.js';
-import { getAiModel, type VoicesConfig, type LanguagesConfig } from '../../db/index.js';
+import { getQuietHoursStatus, getQuietHoursStatusForOrgConfig } from '../../utils/quietHours.js';
+import { getAiModel, getOrganizationBySlug, type VoicesConfig, type LanguagesConfig } from '../../db/index.js';
+import { getOrgConfig, toProgramClientConfig } from '../../utils/orgConfig.js';
+import { defaultProgramClientConfig } from '../../../shared/programProfiles.js';
 import { DEFAULT_CRISIS_CONTACT } from '../../../shared/openingPrompt.js';
 
 import { createLogger } from '../../utils/logger.js';
@@ -75,14 +77,48 @@ export default function configRoutes(): Router {
   // same handler for the rest (staff outside the US).
   router.get('/api/config/crisis', crisisContactHandler);
 
+  // GET /api/config/program - organization & program-type UI bootstrap
+  // (branding, welfare domains, UX toggles, org crisis contacts, quiet hours).
+  // Resolves from the authenticated session's orgId, or optional ?org=<slug>
+  // for pre-login / join-link branding, defaulting safely to therapy/research.
+  router.get('/api/config/program', async (req, res) => {
+    try {
+      let orgId: number | null = typeof req.session?.orgId === 'number' ? req.session.orgId : null;
+      if (orgId === null && typeof req.query.org === 'string' && req.query.org.trim()) {
+        const bySlug = await getOrganizationBySlug(req.query.org.trim());
+        orgId = bySlug?.org_id ?? null;
+      }
+      if (orgId !== null) {
+        const orgCfg = await getOrgConfig(orgId);
+        if (orgCfg) {
+          res.json(toProgramClientConfig(orgCfg));
+          return;
+        }
+      }
+      res.json(defaultProgramClientConfig('therapy', 'research'));
+    } catch (err) {
+      log.error({ err }, 'Failed to fetch program config');
+      res.json(defaultProgramClientConfig('therapy', 'research'));
+    }
+  });
+
   // GET /api/config/quiet-hours - overnight session-blocking window
   // (ai-therapist-152). The client pre-checks this on load so participants
   // see the overnight screen instead of a failed start. blocksYou mirrors the
   // middleware's role logic: only (non-sandbox) participants are gated.
-  router.get('/api/config/quiet-hours', (req, res) => {
-    const status = getQuietHoursStatus();
+  router.get('/api/config/quiet-hours', async (req, res) => {
     const role = req.session?.userRole ?? 'participant';
     const gated = role === 'participant' && req.session?.isSandbox !== true;
+    const orgId = req.session?.orgId;
+    if (typeof orgId === 'number') {
+      const orgCfg = await getOrgConfig(orgId);
+      if (orgCfg && !orgCfg.isResearchOrg) {
+        const status = getQuietHoursStatusForOrgConfig(orgCfg.quietHours);
+        res.json({ ...status, blocksYou: status.active && gated });
+        return;
+      }
+    }
+    const status = getQuietHoursStatus();
     res.json({ ...status, blocksYou: status.active && gated });
   });
 

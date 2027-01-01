@@ -27,12 +27,13 @@ export default function adminConsentRoutes(): Router {
   // versions, and which audience the deployment currently serves.
   router.get('/admin/api/consent/versions', canRead, async (_req, res) => {
     try {
-      const [versions, active, audienceInEffect, activeResearch, activeClinical] = await Promise.all([
+      const [versions, active, audienceInEffect, activeResearch, activeClinical, activeWelfare] = await Promise.all([
         listConsentDocuments(),
         getActiveConsent(),
         resolveConsentAudience(),
         getActiveConsentDocument('research'),
         getActiveConsentDocument('clinical'),
+        getActiveConsentDocument('welfare'),
       ]);
       res.json({
         versions,
@@ -41,6 +42,7 @@ export default function adminConsentRoutes(): Router {
         activeVersions: {
           research: activeResearch?.version ?? null,
           clinical: activeClinical?.version ?? null,
+          welfare: activeWelfare?.version ?? null,
         },
       });
     } catch (err) {
@@ -73,13 +75,16 @@ export default function adminConsentRoutes(): Router {
     if (version.length > 32) return res.status(400).json({ error: 'version must be <= 32 chars' });
     if (!body.trim()) return res.status(400).json({ error: 'body is required' });
 
-    let audience: 'research' | 'clinical' = 'research';
+    let audience: 'research' | 'clinical' | 'welfare' = 'research';
     if (audienceRaw !== undefined && audienceRaw !== null) {
-      if (audienceRaw !== 'research' && audienceRaw !== 'clinical') {
-        return res.status(400).json({ error: "audience must be 'research' or 'clinical'" });
+      if (audienceRaw !== 'research' && audienceRaw !== 'clinical' && audienceRaw !== 'welfare') {
+        return res.status(400).json({ error: "audience must be 'research', 'clinical', or 'welfare'" });
       }
       audience = audienceRaw;
     }
+    const orgIdRaw = req.body?.organizationId;
+    const organizationId =
+      typeof orgIdRaw === 'number' && Number.isInteger(orgIdRaw) && orgIdRaw > 0 ? orgIdRaw : undefined;
 
     let effectiveAt: Date | null = null;
     if (effectiveAtRaw) {
@@ -99,6 +104,7 @@ export default function adminConsentRoutes(): Router {
         effectiveAt,
         publishedBy,
         audience,
+        ...(organizationId !== undefined ? { organizationId } : {}),
       });
       // Bust the active-consent caches so requireConsent / status pick this up
       // immediately (relevant when effectiveAt is now or in the past).

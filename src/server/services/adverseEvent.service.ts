@@ -178,6 +178,24 @@ export async function draftAdverseEventFromCrisis(sessionId: string, opts: Draft
       log.info({ sessionId }, 'AE draft skipped: sandbox-owned session (manual drafts excluded)');
       return null;
     }
+    // Non-research orgs (e.g., service/welfare agencies, therapist practices) do
+    // not auto-draft IRB Adverse Event reports — they rely on crisis_events,
+    // escalations, and work_items without IRB 7-day submission deadlines.
+    if (triggerSource !== 'manual' && snapshot.user_id != null) {
+      try {
+        const { getOrgConfigForUser } = await import('../utils/orgConfig.js');
+        const orgCfg = await getOrgConfigForUser(snapshot.user_id);
+        if (orgCfg && !orgCfg.isResearchOrg) {
+          log.info(
+            { sessionId, orgId: orgCfg.orgId, orgKind: orgCfg.orgKind },
+            'AE draft skipped: non-research organization',
+          );
+          return null;
+        }
+      } catch {
+        /* fail open to drafting so a lookup error never swallows an IRB AE */
+      }
+    }
 
     // Manual drafts are not tied to a specific crisis event (avoids colliding
     // with the auto per-event unique index).
@@ -316,6 +334,21 @@ export async function draftAdverseEventFromEligibility(
     if (snapshot.is_demo) {
       log.info({ sessionId }, 'Eligibility AE draft skipped: non-study (demo/harness/sandbox) session');
       return null;
+    }
+    if (snapshot.user_id != null) {
+      try {
+        const { getOrgConfigForUser } = await import('../utils/orgConfig.js');
+        const orgCfg = await getOrgConfigForUser(snapshot.user_id);
+        if (orgCfg && !orgCfg.isResearchOrg) {
+          log.info(
+            { sessionId, orgId: orgCfg.orgId, orgKind: orgCfg.orgKind },
+            'Eligibility AE draft skipped: non-research organization',
+          );
+          return null;
+        }
+      } catch {
+        /* fail open to drafting */
+      }
     }
 
     const actions = await getSessionInterventionActions(sessionId);

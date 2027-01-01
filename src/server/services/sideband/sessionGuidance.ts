@@ -126,12 +126,18 @@ export class SessionGuidance {
     const OpenAI = (await import('openai')).default;
     const client = new OpenAI({ apiKey: await getOpenAIKey() });
 
+    const { peekCachedOrgConfigForSession } = await import('../../utils/orgConfig.js');
+    const isWelfareSession = peekCachedOrgConfigForSession(sessionId)?.isWelfareProgram === true;
+
     const result = await client.responses.create({
       model: state.backendModel,
-      instructions:
-        'Summarize the therapy conversation SO FAR in ONE short paragraph (60 words or fewer) for internal use ' +
-        "only — this is never shown to the participant. Cover: the main theme, the participant's emotional " +
-        'trajectory, and what has landed or helped so far, if anything. Plain prose, no headers, no lists.',
+      instructions: isWelfareSession
+        ? 'Summarize the support conversation SO FAR in ONE short paragraph (60 words or fewer) for internal use ' +
+          'only — this is never shown to the client. Cover: the main practical needs or concerns, emotional tone, ' +
+          'and what resources or next steps have landed so far, if anything. Plain prose, no headers, no lists.'
+        : 'Summarize the therapy conversation SO FAR in ONE short paragraph (60 words or fewer) for internal use ' +
+          "only — this is never shown to the participant. Cover: the main theme, the participant's emotional " +
+          'trajectory, and what has landed or helped so far, if anything. Plain prose, no headers, no lists.',
       input: transcript,
       store: false,
       safety_identifier: await safetyIdentifierForSession(sessionId).catch(() => undefined),

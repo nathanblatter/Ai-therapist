@@ -30,6 +30,20 @@ export function getQuietHoursConfig(): QuietHoursConfig {
   };
 }
 
+/** Current wall-clock hour (0-23) in an IANA timezone, DST-correct via Intl. */
+export function hourInTimezone(timezone: string, now: Date = new Date()): number {
+  try {
+    const value = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hour: 'numeric',
+      hourCycle: 'h23',
+    }).format(now);
+    return Number(value);
+  } catch {
+    return denverHour(now);
+  }
+}
+
 /** Current wall-clock hour (0-23) in Denver, DST-correct via Intl. */
 export function denverHour(now: Date = new Date()): number {
   const value = new Intl.DateTimeFormat('en-US', {
@@ -41,10 +55,10 @@ export function denverHour(now: Date = new Date()): number {
 }
 
 /**
- * Is the given Denver hour inside the window? Overnight windows wrap
+ * Is the given hour inside the window? Overnight windows wrap
  * (start 22, end 6 => 22:00-23:59 and 00:00-05:59). start === end is treated
  * as never-active rather than always-active — a misconfiguration should fail
- * open for participants, not lock the study app around the clock.
+ * open for participants, not lock the app around the clock.
  */
 export function hourInWindow(hour: number, startHour: number, endHour: number): boolean {
   if (startHour === endHour) return false;
@@ -62,7 +76,7 @@ export interface QuietHoursStatus {
   active: boolean;
   startHour: number;
   endHour: number;
-  timezone: 'America/Denver';
+  timezone: string;
 }
 
 /** Shape served by GET /api/config/quiet-hours and the 403 middleware body. */
@@ -74,5 +88,20 @@ export function getQuietHoursStatus(now: Date = new Date()): QuietHoursStatus {
     startHour,
     endHour,
     timezone: 'America/Denver',
+  };
+}
+
+/** Evaluate quiet hours for an org-specific quiet-hours policy. */
+export function getQuietHoursStatusForOrgConfig(
+  cfg: { enabled: boolean; startHour: number; endHour: number; timezone: string },
+  now: Date = new Date(),
+): QuietHoursStatus {
+  const tz = cfg.timezone || 'America/Denver';
+  return {
+    enabled: cfg.enabled,
+    active: cfg.enabled && hourInWindow(hourInTimezone(tz, now), cfg.startHour, cfg.endHour),
+    startHour: cfg.startHour,
+    endHour: cfg.endHour,
+    timezone: tz,
   };
 }

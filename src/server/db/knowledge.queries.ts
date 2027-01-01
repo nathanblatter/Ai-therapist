@@ -23,6 +23,19 @@ export interface KnowledgeFilter {
   topic?: string | null;
   kind?: string | null;
   modality?: string | null;
+  /** Optional program scope ('therapy' | 'welfare', migration 166). */
+  programType?: 'therapy' | 'welfare' | null;
+  /** Optional organization scope: matches org-private chunks plus shared chunks for programType. */
+  orgId?: number | null;
+}
+
+function isMissingProgramScopeColumn(err: unknown): boolean {
+  const e = err as { code?: string; message?: string };
+  return (
+    e?.code === '42703' &&
+    typeof e.message === 'string' &&
+    (e.message.includes('program_type') || e.message.includes('organization_id'))
+  );
 }
 
 export interface KnowledgeSearchOptions {
@@ -47,6 +60,39 @@ export async function searchKnowledgeChunks(
   options: KnowledgeSearchOptions = {},
 ): Promise<KnowledgeChunk[]> {
   const vec = toVectorLiteral(embedding);
+  if (filter.programType || typeof filter.orgId === 'number') {
+    try {
+      const result = await pool.query<KnowledgeChunk>(
+        `SELECT chunk_id, title, content, source, source_url, topic, kind, modality, metadata, active,
+                1 - (embedding <=> $1::vector) AS similarity
+         FROM knowledge_chunks
+         WHERE ($6::boolean IS TRUE OR active IS TRUE)
+           AND embedding IS NOT NULL
+           AND ($2::text IS NULL OR kind = $2)
+           AND ($3::text IS NULL OR topic = $3)
+           AND ($4::text IS NULL OR modality = $4)
+           AND (
+             ($8::int IS NOT NULL AND organization_id = $8)
+             OR (organization_id IS NULL AND ($7::text IS NULL OR program_type = $7))
+           )
+         ORDER BY embedding <=> $1::vector
+         LIMIT $5`,
+        [
+          vec,
+          filter.kind ?? null,
+          filter.topic ?? null,
+          filter.modality ?? null,
+          limit,
+          options.includeInactive === true,
+          filter.programType ?? null,
+          filter.orgId ?? null,
+        ],
+      );
+      return result.rows;
+    } catch (err) {
+      if (!isMissingProgramScopeColumn(err)) throw err;
+    }
+  }
   const result = await pool.query<KnowledgeChunk>(
     `SELECT chunk_id, title, content, source, source_url, topic, kind, modality, metadata, active,
             1 - (embedding <=> $1::vector) AS similarity
@@ -202,6 +248,8 @@ export interface KnowledgeChunkAdmin {
   /** Structured provenance; promoted worksheets carry metadata.provenance
    *  {worksheet_instance_id, reviewer, promoted_at, template_kind}. */
   metadata: Record<string, unknown> | null;
+  program_type?: 'therapy' | 'welfare';
+  organization_id?: number | null;
 }
 
 export interface KnowledgeListFilter {
@@ -209,6 +257,10 @@ export interface KnowledgeListFilter {
   active?: boolean | null;
   /** Case-insensitive substring match over title/content/topic/source. */
   q?: string | null;
+  /** Optional program scope filter ('therapy' | 'welfare', migration 166). */
+  programType?: 'therapy' | 'welfare' | null;
+  /** Optional organization filter (matches org-private + shared rows for programType). */
+  orgId?: number | null;
   limit?: number;
   offset?: number;
 }
@@ -225,6 +277,39 @@ export async function listKnowledgeChunks(filter: KnowledgeListFilter): Promise<
   const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
   const offset = Math.max(filter.offset ?? 0, 0);
   const q = filter.q && filter.q.trim() ? `%${filter.q.trim()}%` : null;
+  if (filter.programType || typeof filter.orgId === 'number') {
+    try {
+      const result = await pool.query<KnowledgeChunkAdmin & { total_count: string | number }>(
+        `SELECT chunk_id, kind, topic, title, content, source, source_url, license, modality, active,
+                approved_by, approved_at, approval_note, created_at, updated_at, metadata,
+                program_type, organization_id,
+                (embedding IS NOT NULL) AS has_embedding,
+                COUNT(*) OVER() AS total_count
+         FROM knowledge_chunks
+         WHERE ($1::text IS NULL OR kind = $1)
+           AND ($2::boolean IS NULL OR active = $2)
+           AND ($3::text IS NULL OR title ILIKE $3 OR content ILIKE $3 OR topic ILIKE $3 OR source ILIKE $3)
+           AND ($6::text IS NULL OR program_type = $6)
+           AND ($7::int IS NULL OR organization_id IS NULL OR organization_id = $7)
+         ORDER BY active ASC, kind, topic NULLS FIRST, title
+         LIMIT $4 OFFSET $5`,
+        [
+          filter.kind ?? null,
+          filter.active ?? null,
+          q,
+          limit,
+          offset,
+          filter.programType ?? null,
+          filter.orgId ?? null,
+        ],
+      );
+      const total = result.rows.length > 0 ? Number(result.rows[0].total_count) : 0;
+      const chunks = result.rows.map(({ total_count: _ignored, ...row }) => row);
+      return { chunks, total };
+    } catch (err) {
+      if (!isMissingProgramScopeColumn(err)) throw err;
+    }
+  }
   const result = await pool.query<KnowledgeChunkAdmin & { total_count: string | number }>(
     `SELECT chunk_id, kind, topic, title, content, source, source_url, license, modality, active,
             approved_by, approved_at, approval_note, created_at, updated_at, metadata,
@@ -254,6 +339,8 @@ export interface CreateKnowledgeChunkInput {
   modality: string | null;
   content_hash: string;
   embedding: number[];
+  program_type?: 'therapy' | 'welfare';
+  organization_id?: number | null;
 }
 
 /** Insert a new admin-authored chunk as pending review (active=false).
@@ -261,6 +348,34 @@ export interface CreateKnowledgeChunkInput {
  *  (content_hash is UNIQUE — we refuse rather than silently overwrite). */
 export async function createKnowledgeChunk(input: CreateKnowledgeChunkInput): Promise<number | null> {
   const vec = toVectorLiteral(input.embedding);
+  if (input.program_type !== undefined || input.organization_id !== undefined) {
+    try {
+      const result = await pool.query<{ chunk_id: number }>(
+        `INSERT INTO knowledge_chunks
+           (topic, title, content, source, source_url, license, kind, modality, content_hash, embedding, active, program_type, organization_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::vector, FALSE, $11, $12)
+         ON CONFLICT (content_hash) DO NOTHING
+         RETURNING chunk_id`,
+        [
+          input.topic,
+          input.title,
+          input.content,
+          input.source,
+          input.source_url,
+          input.license,
+          input.kind,
+          input.modality,
+          input.content_hash,
+          vec,
+          input.program_type ?? 'therapy',
+          input.organization_id ?? null,
+        ],
+      );
+      return result.rows[0]?.chunk_id ?? null;
+    } catch (err) {
+      if (!isMissingProgramScopeColumn(err)) throw err;
+    }
+  }
   const result = await pool.query<{ chunk_id: number }>(
     `INSERT INTO knowledge_chunks
        (topic, title, content, source, source_url, license, kind, modality, content_hash, embedding, active)

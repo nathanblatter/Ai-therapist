@@ -90,12 +90,17 @@ export default function EscalationDetail({ escalationId, userRole, currentUserId
   };
 
   const isTherapist = userRole === 'therapist';
+  const isResearcher = userRole === 'researcher';
   const isCareTeam = isTherapist || userRole === 'caseworker';
   const isAssignee = escalation !== null && currentUserId !== null && escalation.assigned_to === currentUserId;
-  const canAck = isTherapist && isAssignee && escalation?.status === 'open';
-  const canResolve = isTherapist && isAssignee && escalation !== null && escalation.status !== 'resolved';
-  const canClaim = isTherapist && escalation?.assigned_to === null && escalation?.status !== 'resolved';
-  const canReopen = isCareTeam && escalation?.status === 'resolved';
+  // Therapists, researchers, and caseworkers (enforced server-side for caseworker-led orgs)
+  // can claim unassigned escalations and ack/resolve assigned ones.
+  const canActOnAssigned = isTherapist || isResearcher || userRole === 'caseworker';
+  const canAck = (isResearcher || (canActOnAssigned && isAssignee)) && escalation?.status === 'open';
+  const canResolve =
+    (isResearcher || (canActOnAssigned && isAssignee)) && escalation !== null && escalation.status !== 'resolved';
+  const canClaim = canActOnAssigned && escalation?.assigned_to === null && escalation?.status !== 'resolved';
+  const canReopen = (isCareTeam || isResearcher) && escalation?.status === 'resolved';
 
   return (
     <div className="p-4 sm:p-6">

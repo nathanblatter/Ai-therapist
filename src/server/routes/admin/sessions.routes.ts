@@ -2,7 +2,7 @@
 // active/all sessions, view a session's transcript, remotely end a session, and
 // edit/delete sessions and messages. Read queries live in
 // db/adminSessions.queries.ts; mutations reuse the db/ session helpers.
-import { Router, type Request } from 'express';
+import { Router, type Request, type RequestHandler } from 'express';
 import { requireRole, requireFullContent } from '../../middleware/auth.js';
 import { broadcastAdminEventForSession } from '../../utils/adminBroadcast.js';
 import { requireSessionClientAccess, careTeamScopeId, requireMessageClientAccess } from '../../middleware/caseload.js';
@@ -107,6 +107,29 @@ async function gateListedSessionNames<T extends { session_id?: unknown }>(req: R
 
 export default function adminSessionsRoutes(): Router {
   const router = Router();
+
+  // Caseworker-led welfare orgs can opt in to caseworker full-transcript access
+  // (organization_config.caseworker_transcript_access === 'full'). Clinical
+  // therapy orgs (clinical_two_tier) remain fail-closed 403 for caseworkers.
+  const requireTranscriptReadAccess: RequestHandler = async (req, res, next) => {
+    const role = req.session?.userRole;
+    if (role === 'therapist' || role === 'researcher') {
+      next();
+      return;
+    }
+    if (role === 'caseworker') {
+      try {
+        const { caseworkerHasFullTranscriptAccess } = await import('../../utils/orgConfig.js');
+        if (await caseworkerHasFullTranscriptAccess(await orgIdFor(req))) {
+          next();
+          return;
+        }
+      } catch {
+        // Fail closed to 403 if org config cannot be verified
+      }
+    }
+    res.status(403).json({ error: 'Insufficient permissions' });
+  };
 
   // GET /admin/api/sessions/active - all active sessions (crisis-first).
   // Caseworker-allowed: the payload is metadata + crisis signals only (no
@@ -359,7 +382,8 @@ export default function adminSessionsRoutes(): Router {
   // started again from a chat. Session ids, enums and times only.
   router.get(
     '/admin/api/sessions/:sessionId/handoff-links',
-    requireFullContent,
+    requireRole('therapist', 'researcher', 'caseworker'),
+    requireTranscriptReadAccess,
     requireSessionClientAccess(),
     async (req, res) => {
       try {
@@ -678,113 +702,126 @@ export default function adminSessionsRoutes(): Router {
   );
 
   // GET /admin/api/sessions/:sessionId - full session transcript
-  router.get('/admin/api/sessions/:sessionId', requireFullContent, requireSessionClientAccess(), async (req, res) => {
-    const { sessionId } = req.params;
-    try {
-      const session = await getSessionWithUser(sessionId);
-      if (!session) {
-        return res.status(404).json({ error: 'Session not found' });
-      }
+  router.get(
+    '/admin/api/sessions/:sessionId',
+    requireRole('therapist', 'researcher', 'caseworker'),
+    requireTranscriptReadAccess,
+    requireSessionClientAccess(),
+    async (req, res) => {
+      const { sessionId } = req.params;
+      try {
+        const session = await getSessionWithUser(sessionId);
+        if (!session) {
+          return res.status(404).json({ error: 'Session not found' });
+        }
 
-      // Therapists always see raw content. Researchers see raw content while the
-      // session is still active (live monitoring is exempt from redaction by
-      // approval) and the redacted column only once the session has ended, when
-      // the per-session batch redaction has populated it.
-      //
-      // Researcher redaction gate (harness PRD R3; off unless
-      // system_config.researcher_redaction_gate is on, and then this is the
-      // code above, unchanged). With it on, a researcher gets that view only
-      // of a session that still carries a crisis flag, or of an active session
-      // while they are on declared safety-monitoring duty. Otherwise, active
-      // or ended, they get redacted text only where redaction succeeded and
-      // was checked, and each other row says why it is withheld
-      // (services/researcherRedactionGate.service.ts).
-      const view = await researcherViewOfSession(
-        { role: req.session.userRole, userId: req.session.userId },
-        sessionId,
-        {
-          status: session.status == null ? null : String(session.status),
-          crisisFlagged: session.crisis_flagged === true,
-        },
-      );
-      const gated = !view.legacy;
-      // Not gated: raw or redacted per viewer and session state, the one
-      // decision shared with the session trace (utils/transcriptView.ts).
-      const contentColumn: MessageContentColumn = gated
-        ? 'content_redacted'
-        : transcriptContentColumn(req.session.userRole, session.status == null ? null : String(session.status));
-      const messages = gated
-        ? await getAdminSessionMessages(sessionId, contentColumn, { verifiedOnly: true })
-        : await getAdminSessionMessages(sessionId, contentColumn);
-      // Present only when the gate applies to this caller (switch on and a
-      // researcher), so every other response is what it was.
-      const gateApplies = view.basis !== 'gate_off' && view.basis !== 'not_researcher';
-      const gateInfo: ResearcherGateInfo | null = gateApplies
-        ? {
-            basis: view.basis,
-            live_requires_duty: gated && session.status === 'active',
-            withheld_messages: gated ? messages.filter((m) => m.redaction_hold != null).length : 0,
-          }
-        : null;
+        // Therapists always see raw content. Researchers see raw content while the
+        // session is still active (live monitoring is exempt from redaction by
+        // approval) and the redacted column only once the session has ended, when
+        // the per-session batch redaction has populated it.
+        //
+        // Researcher redaction gate (harness PRD R3; off unless
+        // system_config.researcher_redaction_gate is on, and then this is the
+        // code above, unchanged). With it on, a researcher gets that view only
+        // of a session that still carries a crisis flag, or of an active session
+        // while they are on declared safety-monitoring duty. Otherwise, active
+        // or ended, they get redacted text only where redaction succeeded and
+        // was checked, and each other row says why it is withheld
+        // (services/researcherRedactionGate.service.ts).
+        const view = await researcherViewOfSession(
+          { role: req.session.userRole, userId: req.session.userId },
+          sessionId,
+          {
+            status: session.status == null ? null : String(session.status),
+            crisisFlagged: session.crisis_flagged === true,
+          },
+        );
+        const gated = !view.legacy;
+        // Not gated: raw or redacted per viewer and session state, the one
+        // decision shared with the session trace (utils/transcriptView.ts).
+        const isCaseworkerFull = req.session.userRole === 'caseworker';
+        const contentColumn: MessageContentColumn = gated
+          ? 'content_redacted'
+          : isCaseworkerFull
+            ? transcriptContentColumn(
+                req.session.userRole,
+                session.status == null ? null : String(session.status),
+                true,
+              )
+            : transcriptContentColumn(req.session.userRole, session.status == null ? null : String(session.status));
+        const messages = gated
+          ? await getAdminSessionMessages(sessionId, contentColumn, { verifiedOnly: true })
+          : await getAdminSessionMessages(sessionId, contentColumn);
+        // Present only when the gate applies to this caller (switch on and a
+        // researcher), so every other response is what it was.
+        const gateApplies = view.basis !== 'gate_off' && view.basis !== 'not_researcher';
+        const gateInfo: ResearcherGateInfo | null = gateApplies
+          ? {
+              basis: view.basis,
+              live_requires_duty: gated && session.status === 'active',
+              withheld_messages: gated ? messages.filter((m) => m.redaction_hold != null).length : 0,
+            }
+          : null;
 
-      // Access audit (091, fire-and-forget): who viewed this transcript and
-      // whether they saw raw or redacted content.
-      void logDataAccess({
-        accessedBy: req.session.userId ?? null,
-        role: req.session.userRole ?? null,
-        action: 'transcript_view',
-        sessionId,
-        userId: session.user_id != null ? Number(session.user_id) : null,
-        detail: gateInfo
-          ? { contentColumn, gate: gateInfo.basis, withheldMessages: gateInfo.withheld_messages }
-          : { contentColumn },
-      });
-
-      // Post-session feedback (ai-therapist-25b) + cost/token summary
-      // (ai-therapist-25c) for the Session Detail panel. Best-effort: a
-      // failure here shouldn't hide the core transcript.
-      const [feedback, cost] = await Promise.all([
-        (async () => {
-          try {
-            const { getSessionFeedback } = await import('../../db/index.js');
-            return await getSessionFeedback(sessionId);
-          } catch (err) {
-            log.error({ err }, 'Failed to fetch session feedback');
-            return null;
-          }
-        })(),
-        (async () => {
-          try {
-            const { getSessionCostSummary } = await import('../../db/index.js');
-            return await getSessionCostSummary(sessionId);
-          } catch (err) {
-            log.error({ err }, 'Failed to fetch session cost summary');
-            return null;
-          }
-        })(),
-      ]);
-
-      if (gateInfo) {
-        // The participant's free-text feedback comment has no redacted copy:
-        // a gated researcher gets the ratings and a marker, not the comment.
-        const shownFeedback = gated ? gateSessionFeedback(feedback as Record<string, unknown> | null) : feedback;
-        // Nor has the session row's own free text: what the participant typed
-        // in the pre-session check-in, the goal and the title a model wrote.
-        const shownSession = gated ? gateSessionRow(session as unknown as Record<string, unknown>) : session;
-        return res.json({
-          session: shownSession,
-          messages,
-          feedback: shownFeedback,
-          cost,
-          redaction_gate: gateInfo,
+        // Access audit (091, fire-and-forget): who viewed this transcript and
+        // whether they saw raw or redacted content.
+        void logDataAccess({
+          accessedBy: req.session.userId ?? null,
+          role: req.session.userRole ?? null,
+          action: 'transcript_view',
+          sessionId,
+          userId: session.user_id != null ? Number(session.user_id) : null,
+          detail: gateInfo
+            ? { contentColumn, gate: gateInfo.basis, withheldMessages: gateInfo.withheld_messages }
+            : { contentColumn },
         });
+
+        // Post-session feedback (ai-therapist-25b) + cost/token summary
+        // (ai-therapist-25c) for the Session Detail panel. Best-effort: a
+        // failure here shouldn't hide the core transcript.
+        const [feedback, cost] = await Promise.all([
+          (async () => {
+            try {
+              const { getSessionFeedback } = await import('../../db/index.js');
+              return await getSessionFeedback(sessionId);
+            } catch (err) {
+              log.error({ err }, 'Failed to fetch session feedback');
+              return null;
+            }
+          })(),
+          (async () => {
+            try {
+              const { getSessionCostSummary } = await import('../../db/index.js');
+              return await getSessionCostSummary(sessionId);
+            } catch (err) {
+              log.error({ err }, 'Failed to fetch session cost summary');
+              return null;
+            }
+          })(),
+        ]);
+
+        if (gateInfo) {
+          // The participant's free-text feedback comment has no redacted copy:
+          // a gated researcher gets the ratings and a marker, not the comment.
+          const shownFeedback = gated ? gateSessionFeedback(feedback as Record<string, unknown> | null) : feedback;
+          // Nor has the session row's own free text: what the participant typed
+          // in the pre-session check-in, the goal and the title a model wrote.
+          const shownSession = gated ? gateSessionRow(session as unknown as Record<string, unknown>) : session;
+          return res.json({
+            session: shownSession,
+            messages,
+            feedback: shownFeedback,
+            cost,
+            redaction_gate: gateInfo,
+          });
+        }
+        res.json({ session, messages, feedback, cost });
+      } catch (err) {
+        log.error({ err }, 'Failed to fetch session details');
+        res.status(500).json({ error: 'Failed to fetch session details' });
       }
-      res.json({ session, messages, feedback, cost });
-    } catch (err) {
-      log.error({ err }, 'Failed to fetch session details');
-      res.status(500).json({ error: 'Failed to fetch session details' });
-    }
-  });
+    },
+  );
 
   // DELETE /admin/api/sessions/:sessionId - delete a session and its data
   router.delete(

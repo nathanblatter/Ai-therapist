@@ -14,9 +14,16 @@ interface AdminHeaderProps {
   onMfaClick?: () => void;
   // Navigate when a notification is clicked (opens the work queue view).
   onNotificationNavigate?: () => void;
+  /** Organization-aware portal title (falls back to default therapy title). */
+  portalTitle?: string;
 }
 
-export default function AdminHeader({ onMenuClick, onMfaClick, onNotificationNavigate }: AdminHeaderProps) {
+export default function AdminHeader({
+  onMenuClick,
+  onMfaClick,
+  onNotificationNavigate,
+  portalTitle,
+}: AdminHeaderProps) {
   const { username, role: userRole } = useAuth();
   const [isDark, setIsDark] = useState(false);
 
@@ -62,7 +69,7 @@ export default function AdminHeader({ onMenuClick, onMfaClick, onNotificationNav
           )}
           <div className="min-w-0">
             <h1 className="text-base sm:text-2xl md:text-4xl font-bold leading-tight truncate sm:whitespace-normal">
-              AI Therapist Research & Therapist Audit Portal
+              {portalTitle || 'AI Therapist Research & Therapist Audit Portal'}
             </h1>
             {username && (
               <p className="hidden sm:block text-lightBlue mt-1 md:mt-2 text-sm md:text-lg truncate">

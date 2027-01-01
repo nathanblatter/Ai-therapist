@@ -31,6 +31,7 @@ import {
   expireWorkItemsBySource,
   getUserById,
   getTherapistIdsForClient,
+  getCaseworkerIdsForClient,
   getCrisisEventClientInfo,
   getSessionAccessInfo,
   type EscalationRow,
@@ -42,6 +43,7 @@ import { emitSummaryEvent } from '../../utils/adminBroadcast.js';
 import { enqueueWorkItem } from '../../services/workQueue.service.js';
 import { isCareTeamRole, type CareTeamRole, type StaffCommsRole } from '../../../shared/roles.js';
 
+import { isCaseworkerLedOrg } from '../../utils/orgConfig.js';
 import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('escalationsRoutes');
@@ -127,19 +129,27 @@ export default function escalationsRoutes(): Router {
           return res.status(500).json({ error: 'Could not resolve organization' });
         }
 
-        // Target therapist: explicit assigned_to must be a therapist on the
-        // client's care team; default is the client's first therapist
-        // (excluding the raiser); none -> org unassigned queue.
+        // Target assignee: in clinical_two_tier orgs, must be a therapist on
+        // the client's care team; in caseworker_led (welfare) orgs, any
+        // care-team member (therapist or caseworker) can be assigned.
+        const caseworkerLed = await isCaseworkerLedOrg(orgId);
         const therapistIds = await getTherapistIdsForClient(clientId);
+        const careTeamIds = caseworkerLed
+          ? [...new Set([...therapistIds, ...(await getCaseworkerIdsForClient(clientId))])]
+          : therapistIds;
         let assignedTo: number | null = null;
         if (req.body?.assigned_to !== undefined && req.body.assigned_to !== null) {
           const requested = Number(req.body.assigned_to);
-          if (!Number.isInteger(requested) || !therapistIds.includes(requested)) {
-            return res.status(400).json({ error: 'assigned_to must be a therapist on the client care team' });
+          if (!Number.isInteger(requested) || !careTeamIds.includes(requested)) {
+            return res.status(400).json({
+              error: caseworkerLed
+                ? 'assigned_to must be a care-team member assigned to this client'
+                : 'assigned_to must be a therapist on the client care team',
+            });
           }
           assignedTo = requested;
         } else {
-          assignedTo = therapistIds.find((id) => id !== raisedBy) ?? null;
+          assignedTo = careTeamIds.find((id) => id !== raisedBy) ?? null;
         }
 
         const crisisEventId = Number.isInteger(Number(req.body?.crisis_event_id))
@@ -204,9 +214,11 @@ export default function escalationsRoutes(): Router {
           sourceTable: 'escalations',
           sourceId: String(escalation.escalation_id),
           isSandbox: client.is_sandbox === true,
-          // Spec 072: an EMERGENCY with no assignable therapist must not die
-          // in the raiser's own pool — notify every org therapist.
-          notifyOrgTherapists: urgency === 'emergency' && assignedTo === null,
+          // Spec 072: an EMERGENCY with no assignee must not die in the
+          // raiser's own pool — notify org therapists (or full org care team in
+          // caseworker-led welfare orgs where no therapists exist).
+          notifyOrgTherapists: !caseworkerLed && urgency === 'emergency' && assignedTo === null,
+          notifyOrgCareTeam: caseworkerLed && urgency === 'emergency' && assignedTo === null,
         });
 
         emitEscalationEvent('escalation:created', escalation);
@@ -228,7 +240,11 @@ export default function escalationsRoutes(): Router {
 
       if (req.query.count_only === '1') {
         if (careTeam) {
-          const count = await countOpenEscalationsForMember(me, req.session.userRole as 'therapist' | 'caseworker');
+          const role = req.session.userRole as 'therapist' | 'caseworker';
+          const includeUnassigned = role === 'caseworker' && (await isCaseworkerLedOrg(await orgIdFor(req)));
+          const count = includeUnassigned
+            ? await countOpenEscalationsForMember(me, role, true)
+            : await countOpenEscalationsForMember(me, role);
           return res.json({ count });
         }
         const orgId = await orgIdFor(req);
@@ -256,12 +272,15 @@ export default function escalationsRoutes(): Router {
       if (!careTeam && orgId === null) {
         return res.json({ escalations: [] });
       }
+      const includeOrgUnassigned =
+        req.session.userRole === 'caseworker' && (await isCaseworkerLedOrg(await orgIdFor(req)));
       let escalations = await listEscalations({
         status,
         clientId,
         openOnly: req.query.open_only === '1',
         memberId: careTeam ? me : null,
         memberRole: careTeam ? (req.session.userRole as 'therapist' | 'caseworker') : null,
+        includeOrgUnassigned,
         orgId,
       });
       if (req.query.mine === '1') {
@@ -292,17 +311,20 @@ export default function escalationsRoutes(): Router {
   );
 
   // POST /admin/api/escalations/:escalationId/acknowledge - assignee, or a
-  // researcher (org-checked by requireEscalationAccess)
+  // researcher (or assigned caseworker in a caseworker-led welfare org)
   router.post(
     '/admin/api/escalations/:escalationId/acknowledge',
-    requireRole('therapist', 'researcher'),
+    requireRole('therapist', 'caseworker', 'researcher'),
     requireEscalationAccess(),
     async (req, res) => {
       try {
         const escalation = res.locals.escalation as EscalationRow;
         const me = req.session.userId!;
-        if (escalation.assigned_to !== me && req.session.userRole !== 'researcher') {
+        if (req.session.userRole === 'caseworker' && !(await isCaseworkerLedOrg(escalation.org_id))) {
           return res.status(403).json({ error: 'Only the assigned therapist can acknowledge' });
+        }
+        if (escalation.assigned_to !== me && req.session.userRole !== 'researcher') {
+          return res.status(403).json({ error: 'Only the assigned staff member can acknowledge' });
         }
         const updated = await acknowledgeEscalation(escalation.escalation_id, me);
         if (!updated) return res.status(409).json({ error: 'Escalation is not open' });
@@ -323,17 +345,20 @@ export default function escalationsRoutes(): Router {
   );
 
   // POST /admin/api/escalations/:escalationId/resolve - assignee, or a
-  // researcher (org-checked by requireEscalationAccess)
+  // researcher (or assigned caseworker in a caseworker-led welfare org)
   router.post(
     '/admin/api/escalations/:escalationId/resolve',
-    requireRole('therapist', 'researcher'),
+    requireRole('therapist', 'caseworker', 'researcher'),
     requireEscalationAccess(),
     async (req, res) => {
       try {
         const escalation = res.locals.escalation as EscalationRow;
         const me = req.session.userId!;
-        if (escalation.assigned_to !== me && req.session.userRole !== 'researcher') {
+        if (req.session.userRole === 'caseworker' && !(await isCaseworkerLedOrg(escalation.org_id))) {
           return res.status(403).json({ error: 'Only the assigned therapist can resolve' });
+        }
+        if (escalation.assigned_to !== me && req.session.userRole !== 'researcher') {
+          return res.status(403).json({ error: 'Only the assigned staff member can resolve' });
         }
         const resolutionNote =
           typeof req.body?.resolution_note === 'string' ? req.body.resolution_note.trim().slice(0, 2000) || null : null;
@@ -440,7 +465,7 @@ export default function escalationsRoutes(): Router {
   // claimer's caseload (audited) so they can act — Q4, approved.
   router.post(
     '/admin/api/escalations/:escalationId/claim',
-    requireRole('therapist', 'researcher'),
+    requireRole('therapist', 'caseworker', 'researcher'),
     requireEscalationAccess(),
     async (req, res) => {
       try {
@@ -449,6 +474,11 @@ export default function escalationsRoutes(): Router {
         const orgId = await orgIdFor(req);
         if (orgId === null || orgId !== escalation.org_id) {
           return res.status(404).json({ error: 'Not found' });
+        }
+        if (req.session.userRole === 'caseworker' && !(await isCaseworkerLedOrg(escalation.org_id))) {
+          return res
+            .status(403)
+            .json({ error: 'Only therapists or researchers can claim escalations in this organization' });
         }
         // Claim + caseload grant + audit row are ONE transaction
         // (ai-therapist-145 / -154): this is a therapist gaining access to a

@@ -5,6 +5,7 @@ import { decodeAssertionOptions, encodeAssertion, isCancelled, passkeysSupported
 import { savePendingDeepLink } from '../../admin/utils/pendingDeepLink';
 import { COGNITO_RESTART, COGNITO_START, cognitoRetryUrl, planSignIn } from '../lib/signInMode';
 import PasskeyEnrol from './PasskeyEnrol';
+import { useProgramConfig } from '../hooks/useProgramConfig';
 
 /** How long the page waits to learn which sign-in runs before offering a retry. */
 const CONFIG_TIMEOUT_MS = 8000;
@@ -49,6 +50,7 @@ function destinationFor(role?: string): string {
 }
 
 export default function Login() {
+  const programConfig = useProgramConfig();
   const location = useLocation();
   const params = new URLSearchParams(location.search);
   const loginChallenge = params.get('login_challenge');
@@ -316,7 +318,9 @@ export default function Login() {
       <div className="max-w-md w-full mx-4 my-auto">
         <div className="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 space-y-6 sm:space-y-8">
           <div className="text-center">
-            <h1 className="text-3xl sm:text-4xl font-bold text-navy mb-2">AI Therapist Assistant</h1>
+            <h1 className="text-3xl sm:text-4xl font-bold text-navy mb-2">
+              {programConfig.branding?.appName || 'AI Therapist Assistant'}
+            </h1>
             <p className="text-lg text-gray-600">
               {mfaRequired
                 ? 'Two-Factor Authentication'

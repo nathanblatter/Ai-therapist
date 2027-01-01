@@ -91,7 +91,12 @@ export class DelegationWatcher {
         'SELECT is_demo FROM therapy_sessions WHERE session_id = $1',
         [sessionId],
       );
-      state.studyContact = row.rows.length > 0 && hasStudyContact(config.deployment_mode, row.rows[0].is_demo === true);
+      const { peekCachedOrgConfigForSession } = await import('../../utils/orgConfig.js');
+      const cachedOrg = peekCachedOrgConfigForSession(sessionId);
+      state.studyContact =
+        cachedOrg && !cachedOrg.isResearchOrg
+          ? false
+          : row.rows.length > 0 && hasStudyContact(config.deployment_mode, row.rows[0].is_demo === true);
     } catch (err) {
       console.error(`[Live] Could not read the delegation context for ${sessionId.substring(0, 12)}...:`, err);
     }

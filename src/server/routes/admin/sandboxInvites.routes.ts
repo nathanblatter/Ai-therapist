@@ -31,6 +31,12 @@ export default function sandboxInvitesRoutes(): Router {
         return res.status(400).json({ error: "role must be 'therapist' or 'caseworker'" });
       }
 
+      const rawSeedProfile = req.body?.seedProfile;
+      const seedProfile = rawSeedProfile === undefined || rawSeedProfile === null ? 'standard' : rawSeedProfile;
+      if (seedProfile !== 'standard' && seedProfile !== 'welfare') {
+        return res.status(400).json({ error: "seedProfile must be 'standard' or 'welfare'" });
+      }
+
       const rawLabel = req.body?.label;
       const label = typeof rawLabel === 'string' && rawLabel.trim().length > 0 ? rawLabel.trim().slice(0, 120) : null;
 
@@ -47,6 +53,7 @@ export default function sandboxInvitesRoutes(): Router {
       const { batchId, invites } = await createSandboxInviteBatch({
         count,
         inviteRole: role,
+        ...(seedProfile !== 'standard' ? { seedProfile } : {}),
         label,
         ttlHours,
         createdBy: req.session.userId as number,
@@ -58,13 +65,22 @@ export default function sandboxInvitesRoutes(): Router {
         clientId: null,
         actorUserId: req.session.userId as number,
         actorUsername: req.session.username ?? null,
-        detail: { sandbox: true, batch_id: batchId, count, role, label, ttl_hours: ttlHours },
+        detail: {
+          sandbox: true,
+          batch_id: batchId,
+          count,
+          role,
+          seed_profile: seedProfile,
+          label,
+          ttl_hours: ttlHours,
+        },
       });
 
-      log.info({ batchId, count, role }, 'sandbox invite batch minted');
+      log.info({ batchId, count, role, seedProfile }, 'sandbox invite batch minted');
       res.status(201).json({
         batchId,
         role,
+        seedProfile,
         label,
         expiresAt: invites[0]?.invite.expires_at ?? null,
         // Raw links, shown exactly once — never retrievable again.

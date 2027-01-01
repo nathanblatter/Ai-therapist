@@ -32,6 +32,7 @@ import {
   subjectGuidance,
   subjectLabel,
 } from './crisisIntervention.service.js';
+import { adaptCrisisGuidanceForSessionSync } from '../utils/crisisOrgCopy.js';
 import { highRiskResponseMade } from './highRiskResponseRecord.js';
 import { ladderCompletionEnforcedOn } from './harnessStateSwitches.js';
 import { OWED_STEER_MAX_AGE_MS } from './owedSteers.service.js';
@@ -1003,9 +1004,10 @@ async function respondToTurn(
           // realtime `safety_protocol` intervention so the AE timeline matches.
           // High severity forces past the cooldown — a crisis escalating within
           // three minutes of a routine steer must still get the safety protocol.
-          steeringGuidance =
+          const rawChatGuidance =
             subjectGuidance(subject, 'chat') ??
             (severity === 'high' ? CHAT_SAFETY_PROTOCOL_GUIDANCE : buildChatSteeringGuidance(risk.riskScore, severity));
+          steeringGuidance = adaptCrisisGuidanceForSessionSync(turn.sessionId, rawChatGuidance);
           await logInterventionAction(turn.sessionId, 'risk_steering', {
             riskScore: risk.riskScore,
             severity,
@@ -2969,9 +2971,18 @@ async function applyRealtimeMinorVerdict(turn: ParticipantTurn, verdict: MinorVe
   if (!verdict) return;
   try {
     if (verdict.isMinor && verdict.confidence !== 'low') {
-      const { handleConfirmedMinor, REALTIME_MINOR_GUIDANCE, REALTIME_MINOR_SPEAK_NOW } = await import(
-        './minorSafeguard.service.js'
-      );
+      const minorMod = await import('./minorSafeguard.service.js');
+      const { handleConfirmedMinor, REALTIME_MINOR_SPEAK_NOW } = minorMod;
+      let minorGuidance = minorMod.REALTIME_MINOR_GUIDANCE;
+      try {
+        const { peekCachedOrgConfigForSession } = await import('../utils/orgConfig.js');
+        const cachedOrg = peekCachedOrgConfigForSession(turn.sessionId);
+        if (cachedOrg && !cachedOrg.isResearchOrg && typeof minorMod.getRealtimeMinorGuidance === 'function') {
+          minorGuidance = minorMod.getRealtimeMinorGuidance(cachedOrg);
+        }
+      } catch {
+        // Keep default REALTIME_MINOR_GUIDANCE when org config or helper is unavailable
+      }
       try {
         const { sidebandManager } = await import('./sidebandManager.service.js');
         if (minorGoodbyeRecentlyDelivered(turn.sessionId)) {
@@ -2988,7 +2999,7 @@ async function applyRealtimeMinorVerdict(turn: ParticipantTurn, verdict: MinorVe
           await sidebandManager.injectMessage(
             turn.sessionId,
             'system',
-            `${REALTIME_MINOR_GUIDANCE} ${REALTIME_MINOR_SPEAK_NOW}`,
+            `${minorGuidance} ${REALTIME_MINOR_SPEAK_NOW}`,
             false,
           );
           minorGoodbyeDeliveredAt.set(turn.sessionId, Date.now());

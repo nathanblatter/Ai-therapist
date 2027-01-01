@@ -109,34 +109,47 @@ function composeBriefContext(bundle: Bundle): string {
 export default function participantProfileRoutes(): Router {
   const router = Router();
 
-  // GET /admin/api/users/:userId/profile - full memory/clinical bundle
-  router.get('/admin/api/users/:userId/profile', requireRole('therapist'), requireClientAccess(), async (req, res) => {
-    try {
-      const userId = parseInt(req.params.userId, 10);
-      if (!Number.isFinite(userId)) return res.status(400).json({ error: 'Invalid user id' });
+  // GET /admin/api/users/:userId/profile - full memory/profile bundle
+  // Allowed for therapists, and for caseworkers in caseworker-led (welfare) orgs.
+  router.get(
+    '/admin/api/users/:userId/profile',
+    requireRole('therapist', 'caseworker'),
+    requireClientAccess(),
+    async (req, res) => {
+      try {
+        if (req.session.userRole === 'caseworker') {
+          const { isCaseworkerLedOrg } = await import('../../utils/orgConfig.js');
+          const { orgIdFor } = await import('../../middleware/org.js');
+          if (!(await isCaseworkerLedOrg(await orgIdFor(req)))) {
+            return res.status(403).json({ error: 'Insufficient permissions' });
+          }
+        }
+        const userId = parseInt(req.params.userId, 10);
+        if (!Number.isFinite(userId)) return res.status(400).json({ error: 'Invalid user id' });
 
-      const user = await getUserById(userId);
-      if (!user) return res.status(404).json({ error: 'User not found' });
+        const user = await getUserById(userId);
+        if (!user) return res.status(404).json({ error: 'User not found' });
 
-      const bundle = await getUserProfileBundle(userId);
-      res.json({
-        user: {
-          userid: user.userid,
-          username: user.username,
-          role: user.role,
-          preferred_voice: user.preferred_voice ?? null,
-          preferred_language: user.preferred_language ?? null,
-          mfa_enabled: user.mfa_enabled ?? false,
-          study_status: user.study_status ?? 'active',
-          created_at: user.created_at ?? null,
-        },
-        ...bundle,
-      });
-    } catch (err) {
-      log.error({ err }, 'Failed to fetch participant profile');
-      res.status(500).json({ error: 'Failed to fetch participant profile' });
-    }
-  });
+        const bundle = await getUserProfileBundle(userId);
+        res.json({
+          user: {
+            userid: user.userid,
+            username: user.username,
+            role: user.role,
+            preferred_voice: user.preferred_voice ?? null,
+            preferred_language: user.preferred_language ?? null,
+            mfa_enabled: user.mfa_enabled ?? false,
+            study_status: user.study_status ?? 'active',
+            created_at: user.created_at ?? null,
+          },
+          ...bundle,
+        });
+      } catch (err) {
+        log.error({ err }, 'Failed to fetch participant profile');
+        res.status(500).json({ error: 'Failed to fetch participant profile' });
+      }
+    },
+  );
 
   // GET /admin/api/users/:userId/brief - short AI "since last review"
   // paragraph (ai-therapist-122). Therapist-only like the profile bundle.

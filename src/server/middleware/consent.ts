@@ -9,7 +9,8 @@ import type { Request, Response, NextFunction } from 'express';
 import { getActiveConsent } from '../utils/consent.js';
 
 export async function requireConsent(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const active = await getActiveConsent();
+  const orgId = typeof req.session?.orgId === 'number' ? req.session.orgId : undefined;
+  const active = orgId !== undefined ? await getActiveConsent(undefined, orgId) : await getActiveConsent();
   if (req.session?.consentAccepted && req.session.consentVersion === active.version) {
     next();
     return;

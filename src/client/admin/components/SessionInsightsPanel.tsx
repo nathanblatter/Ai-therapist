@@ -14,6 +14,7 @@ import { isCareTeamRole } from '../../../shared/roles';
 // Canonical insight shapes live in the server data layer (type-only import,
 // erased at build time).
 import type { SessionSummary, SoapNote, AffectPoint } from '../../../server/db/insights.queries';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, ReferenceLine } from 'recharts';
 
 // The therapist's authored progress note for this session (careNotes slice B).
@@ -54,7 +55,15 @@ interface SessionInsightsPanelProps {
   checkin?: Checkin | null;
   /** The session's participant, for the pre-session prep digest (null/absent = anonymous). */
   participantUserId?: number | null;
+  orgProgram?: ProgramClientConfig | null;
 }
+
+const WELFARE_NOTE_LABELS: Record<'subjective' | 'objective' | 'assessment' | 'plan', string> = {
+  subjective: 'Needs & Situation',
+  objective: 'Resources & Engagement',
+  assessment: 'Barriers & Safety (Non-Clinical)',
+  plan: 'Action Steps & Follow-Up',
+};
 
 export default function SessionInsightsPanel({
   sessionId,
@@ -62,6 +71,7 @@ export default function SessionInsightsPanel({
   sessionStatus,
   checkin,
   participantUserId,
+  orgProgram = null,
 }: SessionInsightsPanelProps) {
   const [expanded, setExpanded] = useState(false);
   const [insights, setInsights] = useState<Insights | null>(null);
@@ -74,6 +84,9 @@ export default function SessionInsightsPanel({
 
   const isTherapist = userRole === 'therapist';
   const isCaseworker = userRole === 'caseworker';
+  const isWelfare = orgProgram?.programType === 'welfare';
+  const isCaseworkerLed = orgProgram?.staffModel === 'caseworker_led';
+  const canEditDraft = isTherapist || (isCaseworker && isCaseworkerLed);
   const canView = isCareTeamRole(userRole);
 
   const fetchInsights = useCallback(async () => {
@@ -170,11 +183,13 @@ export default function SessionInsightsPanel({
           Session Insights (AI)
           {insights?.soap_status === 'reviewed' && (
             <span className="inline-flex items-center gap-1 text-xs font-medium text-green-700 bg-green-100 px-2 py-0.5 rounded">
-              <CheckCircle size={12} /> SOAP reviewed
+              <CheckCircle size={12} /> {isWelfare ? 'Note reviewed' : 'SOAP reviewed'}
             </span>
           )}
         </span>
-        <span className="text-xs text-indigo-400">{isCaseworker ? 'summary view' : 'therapist only'}</span>
+        <span className="text-xs text-indigo-400">
+          {canEditDraft ? (isWelfare ? 'case team' : 'therapist only') : 'summary view'}
+        </span>
       </button>
 
       {expanded && (
@@ -204,7 +219,7 @@ export default function SessionInsightsPanel({
           {notFound && !loading && (
             <div className="flex items-center gap-3">
               <p className="text-gray-500">No insights generated for this session yet.</p>
-              {isTherapist && sessionStatus === 'ended' && (
+              {canEditDraft && sessionStatus === 'ended' && (
                 <button
                   onClick={handleRegenerate}
                   disabled={busy}
@@ -333,7 +348,9 @@ export default function SessionInsightsPanel({
           {soap && (
             <div>
               <div className="flex items-center justify-between mb-1">
-                <h4 className="font-semibold text-gray-700">Draft SOAP note</h4>
+                <h4 className="font-semibold text-gray-700">
+                  {isWelfare ? 'Case Support Note Draft' : 'Draft SOAP note'}
+                </h4>
                 <div className="flex gap-2">
                   <button
                     onClick={handleRegenerate}
@@ -358,7 +375,10 @@ export default function SessionInsightsPanel({
                 {(['subjective', 'objective', 'assessment', 'plan'] as const).map((k) =>
                   soap[k] ? (
                     <div key={k}>
-                      <span className="font-medium capitalize">{k}:</span> {soap[k]}
+                      <span className="font-medium">
+                        {isWelfare ? WELFARE_NOTE_LABELS[k] : k.charAt(0).toUpperCase() + k.slice(1)}:
+                      </span>{' '}
+                      {soap[k]}
                     </div>
                   ) : null,
                 )}
@@ -369,16 +389,19 @@ export default function SessionInsightsPanel({
                   </p>
                 )}
                 <p className="text-xs text-gray-400">
-                  AI-drafted ({insights?.model}) — verify before any clinical use.
+                  {isWelfare
+                    ? `AI-drafted (${insights?.model}) — non-clinical case support summary; verify before documenting in the client record.`
+                    : `AI-drafted (${insights?.model}) — verify before any clinical use.`}
                 </p>
 
-                {/* Progress-note seeding (slice B): one live authored note per
+                {/* Progress-note / case-note seeding: one live authored note per
                     session; the server is idempotent about it. */}
                 <div className="pt-2 border-t border-gray-100">
                   {authoredNote ? (
                     <p className="text-xs text-gray-600 flex items-center gap-1.5">
                       <FileText size={12} aria-hidden="true" />
-                      Progress note {authoredNote.status === 'signed' ? 'signed' : `in ${authoredNote.status}`} by{' '}
+                      {isWelfare ? 'Case note' : 'Progress note'}{' '}
+                      {authoredNote.status === 'signed' ? 'signed' : `in ${authoredNote.status}`} by{' '}
                       {authoredNote.author_name}
                       {authoredNote.signed_at ? ` on ${new Date(authoredNote.signed_at).toLocaleString()}` : ''} — see
                       the client&apos;s Notes panel.
@@ -389,7 +412,8 @@ export default function SessionInsightsPanel({
                       disabled={busy}
                       className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded text-xs font-medium flex items-center gap-1.5"
                     >
-                      <FileText size={12} aria-hidden="true" /> Start progress note from this draft
+                      <FileText size={12} aria-hidden="true" />{' '}
+                      {isWelfare ? 'Start case note from this draft' : 'Start progress note from this draft'}
                     </button>
                   )}
                   {seedError && (
@@ -402,7 +426,7 @@ export default function SessionInsightsPanel({
             </div>
           )}
 
-          {isTherapist && insights && (
+          {canEditDraft && insights && (
             <div>
               <h4 className="font-semibold text-gray-700 mb-1">Notes for next session</h4>
               <div className="bg-white rounded p-3 space-y-2">
@@ -412,7 +436,11 @@ export default function SessionInsightsPanel({
                     setNotesDraft(e.target.value);
                     setNotesSaved(false);
                   }}
-                  placeholder="Guidance for the AI in this participant's next session (private — never shown to them)…"
+                  placeholder={
+                    isWelfare
+                      ? "Guidance for the AI in this client's next session (private — never shown to them)…"
+                      : "Guidance for the AI in this participant's next session (private — never shown to them)…"
+                  }
                   maxLength={1000}
                   rows={3}
                   className="w-full text-sm border border-gray-200 rounded p-2 text-gray-700"
