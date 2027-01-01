@@ -152,7 +152,21 @@ function summarize(a: PracticeAssignment): Record<string, unknown> {
 
 export default function practiceAssignmentsRoutes(): Router {
   const router = Router();
-  const gate = [requireRole('therapist', 'researcher'), requireClientAccess()];
+  const requireCaseworkerLedOrClinician: import('express').RequestHandler = async (req, res, next) => {
+    if (req.session.userRole === 'caseworker') {
+      const { isCaseworkerLedOrg } = await import('../../utils/orgConfig.js');
+      if (!(await isCaseworkerLedOrg(await orgIdFor(req)))) {
+        res.status(403).json({ error: 'Insufficient permissions' });
+        return;
+      }
+    }
+    next();
+  };
+  const gate = [
+    requireRole('therapist', 'caseworker', 'researcher'),
+    requireCaseworkerLedOrClinician,
+    requireClientAccess(),
+  ];
 
   // GET: every assignment for the client, all statuses, with completion notes.
   router.get(BASE, ...gate, async (req, res) => {

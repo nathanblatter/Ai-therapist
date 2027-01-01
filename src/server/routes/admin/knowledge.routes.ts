@@ -7,6 +7,7 @@ import crypto from 'crypto';
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
 import { staffReadScope } from '../../middleware/caseload.js';
+import { orgIdFor } from '../../middleware/org.js';
 import {
   listKnowledgeChunks,
   createKnowledgeChunk,
@@ -29,7 +30,7 @@ import { createLogger } from '../../utils/logger.js';
 
 const log = createLogger('knowledgeRoutes');
 
-const KINDS = ['psychoeducation', 'worksheet', 'technique'];
+const KINDS = ['psychoeducation', 'worksheet', 'technique', 'resource', 'guide', 'checklist'];
 const MAX_CONTENT_CHARS = 20_000;
 
 /** Trim an optional approval note and cap it at 500 chars; blank => null. */
@@ -55,6 +56,8 @@ interface ChunkBody {
   source_url: string | null;
   license: string | null;
   modality: string | null;
+  program_type?: 'therapy' | 'welfare';
+  org_private?: boolean;
 }
 
 /** Validate a create/edit body. Returns the normalized fields or an error string. */
@@ -75,6 +78,13 @@ function parseChunkBody(body: unknown): { ok: true; value: ChunkBody } | { ok: f
   if (source_url && !/^https?:\/\//i.test(source_url)) {
     return { ok: false, error: 'source_url must be an http(s) URL' };
   }
+  const rawProgramType = b.program_type;
+  const program_type =
+    rawProgramType === 'welfare'
+      ? ('welfare' as const)
+      : rawProgramType === 'therapy'
+        ? ('therapy' as const)
+        : undefined;
   return {
     ok: true,
     value: {
@@ -86,6 +96,8 @@ function parseChunkBody(body: unknown): { ok: true; value: ChunkBody } | { ok: f
       source_url,
       license: optionalText(b.license),
       modality: optionalText(b.modality, 100),
+      ...(program_type ? { program_type } : {}),
+      ...(b.org_private === true ? { org_private: true } : {}),
     },
   };
 }
@@ -107,6 +119,9 @@ export default function knowledgeRoutes(): Router {
     const status = req.query.status;
     const active = status === 'active' ? true : status === 'pending' ? false : null;
     const q = typeof req.query.q === 'string' && req.query.q.trim() ? req.query.q.trim() : null;
+    const rawProgramType = req.query.programType;
+    const programType =
+      rawProgramType === 'welfare' ? ('welfare' as const) : rawProgramType === 'therapy' ? ('therapy' as const) : null;
     // Same defaults/clamp listKnowledgeChunks applies internally (50/0, max 200).
     const { limit, offset } = parsePagination(req.query, { defaultLimit: 50, maxLimit: 200 });
     try {
@@ -116,6 +131,7 @@ export default function knowledgeRoutes(): Router {
           kind,
           active,
           q,
+          ...(programType ? { programType } : {}),
           limit,
           offset,
         }),
@@ -169,11 +185,14 @@ export default function knowledgeRoutes(): Router {
   router.post('/admin/api/knowledge', canWrite, async (req, res) => {
     const parsed = parseChunkBody(req.body);
     if (!parsed.ok) return res.status(400).json({ error: parsed.error });
-    const fields = parsed.value;
+    const { org_private, program_type, ...fields } = parsed.value;
     try {
       const embedding = await embedText(fields.content);
+      const callerOrgId = org_private ? await orgIdFor(req) : undefined;
       const chunkId = await createKnowledgeChunk({
         ...fields,
+        ...(program_type ? { program_type } : {}),
+        ...(org_private && typeof callerOrgId === 'number' ? { organization_id: callerOrgId } : {}),
         content_hash: hashContent(fields.content),
         embedding,
       });

@@ -30,6 +30,7 @@ export default function KnowledgeBase() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [kind, setKind] = useState<string>('');
+  const [programFilter, setProgramFilter] = useState<string>('');
   const [status, setStatus] = useState<string>('pending');
   const [searchInput, setSearchInput] = useState('');
   const [q, setQ] = useState('');
@@ -51,6 +52,7 @@ export default function KnowledgeBase() {
       try {
         const params = new URLSearchParams();
         if (kind) params.set('kind', kind);
+        if (programFilter) params.set('programType', programFilter);
         if (status) params.set('status', status);
         if (q) params.set('q', q);
         params.set('limit', String(PAGE_SIZE));
@@ -69,7 +71,7 @@ export default function KnowledgeBase() {
         setLoading(false);
       }
     },
-    [kind, status, q],
+    [kind, programFilter, status, q],
   );
 
   useEffect(() => {
@@ -265,6 +267,16 @@ export default function KnowledgeBase() {
                 className="pl-8 pr-3 py-2 border border-gray-300 rounded-lg text-sm w-72"
               />
             </form>
+            <select
+              value={programFilter}
+              onChange={(e) => setProgramFilter(e.target.value)}
+              aria-label="Filter by program"
+              className="px-3 py-2 border border-gray-300 rounded-lg text-sm"
+            >
+              <option value="">All programs</option>
+              <option value="therapy">Therapy / Clinical</option>
+              <option value="welfare">Welfare / Human Services</option>
+            </select>
             <select
               value={kind}
               onChange={(e) => setKind(e.target.value)}

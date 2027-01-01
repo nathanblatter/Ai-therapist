@@ -9,7 +9,7 @@ import { getJson, postJson, HttpError } from '../../shared/http';
 import { CheckCircle, Clock, ChevronDown, ChevronUp } from 'react-feather';
 import { toast } from '../../shared/components/Toast';
 
-type Audience = 'research' | 'clinical';
+type Audience = 'research' | 'clinical' | 'welfare';
 
 interface Version {
   document_id: number;
@@ -26,6 +26,7 @@ interface Version {
 function suggestVersion(audience: Audience): string {
   const d = new Date();
   const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  if (audience === 'welfare') return `${iso}.w1`;
   return audience === 'clinical' ? `${iso}.c1` : `${iso}.1`;
 }
 
@@ -33,12 +34,18 @@ const AUDIENCE_TABS: Array<{ id: Audience; label: string; blurb: string }> = [
   {
     id: 'research',
     label: 'Research (IRB study)',
-    blurb: 'Shown to participants while deployment_mode is research.',
+    blurb: 'Shown to participants in IRB research study organizations.',
   },
   {
     id: 'clinical',
     label: 'Clinical (care team)',
-    blurb: 'Shown to participants while deployment_mode is clinical. Falls back to the research copy if none exists.',
+    blurb: 'Shown to participants in clinical therapy practices. Falls back to the research copy if none exists.',
+  },
+  {
+    id: 'welfare',
+    label: 'Welfare / Non-Therapy',
+    blurb:
+      'Shown to clients in welfare and human-services organizations (18+ adult service disclosure, no IRB framing).',
   },
 ];
 
@@ -47,6 +54,7 @@ export default function ConsentVersions() {
   const [activeVersions, setActiveVersions] = useState<Record<Audience, string | null>>({
     research: null,
     clinical: null,
+    welfare: null,
   });
   const [audienceInEffect, setAudienceInEffect] = useState<Audience>('research');
   const [tab, setTab] = useState<Audience>('research');
@@ -66,7 +74,7 @@ export default function ConsentVersions() {
     try {
       const data = await getJson<{
         versions?: Version[];
-        activeVersions?: { research?: string | null; clinical?: string | null };
+        activeVersions?: { research?: string | null; clinical?: string | null; welfare?: string | null };
         activeVersion?: string | null;
         audienceInEffect?: string;
       }>('/admin/api/consent/versions');
@@ -74,6 +82,7 @@ export default function ConsentVersions() {
       setActiveVersions({
         research: data.activeVersions?.research ?? data.activeVersion ?? null,
         clinical: data.activeVersions?.clinical ?? null,
+        welfare: data.activeVersions?.welfare ?? null,
       });
       setAudienceInEffect(data.audienceInEffect === 'clinical' ? 'clinical' : 'research');
     } catch (e) {

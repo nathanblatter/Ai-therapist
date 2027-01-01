@@ -1532,7 +1532,12 @@ async function send(
   let skipped: string | null = null;
   try {
     const { sendCrisisAlertDetailed } = await import('./crisisAlert.service.js');
-    const delivery = await sendCrisisAlertDetailed(message);
+    const { peekCachedOrgConfigForSession } = await import('../utils/orgConfig.js');
+    const cachedOrgCfg = peekCachedOrgConfigForSession(sessionId);
+    const delivery =
+      cachedOrgCfg && !cachedOrgCfg.isResearchOrg
+        ? await sendCrisisAlertDetailed(message, { orgId: cachedOrgCfg.orgId })
+        : await sendCrisisAlertDetailed(message);
     ok = delivery?.delivered === true;
     skipped = delivery?.skipped ?? null;
     channels = (delivery?.channels ?? []).map((c) => ({

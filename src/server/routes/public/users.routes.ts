@@ -496,7 +496,7 @@ export default function usersRoutes(): Router {
 
   // POST /api/users - create user (researcher only)
   router.post('/api/users', requireRole('researcher'), async (req, res) => {
-    const { username, password, role } = req.body;
+    const { username, password, role, organization_id } = req.body;
 
     if (!username || !password || !role) {
       return res.status(400).json({ error: 'Username, password, and role are required' });
@@ -510,9 +510,37 @@ export default function usersRoutes(): Router {
     }
 
     try {
-      const user = await registerAccount(username, password, role);
-      await audit(req, 'account_created', user, { role: user.role, via: 'user_management' });
-      res.json({ success: true, user: { userid: user.userid, username: user.username, role: user.role } });
+      // Scope new accounts to the calling researcher's organization by default.
+      // An irb-study platform admin may pass an explicit organization_id to
+      // provision staff/participants for a consulting/agency org (e.g. welfare).
+      let targetOrgId: number | undefined;
+      if (typeof req.session?.orgId === 'number') {
+        targetOrgId = req.session.orgId;
+        if (typeof organization_id === 'number' && Number.isInteger(organization_id) && organization_id > 0) {
+          const callerOrgId = await orgIdFor(req);
+          const { getIrbStudyOrgId } = await import('../../db/index.js');
+          const irbId = await getIrbStudyOrgId();
+          if (callerOrgId !== null && callerOrgId === irbId) {
+            targetOrgId = organization_id;
+          } else if (organization_id !== callerOrgId) {
+            return res.status(403).json({ error: 'Cannot create accounts in another organization' });
+          }
+        }
+      }
+
+      const user =
+        targetOrgId !== undefined
+          ? await registerAccount(username, password, role, { orgId: targetOrgId })
+          : await registerAccount(username, password, role);
+      await audit(req, 'account_created', user, {
+        role: user.role,
+        via: 'user_management',
+        ...(targetOrgId !== undefined ? { organizationId: targetOrgId } : {}),
+      });
+      res.json({
+        success: true,
+        user: { userid: user.userid, username: user.username, role: user.role, organization_id: user.organization_id },
+      });
     } catch (error: unknown) {
       if (error instanceof Error && error.message === 'Username already exists') {
         return res.status(409).json({ error: 'Username already exists' });

@@ -35,7 +35,27 @@ interface CrisisAlertConfig {
 /** Resolve enabled + target phone from admin config, falling back to env.
  *  Never throws — any lookup failure is treated as "use env defaults" so a
  *  config problem can't silently swallow crisis alerts. */
-async function resolveAlertTarget(): Promise<{ enabled: boolean; phone: string }> {
+async function resolveAlertTarget(
+  orgId?: number | null,
+): Promise<{ enabled: boolean; phone: string; nonResearchUnconfigured?: boolean }> {
+  // Non-research organizations (e.g., welfare/human-services agencies) MUST
+  // NEVER silently fall back to the global IRB study on-call phone. They use
+  // their own organization_config.crisis_alert target only.
+  if (typeof orgId === 'number') {
+    try {
+      const { getOrgConfig } = await import('../utils/orgConfig.js');
+      const orgCfg = await getOrgConfig(orgId);
+      if (orgCfg && !orgCfg.isResearchOrg) {
+        if (!orgCfg.crisisAlert.enabled) return { enabled: false, phone: '' };
+        if (orgCfg.crisisAlert.phone) return { enabled: true, phone: orgCfg.crisisAlert.phone };
+        return { enabled: true, phone: '', nonResearchUnconfigured: true };
+      }
+    } catch (err) {
+      log.error({ err, orgId }, '[alert] failed to resolve org crisis_alert config');
+      return { enabled: true, phone: '', nonResearchUnconfigured: true };
+    }
+  }
+
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const { getSystemConfig } = await import('../utils/sessionHelpers.js');
@@ -372,19 +392,28 @@ function reportChannelFailures(delivery: AlertDelivery): void {
  * structured page so that part 1 carries the headline, who is at risk, what
  * changed, the Why line and the link.
  */
-export function sendCrisisAlertDetailed(message: string | PageMessage): Promise<AlertDelivery> {
-  const work = sendOnEveryChannel(message);
+export function sendCrisisAlertDetailed(
+  message: string | PageMessage,
+  opts?: { orgId?: number | null },
+): Promise<AlertDelivery> {
+  const work = sendOnEveryChannel(message, opts?.orgId);
   // Whoever asked for it: a server that is told to stop lets it finish.
   trackBackground(work);
   return work;
 }
 
-async function sendOnEveryChannel(message: string | PageMessage): Promise<AlertDelivery> {
+async function sendOnEveryChannel(message: string | PageMessage, orgId?: number | null): Promise<AlertDelivery> {
   try {
-    const { enabled, phone } = await resolveAlertTarget();
+    const { enabled, phone, nonResearchUnconfigured } = await resolveAlertTarget(orgId);
     if (!enabled) {
-      log.warn('[alert] on-call paging disabled via admin config; skipping');
+      log.warn({ orgId }, '[alert] on-call paging disabled via admin/org config; skipping');
       const skippedDelivery: AlertDelivery = { delivered: false, skipped: 'disabled', channels: [] };
+      notePagingHealth(skippedDelivery);
+      return skippedDelivery;
+    }
+    if (nonResearchUnconfigured) {
+      log.warn({ orgId }, '[alert] non-research org has no crisis_alert.phone configured; skipping global study pager');
+      const skippedDelivery: AlertDelivery = { delivered: false, skipped: 'not_configured', channels: [] };
       notePagingHealth(skippedDelivery);
       return skippedDelivery;
     }

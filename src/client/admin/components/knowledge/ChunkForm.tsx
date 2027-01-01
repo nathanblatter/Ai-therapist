@@ -51,7 +51,19 @@ export default function ChunkForm({ mode, initial, saving, onSubmit, onCancel }:
         )}
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+        <div>
+          <label className={labelCls}>Program scope</label>
+          <select
+            value={values.program_type ?? 'therapy'}
+            onChange={(e) => setValues((v) => ({ ...v, program_type: e.target.value as 'therapy' | 'welfare' }))}
+            className={inputCls}
+            disabled={mode === 'edit'}
+          >
+            <option value="therapy">Therapy / Clinical</option>
+            <option value="welfare">Welfare / Human Services</option>
+          </select>
+        </div>
         <div>
           <label className={labelCls}>Kind</label>
           <select value={values.kind} onChange={set('kind')} className={inputCls}>
@@ -69,7 +81,7 @@ export default function ChunkForm({ mode, initial, saving, onSubmit, onCancel }:
             value={values.topic}
             onChange={set('topic')}
             className={inputCls}
-            placeholder="e.g. anxiety"
+            placeholder={values.program_type === 'welfare' ? 'e.g. housing, snap, utilities' : 'e.g. anxiety'}
           />
         </div>
         <div>
@@ -83,6 +95,18 @@ export default function ChunkForm({ mode, initial, saving, onSubmit, onCancel }:
           />
         </div>
       </div>
+
+      {mode === 'create' && (
+        <label className="inline-flex items-center gap-2 text-xs text-gray-600 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={values.org_private === true}
+            onChange={(e) => setValues((v) => ({ ...v, org_private: e.target.checked }))}
+            className="rounded border-gray-300"
+          />
+          Limit this item to my organization only (private local resource / guide)
+        </label>
+      )}
 
       <div>
         <label className={labelCls}>Title</label>

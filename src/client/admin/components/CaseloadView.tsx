@@ -445,7 +445,7 @@ function ResearcherMatrix() {
     data: therapistsData,
     loading: therapistsLoading,
     error: therapistsError,
-  } = useAdminFetch<unknown>('/admin/api/caseload/therapists');
+  } = useAdminFetch<unknown>('/admin/api/caseload/care-team');
   // Full roster for the "available participants" column; researchers are
   // unscoped on /api/users.
   const { data: usersData, loading: usersLoading, error: usersError } = useAdminFetch<unknown>('/api/users');
@@ -458,7 +458,15 @@ function ResearcherMatrix() {
     () => pickArray<Assignment>(assignmentsData, ['assignments', 'caseload']),
     [assignmentsData],
   );
-  const therapists = useMemo(() => pickArray<TherapistRow>(therapistsData, ['therapists', 'users']), [therapistsData]);
+  const therapists = useMemo(
+    () =>
+      pickArray<TherapistRow & { role?: 'therapist' | 'caseworker' }>(therapistsData, [
+        'members',
+        'therapists',
+        'users',
+      ]),
+    [therapistsData],
+  );
   const participants = useMemo(
     () => pickArray<RosterUser>(usersData, ['users']).filter((u) => u.role === 'participant'),
     [usersData],
@@ -488,9 +496,11 @@ function ResearcherMatrix() {
   const mutateAssignment = async (method: 'POST' | 'DELETE', therapistId: number, clientId: number) => {
     setActionError(null);
     setPendingClientId(clientId);
+    const member = therapists.find((t) => t.userid === therapistId);
     try {
       await requestJson(`/admin/api/caseload/${therapistId}/${clientId}`, {
         method,
+        ...(method === 'POST' && member?.role === 'caseworker' ? { body: { member_role: 'caseworker' } } : {}),
         fallback: method === 'POST' ? 'Failed to assign client' : 'Failed to unassign client',
       });
       refetchAssignments();
@@ -509,7 +519,7 @@ function ResearcherMatrix() {
       <div className="mb-6">
         <h2 className="text-2xl font-bold text-gray-900">Caseload Assignments</h2>
         <p className="text-gray-600 mt-1">
-          Assign participants to therapists. Therapists only see their assigned clients.
+          Assign clients to therapists or caseworkers. Care-team members only see their assigned clients.
         </p>
       </div>
 
@@ -531,13 +541,13 @@ function ResearcherMatrix() {
       ) : therapists.length === 0 ? (
         <div className="bg-white rounded-lg shadow text-center py-8 text-gray-500">
           <UserCheck size={48} className="mx-auto mb-2 text-gray-400" aria-hidden="true" />
-          <p>No therapist accounts exist yet. Create one in Users first.</p>
+          <p>No therapist or caseworker accounts exist yet. Create one in Users first.</p>
         </div>
       ) : (
         <>
           <div className="mb-6 max-w-md">
             <label htmlFor="therapist-picker" className="block text-sm font-medium text-gray-700 mb-1">
-              Therapist
+              Care-team member
             </label>
             <select
               id="therapist-picker"

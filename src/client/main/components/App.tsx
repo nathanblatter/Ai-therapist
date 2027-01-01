@@ -35,6 +35,7 @@ import PostSessionScreen, {
 import ModerationRecoveryScreen, { type ModerationRecoveryStage } from './ModerationRecoveryScreen';
 import Header from './Header';
 import Home from './Home';
+import { useProgramConfig } from '../hooks/useProgramConfig';
 import Messages from './Messages';
 import VoiceOrb from './VoiceOrb';
 import { initializeLogger } from '../utils/logger';
@@ -664,6 +665,12 @@ export default function App() {
   // latency sugar only; useMessaging HTTP-polls regardless.
   const [activeView, setActiveView] = useState<'home' | 'messages'>('home');
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const programConfig = useProgramConfig(isAuthenticated);
+  useEffect(() => {
+    if (typeof document !== 'undefined' && programConfig.branding?.appName) {
+      document.title = programConfig.branding.appName;
+    }
+  }, [programConfig.branding?.appName]);
   const messagesUnread = useMessagingUnread(isAuthenticated);
 
   useEffect(() => {
@@ -3755,6 +3762,7 @@ export default function App() {
         sessionId={sessionId}
         timeRemaining={timeRemaining}
         messagesUnread={messagesUnread}
+        programConfig={programConfig}
         onOpenMessages={
           isAuthenticated && !isSessionActive
             ? () => setActiveView((v) => (v === 'messages' ? 'home' : 'messages'))
@@ -3806,6 +3814,7 @@ export default function App() {
             <PostSessionScreen
               data={postSessionData}
               onDismiss={() => setPostSessionData(null)}
+              programConfig={programConfig}
               // P3 honest endings (switch on only): how this session ended, in
               // place of "Session complete". Never the old heading with the
               // switch on: an ending nobody could resolve says only that,
@@ -3830,7 +3839,11 @@ export default function App() {
                safety plan for logged-in participants; anonymous users still get
                the plain start prompt. The Start controls below stay outside the
                scroll area, so they are always visible and never blocked. */
-            <Home onOpenMessages={() => setActiveView('messages')} messagesUnread={messagesUnread} />
+            <Home
+              onOpenMessages={() => setActiveView('messages')}
+              messagesUnread={messagesUnread}
+              programConfig={programConfig}
+            />
           )}
         </div>
         {/* Text hand-off: one-tap answers to the first message, a "writing a
@@ -4034,6 +4047,7 @@ export default function App() {
         sessionId={sessionId}
         agentVoiceMuted={isSessionActive && sessionType === 'realtime' && speakerMuted}
         onUnmuteAgentVoice={() => speakerApi.set(false)}
+        programConfig={programConfig}
       />
 
       {/* The server's crisis card, above every overlay that does not carry the
@@ -4041,6 +4055,7 @@ export default function App() {
           system_config.crisis_card_redelivery on (ensureCrisisCardOnScreen). */}
       {raisedCrisisCard && (
         <RaisedCrisisCard
+          programConfig={programConfig}
           onClose={() => {
             cardDelivery.closed(true); // before it leaves the screen
             setRaisedCrisisCard(false);
@@ -4076,18 +4091,22 @@ export default function App() {
           screen is up — a session that spans 10pm must still get its
           ratings/feedback collected before the overnight screen takes over. */}
       {quietHours?.blocksYou && !isSessionActive && !postSessionData && (
-        <QuietHoursScreen startHour={quietHours.startHour} endHour={quietHours.endHour} />
+        <QuietHoursScreen startHour={quietHours.startHour} endHour={quietHours.endHour} programConfig={programConfig} />
       )}
       {/* paused/withdrawn are start-time gates, so they defer to an in-flight
           session; access_blocked can surface MID-session (the provider
           rejects the very next turn), and leaving the participant staring at
           a dead conversation would be worse than interrupting it. */}
       {studyStatusBlock && (studyStatusBlock === 'access_blocked' || (!isSessionActive && !postSessionData)) && (
-        <StudyStatusScreen status={studyStatusBlock} />
+        <StudyStatusScreen status={studyStatusBlock} programConfig={programConfig} />
       )}
 
       {sessionLimitBlock && !studyStatusBlock && !isSessionActive && (
-        <SessionLimitScreen notice={sessionLimitBlock} onClose={() => setSessionLimitBlock(null)} />
+        <SessionLimitScreen
+          notice={sessionLimitBlock}
+          onClose={() => setSessionLimitBlock(null)}
+          programConfig={programConfig}
+        />
       )}
 
       {/* Consent screen (IRB requirement) - must accept before check-in/session start */}
@@ -4097,6 +4116,7 @@ export default function App() {
         consentVersion={consentVersion}
         body={consentBody}
         reconsentRequired={reconsentRequired}
+        isResearchOrg={programConfig.isResearchOrg}
         onCancel={() => setIsConsentOpen(false)}
         onAccept={() => {
           setConsentAccepted(true);
@@ -4118,6 +4138,7 @@ export default function App() {
       {/* Pre-session check-in (optional, skippable) */}
       <PreSessionCheckIn
         isOpen={isCheckInOpen}
+        programConfig={programConfig}
         onCancel={() => {
           recordEngagementEvent('checkin_dismissed');
           setIsCheckInOpen(false);

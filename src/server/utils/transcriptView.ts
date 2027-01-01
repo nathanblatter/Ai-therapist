@@ -12,7 +12,11 @@ import type { MessageContentColumn } from '../db/adminSessions.queries.js';
 export function transcriptContentColumn(
   viewerRole: string | undefined,
   sessionStatus: string | null | undefined,
+  caseworkerFullTranscript = false,
 ): MessageContentColumn {
-  const liveExempt = viewerRole === 'therapist' || sessionStatus === 'active';
+  const liveExempt =
+    viewerRole === 'therapist' ||
+    (viewerRole === 'caseworker' && caseworkerFullTranscript) ||
+    sessionStatus === 'active';
   return liveExempt ? 'content' : 'content_redacted';
 }

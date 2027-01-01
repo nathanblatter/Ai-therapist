@@ -79,8 +79,15 @@ export function crisisTextLinePhrase(text: string | null | undefined, lead = ' o
   return words ? `${lead}text ${words}` : '';
 }
 
-/** The AI disclosure preamble. `includeVoiceNote` adds the microphone line. */
-export function openingPreamble(crisis: OpeningCrisisContact, includeVoiceNote = true): string {
+/** The AI disclosure preamble. `includeVoiceNote` adds the microphone line.
+ *  Pass `customPreamble` (e.g. for non-therapy / welfare organizations) to
+ *  override the default therapy-study disclosure verbatim. */
+export function openingPreamble(
+  crisis: OpeningCrisisContact,
+  includeVoiceNote = true,
+  customPreamble?: string,
+): string {
+  if (customPreamble && customPreamble.trim()) return customPreamble.trim();
   const crisisText = crisis.enabled
     ? `call the ${crisis.hotline} crisis line at ${crisis.phone}${crisisTextLinePhrase(crisis.text)}`
     : 'call or text 988 (Suicide and Crisis Lifeline), or call 911 for immediate danger';
@@ -93,16 +100,25 @@ export function openingPreamble(crisis: OpeningCrisisContact, includeVoiceNote =
 }
 
 /** "Say this phrase exactly[ in <language>]: '<preamble>'" (logged as the initial prompt). */
-export function liveOpeningInitialPrompt(language: string, crisis: OpeningCrisisContact): string {
-  const basePrompt = openingPreamble(crisis, true);
+export function liveOpeningInitialPrompt(
+  language: string,
+  crisis: OpeningCrisisContact,
+  customPreamble?: string,
+): string {
+  const basePrompt = openingPreamble(crisis, true, customPreamble);
   if (language === 'en') return `Say this phrase exactly: '${basePrompt}'`;
   const langName = OPENING_LANGUAGE_NAMES[language] || language;
   return `Say this phrase exactly in ${langName}: '${basePrompt}'`;
 }
 
 /** The full instructions append that makes a GPT-Live session speak its opening. */
-export function liveOpeningInstruction(language: string, crisis: OpeningCrisisContact, leadConversation: boolean) {
-  const initialPrompt = liveOpeningInitialPrompt(language, crisis);
+export function liveOpeningInstruction(
+  language: string,
+  crisis: OpeningCrisisContact,
+  leadConversation: boolean,
+  customPreamble?: string,
+) {
+  const initialPrompt = liveOpeningInitialPrompt(language, crisis, customPreamble);
   return {
     text: `${initialPrompt} ${openingDeliveryInstruction(leadConversation)}`,
     logMessage: `Initial prompt: ${initialPrompt}`,

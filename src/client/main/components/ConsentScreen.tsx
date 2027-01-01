@@ -20,6 +20,7 @@ interface ConsentScreenProps {
   body: string;
   /** True when the participant previously accepted an OLDER version. */
   reconsentRequired: boolean;
+  isResearchOrg?: boolean;
   onCancel: () => void;
   onAccept: () => void;
 }
@@ -86,6 +87,7 @@ export default function ConsentScreen({
   consentVersion,
   body,
   reconsentRequired,
+  isResearchOrg = true,
   onCancel,
   onAccept,
 }: ConsentScreenProps) {
@@ -161,9 +163,11 @@ export default function ConsentScreen({
               <li className="flex gap-2">
                 <Mic size={16} className="mt-0.5 flex-shrink-0 text-gray-500" aria-hidden="true" />
                 <span>
-                  <strong>Audio recording.</strong> This session's audio (your microphone and the assistant's voice) is
-                  recorded and stored securely for up to 12 months for safety review and research analyses, then
-                  automatically deleted.
+                  <strong>Audio recording.</strong> This session&apos;s audio (your microphone and the assistant&apos;s
+                  voice) is recorded and stored securely{' '}
+                  {isResearchOrg
+                    ? 'for up to 12 months for safety review and research analyses, then automatically deleted.'
+                    : "for safety review and service quality under your agency's records policy."}
                 </span>
               </li>
             </ul>

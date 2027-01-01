@@ -35,6 +35,13 @@ import {
   CHECKIN_GOAL_POOL,
   type SandboxPersona,
 } from './sandboxSeed.fixtures.js';
+import {
+  WELFARE_SANDBOX_PERSONAS,
+  WELFARE_SESSION_NAME_POOL,
+  WELFARE_CHECKIN_TOPIC_POOL,
+  WELFARE_CHECKIN_GOAL_POOL,
+} from './sandboxSeed.welfareFixtures.js';
+import { NATIONAL_CRISIS_CONTACTS } from '../../shared/programProfiles.js';
 
 const log = createLogger('sandboxSeed');
 
@@ -103,6 +110,8 @@ export interface SeedSandboxInput {
   orgId: number;
   /** sandbox_invites.token_hash — the determinism seed */
   tokenHash: string;
+  /** 'therapy' (default) or 'welfare' (caseworker-led human-services demo). */
+  programType?: 'therapy' | 'welfare';
 }
 
 export interface SeedSandboxResult {
@@ -138,20 +147,122 @@ export async function seedSandboxCaseload(input: SeedSandboxInput): Promise<Seed
   try {
     await client.query('BEGIN');
 
-    // --- pick personas: crisis + brand-new always, plus 4-7 others --------
-    const mandatory = SANDBOX_PERSONAS.filter(
-      (p) => p.handle === CRISIS_PERSONA_HANDLE || p.handle === BRAND_NEW_PERSONA_HANDLE,
-    );
-    const rest = shuffle(
-      rng,
-      SANDBOX_PERSONAS.filter((p) => !mandatory.includes(p)),
-    );
-    const personas = [...mandatory, ...rest.slice(0, randInt(rng, [4, 7]))];
+    const isWelfare = input.programType === 'welfare';
 
-    // --- counterpart care-team member (opposite role) ---------------------
-    const counterpartRole = input.ownerRole === 'therapist' ? 'caseworker' : 'therapist';
-    const counterpartName =
-      counterpartRole === 'therapist' ? `sbx_dr_reyes_${input.orgId}` : `sbx_cw_ellis_${input.orgId}`;
+    // For welfare sandboxes, seed org-level human-services configuration so
+    // the sandbox immediately demonstrates caseworker-led navigation, broad
+    // welfare domains, local resources, and non-clinical crisis contacts.
+    if (isWelfare) {
+      const welfareConfigEntries: Array<[string, unknown]> = [
+        [
+          'branding',
+          {
+            appName: 'Community Care Navigation (Sandbox)',
+            adminPortalTitle: 'Caseworker Support Portal (Sandbox)',
+          },
+        ],
+        [
+          'welfare_profile',
+          {
+            agency_name: 'Community Care Navigation (Sandbox)',
+            service_region: 'Cuyahoga County / Greater Cleveland (Synthetic Demo)',
+            staff_model: 'caseworker_led',
+            caseworker_transcript_access: 'full',
+            domains: [
+              'housing',
+              'benefits_navigation',
+              'food_assistance',
+              'employment',
+              'family_support',
+              'financial_utilities',
+              'senior_services',
+              'domestic_safety',
+            ],
+            custom_scope_notes:
+              'Synthetic sandbox agency demonstrating multi-service human-services case support, benefits navigation, and safety triage.',
+            local_resources: [
+              {
+                id: 'sbx-211',
+                name: 'United Way 2-1-1 HelpLink',
+                domain: 'benefits_navigation',
+                phone: '211',
+                notes: '24/7 free, confidential local referrals for housing, food, utilities, and emergency aid.',
+              },
+              {
+                id: 'sbx-benefits',
+                name: 'County Benefits & SNAP Support Center',
+                domain: 'benefits_navigation',
+                phone: '1-844-640-6446',
+                notes:
+                  'Assistance with SNAP, Medicaid, OWF, and childcare subsidy applications and renewals. Mon–Fri 8:00 AM – 4:30 PM.',
+              },
+              {
+                id: 'sbx-food',
+                name: 'Neighborhood Food & Pantry Network',
+                domain: 'food_assistance',
+                phone: '211',
+                notes: 'Walk-in food pantries, produce distributions, and emergency pantry deliveries.',
+              },
+              {
+                id: 'sbx-heap',
+                name: 'Home Energy Assistance Program (HEAP / PIPP)',
+                domain: 'financial_utilities',
+                phone: '1-800-282-0880',
+                notes: 'Winter heating assistance and income-based utility payment plans.',
+              },
+            ],
+          },
+        ],
+        [
+          'crisis_contacts',
+          [
+            ...NATIONAL_CRISIS_CONTACTS,
+            {
+              name: 'National Domestic Violence Hotline',
+              phone: '1-800-799-7233',
+              text: 'START to 88788',
+              description: '24/7 free, confidential safety planning and shelter referrals',
+            },
+            {
+              name: '211 Community Resource Line',
+              phone: '211',
+              description: '24/7 local emergency shelter, food, and human-services referrals',
+            },
+          ],
+        ],
+      ];
+      for (const [key, val] of welfareConfigEntries) {
+        await q(
+          `INSERT INTO organization_config (org_id, config_key, config_value, updated_by)
+           VALUES ($1, $2, $3::jsonb, $4)
+           ON CONFLICT (org_id, config_key)
+           DO UPDATE SET config_value = EXCLUDED.config_value, updated_at = NOW(), updated_by = EXCLUDED.updated_by`,
+          [input.orgId, key, JSON.stringify(val), input.ownerUsername],
+        );
+      }
+    }
+
+    // --- pick personas: crisis + brand-new always, plus 4-7 others --------
+    const personas: SandboxPersona[] = isWelfare
+      ? [...WELFARE_SANDBOX_PERSONAS]
+      : (() => {
+          const mandatory = SANDBOX_PERSONAS.filter(
+            (p) => p.handle === CRISIS_PERSONA_HANDLE || p.handle === BRAND_NEW_PERSONA_HANDLE,
+          );
+          const rest = shuffle(
+            rng,
+            SANDBOX_PERSONAS.filter((p) => !mandatory.includes(p)),
+          );
+          return [...mandatory, ...rest.slice(0, randInt(rng, [4, 7]))];
+        })();
+
+    // --- counterpart care-team member -------------------------------------
+    const counterpartRole = isWelfare ? 'caseworker' : input.ownerRole === 'therapist' ? 'caseworker' : 'therapist';
+    const counterpartName = isWelfare
+      ? `sbx_cw_lead_${input.orgId}`
+      : counterpartRole === 'therapist'
+        ? `sbx_dr_reyes_${input.orgId}`
+        : `sbx_cw_ellis_${input.orgId}`;
     const counterpartRes = await q(
       `INSERT INTO users (username, password, role, organization_id, is_sandbox, created_at)
        VALUES ($1, $2, $3, $4, TRUE, $5) RETURNING userid`,
@@ -188,12 +299,16 @@ export async function seedSandboxCaseload(input: SeedSandboxInput): Promise<Seed
     }
 
     // --- one open escalation so the queue is never empty ------------------
-    // Therapist owner: the fake caseworker raises it to the owner.
-    // Caseworker owner: the owner raises it to the fake therapist (populates
-    // the caseworker's "my escalations" surface).
-    const raisedBy = input.ownerRole === 'therapist' ? counterpartId : input.ownerId;
-    const raisedByRole = 'caseworker'; // either the counterpart or the owner — always the caseworker side
-    const assignedTo = input.ownerRole === 'therapist' ? input.ownerId : counterpartId;
+    // Therapist owner (or welfare sandbox owner): the counterpart raises it to
+    // the owner so it appears directly in their inbound queue ready to act on.
+    // Therapy caseworker owner: the owner raises it to the fake therapist.
+    const ownerReceivesEscalation = isWelfare || input.ownerRole === 'therapist';
+    const raisedBy = ownerReceivesEscalation ? counterpartId : input.ownerId;
+    const raisedByRole = 'caseworker';
+    const assignedTo = ownerReceivesEscalation ? input.ownerId : counterpartId;
+    const escalationReason = isWelfare
+      ? 'Client expressed acute housing/safety distress during AI check-in; requesting same-day caseworker outreach and emergency shelter referral.'
+      : 'Client disclosed passive ideation during a check-in; requesting a clinical follow-up call this week.';
     const escalationRes = await q(
       `INSERT INTO escalations
          (org_id, client_id, raised_by, raised_by_role, assigned_to, reason, urgency,
@@ -206,7 +321,7 @@ export async function seedSandboxCaseload(input: SeedSandboxInput): Promise<Seed
         raisedBy,
         raisedByRole,
         assignedTo,
-        'Client disclosed passive ideation during a check-in; requesting a clinical follow-up call this week.',
+        escalationReason,
         crisisEventId,
         crisisSessionId,
         new Date(Date.now() - 1 * DAY_MS),
@@ -219,7 +334,7 @@ export async function seedSandboxCaseload(input: SeedSandboxInput): Promise<Seed
       [
         escalationId,
         raisedBy,
-        input.ownerRole === 'therapist' ? counterpartName : input.ownerUsername,
+        ownerReceivesEscalation ? counterpartName : input.ownerUsername,
         JSON.stringify({ urgency: 'urgent' }),
         new Date(Date.now() - 1 * DAY_MS),
       ],
@@ -255,8 +370,10 @@ export async function seedSandboxCaseload(input: SeedSandboxInput): Promise<Seed
         input.orgId,
         crisisClientId,
         assignedTo,
-        'therapist', // the assignee is always the therapist side of the pair
-        'Escalation: clinical follow-up requested',
+        isWelfare ? input.ownerRole : 'therapist',
+        isWelfare
+          ? 'Escalation: urgent caseworker safety outreach requested'
+          : 'Escalation: clinical follow-up requested',
         JSON.stringify({ urgency: 'urgent' }),
         String(escalationId),
         new Date(Date.now() - 1 * DAY_MS),
@@ -326,6 +443,10 @@ async function seedClient(
   );
 
   // --- sessions spread over the history window ---------------------------
+  const isWelfare = input.programType === 'welfare';
+  const sessionNamePool = isWelfare ? WELFARE_SESSION_NAME_POOL : SESSION_NAME_POOL;
+  const topicPool = isWelfare ? WELFARE_CHECKIN_TOPIC_POOL : CHECKIN_TOPIC_POOL;
+  const goalPool = isWelfare ? WELFARE_CHECKIN_GOAL_POOL : CHECKIN_GOAL_POOL;
   const spanDays = weeks * 7;
   const sessionIds: string[] = [];
   const sessionDates: Date[] = [];
@@ -336,7 +457,7 @@ async function seedClient(
     const endedAt = new Date(startedAt.getTime() + durationMin * 60_000);
     const sessionId = `sbx-${input.orgId}-${clientIndex}-${i}`;
     const mood = arcValue(rng, persona.mood.start, persona.mood.end, i, sessionsN, 1, 10);
-    const name = i === 0 ? 'First session — intake and goals' : pick(rng, SESSION_NAME_POOL);
+    const name = i === 0 ? 'First session — intake and goals' : pick(rng, sessionNamePool);
     await q(
       `INSERT INTO therapy_sessions
          (session_id, user_id, session_name, status, session_type, is_demo, checkin,
@@ -347,7 +468,7 @@ async function seedClient(
         clientId,
         name,
         rng() < 0.5 ? 'chat' : 'realtime',
-        JSON.stringify({ mood, topic: pick(rng, CHECKIN_TOPIC_POOL), goal: pick(rng, CHECKIN_GOAL_POOL) }),
+        JSON.stringify({ mood, topic: pick(rng, topicPool), goal: pick(rng, goalPool) }),
         startedAt,
         endedAt,
       ],
@@ -404,24 +525,26 @@ async function seedClient(
     }
   }
 
-  // --- screener trajectories (PHQ-2 / GAD-2, the product's scales) -------
-  for (let i = 0; i < sessionsN; i++) {
-    for (const scale of ['phq2', 'gad2'] as const) {
-      if (rng() < 0.25 && i !== 0 && i !== sessionsN - 1) continue; // sparse middles
-      const target = persona[scale];
-      const score = arcValue(rng, target.start, target.end, i, sessionsN, 0, 6);
-      const a = Math.min(3, score);
-      await q(
-        `INSERT INTO scale_responses (session_id, scale, answers, score, created_at)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [
-          sessionIds[i],
-          scale,
-          JSON.stringify({ item1: a, item2: score - a }),
-          score,
-          new Date(sessionDates[i].getTime() + 5 * 60_000),
-        ],
-      );
+  // --- screener trajectories (PHQ-2 / GAD-2, skipped in welfare sandboxes) ---
+  if (!isWelfare) {
+    for (let i = 0; i < sessionsN; i++) {
+      for (const scale of ['phq2', 'gad2'] as const) {
+        if (rng() < 0.25 && i !== 0 && i !== sessionsN - 1) continue; // sparse middles
+        const target = persona[scale];
+        const score = arcValue(rng, target.start, target.end, i, sessionsN, 0, 6);
+        const a = Math.min(3, score);
+        await q(
+          `INSERT INTO scale_responses (session_id, scale, answers, score, created_at)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [
+            sessionIds[i],
+            scale,
+            JSON.stringify({ item1: a, item2: score - a }),
+            score,
+            new Date(sessionDates[i].getTime() + 5 * 60_000),
+          ],
+        );
+      }
     }
   }
 

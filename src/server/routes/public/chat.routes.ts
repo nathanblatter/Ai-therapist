@@ -61,6 +61,8 @@ import type { HandoffStartPayload } from '../../../shared/textHandoff.js';
 import type { PreparedHandoff } from '../../services/textHandoff.service.js';
 import type { RecoveryCrisisContact } from '../../../shared/recoveryPrompt.js';
 
+import { getOrgConfig, rememberSessionOrg, resolveOrgIdSafely } from '../../utils/orgConfig.js';
+import { buildWelfareOpeningPreamble } from '../../utils/welfarePrompt.js';
 import { createLogger } from '../../utils/logger.js';
 import { isDatabaseUnavailableError } from '../../utils/dbErrors.js';
 import { databaseRetryMessage } from '../../utils/databaseRetryMessage.js';
@@ -292,19 +294,32 @@ export default function chatRoutes(): Router {
         // A text hand-off (continued_from) continues the flagged session
         // itself, with its transcript and crisis first message: no
         // "since you last talked" safety follow-up cue (ai-therapist-344).
-        const memoryBlock = await buildParticipantContextBlock(numericUserId, null, {
-          safetyFollowUp: !isContinuation,
-        });
-        const proactiveOffering = await resolveProactiveOffering();
-        // Psychoeducation retrieval cue (ai-therapist-202): resolved once and
-        // persisted like proactive_offering. Typed chat has no general tool
-        // guidance block, so the cue arm gets only the retrieve_psychoeducation
-        // line; NULL (experiment off) and FALSE (control) get nothing.
-        const psychoeducationCue = await resolvePsychoeducationCue();
+        const resolvedOrgId = await resolveOrgIdSafely(req.session?.orgId, numericUserId);
+        rememberSessionOrg(sessionId, resolvedOrgId);
+        const orgCfg = await getOrgConfig(resolvedOrgId);
+        const isWelfareOrg = orgCfg?.isWelfareProgram === true;
+
+        const memoryBlock = await buildParticipantContextBlock(
+          numericUserId,
+          null,
+          orgCfg ? { safetyFollowUp: !isContinuation, orgCfg } : { safetyFollowUp: !isContinuation },
+        );
+        const proactiveOffering = isWelfareOrg ? false : await resolveProactiveOffering();
+        const psychoeducationCue = isWelfareOrg ? null : await resolvePsychoeducationCue();
         let psychoeducationGuidance = '';
-        if (psychoeducationCue === true) {
+        if (isWelfareOrg) {
           const { toolRegistry } = await import('../../services/toolRegistry.service.js');
-          const chatToolNames = (await toolRegistry.getEnabledToolDefinitions({ channel: 'chat' })).map((t) => t.name);
+          const chatToolNames = (
+            await toolRegistry.getEnabledToolDefinitions({ channel: 'chat', orgId: resolvedOrgId })
+          ).map((t) => t.name);
+          psychoeducationGuidance = buildToolGuidanceBlock(chatToolNames, { programType: 'welfare' });
+        } else if (psychoeducationCue === true) {
+          const { toolRegistry } = await import('../../services/toolRegistry.service.js');
+          const chatToolNames = (
+            await toolRegistry.getEnabledToolDefinitions(
+              resolvedOrgId !== null ? { channel: 'chat', orgId: resolvedOrgId } : { channel: 'chat' },
+            )
+          ).map((t) => t.name);
           psychoeducationGuidance = buildToolGuidanceBlock(
             chatToolNames.filter((name) => name === 'retrieve_psychoeducation'),
             { psychoeducationCue: true },
@@ -316,7 +331,9 @@ export default function chatRoutes(): Router {
         // Everything before the participant's own context, kept apart so the
         // version record can store its wording (PRD R1): no memory, no check-in.
         const configuredPrompt =
-          (await getSystemPrompt(userLanguage, 'chat', proactiveOffering)) +
+          (resolvedOrgId !== null
+            ? await getSystemPrompt(userLanguage, 'chat', proactiveOffering, resolvedOrgId)
+            : await getSystemPrompt(userLanguage, 'chat', proactiveOffering)) +
           psychoeducationGuidance +
           buildLeadConversationBlock(leadConversation);
         const systemPrompt =
@@ -469,9 +486,12 @@ export default function chatRoutes(): Router {
         if (!continuedFrom) {
           try {
             const cfg = await getSystemConfig();
-            opening = buildChatOpeningLine(cfg.crisis_contact as Parameters<typeof buildChatOpeningLine>[0], {
-              leadConversation,
-            });
+            opening =
+              isWelfareOrg && orgCfg
+                ? orgCfg.promptOverrides.opening_preamble || buildWelfareOpeningPreamble(orgCfg, false)
+                : buildChatOpeningLine(cfg.crisis_contact as Parameters<typeof buildChatOpeningLine>[0], {
+                    leadConversation,
+                  });
             const { seedAssistantOpening, injectGuidance } = await import('../../services/chatTherapy.service.js');
             seedAssistantOpening(sessionId, opening);
             rememberTurn(sessionId, 'assistant', opening);
@@ -705,9 +725,24 @@ export default function chatRoutes(): Router {
         // failure record below says went wrong.
         let ageFailure: 'confirm_error' | 'handling_error' | 'minor_confirmed_handling_failed' = 'confirm_error';
         try {
-          const { confirmMinorDisclosure, handleConfirmedMinor, MINOR_ELIGIBILITY_MESSAGE } = await import(
-            '../../services/minorSafeguard.service.js'
-          );
+          const minorMod = await import('../../services/minorSafeguard.service.js');
+          const { confirmMinorDisclosure, handleConfirmedMinor } = minorMod;
+          let eligibilityMessage = minorMod.MINOR_ELIGIBILITY_MESSAGE;
+          try {
+            const { peekCachedOrgConfigForSession } = await import('../../utils/orgConfig.js');
+            const minorOrgCfg =
+              peekCachedOrgConfigForSession(sessionId) ??
+              (await getOrgConfig(await resolveOrgIdSafely(req.session?.orgId, req.session?.userId)).catch(() => null));
+            if (
+              minorOrgCfg &&
+              !minorOrgCfg.isResearchOrg &&
+              typeof minorMod.getMinorEligibilityMessage === 'function'
+            ) {
+              eligibilityMessage = minorMod.getMinorEligibilityMessage(minorOrgCfg);
+            }
+          } catch {
+            // Keep default MINOR_ELIGIBILITY_MESSAGE when org config or helper is unavailable
+          }
           const history = await getRecentSessionMessages(sessionId, 10);
           const verdict = await confirmMinorDisclosure(message, history, sessionId);
           ageFailure =
@@ -739,7 +774,7 @@ export default function chatRoutes(): Router {
                 session_id: sessionId,
                 role: 'assistant',
                 message_type: 'text',
-                content: MINOR_ELIGIBILITY_MESSAGE,
+                content: eligibilityMessage,
                 content_redacted: null,
               },
             ]);
@@ -758,7 +793,7 @@ export default function chatRoutes(): Router {
               global.io.to(`session:${sessionId}`).emit('message:new', {
                 sessionId,
                 role: 'assistant',
-                message: MINOR_ELIGIBILITY_MESSAGE,
+                message: eligibilityMessage,
                 timestamp: new Date(),
               });
             } catch (emitErr) {
@@ -766,7 +801,7 @@ export default function chatRoutes(): Router {
             }
             return res.json({
               success: true,
-              response: MINOR_ELIGIBILITY_MESSAGE,
+              response: eligibilityMessage,
               sessionId,
               sessionEnded: true,
               reason: 'eligibility',

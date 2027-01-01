@@ -18,6 +18,8 @@ export interface Chunk {
   updated_at: string | null;
   has_embedding: boolean;
   metadata: Record<string, unknown> | null;
+  program_type?: 'therapy' | 'welfare';
+  organization_id?: number | null;
 }
 
 /** Provenance stamped on chunks promoted from the worksheet review queue
@@ -58,7 +60,7 @@ export interface ChunkUsage {
   last_used: string | null;
 }
 
-export const KINDS = ['psychoeducation', 'worksheet', 'technique'];
+export const KINDS = ['psychoeducation', 'worksheet', 'technique', 'resource', 'guide', 'checklist'];
 
 export interface ChunkFormValues {
   kind: string;
@@ -69,6 +71,8 @@ export interface ChunkFormValues {
   source_url: string;
   license: string;
   modality: string;
+  program_type?: 'therapy' | 'welfare';
+  org_private?: boolean;
 }
 
 export function formValuesFromChunk(c: Chunk): ChunkFormValues {
@@ -81,6 +85,8 @@ export function formValuesFromChunk(c: Chunk): ChunkFormValues {
     source_url: c.source_url ?? '',
     license: c.license ?? '',
     modality: c.modality ?? '',
+    program_type: c.program_type ?? 'therapy',
+    org_private: c.organization_id != null,
   };
 }
 
@@ -93,6 +99,8 @@ export const EMPTY_FORM: ChunkFormValues = {
   source_url: '',
   license: '',
   modality: '',
+  program_type: 'therapy',
+  org_private: false,
 };
 
 // Re-exported from the shared formatters (src/client/shared/format) so the

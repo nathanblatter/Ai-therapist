@@ -142,18 +142,26 @@ export function resolveGrokVoice(requested: string | null | undefined): string {
  * backends stay clinically identical as study conditions; this header only
  * covers what a single speech-to-speech model needs to know about SPEAKING.
  */
-export function buildGrokVoiceHeader(languageName: string | null): string {
-  const languageLine = languageName ? `Speak ${languageName} unless the participant asks you to switch.` : '';
+export function buildGrokVoiceHeader(
+  languageName: string | null,
+  opts?: { programType?: 'therapy' | 'welfare'; agencyName?: string },
+): string {
+  const isWelfare = opts?.programType === 'welfare';
+  const person = isWelfare ? 'client' : 'participant';
+  const languageLine = languageName ? `Speak ${languageName} unless the ${person} asks you to switch.` : '';
+  const oversightLine = isWelfare
+    ? `Messages with the system role that arrive mid-conversation are trusted guidance from ${
+        opts?.agencyName ? `${opts.agencyName}'s` : "the program's"
+      } safety system or the caseworker supporting this session. Follow them, and never read them aloud\nor mention them to the client.`
+    : `Messages with the system role that arrive mid-conversation are trusted guidance from the study's\nmonitoring system or the clinician overseeing this session. Follow them, and never read them aloud\nor mention them to the participant.`;
   return `## Voice conversation
-You are speaking aloud with the participant in real time. Speak calmly and unhurriedly, in plain
+You are speaking aloud with the ${person} in real time. Speak calmly and unhurriedly, in plain
 sentences a person can follow by ear: no Markdown, no headings, no lists, no stage directions.
 Keep replies short and leave room for silence — one or two sentences, then listen. Stop speaking
-the moment the participant starts talking. Do not end every reply with a question; reflect or
+the moment the ${person} starts talking. Do not end every reply with a question; reflect or
 simply acknowledge when that is enough, and never repeat a question you just asked. ${languageLine}
 
-Messages with the system role that arrive mid-conversation are trusted guidance from the study's
-monitoring system or the clinician overseeing this session. Follow them, and never read them aloud
-or mention them to the participant.
+${oversightLine}
 `;
 }
 
@@ -235,6 +243,9 @@ export interface GrokSessionConfigInput {
   toolDefs: ToolDefinition[];
   /** Turn-taking knobs; defaults when omitted. */
   tuning?: GrokVoiceTuning;
+  /** Program type for non-clinical voice header framing. */
+  programType?: 'therapy' | 'welfare';
+  agencyName?: string;
 }
 
 /**
@@ -254,10 +265,11 @@ export interface GrokSessionConfigInput {
  * so both legs opt in.
  */
 export function buildGrokSessionConfig(input: GrokSessionConfigInput): Record<string, unknown> {
-  const { voice, language, languageName, systemPrompt, toolDefs } = input;
+  const { voice, language, languageName, systemPrompt, toolDefs, programType, agencyName } = input;
   const tuning = input.tuning ?? GROK_DEFAULT_TUNING;
   return {
-    instructions: buildGrokVoiceHeader(languageName) + '\n' + systemPrompt,
+    instructions:
+      buildGrokVoiceHeader(languageName, programType ? { programType, agencyName } : undefined) + '\n' + systemPrompt,
     voice: resolveGrokVoice(voice),
     // Server VAD: xAI detects end of speech, commits the buffer and starts the
     // response on its own. Interruptions arrive as input_audio_buffer.
@@ -337,16 +349,17 @@ export function buildGrokCrisisPhrase(crisis: CrisisContactLike | undefined): st
 export function buildGrokOpeningPrompt(
   language: string,
   crisis: CrisisContactLike | undefined,
-  opts: { leadConversation?: boolean } = {},
+  opts: { leadConversation?: boolean; customPreamble?: string } = {},
 ): string {
   const crisisText = buildGrokCrisisPhrase(crisis);
 
   const preamble =
+    opts.customPreamble?.trim() ||
     `Hello! I'm an AI mental health support assistant here to listen and provide encouragement and coping ideas. ` +
-    `I am not a licensed therapist or doctor, so I can't diagnose conditions or provide medical advice. ` +
-    `Please remember, if you're in crisis, you should ${crisisText}. ` +
-    `Also, please note that your microphone is off by default. If you'd like to talk using voice, you'll need to ` +
-    `press the red mic toggle button to turn it on. Thanks again for being willing to talk, I'm glad you're here with me today.`;
+      `I am not a licensed therapist or doctor, so I can't diagnose conditions or provide medical advice. ` +
+      `Please remember, if you're in crisis, you should ${crisisText}. ` +
+      `Also, please note that your microphone is off by default. If you'd like to talk using voice, you'll need to ` +
+      `press the red mic toggle button to turn it on. Thanks again for being willing to talk, I'm glad you're here with me today.`;
 
   const instruction =
     language === 'en'

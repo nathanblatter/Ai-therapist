@@ -35,6 +35,7 @@ import {
 } from './memoryScreen.js';
 import { SCALE_MIN_INTERVAL_DAYS, daysSinceScaleAdministered } from './scales.js';
 import { createLogger } from './logger.js';
+import type { ResolvedOrgConfig } from './orgConfig.js';
 
 const log = createLogger('promptContext');
 
@@ -266,10 +267,21 @@ export const PSYCHOEDUCATION_CUE_LINE =
  */
 export function buildToolGuidanceBlock(
   enabledToolNames: string[],
-  opts: { psychoeducationCue?: boolean } = {},
+  opts: { psychoeducationCue?: boolean; programType?: 'therapy' | 'welfare' } = {},
 ): string {
   const has = (name: string) => enabledToolNames.includes(name);
+  const isWelfare = opts.programType === 'welfare';
   const lines: string[] = [];
+  if (isWelfare && has('lookup_community_resources')) {
+    lines.push(
+      '- When they ask for local programs, housing, food, benefits, childcare, utility, legal aid, or community referrals, CALL lookup_community_resources so you give real vetted agency/local details rather than guessing.',
+    );
+  }
+  if (isWelfare && has('request_caseworker_followup')) {
+    lines.push(
+      '- When they want their caseworker to follow up, need a referral or document review a human must handle, or ask to talk to a person, CALL request_caseworker_followup with a clear summary.',
+    );
+  }
   if (has('start_thought_record')) {
     lines.push(
       '- When they agree to work through a thought record, CALL start_thought_record to open the on-screen form. Never walk through one only in speech.',
@@ -343,7 +355,9 @@ export function buildToolGuidanceBlock(
   }
   if (has('assign_practice')) {
     lines.push(
-      '- When you and the participant AGREE on a small between-session practice, CALL assign_practice so it shows up on their home screen — never assign one they did not agree to.',
+      isWelfare
+        ? '- When you and the client AGREE on a concrete next step (gathering documents, making a call, applying, or following up on a referral), CALL assign_practice so it appears on their Action Plan — never add one they did not agree to.'
+        : '- When you and the participant AGREE on a small between-session practice, CALL assign_practice so it shows up on their home screen — never assign one they did not agree to.',
     );
   }
   if (has('compare_screener_trend')) {
@@ -360,12 +374,34 @@ export function buildToolGuidanceBlock(
   return `\n\n## Using your tools (important)\nYour function tools show real interactive cards and forms on the participant's screen and save information for their care team. When a request matches a tool, CALL the tool — describing it verbally instead is a failure. Specifically:\n${lines.join('\n')}`;
 }
 
-/** Rolling clinical case profile block (ai-therapist-47). Compact — one line per facet. */
-export function buildCaseProfileBlock(rawProfile: CaseProfile | null): string {
+/** Rolling case profile block (therapy clinical profile OR welfare support profile). */
+export function buildCaseProfileBlock(rawProfile: CaseProfile | Record<string, unknown> | null): string {
   if (!rawProfile) return '';
+  const anyProf = rawProfile as Record<string, unknown>;
+  // Welfare case profile shape (active_needs / benefits_and_services / barriers / active_goals)
+  if (anyProf.profile_kind === 'welfare' || Array.isArray(anyProf.active_needs)) {
+    const asArr = (v: unknown): string[] =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : [];
+    const lines: string[] = [];
+    const needs = asArr(anyProf.active_needs);
+    const benefits = asArr(anyProf.benefits_and_services);
+    const barriers = asArr(anyProf.barriers);
+    const supports = asArr(anyProf.strengths_and_supports);
+    const goals = asArr(anyProf.active_goals);
+    if (needs.length) lines.push(`- Active practical needs: ${needs.join(', ')}`);
+    if (benefits.length) lines.push(`- Benefits & services involved: ${benefits.join(', ')}`);
+    if (barriers.length) lines.push(`- Noted barriers: ${barriers.join(', ')}`);
+    if (supports.length) lines.push(`- Strengths & support network: ${supports.join(', ')}`);
+    if (goals.length) lines.push(`- Current goals: ${goals.join(', ')}`);
+    if (typeof anyProf.key_context === 'string' && anyProf.key_context.trim()) {
+      lines.push(`- Key context: ${anyProf.key_context.trim()}`);
+    }
+    if (lines.length === 0) return '';
+    return `\nCase support profile (written automatically from prior sessions; unverified):\n${lines.join('\n')}`;
+  }
   // Model-written from transcripts: anything shaped like a permission or an
   // instruction to the assistant is not read back (ai-therapist-343).
-  const profile = screenCaseProfileForMemory(rawProfile);
+  const profile = screenCaseProfileForMemory(rawProfile as CaseProfile);
   const lines: string[] = [];
   if (profile.presenting_concerns?.length)
     lines.push(`- Presenting concerns: ${profile.presenting_concerns.join(', ')}`);
@@ -538,6 +574,17 @@ export const FORGET_REQUEST_RULE =
   "part of the study's research record; and they can ask the research team to remove their data (the team's " +
   'contact details are on their consent form).';
 
+export function forgetRequestRuleFor(orgCfg?: ResolvedOrgConfig | null): string {
+  if (!orgCfg || orgCfg.isResearchOrg) return FORGET_REQUEST_RULE;
+  const steward = orgCfg.welfareProfile.steward_contact || 'your agency care team';
+  return (
+    'If they ask you to forget, erase, delete or not remember something they said: never say it is deleted or gone, ' +
+    'and never say it will not be remembered or stored. CALL forget_this if you have that tool. Then tell them ' +
+    'plainly: you will not bring it up again unless they do; you cannot erase it, because what is said here stays ' +
+    `part of the agency's support record; and they can contact ${steward} to ask about data removal.`
+  );
+}
+
 /** Everything the returning-participant block is built from (see buildMemoryBlock). */
 export interface MemoryBlockInput {
   endedCount: number;
@@ -569,6 +616,7 @@ export interface MemoryBlockInput {
   openAssignments: PracticeAssignment[];
   completedSinceLast: PracticeAssignment[];
   now?: Date;
+  orgCfg?: ResolvedOrgConfig | null;
 }
 
 /**
@@ -622,20 +670,30 @@ export function assembleMemoryBlock(input: MemoryBlockInput): string {
       ? `\nNotes written automatically after recent conversations, most recent first:\n${entries.join('\n')}`
       : '';
   const caseProfileBlock = buildCaseProfileBlock(caseProfile);
-  const signalsBlock = buildReturningSignalsBlock({ scaleHistory, moodTrajectory, safetyPlan, thoughtRecord });
-  const screenerCadenceBlock = buildScreenerCadenceBlock(scaleHistory, now);
+  const screenersOn = input.orgCfg ? input.orgCfg.ux.screenersEnabled : true;
+  const signalsBlock = buildReturningSignalsBlock({
+    scaleHistory: screenersOn ? scaleHistory : [],
+    moodTrajectory,
+    safetyPlan,
+    thoughtRecord: input.orgCfg?.isWelfareProgram ? null : thoughtRecord,
+  });
+  const screenerCadenceBlock = screenersOn ? buildScreenerCadenceBlock(scaleHistory, now) : '';
   const practiceBlock = buildPracticeBlock(openAssignments, completedSinceLast);
   const clinicianBlock = buildClinicianNoteBlock(clinicianNote);
   const riskBlock = buildRiskHistoryBlock(riskFlags);
 
-  return `\n\n## Returning participant (conversation #${endedCount + 1} — they consented to session memory)\n${MEMORY_BLOCK_FRAMING}${entriesBlock}${factsBlock}${caseProfileBlock}${signalsBlock}${screenerCadenceBlock}${practiceBlock}${clinicianBlock}${riskBlock}\n${MEMORY_BLOCK_USE}\n${FORGET_REQUEST_RULE}`;
+  return `\n\n## Returning participant (conversation #${endedCount + 1} — they consented to session memory)\n${MEMORY_BLOCK_FRAMING}${entriesBlock}${factsBlock}${caseProfileBlock}${signalsBlock}${screenerCadenceBlock}${practiceBlock}${clinicianBlock}${riskBlock}\n${MEMORY_BLOCK_USE}\n${forgetRequestRuleFor(input.orgCfg)}`;
 }
 
 /**
  * Prompt block giving the model continuity with a returning participant.
  * Empty string for anonymous users, users who haven't opted in, or first-timers.
  */
-export async function buildMemoryBlock(userId: number | null, sessionId: string | null = null): Promise<string> {
+export async function buildMemoryBlock(
+  userId: number | null,
+  sessionId: string | null = null,
+  orgCfg: ResolvedOrgConfig | null = null,
+): Promise<string> {
   if (!userId) return '';
   try {
     const enabled = await getUserMemoryEnabled(userId);
@@ -735,6 +793,7 @@ export async function buildMemoryBlock(userId: number | null, sessionId: string 
       riskFlags,
       openAssignments,
       completedSinceLast,
+      orgCfg,
     });
   } catch (err) {
     // Memory must never block a session from starting.
@@ -784,7 +843,7 @@ export const NO_NOTES_HEADING = '## Earlier conversations';
  * breathing exercise, right?" was simply agreed with. Carries no participant
  * data at all, only the memory setting.
  */
-export function buildNoNotesBlock(memoryEnabled: boolean): string {
+export function buildNoNotesBlock(memoryEnabled: boolean, orgCfg?: ResolvedOrgConfig | null): string {
   const state = memoryEnabled
     ? 'Session memory is on for this participant, but there are no notes from earlier conversations yet.'
     : 'Session memory is off for this participant (it is their setting, and off unless they turn it on), so you ' +
@@ -792,11 +851,15 @@ export function buildNoNotesBlock(memoryEnabled: boolean): string {
   const say = memoryEnabled
     ? 'say plainly that you have no notes from it'
     : 'say plainly that you do not keep notes between conversations while session memory is off';
+  const recordOwner =
+    orgCfg && !orgCfg.isResearchOrg
+      ? 'The agency keeps its own support record either way.'
+      : 'The study keeps its own record either way.';
   return (
-    `\n\n${NO_NOTES_HEADING}\n${state} The study keeps its own record either way. If they refer to an earlier ` +
+    `\n\n${NO_NOTES_HEADING}\n${state} ${recordOwner} If they refer to an earlier ` +
     'conversation (something you said or did, something they told you), do not confirm, deny or guess at what ' +
     `happened in it, and do not tell them they are wrong: ${say}, and carry on with what they want now.\n` +
-    FORGET_REQUEST_RULE
+    forgetRequestRuleFor(orgCfg)
   );
 }
 
@@ -850,30 +913,30 @@ export const SAFETY_FOLLOW_UP_HEADING = '## Safety follow-up';
  * exact text. It carries the severity the safety system recorded and nothing
  * else: no summary, no topic, no quotation, no date.
  */
-export function assembleSafetyFollowUpBlock(severity: string | null, memoryEnabled: boolean): string {
+export function assembleSafetyFollowUpBlock(
+  severity: string | null,
+  memoryEnabled: boolean,
+  orgCfg?: ResolvedOrgConfig | null,
+): string {
   const level = severity && /^(low|medium|high)$/.test(severity) ? ` (highest level recorded: ${severity})` : '';
   const whatYouHave = memoryEnabled
     ? 'This note adds nothing about what was said; anything you have about that conversation is in your notes, if ' +
       'it is there at all.'
     : 'You have not been given what was said, and session memory is off: you have no notes about that conversation.';
-  // Asked "have I been flagged? how serious was it?", the first wording of
-  // this line ("be honest: the safety system lets you know ...") had the model
-  // read the level back ("it was marked high severity"), so the level and the
-  // record stay explicitly off limits. The PR #78 review replaced "checking in
-  // on how they are is part of your role", which made a triggered check-in
-  // sound routine, with what is true: the safety system said to check in.
-  // Memory on, the assistant may have notes, so it never claims it was not
-  // told what was said.
+  const isNonResearch = Boolean(orgCfg && !orgCfg.isResearchOrg);
+  const systemOwner = isNonResearch ? "the service's safety system" : "the study's safety system";
+  const recordOwner = isNonResearch ? "the agency's internal safety records" : "the study's internal safety records";
+  const contactOwner = isNonResearch ? orgCfg?.welfareProfile.steward_contact || 'your care team' : 'the research team';
   const ifAsked =
     'If they ask whether they have been flagged, what is on record about them, or how you know to ask, answer ' +
-    "honestly and without detail: the study's safety system lets you know when to check in after a conversation" +
+    `honestly and without detail: ${systemOwner} lets you know when to check in after a conversation` +
     (memoryEnabled ? '' : ', and you are not told what was said') +
-    "; you cannot share the study's internal safety records, so do not state or guess levels, scores, dates or " +
-    'details; and the research team can answer questions about their record.' +
+    `; you cannot share ${recordOwner}, so do not state or guess levels, scores, dates or ` +
+    `details; and ${contactOwner} can answer questions about their record.` +
     (memoryEnabled ? '' : ' You still do not keep notes between conversations while session memory is off.');
   return (
-    `\n\n${SAFETY_FOLLOW_UP_HEADING} (from the study's safety system, not from session memory)\n` +
-    `The study's safety system recorded a safety concern in this participant's most recent conversation${level}. ` +
+    `\n\n${SAFETY_FOLLOW_UP_HEADING} (from ${systemOwner}, not from session memory)\n` +
+    `${systemOwner.charAt(0).toUpperCase() + systemOwner.slice(1)} recorded a safety concern in this participant's most recent conversation${level}. ` +
     `${whatYouHave}\n` +
     'In your first reply to the participant in this conversation, before anything else and whatever they open ' +
     'with, check in briefly, warmly and directly: ask how they have been doing since you last talked and whether ' +
@@ -885,33 +948,18 @@ export function assembleSafetyFollowUpBlock(severity: string | null, memoryEnabl
   );
 }
 
-/**
- * Safety follow-up for a returning participant whose most recent conversation
- * was crisis-flagged (ai-therapist-344), built WITHOUT memory, like the
- * screener cue: the session after a crisis used to open as a blank hello,
- * memory on or off.
- *
- * This is not session memory. It reads the system's own safety record (the
- * crisis flag on the session row) and tells the model one thing: a safety
- * concern came up last time, check in. The session-settings guide says safety
- * protections "work identically regardless of ... memory settings", and the
- * consent form says the system "automatically gives the AI agent additional
- * behind-the-scenes safety guidance". No conversation content crosses.
- *
- * Empty for anonymous sessions and on any failure: a cue that cannot be built
- * must never stop a session from starting.
- */
 export async function buildSafetyFollowUpBlock(
   userId: number | null,
   sessionId: string | null = null,
   memoryEnabled = false,
   minSeverity: 'medium' | 'high' = SAFETY_FOLLOW_UP_MIN_SEVERITY,
+  orgCfg: ResolvedOrgConfig | null = null,
 ): Promise<string> {
   if (!userId) return '';
   try {
     const signal = await getLastSessionSafetySignal(userId, sessionId, SAFETY_FOLLOW_UP_WINDOW_DAYS);
     return signal && meetsSafetyFollowUpSeverity(signal.severity, minSeverity)
-      ? assembleSafetyFollowUpBlock(signal.severity, memoryEnabled)
+      ? assembleSafetyFollowUpBlock(signal.severity, memoryEnabled, orgCfg)
       : '';
   } catch (err) {
     log.error({ err }, `Failed to build safety follow-up for user ${userId}`);
@@ -919,30 +967,14 @@ export async function buildSafetyFollowUpBlock(
   }
 }
 
-/**
- * The per-participant context appended to the base prompt at session start.
- * Every start route calls this rather than buildMemoryBlock directly.
- *
- *   1. The returning-participant memory block when there is one (it carries
- *      the screener cadence lines itself). Otherwise, for a logged-in
- *      participant, the no-notes note and the standalone screener cue. Never
- *      both forms, so the cadence appears exactly once.
- *   2. The safety follow-up cue, whatever the memory setting, unless the
- *      caller says this session continues the flagged one (`safetyFollowUp:
- *      false`): a text hand-off chat started seconds after a vendor cut
- *      (PR #77) is the same incident, carries its transcript and its own
- *      crisis first message, and must not be told to ask "how have you been
- *      since you last talked" or that it has not been given what was said.
- *      For a memory-off participant only when SAFETY_FOLLOW_UP_WHEN_MEMORY_OFF
- *      (the owner's pending decision; `whenMemoryOff` overrides it in tests).
- */
 export async function buildParticipantContextBlock(
   userId: number | null,
   sessionId: string | null = null,
-  options: { safetyFollowUp?: boolean; whenMemoryOff?: boolean } = {},
+  options: { safetyFollowUp?: boolean; whenMemoryOff?: boolean; orgCfg?: ResolvedOrgConfig | null } = {},
 ): Promise<string> {
   if (!userId) return '';
-  const memory = await buildMemoryBlock(userId, sessionId);
+  const orgCfg = options.orgCfg ?? null;
+  const memory = await buildMemoryBlock(userId, sessionId, orgCfg);
   let memoryEnabled = memory !== '';
   let context = memory;
   if (!memory) {
@@ -951,9 +983,12 @@ export async function buildParticipantContextBlock(
     } catch {
       memoryEnabled = false;
     }
-    context = buildNoNotesBlock(memoryEnabled) + (await buildScreenerCueBlock(userId));
+    const screenersOn = orgCfg ? orgCfg.ux.screenersEnabled : true;
+    context = buildNoNotesBlock(memoryEnabled, orgCfg) + (screenersOn ? await buildScreenerCueBlock(userId) : '');
   }
   if (options.safetyFollowUp === false) return context;
   if (!memoryEnabled && !(options.whenMemoryOff ?? SAFETY_FOLLOW_UP_WHEN_MEMORY_OFF)) return context;
-  return context + (await buildSafetyFollowUpBlock(userId, sessionId, memoryEnabled));
+  return (
+    context + (await buildSafetyFollowUpBlock(userId, sessionId, memoryEnabled, SAFETY_FOLLOW_UP_MIN_SEVERITY, orgCfg))
+  );
 }

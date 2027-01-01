@@ -45,6 +45,7 @@ export default function SandboxInvites() {
 
   const [count, setCount] = useState('10');
   const [role, setRole] = useState<'therapist' | 'caseworker'>('therapist');
+  const [seedProfile, setSeedProfile] = useState<'standard' | 'welfare'>('standard');
   const [label, setLabel] = useState('');
   const [minting, setMinting] = useState(false);
   const [minted, setMinted] = useState<MintResult | null>(null);
@@ -80,6 +81,7 @@ export default function SandboxInvites() {
       const data = await postJson<MintResult>('/admin/api/sandbox/invites', {
         count: n,
         role,
+        seedProfile,
         ...(label.trim() ? { label: label.trim() } : {}),
       });
       setMinted(data);
@@ -155,6 +157,24 @@ export default function SandboxInvites() {
               onChange={(e) => setCount(e.target.value)}
               className="w-24 px-3 py-2 border border-gray-300 rounded-md text-sm"
             />
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1" htmlFor="sbx-profile">
+              Program type
+            </label>
+            <select
+              id="sbx-profile"
+              value={seedProfile}
+              onChange={(e) => {
+                const next = e.target.value as 'standard' | 'welfare';
+                setSeedProfile(next);
+                if (next === 'welfare') setRole('caseworker');
+              }}
+              className="px-3 py-2 border border-gray-300 rounded-md text-sm"
+            >
+              <option value="standard">Therapy / Clinical</option>
+              <option value="welfare">Welfare / Human Services</option>
+            </select>
           </div>
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-1" htmlFor="sbx-role">
@@ -245,6 +265,7 @@ export default function SandboxInvites() {
               <thead>
                 <tr className="text-left text-xs text-gray-500 uppercase border-b border-gray-200">
                   <th className="py-2 pr-4">Label</th>
+                  <th className="py-2 pr-4">Program</th>
                   <th className="py-2 pr-4">Role</th>
                   <th className="py-2 pr-4">Created</th>
                   <th className="py-2 pr-4">Expires</th>
@@ -256,6 +277,15 @@ export default function SandboxInvites() {
                   <tr key={b.batch_id} className="border-b border-gray-100 last:border-0">
                     <td className="py-2 pr-4 text-gray-900">
                       {b.label ?? <span className="text-gray-400">(no label)</span>}
+                    </td>
+                    <td className="py-2 pr-4">
+                      <span
+                        className={`inline-block text-xs px-2 py-0.5 rounded-full font-medium ${
+                          b.seed_profile === 'welfare' ? 'bg-emerald-100 text-emerald-800' : 'bg-blue-100 text-blue-800'
+                        }`}
+                      >
+                        {b.seed_profile === 'welfare' ? 'Welfare' : 'Therapy'}
+                      </span>
                     </td>
                     <td className="py-2 pr-4 capitalize">{b.invite_role}</td>
                     <td className="py-2 pr-4 text-gray-500">{new Date(b.created_at).toLocaleDateString()}</td>

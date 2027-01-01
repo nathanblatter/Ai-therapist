@@ -277,6 +277,21 @@ export async function getOrgTherapistIds(orgId: number): Promise<number[]> {
   return result.rows.map((row) => row.userid);
 }
 
+/** All care-team (therapist + caseworker) account ids in an organization.
+ *  Backs emergency escalation fan-out in caseworker-led / welfare orgs where
+ *  there may be no therapist accounts. */
+export async function getOrgCareTeamIds(
+  orgId: number,
+): Promise<Array<{ userid: number; role: 'therapist' | 'caseworker' }>> {
+  const result = await pool.query<{ userid: number; role: 'therapist' | 'caseworker' }>(
+    `SELECT userid, role FROM users
+     WHERE role IN ('therapist', 'caseworker') AND organization_id = $1
+     ORDER BY userid`,
+    [orgId],
+  );
+  return result.rows.map((row) => ({ userid: Number(row.userid), role: row.role }));
+}
+
 /** Researcher account ids in ONE organization, sandbox accounts excluded.
  *  Backs the participant_withdrawal fan-out and the screener_trend fan-out
  *  for a participant with no care team: org-scoped, because a work item

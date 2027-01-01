@@ -29,9 +29,27 @@ export const SESSION_NAME_SYSTEM_PROMPT = `You are a helpful assistant that summ
 
           Return ONLY the title, nothing else.`;
 
+export const WELFARE_SESSION_NAME_SYSTEM_PROMPT = `You are a helpful assistant that summarizes human-services case-support check-ins.
+          Generate a brief, respectful title (3-5 words) capturing the main practical topic or resource need discussed.
+          Focus on themes, never names, addresses, or identifying details.
+
+          Examples:
+          - "Housing assistance and referrals"
+          - "SNAP renewal checklist"
+          - "Employment and transit planning"
+          - "Utility shutoff support options"
+          - "Senior care coordination"
+
+          Return ONLY the title, nothing else.`;
+
 /** User message for session naming (transcript already truncated). */
-export function buildSessionNameUserMessage(truncatedText: string): string {
-  return `Summarize this therapy session in 3-5 words:\n\n${truncatedText}`;
+export function buildSessionNameUserMessage(
+  truncatedText: string,
+  programType: 'therapy' | 'welfare' = 'therapy',
+): string {
+  return programType === 'welfare'
+    ? `Summarize this support check-in in 3-5 words:\n\n${truncatedText}`
+    : `Summarize this therapy session in 3-5 words:\n\n${truncatedText}`;
 }
 
 /**
@@ -117,17 +135,30 @@ export async function generateSessionName(sessionId: string): Promise<string | n
       return null;
     }
 
+    let programType: 'therapy' | 'welfare' = 'therapy';
+    try {
+      const { getSession } = await import('../db/index.js');
+      const s = await getSession(sessionId);
+      if (s?.user_id) {
+        const { getOrgConfigForUser } = await import('../utils/orgConfig.js');
+        const orgCfg = await getOrgConfigForUser(s.user_id);
+        if (orgCfg?.isWelfareProgram) programType = 'welfare';
+      }
+    } catch {
+      /* default to therapy naming */
+    }
+
     // Generate session name using OpenAI
     const response = await openai.chat.completions.create({
       model: SESSION_NAME_MODEL,
       messages: [
         {
           role: 'system',
-          content: SESSION_NAME_SYSTEM_PROMPT,
+          content: programType === 'welfare' ? WELFARE_SESSION_NAME_SYSTEM_PROMPT : SESSION_NAME_SYSTEM_PROMPT,
         },
         {
           role: 'user',
-          content: buildSessionNameUserMessage(truncatedText),
+          content: buildSessionNameUserMessage(truncatedText, programType),
         },
       ],
       max_tokens: 20,

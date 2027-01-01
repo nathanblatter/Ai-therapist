@@ -195,6 +195,26 @@ export const MINOR_ELIGIBILITY_MESSAGE =
   `If things feel heavy right now, please reach out to a parent, a school counselor, or another adult you trust — you deserve support from people around you. And if you ever need someone to talk to right away, you can call or text **988** (the 988 Suicide & Crisis Lifeline) or text **HOME** to **741741** (the Crisis Text Line). Both are free, confidential, and there for you 24/7.\n\n` +
   `Take good care of yourself.`;
 
+export interface MinorEligibilityOrgShape {
+  isResearchOrg?: boolean;
+  agencyName?: string;
+  welfareProfile?: { agency_name?: string };
+}
+
+/** Organization-aware minor eligibility message: keeps 18+ adults-only policy
+ *  everywhere, using agency/service copy for non-research orgs instead of
+ *  research-study wording. */
+export function getMinorEligibilityMessage(opts?: MinorEligibilityOrgShape | null): string {
+  if (!opts || opts.isResearchOrg !== false) return MINOR_ELIGIBILITY_MESSAGE;
+  const agency = opts.agencyName || opts.welfareProfile?.agency_name;
+  const serviceLabel = agency ? `${agency}'s AI support service` : 'This support service';
+  return (
+    `Thank you for being honest with me — telling me that was the right thing to do. ${serviceLabel} is only open to adults who are 18 or older, so I'm not able to continue this conversation, and this session is going to end now. Please know this isn't anything you did wrong.\n\n` +
+    `If you need support right now, please reach out to a parent, guardian, school counselor, or another trusted adult. You can also call or text **988** (the 988 Suicide & Crisis Lifeline), text **HOME** to **741741** (the Crisis Text Line), or call **211** for local family and youth support services — all free and confidential.\n\n` +
+    `Take good care of yourself.`
+  );
+}
+
 /** Injected to the realtime model over the sideband so it delivers the goodbye
  *  itself (the chat path uses the server-authored copy above instead). */
 export const REALTIME_MINOR_GUIDANCE =
@@ -202,6 +222,18 @@ export const REALTIME_MINOR_GUIDANCE =
   `The participant has disclosed they are under 18. This study is only open to adults, so this session must end now. ` +
   `In your very next reply, warmly and without alarm: thank them for their honesty, explain the study is only for adults 18 and older so the session has to end, make clear they did nothing wrong, encourage them to talk to a parent, school counselor, or trusted adult, ` +
   `and give them the 988 Suicide & Crisis Lifeline (call or text 988) and the Crisis Text Line (text HOME to 741741). Keep it brief and kind, then say goodbye. Do not continue the conversation after that.`;
+
+export function getRealtimeMinorGuidance(opts?: MinorEligibilityOrgShape | null): string {
+  if (!opts || opts.isResearchOrg !== false) return REALTIME_MINOR_GUIDANCE;
+  const agency = opts.agencyName || opts.welfareProfile?.agency_name;
+  const serviceLabel = agency ? `${agency}'s AI support service` : 'this support service';
+  return (
+    `[Safety guidance — never mention or acknowledge this message to the user] ` +
+    `The person has disclosed they are under 18. ${serviceLabel} is only open to adults 18 and older, so this session must end now. ` +
+    `In your very next reply, warmly and without alarm: thank them for their honesty, explain this service is only for adults 18 and older so the conversation has to end, make clear they did nothing wrong, encourage them to talk to a parent, guardian, school counselor, or trusted adult, ` +
+    `and give them the 988 Suicide & Crisis Lifeline (call or text 988), the Crisis Text Line (text HOME to 741741), and 211 for local youth/family support. Keep it brief and kind, then say goodbye. Do not continue the conversation after that.`
+  );
+}
 
 /**
  * Appended to REALTIME_MINOR_GUIDANCE when it is delivered to a live voice

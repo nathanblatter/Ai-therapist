@@ -13,6 +13,8 @@ import { formatDate } from '../../shared/format';
 import {
   PRACTICE_FREQUENCIES,
   PRACTICE_KINDS,
+  THERAPY_PRACTICE_KINDS,
+  WELFARE_PRACTICE_KINDS,
   PRACTICE_TITLE_MAX,
   PRACTICE_DESCRIPTION_MAX,
   PRACTICE_CANCEL_REASON_MAX,
@@ -51,17 +53,20 @@ function AssignmentForm({
   initial,
   busy,
   submitLabel,
+  isWelfare = false,
   onSubmit,
   onCancel,
 }: {
   initial: Draft;
   busy: boolean;
   submitLabel: string;
+  isWelfare?: boolean;
   onSubmit: (draft: Draft) => void;
   onCancel: () => void;
 }) {
   const [draft, setDraft] = useState<Draft>(initial);
   const valid = draft.title.trim().length > 0 && draft.description.trim().length > 0;
+  const kindOptions = isWelfare ? WELFARE_PRACTICE_KINDS : THERAPY_PRACTICE_KINDS;
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (valid) onSubmit(draft);
@@ -73,7 +78,11 @@ function AssignmentForm({
         value={draft.title}
         onChange={(e) => setDraft({ ...draft, title: e.target.value })}
         maxLength={PRACTICE_TITLE_MAX}
-        placeholder="Title (e.g. Two-minute breathing before bed)"
+        placeholder={
+          isWelfare
+            ? 'Action step (e.g. Gather pay stubs for SNAP renewal)'
+            : 'Title (e.g. Two-minute breathing before bed)'
+        }
         aria-label="Assignment title"
         className={inputClass}
       />
@@ -93,9 +102,9 @@ function AssignmentForm({
           aria-label="Kind"
           className="text-sm border border-gray-200 rounded-lg px-2 py-1.5 text-gray-800"
         >
-          {PRACTICE_KINDS.map((k) => (
+          {kindOptions.map((k) => (
             <option key={k} value={k}>
-              {k}
+              {k.replace(/_/g, ' ')}
             </option>
           ))}
         </select>
@@ -124,7 +133,14 @@ function AssignmentForm({
   );
 }
 
-export default function HomeworkPanel({ clientId }: { clientId: number }) {
+export default function HomeworkPanel({
+  clientId,
+  programType = 'therapy',
+}: {
+  clientId: number;
+  programType?: 'therapy' | 'welfare';
+}) {
+  const isWelfare = programType === 'welfare';
   const base = `/admin/api/clients/${clientId}/assignments`;
   const list = useAdminFetch<{ assignments: Row[] }>(base);
   const [mode, setMode] = useState<
@@ -164,8 +180,9 @@ export default function HomeworkPanel({ clientId }: { clientId: number }) {
     <Panel>
       <div className="flex items-center justify-between gap-3 mb-3">
         <p className="text-sm text-gray-600">
-          Between-session practice, whether agreed in an AI conversation or set here. The participant sees open items on
-          their home page and marks them done.
+          {isWelfare
+            ? 'Action plan items, referrals, and document prep steps agreed in an AI conversation or added here. The client sees open steps on their home page and can mark them done.'
+            : 'Between-session practice, whether agreed in an AI conversation or set here. The participant sees open items on their home page and marks them done.'}
         </p>
         {mode.kind === 'idle' && (
           <button
@@ -173,7 +190,7 @@ export default function HomeworkPanel({ clientId }: { clientId: number }) {
             onClick={() => setMode({ kind: 'create' })}
             className={`${primaryBtn} flex items-center gap-1 flex-shrink-0`}
           >
-            <Plus size={14} /> New
+            <Plus size={14} /> {isWelfare ? 'New step' : 'New'}
           </button>
         )}
       </div>
@@ -181,9 +198,10 @@ export default function HomeworkPanel({ clientId }: { clientId: number }) {
       {mode.kind === 'create' && (
         <div className="mb-4 p-3 rounded-lg bg-gray-50">
           <AssignmentForm
-            initial={EMPTY_DRAFT}
+            initial={isWelfare ? { ...EMPTY_DRAFT, kind: 'action_step' } : EMPTY_DRAFT}
             busy={busy}
-            submitLabel="Assign"
+            submitLabel={isWelfare ? 'Add step' : 'Assign'}
+            isWelfare={isWelfare}
             onSubmit={(d) => void call(base, 'POST', toBody(d))}
             onCancel={() => {
               setMode({ kind: 'idle' });
@@ -196,11 +214,15 @@ export default function HomeworkPanel({ clientId }: { clientId: number }) {
       {error && <p className="text-xs text-red-600 mb-2">{error}</p>}
 
       {list.loading ? (
-        <p className="text-sm text-gray-400">Loading homework…</p>
+        <p className="text-sm text-gray-400">{isWelfare ? 'Loading action plan…' : 'Loading homework…'}</p>
       ) : list.error ? (
-        <p className="text-sm text-gray-500">Could not load this participant&rsquo;s homework.</p>
+        <p className="text-sm text-gray-500">
+          {isWelfare ? 'Could not load this client’s action plan.' : 'Could not load this participant’s homework.'}
+        </p>
       ) : rows.length === 0 ? (
-        <p className="text-sm text-gray-500">No practice has been assigned yet.</p>
+        <p className="text-sm text-gray-500">
+          {isWelfare ? 'No action steps have been added yet.' : 'No practice has been assigned yet.'}
+        </p>
       ) : (
         <ul className="divide-y divide-gray-100">
           {rows.map((a) => (
@@ -215,6 +237,7 @@ export default function HomeworkPanel({ clientId }: { clientId: number }) {
                   }}
                   busy={busy}
                   submitLabel="Save"
+                  isWelfare={isWelfare}
                   onSubmit={(d) => void call(`${base}/${a.id}`, 'PATCH', toBody(d))}
                   onCancel={() => {
                     setMode({ kind: 'idle' });
@@ -230,14 +253,14 @@ export default function HomeworkPanel({ clientId }: { clientId: number }) {
                         {a.status}
                       </span>
                       <span className="text-xs text-gray-400">
-                        {a.kind}
+                        {a.kind.replace(/_/g, ' ')}
                         {a.suggested_frequency ? ` · ${a.suggested_frequency}` : ''}
                       </span>
                     </div>
                     <p className="text-sm text-gray-600">{a.description}</p>
                     <p className="text-xs text-gray-400 mt-0.5">
                       {a.source === 'therapist'
-                        ? `Assigned by ${a.authored_by_username ?? 'clinician'}`
+                        ? `Assigned by ${a.authored_by_username ?? (isWelfare ? 'caseworker' : 'clinician')}`
                         : 'Agreed in an AI conversation'}{' '}
                       {formatDate(a.assigned_at)}
                       {a.reissued_from !== null && <> · re-issue of #{a.reissued_from}</>}
@@ -253,7 +276,9 @@ export default function HomeworkPanel({ clientId }: { clientId: number }) {
                     {a.completion_note && (
                       <p className="text-xs text-gray-600 mt-1 flex items-start gap-1">
                         <Check size={12} className="text-green-600 mt-0.5 flex-shrink-0" />
-                        <span>Participant note: {a.completion_note}</span>
+                        <span>
+                          {isWelfare ? 'Client note' : 'Participant note'}: {a.completion_note}
+                        </span>
                       </p>
                     )}
                     {a.cancel_reason && <p className="text-xs text-gray-500 mt-1">Cancel reason: {a.cancel_reason}</p>}

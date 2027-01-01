@@ -6,6 +6,8 @@ import { getStartOfTodaySLC } from './timezoneHelpers.js';
 import { createLogger } from './logger.js';
 import { refreshSafetySwitches } from './safetySwitches.js';
 import { crisisTextLinePhrase } from '../../shared/openingPrompt.js';
+import { getOrgConfig } from './orgConfig.js';
+import { buildWelfareSystemPrompt } from './welfarePrompt.js';
 import type {
   CrisisContact,
   SessionLimits,
@@ -751,7 +753,10 @@ export interface ConfiguredPrompt {
   modality: string | null;
 }
 
-export async function resolveConfiguredPrompt(sessionType = 'realtime'): Promise<ConfiguredPrompt> {
+export async function resolveConfiguredPrompt(
+  sessionType = 'realtime',
+  orgId?: number | null,
+): Promise<ConfiguredPrompt> {
   const config = await getSystemConfig();
   const crisisContact = (config.crisis_contact as CrisisContact | undefined) || {
     hotline: '988 Suicide & Crisis Lifeline',
@@ -761,6 +766,35 @@ export async function resolveConfiguredPrompt(sessionType = 'realtime'): Promise
 
   // Build the crisis text for interpolation
   const crisisText = buildCrisisText(crisisContact);
+
+  // Per-org program path: welfare orgs use their org prompt override or the
+  // dynamically generated welfare system prompt (incorporating configured
+  // welfare domains, agency name, region, and local resources) without therapy
+  // modality appendices.
+  if (typeof orgId === 'number') {
+    const orgCfg = await getOrgConfig(orgId);
+    if (orgCfg?.isWelfareProgram) {
+      const override = sessionType === 'chat' ? orgCfg.promptOverrides.chat : orgCfg.promptOverrides.realtime;
+      const rawPrompt = override || buildWelfareSystemPrompt(orgCfg, crisisText);
+      return {
+        text: rawPrompt.replace(/\{\{crisis_text\}\}/g, crisisText),
+        source: override ? 'system_config' : 'code_default',
+        lastModified: null,
+        modality: null,
+      };
+    }
+    if (orgCfg) {
+      const override = sessionType === 'chat' ? orgCfg.promptOverrides.chat : orgCfg.promptOverrides.realtime;
+      if (override) {
+        return {
+          text: override.replace(/\{\{crisis_text\}\}/g, crisisText),
+          source: 'system_config',
+          lastModified: null,
+          modality: null,
+        };
+      }
+    }
+  }
 
   // Get the prompt from database config, or use default fallback
   let basePrompt = DEFAULT_SYSTEM_PROMPT;
@@ -791,9 +825,10 @@ export async function getSystemPrompt(
   language = 'en',
   sessionType = 'realtime',
   proactiveOffering?: boolean,
+  orgId?: number | null,
 ): Promise<string> {
   const config = await getSystemConfig();
-  const configured = await resolveConfiguredPrompt(sessionType);
+  const configured = await resolveConfiguredPrompt(sessionType, orgId);
 
   // Get language-specific addition from database config
   const languagesConfig = (config.languages as LanguagesConfig | undefined) || {
@@ -804,6 +839,15 @@ export async function getSystemPrompt(
     ? languagesConfig.languages.find((l: LanguageOption) => l.value === language)
     : null;
   const languageAddition = languageObj?.systemPromptAddition || '';
+
+  // Non-therapy welfare programs do not append the IRB proactive/reactive
+  // therapy exercise research condition.
+  if (typeof orgId === 'number') {
+    const orgCfg = await getOrgConfig(orgId);
+    if (orgCfg?.isWelfareProgram) {
+      return configured.text + languageAddition;
+    }
+  }
 
   // Proactive-vs-reactive exercise-offering appendix (ai-therapist-74). If the
   // caller didn't resolve+pass a per-session value, resolve it here so preview

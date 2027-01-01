@@ -151,7 +151,7 @@ export default function EscalationComposer({
             >
               <option value="routine">Routine — review when you can</option>
               <option value="urgent">Urgent — needs attention today</option>
-              <option value="emergency">Emergency — immediate clinical attention</option>
+              <option value="emergency">Emergency — immediate safety / clinical attention</option>
             </select>
           </div>
 
@@ -165,7 +165,7 @@ export default function EscalationComposer({
               onChange={(e) => setReason(e.target.value)}
               rows={4}
               maxLength={2000}
-              placeholder="What changed, what you observed, and what you need from the therapist..."
+              placeholder="What changed, what you observed, and what follow-up is needed..."
               className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-royal text-sm"
             />
           </div>

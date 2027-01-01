@@ -505,7 +505,13 @@ export async function sendMessage(
   let tools: Array<Record<string, unknown>> = [];
   try {
     const { toolRegistry } = await import('./toolRegistry.service.js');
-    tools = toResponsesTools(await toolRegistry.getEnabledToolDefinitions({ channel: 'chat' }));
+    const { peekCachedOrgIdForSession } = await import('../utils/orgConfig.js');
+    const sessionOrgId = sessionId ? peekCachedOrgIdForSession(sessionId) : null;
+    tools = toResponsesTools(
+      await toolRegistry.getEnabledToolDefinitions(
+        sessionOrgId !== null ? { channel: 'chat', orgId: sessionOrgId } : { channel: 'chat' },
+      ),
+    );
   } catch (err) {
     console.error('[ChatTherapy] Failed to load chat tools (replying without tools):', err);
   }

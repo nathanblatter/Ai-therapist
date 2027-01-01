@@ -14,6 +14,7 @@
 import { sha256Hex } from './crypto.js';
 import { getActiveConsentDocument, type ConsentAudience } from '../db/consent.queries.js';
 import { getSystemConfigByKey } from '../db/config.queries.js';
+import { getOrgConfig } from './orgConfig.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('consent');
@@ -44,8 +45,18 @@ export interface ActiveConsent {
 }
 
 const CACHE_TTL_MS = 30_000;
-const caches = new Map<ConsentAudience, { value: ActiveConsent; at: number }>();
+const caches = new Map<string, { value: ActiveConsent; at: number }>();
 let audienceCache: { value: ConsentAudience; at: number } | null = null;
+
+const FALLBACK_WELFARE_CONSENT_VERSION = '2027-01-01.w0';
+const FALLBACK_WELFARE_CONSENT_BODY = `## Before we begin
+
+Please review and accept before starting your support session.
+
+- **What this is.** This service provides an AI support assistant to help you navigate practical needs, resources, and next steps alongside your agency care team. It is not a licensed therapist, doctor, lawyer, or government benefits decision-maker.
+- **Eligibility.** This service is for adults aged 18 and older.
+- **Your support team.** What you share may be summarized for your assigned caseworker or care team to help coordinate services.
+- **Safety monitoring and mandatory reporting.** Conversations are monitored for immediate safety concerns. If danger is detected, crisis resources (including 988) will be shown and agency support staff may be notified.`;
 
 // Re-export for existing importers; the implementation moved to utils/crypto.
 export { sha256Hex };
@@ -78,7 +89,15 @@ export async function resolveConsentAudience(): Promise<ConsentAudience> {
   }
 }
 
-function fallbackConsent(): ActiveConsent {
+function fallbackConsent(audience: ConsentAudience = 'research'): ActiveConsent {
+  if (audience === 'welfare') {
+    return {
+      version: FALLBACK_WELFARE_CONSENT_VERSION,
+      body: FALLBACK_WELFARE_CONSENT_BODY,
+      bodyHash: sha256Hex(FALLBACK_WELFARE_CONSENT_BODY),
+      audience: 'welfare',
+    };
+  }
   return {
     version: CURRENT_CONSENT_VERSION,
     body: FALLBACK_CONSENT_BODY,
@@ -88,22 +107,47 @@ function fallbackConsent(): ActiveConsent {
 }
 
 /**
- * The active consent copy (version + body + hash) for the given audience —
- * resolved from deployment_mode when omitted. Cached ~30s per audience.
- *
- * Fallback ladder (never blocks session start):
- *   clinical requested but no clinical doc -> research doc (logged warning)
- *   table empty (pre-047 boot)             -> hardcoded fallback copy
- *   DB error                               -> last cached value, else fallback
+ * Resolve consent audience for a specific organization:
+ *   - welfare program -> 'welfare'
+ *   - practice / service therapy org -> 'clinical'
+ *   - research org (or lookup miss) -> falls back to global deployment_mode
  */
-export async function getActiveConsent(audience?: ConsentAudience): Promise<ActiveConsent> {
-  const aud = audience ?? (await resolveConsentAudience());
+export async function resolveConsentAudienceForOrg(orgId: number | null | undefined): Promise<ConsentAudience> {
+  if (typeof orgId === 'number' && Number.isInteger(orgId)) {
+    const cfg = await getOrgConfig(orgId);
+    if (cfg) {
+      if (cfg.isWelfareProgram) return 'welfare';
+      if (cfg.orgKind === 'practice' || cfg.orgKind === 'service') return 'clinical';
+      if (cfg.orgKind === 'research') return resolveConsentAudience();
+    }
+  }
+  return resolveConsentAudience();
+}
+
+/**
+ * The active consent copy (version + body + hash) for the given audience and
+ * optional organizationId. When organizationId is omitted, behaves identically
+ * to the pre-165 global lookup.
+ */
+export async function getActiveConsent(
+  audience?: ConsentAudience,
+  organizationId?: number | null,
+): Promise<ActiveConsent> {
+  const aud =
+    audience ??
+    (typeof organizationId === 'number'
+      ? await resolveConsentAudienceForOrg(organizationId)
+      : await resolveConsentAudience());
+  const cacheKey = typeof organizationId === 'number' ? `${aud}:org:${organizationId}` : aud;
   const now = Date.now();
-  const cached = caches.get(aud);
+  const cached = caches.get(cacheKey);
   if (cached && now - cached.at < CACHE_TTL_MS) return cached.value;
 
   try {
-    let doc = await getActiveConsentDocument(aud);
+    let doc =
+      typeof organizationId === 'number'
+        ? await getActiveConsentDocument(aud, organizationId)
+        : await getActiveConsentDocument(aud);
     let served: ConsentAudience = aud;
     if (!doc && aud === 'clinical') {
       log.warn('no clinical consent document exists; falling back to the research copy');
@@ -117,19 +161,19 @@ export async function getActiveConsent(audience?: ConsentAudience): Promise<Acti
         bodyHash: doc.body_hash,
         audience: served,
       };
-      caches.set(aud, { value, at: now });
+      caches.set(cacheKey, { value, at: now });
       return value;
     }
     // Table empty — pre-migration boot. Serve the fallback but don't cache it
     // long, so we pick up the real document as soon as it exists.
-    log.warn('consent_documents is empty; serving hardcoded fallback consent copy');
-    return fallbackConsent();
+    log.warn({ audience: aud }, 'consent_documents has no active row for audience; serving fallback consent copy');
+    return fallbackConsent(aud);
   } catch (err) {
     if (cached) {
       log.error({ err }, 'active-consent lookup failed; serving last cached value (stale-on-error)');
       return cached.value;
     }
     log.error({ err }, 'active-consent lookup failed and no cache; serving hardcoded fallback');
-    return fallbackConsent();
+    return fallbackConsent(aud);
   }
 }

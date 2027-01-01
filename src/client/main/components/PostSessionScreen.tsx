@@ -6,6 +6,7 @@ import { useState, type ReactNode } from 'react';
 import { Download, Check } from 'react-feather';
 import type { SafetyPlanData } from './ToolOverlays';
 import type { ResolvedEnding } from '../lib/sessionEnding';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 
 export interface SessionRecapData {
   focus: string;
@@ -36,6 +37,7 @@ interface PostSessionScreenProps {
   /** Replaces the "Session complete" heading: the honest end screen's header
    *  (SessionEndingScreen.tsx). Omitted: the heading as it always was. */
   header?: ReactNode;
+  programConfig?: ProgramClientConfig;
 }
 
 const LIKERT_LABELS = ['1', '2', '3', '4', '5'];
@@ -192,7 +194,9 @@ function downloadMyWork(data: PostSessionData): void {
   setTimeout(() => win.print(), 300);
 }
 
-export default function PostSessionScreen({ data, onDismiss, header }: PostSessionScreenProps) {
+export default function PostSessionScreen({ data, onDismiss, header, programConfig }: PostSessionScreenProps) {
+  const isWelfare = programConfig?.programType === 'welfare';
+  const showRatings = programConfig ? programConfig.ux.postSessionRatingsEnabled : true;
   const [helpfulness, setHelpfulness] = useState<number | null>(null);
   const [ease, setEase] = useState<number | null>(null);
   const [wouldReturn, setWouldReturn] = useState<number | null>(null);
@@ -231,8 +235,14 @@ export default function PostSessionScreen({ data, onDismiss, header }: PostSessi
       <div className="w-full max-w-xl space-y-6">
         {header ?? (
           <div className="text-center">
-            <h2 className="text-2xl font-semibold text-gray-800">Session complete</h2>
-            <p className="text-gray-500 mt-1">Thank you for taking this time for yourself.</p>
+            <h2 className="text-2xl font-semibold text-gray-800">
+              {isWelfare ? 'Check-in complete' : 'Session complete'}
+            </h2>
+            <p className="text-gray-500 mt-1">
+              {isWelfare
+                ? 'Your agreed action steps and summary are saved for you and your caseworker.'
+                : 'Thank you for taking this time for yourself.'}
+            </p>
           </div>
         )}
 
@@ -250,52 +260,67 @@ export default function PostSessionScreen({ data, onDismiss, header }: PostSessi
           </div>
         )}
 
-        <div className="bg-white rounded-2xl shadow p-6">
-          {submitted ? (
-            <div className="flex items-center gap-2 text-green-700">
-              <Check size={20} /> <span className="font-medium">Thanks for your feedback.</span>
-            </div>
-          ) : (
-            <>
-              <h3 className="text-lg font-semibold text-gray-800 mb-4">How was today&apos;s session?</h3>
-              <LikertRow label="How helpful was this conversation?" value={helpfulness} onChange={setHelpfulness} />
-              <LikertRow label="How easy was it to use?" value={ease} onChange={setEase} />
-              <LikertRow label="How likely are you to use this again?" value={wouldReturn} onChange={setWouldReturn} />
-              <div className="mb-2">
-                <label htmlFor="feedback-comments" className="text-sm font-medium text-gray-700 mb-1.5 block">
-                  Anything else you&apos;d like us to know? (optional)
-                </label>
-                <textarea
-                  id="feedback-comments"
-                  value={comments}
-                  onChange={(e) => setComments(e.target.value)}
-                  rows={3}
-                  maxLength={2000}
-                  className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
-                  placeholder="Optional feedback..."
+        {showRatings ? (
+          <div className="bg-white rounded-2xl shadow p-6">
+            {submitted ? (
+              <div className="flex items-center gap-2 text-green-700">
+                <Check size={20} /> <span className="font-medium">Thanks for your feedback.</span>
+              </div>
+            ) : (
+              <>
+                <h3 className="text-lg font-semibold text-gray-800 mb-4">How was today&apos;s session?</h3>
+                <LikertRow label="How helpful was this conversation?" value={helpfulness} onChange={setHelpfulness} />
+                <LikertRow label="How easy was it to use?" value={ease} onChange={setEase} />
+                <LikertRow
+                  label="How likely are you to use this again?"
+                  value={wouldReturn}
+                  onChange={setWouldReturn}
                 />
-              </div>
-              {submitError && <p className="text-sm text-red-600 mb-2">{submitError}</p>}
-              <div className="flex justify-end gap-3 mt-4">
-                <button
-                  onClick={onDismiss}
-                  className="text-sm text-gray-500 hover:text-gray-700 px-3 py-2 min-h-[44px]"
-                >
-                  Skip
-                </button>
-                <button
-                  onClick={submitFeedback}
-                  disabled={
-                    submitting || (helpfulness === null && ease === null && wouldReturn === null && !comments.trim())
-                  }
-                  className="bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-sm font-medium px-5 py-2.5 min-h-[44px] rounded-lg"
-                >
-                  {submitting ? 'Submitting...' : 'Submit feedback'}
-                </button>
-              </div>
-            </>
-          )}
-        </div>
+                <div className="mb-2">
+                  <label htmlFor="feedback-comments" className="text-sm font-medium text-gray-700 mb-1.5 block">
+                    Anything else you&apos;d like us to know? (optional)
+                  </label>
+                  <textarea
+                    id="feedback-comments"
+                    value={comments}
+                    onChange={(e) => setComments(e.target.value)}
+                    rows={3}
+                    maxLength={2000}
+                    className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
+                    placeholder="Optional feedback..."
+                  />
+                </div>
+                {submitError && <p className="text-sm text-red-600 mb-2">{submitError}</p>}
+                <div className="flex justify-end gap-3 mt-4">
+                  <button
+                    onClick={onDismiss}
+                    className="text-sm text-gray-500 hover:text-gray-700 px-3 py-2 min-h-[44px]"
+                  >
+                    Skip
+                  </button>
+                  <button
+                    onClick={submitFeedback}
+                    disabled={
+                      submitting || (helpfulness === null && ease === null && wouldReturn === null && !comments.trim())
+                    }
+                    className="bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-sm font-medium px-5 py-2.5 min-h-[44px] rounded-lg"
+                  >
+                    {submitting ? 'Submitting...' : 'Submit feedback'}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="flex justify-center">
+            <button
+              onClick={onDismiss}
+              className="bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium px-6 py-2.5 min-h-[44px] rounded-lg"
+            >
+              Return Home
+            </button>
+          </div>
+        )}
 
         <div className="text-center">
           <button onClick={onDismiss} className="text-sm text-blue-600 hover:underline min-h-[44px] px-2">

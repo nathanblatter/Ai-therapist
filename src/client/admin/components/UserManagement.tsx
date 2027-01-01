@@ -35,9 +35,10 @@ const LANGUAGE_OPTIONS = [
 ];
 
 const ROLE_OPTIONS = [
-  { value: 'participant', label: 'Participant' },
+  { value: 'participant', label: 'Participant / Client' },
+  { value: 'caseworker', label: 'Caseworker' },
   { value: 'therapist', label: 'Therapist' },
-  { value: 'researcher', label: 'Researcher' },
+  { value: 'researcher', label: 'Researcher / Org Admin' },
 ];
 
 interface User {
@@ -76,10 +77,18 @@ interface UserUpdates {
 
 const STAFF_ROLES = new Set(['researcher', 'therapist', 'caseworker']);
 
+interface OrgOption {
+  id: number;
+  slug: string;
+  name: string;
+  program_type?: string;
+}
+
 interface UserFormData {
   username: string;
   password: string;
   role: string;
+  organization_id?: number;
 }
 
 interface Filters {
@@ -104,6 +113,8 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
   const [showAddModal, setShowAddModal] = useState(false);
   const [formData, setFormData] = useState<UserFormData>({ username: '', password: '', role: 'participant' });
   const [formError, setFormError] = useState<string | null>(null);
+  const [orgs, setOrgs] = useState<OrgOption[]>([]);
+  const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
 
   // Filter state
   const [filters, setFilters] = useState<Filters>({
@@ -149,6 +160,14 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
     getJson<{ enabled: boolean }>('/api/auth/cognito/config')
       .then((cfg) => setCognitoMode(cfg.enabled === true))
       .catch(() => setCognitoMode(false));
+    getJson<{ organizations?: OrgOption[]; isPlatformAdmin?: boolean }>('/admin/api/organizations')
+      .then((data) => {
+        if (Array.isArray(data?.organizations)) setOrgs(data.organizations);
+        setIsPlatformAdmin(data?.isPlatformAdmin === true);
+      })
+      .catch(() => {
+        /* non-admin or unavailable */
+      });
     // Once, on mount: fetchUsers is recreated every render.
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -189,7 +208,15 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
     }
 
     try {
-      await postJson('/api/users', formData, { fallback: 'Failed to create user' });
+      const payload: Record<string, unknown> = {
+        username: formData.username,
+        password: formData.password,
+        role: formData.role,
+      };
+      if (isPlatformAdmin && formData.organization_id) {
+        payload.organization_id = formData.organization_id;
+      }
+      await postJson('/api/users', payload, { fallback: 'Failed to create user' });
 
       setShowAddModal(false);
       setFormData({ username: '', password: '', role: 'participant' });
@@ -374,11 +401,39 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
                 aria-label="User role"
                 className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-royal min-h-[44px]"
               >
-                <option value="participant">Participant</option>
+                <option value="participant">Participant / Client</option>
+                <option value="caseworker">Caseworker</option>
                 <option value="therapist">Therapist</option>
-                <option value="researcher">Researcher</option>
+                <option value="researcher">Researcher / Org Admin</option>
               </select>
             </div>
+
+            {isPlatformAdmin && orgs.length > 1 && (
+              <div>
+                <label htmlFor="add-org" className="block text-sm font-medium text-gray-700 mb-1">
+                  Organization
+                </label>
+                <select
+                  id="add-org"
+                  value={formData.organization_id ?? ''}
+                  onChange={(e) =>
+                    setFormData((prev) => ({
+                      ...prev,
+                      organization_id: e.target.value ? Number(e.target.value) : undefined,
+                    }))
+                  }
+                  aria-label="New user organization"
+                  className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-royal min-h-[44px]"
+                >
+                  <option value="">My current organization</option>
+                  {orgs.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.name} ({o.program_type === 'welfare' ? 'Welfare' : 'Therapy'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {STAFF_ROLES.has(editData.role) && (
               <div>
@@ -572,11 +627,39 @@ export default function UserManagement({ onViewUser }: UserManagementProps = {})
                 aria-label="New user role"
                 className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-royal min-h-[44px]"
               >
-                <option value="participant">Participant</option>
+                <option value="participant">Participant / Client</option>
+                <option value="caseworker">Caseworker</option>
                 <option value="therapist">Therapist</option>
-                <option value="researcher">Researcher</option>
+                <option value="researcher">Researcher / Org Admin</option>
               </select>
             </div>
+
+            {isPlatformAdmin && orgs.length > 1 && (
+              <div>
+                <label htmlFor="add-org" className="block text-sm font-medium text-gray-700 mb-1">
+                  Organization
+                </label>
+                <select
+                  id="add-org"
+                  value={formData.organization_id ?? ''}
+                  onChange={(e) =>
+                    setFormData((prev) => ({
+                      ...prev,
+                      organization_id: e.target.value ? Number(e.target.value) : undefined,
+                    }))
+                  }
+                  aria-label="New user organization"
+                  className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-royal min-h-[44px]"
+                >
+                  <option value="">My current organization</option>
+                  {orgs.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.name} ({o.program_type === 'welfare' ? 'Welfare' : 'Therapy'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {formError && (
               <div className="text-red-600 text-sm" role="alert">

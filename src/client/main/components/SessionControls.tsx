@@ -32,7 +32,7 @@ function SessionStopped({
           className="p-3 bg-royal hover:bg-green-700 disabled:opacity-60 disabled:cursor-not-allowed text-white rounded-full font-semibold px-4 py-3 flex items-center justify-center gap-2 min-h-[44px] min-w-[44px]"
           onClick={startSession}
           disabled={isConnecting || rateLimited}
-          aria-label={isConnecting ? 'Connecting to session' : 'Start new therapy session'}
+          aria-label={isConnecting ? 'Connecting to session' : 'Start new support session'}
         >
           <span className="">{isConnecting ? 'Connecting...' : 'Start Session'}</span>
         </button>

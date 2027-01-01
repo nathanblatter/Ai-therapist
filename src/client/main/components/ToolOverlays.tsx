@@ -2,10 +2,11 @@
 // server reports the outcome: lib/voiceOverlayGate.ts): crisis resource card, CBT thought
 // record, private journal, session recap, safety plan card, and PHQ-2/GAD-2
 // screener form. One overlay at a time, dispatched by `kind`.
-import { useState, useEffect, useRef } from 'react';
+import { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { X, Phone, MessageSquare, CheckCircle, AlertCircle } from 'react-feather';
 import { CrisisListenPrompt } from './AgentVoiceMute';
 import { CRISIS_NUMBERS_ATTR } from '../../../shared/crisisCardDelivery';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 
 // ---------- shared ----------
 
@@ -55,6 +56,7 @@ interface ToolOverlaysProps {
    */
   agentVoiceMuted?: boolean;
   onUnmuteAgentVoice?: () => void;
+  programConfig?: ProgramClientConfig;
 }
 
 // Where the crisis card is drawn when it is raised (harness PRD wave 3). Above
@@ -201,20 +203,28 @@ export function resourceCardListsCrisisNumbers(resourceType: string): boolean {
  * only when system_config.crisis_card_redelivery is on and the card could not
  * be shown any other way.
  */
+const ProgramConfigContext = createContext<ProgramClientConfig | undefined>(undefined);
+
 export function RaisedCrisisCard({
   onClose,
   onUnmuteAgentVoice,
+  programConfig,
 }: {
   onClose: () => void;
   onUnmuteAgentVoice?: () => void;
+  programConfig?: ProgramClientConfig;
 }) {
-  return <ResourceCard resourceType="all" onClose={onClose} onUnmuteAgentVoice={onUnmuteAgentVoice} raised />;
+  const renderCard = () => {
+    return <ResourceCard resourceType="all" onClose={onClose} onUnmuteAgentVoice={onUnmuteAgentVoice} raised />;
+  };
+  return <ProgramConfigContext.Provider value={programConfig}>{renderCard()}</ProgramConfigContext.Provider>;
 }
 
 function ResourceCard({
   resourceType,
   onClose,
   onUnmuteAgentVoice,
+  programConfig,
   raised = false,
 }: {
   resourceType: string;
@@ -223,9 +233,29 @@ function ResourceCard({
   raised?: boolean;
   /** Given only while the assistant's voice is muted: pins the listen prompt. */
   onUnmuteAgentVoice?: () => void;
+  programConfig?: ProgramClientConfig;
 }) {
-  const shown = resourceType === 'all' ? RESOURCES : RESOURCES.filter((r) => r.key === resourceType);
-  const list = shown.length > 0 ? shown : RESOURCES;
+  const ctxProgramConfig = useContext(ProgramConfigContext);
+  const effectiveConfig = programConfig ?? ctxProgramConfig;
+  const isResearch = effectiveConfig ? effectiveConfig.isResearchOrg : true;
+  const baseResources = isResearch
+    ? RESOURCES
+    : effectiveConfig && effectiveConfig.crisisContacts.length > 0
+      ? effectiveConfig.crisisContacts.map((c, idx) => ({
+          key: c.category === 'suicide' || c.phone === '988' ? 'suicide' : c.category || `local_${idx}`,
+          name: c.name,
+          phone: c.phone ?? null,
+          sms:
+            c.phone === '988'
+              ? { number: '988', body: '' }
+              : c.text?.includes('741741')
+                ? { number: '741741', body: 'HOME' }
+                : null,
+          note: [c.description, c.availability].filter(Boolean).join(' · ') || c.text || '24/7',
+        }))
+      : RESOURCES.filter((r) => r.key !== 'caps');
+  const shown = resourceType === 'all' ? baseResources : baseResources.filter((r) => r.key === resourceType);
+  const list = shown.length > 0 ? shown : baseResources;
   return (
     <Shell title="Support is available" onClose={onClose} raised={raised}>
       <div className="px-6 py-5 space-y-3">
@@ -858,6 +888,7 @@ export default function ToolOverlays({
   sessionId,
   agentVoiceMuted = false,
   onUnmuteAgentVoice,
+  programConfig,
 }: ToolOverlaysProps) {
   if (!ui) return null;
 
@@ -868,6 +899,7 @@ export default function ToolOverlays({
           resourceType={ui.resourceType}
           onClose={onClose}
           onUnmuteAgentVoice={agentVoiceMuted ? onUnmuteAgentVoice : undefined}
+          programConfig={programConfig}
         />
       );
     case 'thought_record':

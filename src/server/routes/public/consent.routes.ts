@@ -22,7 +22,11 @@ export default function consentRoutes(): Router {
   // client-rendered recording bullet), and whether the user is re-consenting.
   router.get('/api/consent/status', async (req, res) => {
     try {
-      const [config, active] = await Promise.all([getSystemConfig(), getActiveConsent()]);
+      const orgId = typeof req.session?.orgId === 'number' ? req.session.orgId : undefined;
+      const [config, active] = await Promise.all([
+        getSystemConfig(),
+        orgId !== undefined ? getActiveConsent(undefined, orgId) : getActiveConsent(),
+      ]);
       const recordingEnabled = (config.features?.session_recording_enabled as boolean | undefined) ?? false;
 
       // For a logged-in user, a durable DB acceptance at the active version
@@ -61,7 +65,8 @@ export default function consentRoutes(): Router {
   router.post('/api/consent/accept', async (req, res) => {
     try {
       const { consentVersion } = req.body as { consentVersion?: string };
-      const active = await getActiveConsent();
+      const orgId = typeof req.session?.orgId === 'number' ? req.session.orgId : undefined;
+      const active = orgId !== undefined ? await getActiveConsent(undefined, orgId) : await getActiveConsent();
       if (consentVersion !== active.version) {
         // Client is showing stale copy (or bypassing the UI) - reject so the
         // caller re-fetches /api/consent/status and shows the current screen.

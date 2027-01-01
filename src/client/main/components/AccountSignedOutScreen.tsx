@@ -24,10 +24,12 @@ export function studyCrisisLine(
 export default function AccountSignedOutScreen({
   notice,
   crisisLine,
+  stewardContact,
 }: {
   notice: AccountSignedOutNotice;
   /** The study's crisis line (name and number), shown because a session may have been cut short. */
   crisisLine?: { hotline: string; phone: string } | null;
+  stewardContact?: string;
 }) {
   const studyLine = studyCrisisLine(crisisLine);
   return (
@@ -48,7 +50,9 @@ export default function AccountSignedOutScreen({
         <p id="account-signed-out-message" className="mt-2 text-sm text-gray-700">
           {notice.message}
         </p>
-        <p className="mt-2 text-sm text-gray-600">If you have questions, contact the study team.</p>
+        <p className="mt-2 text-sm text-gray-600">
+          If you have questions, contact {stewardContact || 'the study team'}.
+        </p>
         <p
           className="mt-2 text-sm text-gray-600"
           data-testid="signed-out-crisis-help"

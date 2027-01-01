@@ -7,6 +7,7 @@ import { requireAuth } from '../../middleware/auth.js';
 import { getParticipantSurveySchedule, buildSurveyUrl } from '../../services/surveySchedule.service.js';
 import { getQualtricsSyncConfig } from '../../services/qualtricsSync.service.js';
 import { getStudyStatus } from '../../db/studyStatus.queries.js';
+import { getOrgConfigForUser } from '../../utils/orgConfig.js';
 
 import { createLogger } from '../../utils/logger.js';
 
@@ -18,6 +19,12 @@ export default function surveysRoutes(): Router {
   router.get('/api/surveys/due', requireAuth, async (req, res) => {
     try {
       if (req.session.userRole !== 'participant') {
+        res.json({ enrolled: false, studyWeek: null, due: [] });
+        return;
+      }
+      // Qualtrics study surveys apply only to IRB research organizations.
+      const orgCfg = await getOrgConfigForUser(req.session.userId);
+      if (orgCfg && !orgCfg.isResearchOrg) {
         res.json({ enrolled: false, studyWeek: null, due: [] });
         return;
       }
@@ -34,6 +41,11 @@ export default function surveysRoutes(): Router {
   router.get('/api/me/withdrawal-link', requireAuth, async (req, res) => {
     try {
       if (req.session.userRole !== 'participant') {
+        res.json({ available: false });
+        return;
+      }
+      const orgCfg = await getOrgConfigForUser(req.session.userId);
+      if (orgCfg && !orgCfg.isResearchOrg) {
         res.json({ available: false });
         return;
       }

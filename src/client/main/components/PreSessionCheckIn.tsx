@@ -4,6 +4,7 @@
 // session for research. Fully skippable.
 import { useEffect, useRef, useState } from 'react';
 import { X } from 'react-feather';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 
 export interface CheckinData {
   mood?: number;
@@ -16,6 +17,7 @@ interface PreSessionCheckInProps {
   onCancel: () => void;
   /** Called with the check-in (or null when skipped); caller starts the session. */
   onStart: (checkin: CheckinData | null) => void;
+  programConfig?: ProgramClientConfig;
 }
 
 const MOOD_LABELS: Record<number, string> = {
@@ -37,12 +39,15 @@ function moodLabel(mood: number): string {
   return label;
 }
 
-export default function PreSessionCheckIn({ isOpen, onCancel, onStart }: PreSessionCheckInProps) {
+export default function PreSessionCheckIn({ isOpen, onCancel, onStart, programConfig }: PreSessionCheckInProps) {
   const [mood, setMood] = useState(5);
   const [moodTouched, setMoodTouched] = useState(false);
   const [topic, setTopic] = useState('');
   const [goal, setGoal] = useState('');
   const panelRef = useRef<HTMLDivElement>(null);
+  const isWelfare = programConfig?.programType === 'welfare';
+  const showMood = programConfig ? programConfig.ux.preSessionMoodEnabled : true;
+  const welfareDomains = programConfig?.welfareDomains ?? [];
 
   // Shared modal a11y: Escape closes (same path as the close button) and
   // focus moves into the dialog when it opens.
@@ -104,36 +109,63 @@ export default function PreSessionCheckIn({ isOpen, onCancel, onStart }: PreSess
               A quick optional check-in helps the conversation start where you are. Skip anything you like.
             </p>
 
-            <div>
-              <label htmlFor="checkin-mood" className="block text-sm font-medium text-gray-700 mb-2">
-                How are you feeling right now?
-                {moodTouched && (
-                  <span className="ml-2 text-gray-500 font-normal">
-                    {mood}/10 — {moodLabel(mood)}
-                  </span>
-                )}
-              </label>
-              <input
-                id="checkin-mood"
-                type="range"
-                min={1}
-                max={10}
-                value={mood}
-                onChange={(e) => {
-                  setMood(Number(e.target.value));
-                  setMoodTouched(true);
-                }}
-                className="w-full accent-blue-600"
-              />
-              <div className="flex justify-between text-xs text-gray-400 mt-1">
-                <span>Struggling</span>
-                <span>Great</span>
+            {showMood && (
+              <div>
+                <label htmlFor="checkin-mood" className="block text-sm font-medium text-gray-700 mb-2">
+                  How are you feeling right now?
+                  {moodTouched && (
+                    <span className="ml-2 text-gray-500 font-normal">
+                      {mood}/10 — {moodLabel(mood)}
+                    </span>
+                  )}
+                </label>
+                <input
+                  id="checkin-mood"
+                  type="range"
+                  min={1}
+                  max={10}
+                  value={mood}
+                  onChange={(e) => {
+                    setMood(Number(e.target.value));
+                    setMoodTouched(true);
+                  }}
+                  className="w-full accent-blue-600"
+                />
+                <div className="flex justify-between text-xs text-gray-400 mt-1">
+                  <span>Struggling</span>
+                  <span>Great</span>
+                </div>
               </div>
-            </div>
+            )}
+
+            {isWelfare && welfareDomains.length > 0 && (
+              <div>
+                <p className="block text-sm font-medium text-gray-700 mb-2">Choose a support area (optional)</p>
+                <div className="flex flex-wrap gap-2">
+                  {welfareDomains.map((d) => {
+                    const selected = topic === d.label;
+                    return (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => setTopic(selected ? '' : d.label)}
+                        className={`text-xs px-3 py-1.5 rounded-full border transition-colors ${
+                          selected
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                        }`}
+                      >
+                        {d.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div>
               <label htmlFor="checkin-topic" className="block text-sm font-medium text-gray-700 mb-2">
-                What&apos;s on your mind today?
+                {isWelfare ? 'What would you like help with today?' : "What's on your mind today?"}
               </label>
               <input
                 id="checkin-topic"
@@ -141,14 +173,20 @@ export default function PreSessionCheckIn({ isOpen, onCancel, onStart }: PreSess
                 value={topic}
                 onChange={(e) => setTopic(e.target.value)}
                 maxLength={300}
-                placeholder="e.g. stress about exams, a difficult conversation…"
+                placeholder={
+                  isWelfare
+                    ? 'e.g. rent assistance, SNAP renewal, finding a local food pantry…'
+                    : 'e.g. stress about exams, a difficult conversation…'
+                }
                 className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
 
             <div>
               <label htmlFor="checkin-goal" className="block text-sm font-medium text-gray-700 mb-2">
-                Anything you&apos;d like to get out of today&apos;s conversation?
+                {isWelfare
+                  ? 'What next step would make today helpful?'
+                  : "Anything you'd like to get out of today's conversation?"}
               </label>
               <input
                 id="checkin-goal"
@@ -156,7 +194,11 @@ export default function PreSessionCheckIn({ isOpen, onCancel, onStart }: PreSess
                 value={goal}
                 onChange={(e) => setGoal(e.target.value)}
                 maxLength={300}
-                placeholder="e.g. feel a bit calmer, think through options…"
+                placeholder={
+                  isWelfare
+                    ? 'e.g. list of documents needed, local contact numbers, a plan for this week…'
+                    : 'e.g. feel a bit calmer, think through options…'
+                }
                 className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>

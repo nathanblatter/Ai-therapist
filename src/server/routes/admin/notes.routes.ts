@@ -11,7 +11,7 @@
 import { Router } from 'express';
 import { requireRole } from '../../middleware/auth.js';
 import { requireClientAccess, requireNoteAccess, requireSessionClientAccess } from '../../middleware/caseload.js';
-import { resolveClientOrgId } from '../../middleware/org.js';
+import { orgIdFor, resolveClientOrgId } from '../../middleware/org.js';
 import {
   createCareNote,
   listCareNotesForClient,
@@ -329,22 +329,31 @@ export default function notesRoutes(): Router {
   });
 
   // POST /admin/api/sessions/:sessionId/notes/from-insights - seed a progress
-  // note draft from the session's AI SOAP draft. Idempotent per session via
-  // the unique partial index (live progress note per session).
+  // note (therapist) or case note (caseworker in caseworker-led orgs) draft
+  // from the session's AI draft.
   router.post(
     '/admin/api/sessions/:sessionId/notes/from-insights',
-    requireRole('therapist'),
+    requireRole('therapist', 'caseworker'),
     requireSessionClientAccess(),
     async (req, res) => {
+      const isCaseworker = req.session.userRole === 'caseworker';
+      if (isCaseworker) {
+        const { isCaseworkerLedOrg } = await import('../../utils/orgConfig.js');
+        if (!(await isCaseworkerLedOrg(await orgIdFor(req)))) {
+          return res.status(403).json({ error: 'Insufficient permissions' });
+        }
+      }
       try {
         const sessionId = req.params.sessionId;
 
-        const existing = await getLiveProgressNoteForSession(sessionId);
-        if (existing) return res.json({ note: existing, existing: true });
+        if (!isCaseworker) {
+          const existing = await getLiveProgressNoteForSession(sessionId);
+          if (existing) return res.json({ note: existing, existing: true });
+        }
 
         const insights = await getSessionInsights(sessionId);
         if (!insights?.soap_note) {
-          return res.status(422).json({ error: 'No AI SOAP draft for this session' });
+          return res.status(422).json({ error: 'No AI note draft for this session' });
         }
         const info = await getSessionAccessInfo(sessionId);
         const clientId = info?.user_id === null || info?.user_id === undefined ? null : Number(info.user_id);
@@ -364,8 +373,23 @@ export default function notesRoutes(): Router {
           if (value !== null) content[field] = value;
         }
         if (Object.keys(content).length === 0) {
-          return res.status(422).json({ error: 'AI SOAP draft is empty' });
+          return res.status(422).json({ error: 'AI note draft is empty' });
         }
+
+        const caseContent = isCaseworker
+          ? {
+              narrative: [
+                content.subjective ? `Needs & Situation:\n${content.subjective}` : null,
+                content.objective ? `Resources & Engagement:\n${content.objective}` : null,
+                content.assessment ? `Barriers & Safety:\n${content.assessment}` : null,
+                content.plan ? `Action Steps & Follow-Up:\n${content.plan}` : null,
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+                .slice(0, MAX_FIELD),
+              contact_method: 'AI support session',
+            }
+          : content;
 
         let note: CareNoteRow;
         try {
@@ -374,16 +398,17 @@ export default function notesRoutes(): Router {
             clientId,
             authorId: req.session.userId!,
             authorName: req.session.username ?? 'unknown',
-            authorRole: 'therapist',
-            noteType: 'progress',
+            authorRole: isCaseworker ? 'caseworker' : 'therapist',
+            noteType: isCaseworker ? 'case' : 'progress',
+            ...(isCaseworker ? { caseNoteKind: 'contact' as const } : {}),
             sessionId,
             seedSource: 'ai_soap',
             seedModel: insights.model ?? null,
-            content,
+            content: caseContent,
           });
         } catch (err) {
           // Unique partial index race: someone else seeded first — return theirs.
-          if ((err as { code?: string })?.code === '23505') {
+          if (!isCaseworker && (err as { code?: string })?.code === '23505') {
             const raced = await getLiveProgressNoteForSession(sessionId);
             if (raced) return res.json({ note: raced, existing: true });
           }
@@ -396,10 +421,10 @@ export default function notesRoutes(): Router {
           orgId,
           clientId,
           assigneeId: req.session.userId!,
-          assigneeRole: 'therapist',
+          assigneeRole: isCaseworker ? 'caseworker' : 'therapist',
           itemType: 'note_awaiting_signature',
           severity: 'info',
-          title: 'Progress note draft awaiting signature',
+          title: isCaseworker ? 'Case note draft awaiting signature' : 'Progress note draft awaiting signature',
           detail: { note_id: note.note_id, session_id: sessionId },
           sourceTable: 'care_notes',
           sourceId: String(note.note_id),

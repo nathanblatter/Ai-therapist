@@ -46,8 +46,8 @@ export async function recordConsent(input: RecordConsentInput): Promise<ConsentR
 // A published version with a future effective_at is "scheduled" and ignored
 // until it takes effect.
 
-/** Which deployment the consent copy addresses (migration 078). */
-export type ConsentAudience = 'research' | 'clinical';
+/** Which deployment/program the consent copy addresses (078 + 165). */
+export type ConsentAudience = 'research' | 'clinical' | 'welfare';
 
 export interface ConsentDocumentRow {
   document_id: number;
@@ -57,17 +57,42 @@ export interface ConsentDocumentRow {
   effective_at: Date;
   published_by: string;
   created_at: Date;
-  /** 'research' (IRB study copy) or 'clinical' (care-team copy); absent
-   *  pre-078. */
+  /** 'research' (IRB study copy), 'clinical' (care-team copy), or 'welfare' (non-therapy agency copy). */
   audience?: ConsentAudience;
+  /** Optional org-specific override (migration 165); NULL = shared default for audience. */
+  organization_id?: number | null;
+}
+
+function isMissingOrgColumn(err: unknown): boolean {
+  const e = err as { code?: string; message?: string };
+  return e?.code === '42703' && typeof e.message === 'string' && e.message.includes('organization_id');
 }
 
 /** Newest document for the audience with effective_at <= now(), or null.
- *  Defaults to 'research' — the pre-078 behavior exactly (every pre-078 row
- *  is backfilled audience='research'). */
+ *  When organizationId is given, prefers an org-specific document over the
+ *  shared default (organization_id IS NULL). Defaults to 'research' with the
+ *  exact pre-165 SQL when organizationId is omitted. */
 export async function getActiveConsentDocument(
   audience: ConsentAudience = 'research',
+  organizationId?: number | null,
 ): Promise<ConsentDocumentRow | null> {
+  if (typeof organizationId === 'number') {
+    try {
+      const result = await pool.query<ConsentDocumentRow>(
+        `SELECT document_id, version, body, body_hash, effective_at, published_by, created_at, audience, organization_id
+         FROM consent_documents
+         WHERE effective_at <= CURRENT_TIMESTAMP
+           AND audience = $1
+           AND (organization_id = $2 OR organization_id IS NULL)
+         ORDER BY (organization_id IS NOT NULL) DESC, effective_at DESC
+         LIMIT 1`,
+        [audience, organizationId],
+      );
+      return result.rows[0] ?? null;
+    } catch (err) {
+      if (!isMissingOrgColumn(err)) throw err;
+    }
+  }
   const result = await pool.query<ConsentDocumentRow>(
     `SELECT document_id, version, body, body_hash, effective_at, published_by, created_at, audience
      FROM consent_documents
@@ -118,7 +143,25 @@ export async function insertConsentDocument(input: {
   effectiveAt: Date | null;
   publishedBy: string;
   audience?: ConsentAudience;
+  organizationId?: number | null;
 }): Promise<ConsentDocumentRow> {
+  if (typeof input.organizationId === 'number') {
+    const result = await pool.query<ConsentDocumentRow>(
+      `INSERT INTO consent_documents (version, body, body_hash, effective_at, published_by, audience, organization_id)
+       VALUES ($1, $2, $3, COALESCE($4, CURRENT_TIMESTAMP), $5, $6, $7)
+       RETURNING document_id, version, body, body_hash, effective_at, published_by, created_at, audience, organization_id`,
+      [
+        input.version,
+        input.body,
+        input.bodyHash,
+        input.effectiveAt,
+        input.publishedBy,
+        input.audience ?? 'research',
+        input.organizationId,
+      ],
+    );
+    return result.rows[0];
+  }
   if (input.audience !== undefined) {
     const result = await pool.query<ConsentDocumentRow>(
       `INSERT INTO consent_documents (version, body, body_hash, effective_at, published_by, audience)

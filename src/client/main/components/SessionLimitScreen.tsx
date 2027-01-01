@@ -15,13 +15,16 @@
 // and 44px minimum tap targets.
 import { Clock, Phone, MessageSquare, X } from 'react-feather';
 import { sessionLimitTitle, type SessionLimitNotice } from '../lib/sessionLimitNotice';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 
 interface SessionLimitScreenProps {
   notice: SessionLimitNotice;
   onClose: () => void;
+  programConfig?: ProgramClientConfig;
 }
 
-export default function SessionLimitScreen({ notice, onClose }: SessionLimitScreenProps) {
+export default function SessionLimitScreen({ notice, onClose, programConfig }: SessionLimitScreenProps) {
+  const isResearch = programConfig ? programConfig.isResearchOrg : true;
   return (
     <>
       <div className="fixed inset-0 bg-black bg-opacity-50 z-[60]" aria-hidden="true" onClick={onClose} />
@@ -90,11 +93,17 @@ export default function SessionLimitScreen({ notice, onClose }: SessionLimitScre
             <a href="tel:911" className="font-semibold underline py-4 px-3 -mx-3">
               911
             </a>
-            . During the day, BYU Counseling and Psychological Services is at{' '}
-            <a href="tel:8014223035" className="font-semibold underline py-4 px-3 -mx-3">
-              801-422-3035
-            </a>
-            .
+            {isResearch ? (
+              <>
+                . During the day, BYU Counseling and Psychological Services is at{' '}
+                <a href="tel:8014223035" className="font-semibold underline py-4 px-3 -mx-3">
+                  801-422-3035
+                </a>
+                .
+              </>
+            ) : (
+              '. You can also call 211 for local community resources.'
+            )}
           </p>
 
           <button

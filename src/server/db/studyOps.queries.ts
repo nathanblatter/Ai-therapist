@@ -41,8 +41,12 @@ export async function getStudyProtocol(): Promise<StudyProtocol> {
 // must never appear in study enrollment/participant counts).
 const WINDOW = `($1::timestamptz IS NULL OR ts.created_at >= $1)
              AND ($2::timestamptz IS NULL OR ts.created_at <= $2)
-             AND (ts.user_id IS NULL OR NOT EXISTS (
-               SELECT 1 FROM users su WHERE su.userid = ts.user_id AND su.is_sandbox IS TRUE
+             AND (ts.user_id IS NULL OR EXISTS (
+               SELECT 1 FROM users su
+               LEFT JOIN organizations so ON so.org_id = su.organization_id
+               WHERE su.userid = ts.user_id
+                 AND su.is_sandbox IS NOT TRUE
+                 AND (su.organization_id IS NULL OR so.kind = 'research')
              ))`;
 
 export interface StudyOpsSummary {
@@ -101,10 +105,13 @@ export async function getStudyOpsSummary(): Promise<StudyOpsSummary> {
   );
 
   const statusCounts = await pool.query<{ paused: string; withdrawn: string }>(
-    `SELECT COUNT(*) FILTER (WHERE study_status = 'paused') AS paused,
-            COUNT(*) FILTER (WHERE study_status = 'withdrawn') AS withdrawn
-       FROM users
-      WHERE role = 'participant' AND is_sandbox IS NOT TRUE`,
+    `SELECT COUNT(*) FILTER (WHERE u.study_status = 'paused') AS paused,
+            COUNT(*) FILTER (WHERE u.study_status = 'withdrawn') AS withdrawn
+       FROM users u
+       LEFT JOIN organizations o ON o.org_id = u.organization_id
+      WHERE u.role = 'participant'
+        AND u.is_sandbox IS NOT TRUE
+        AND (u.organization_id IS NULL OR o.kind = 'research')`,
   );
 
   const arms = await pool.query<{ arm_true: string; arm_false: string; arm_null: string }>(

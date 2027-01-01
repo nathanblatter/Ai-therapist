@@ -23,6 +23,7 @@ import {
 } from 'react-feather';
 import { Shell, SafetyPlanCard, type SafetyPlanData, type CustomWorksheetSection } from './ToolOverlays';
 import { TrendRow, shortDate } from './TrendRow';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 import ReflectionsCard, { reflectionsShowMood } from './Reflections';
 import { REFLECTIONS_FEATURE_FLAG, type ParticipantReflections } from '../../../shared/reflections';
 
@@ -96,9 +97,13 @@ function friendlyDay(iso: string): string {
 function PracticeCard({
   assignments,
   onCompleted,
+  homeworkLabel = 'Your practice',
+  staffLabel = 'therapist',
 }: {
   assignments: AssignmentItem[];
   onCompleted: (updated: AssignmentItem) => void;
+  homeworkLabel?: string;
+  staffLabel?: string;
 }) {
   const [noteFor, setNoteFor] = useState<number | null>(null);
   const [noteText, setNoteText] = useState('');
@@ -137,11 +142,11 @@ function PracticeCard({
     <div className="bg-white rounded-2xl shadow p-5 sm:p-6">
       <div className="flex items-center gap-2 mb-3">
         <Target size={18} className="text-blue-600" aria-hidden="true" />
-        <h3 className="text-base font-semibold text-gray-800">Your practice</h3>
+        <h3 className="text-base font-semibold text-gray-800">{homeworkLabel}</h3>
       </div>
       {open.length > 0 && (
         <p className="text-sm text-gray-500 mb-2">
-          What you agreed to try between conversations, with your AI companion or your therapist.
+          What you agreed to work on between conversations, with your AI assistant or your {staffLabel.toLowerCase()}.
         </p>
       )}
       <ul className="divide-y divide-gray-100">
@@ -152,7 +157,7 @@ function PracticeCard({
                 <p className="text-sm font-medium text-gray-800">{a.title}</p>
                 <p className="text-sm text-gray-500">{a.description}</p>
                 <p className="text-xs text-gray-400 mt-0.5">
-                  {a.source === 'therapist' ? 'From your therapist' : 'From your conversation'}{' '}
+                  {a.source === 'therapist' ? `From your ${staffLabel.toLowerCase()}` : 'From your conversation'}{' '}
                   {friendlyDay(a.assigned_at)}
                   {a.suggested_frequency ? ` · ${a.suggested_frequency}` : ''}
                 </p>
@@ -271,9 +276,14 @@ interface HomeProps {
   /** Open the async-messaging view (caseworker portal). */
   onOpenMessages?: () => void;
   messagesUnread?: number;
+  programConfig?: ProgramClientConfig;
 }
 
-export default function Home({ onOpenMessages, messagesUnread = 0 }: HomeProps = {}) {
+export default function Home({ onOpenMessages, messagesUnread = 0, programConfig }: HomeProps = {}) {
+  const isWelfare = programConfig?.programType === 'welfare';
+  const screenersEnabled = programConfig ? programConfig.ux.screenersEnabled : true;
+  const appName = programConfig?.branding?.appName || 'AI Therapist';
+  const tagline = programConfig?.branding?.tagline || 'Your practice companion between sessions';
   // null = still checking; false = anonymous (keep the plain start prompt).
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
   // Messages card data: hidden for anonymous users and when there are no
@@ -392,7 +402,7 @@ export default function Home({ onOpenMessages, messagesUnread = 0 }: HomeProps =
       <div className="flex items-center justify-center h-full text-center px-4">
         <div className="w-full max-w-2xl">
           <p className="text-gray-500 text-xl">
-            Press &quot;Start Session&quot; to begin your conversation with the AI Therapist.
+            Press &quot;Start Session&quot; to begin your conversation with {appName}.
           </p>
         </div>
       </div>
@@ -400,19 +410,21 @@ export default function Home({ onOpenMessages, messagesUnread = 0 }: HomeProps =
   }
 
   // Trend rows, oldest -> newest for left-to-right time.
-  const phq = progress
-    ? progress.scale_history
-        .filter((p) => p.scale.toLowerCase().includes('phq'))
-        .slice()
-        .reverse()
-    : [];
-  const gad = progress
-    ? progress.scale_history
-        .filter((p) => p.scale.toLowerCase().includes('gad'))
-        .slice()
-        .reverse()
-    : [];
-  const mood = progress ? progress.mood_trajectory.slice().reverse() : [];
+  const phq =
+    screenersEnabled && progress
+      ? progress.scale_history
+          .filter((p) => p.scale.toLowerCase().includes('phq'))
+          .slice()
+          .reverse()
+      : [];
+  const gad =
+    screenersEnabled && progress
+      ? progress.scale_history
+          .filter((p) => p.scale.toLowerCase().includes('gad'))
+          .slice()
+          .reverse()
+      : [];
+  const mood = progress && !isWelfare ? progress.mood_trajectory.slice().reverse() : [];
   // The reflections card, when it is on, carries the self-rated mood line;
   // do not draw the same line twice.
   const showMood = mood.length >= 2 && !reflectionsShowMood(reflections);
@@ -434,9 +446,7 @@ export default function Home({ onOpenMessages, messagesUnread = 0 }: HomeProps =
             {progress.last_session_at ? ` · last one ${friendlyDay(progress.last_session_at)}` : ''}
           </p>
         )}
-        <p className="text-sm text-gray-400 mt-1">
-          Your practice companion between sessions — press Start Session below whenever you&apos;re ready.
-        </p>
+        <p className="text-sm text-gray-400 mt-1">{tagline} — press Start Session below whenever you&apos;re ready.</p>
       </div>
 
       {/* Due study surveys: personalized Qualtrics links from the protocol
@@ -595,6 +605,8 @@ export default function Home({ onOpenMessages, messagesUnread = 0 }: HomeProps =
       {assignments !== null && (
         <PracticeCard
           assignments={assignments}
+          homeworkLabel={isWelfare ? programConfig?.ux.homeworkLabel || 'Your Action Plan' : 'Your practice'}
+          staffLabel={programConfig?.branding.staffLabel || 'therapist'}
           onCompleted={(updated) =>
             setAssignments((prev) => (prev ? prev.map((a) => (a.id === updated.id ? updated : a)) : prev))
           }

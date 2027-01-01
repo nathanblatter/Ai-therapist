@@ -22,10 +22,12 @@ export interface PersonaSoapPools {
   plan: string[];
 }
 
+import type { PracticeKind } from '../../shared/practice.js';
+
 export interface PersonaPractice {
   title: string;
   description: string;
-  kind: 'worksheet' | 'exercise' | 'observation' | 'custom';
+  kind: PracticeKind;
 }
 
 export interface SandboxPersona {

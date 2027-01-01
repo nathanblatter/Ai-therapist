@@ -7,11 +7,13 @@
 // /api/live/session and /api/chat/start, so this is presentation, not the
 // security boundary.
 import { Moon, Phone, MessageSquare } from 'react-feather';
+import type { ProgramClientConfig } from '../../../shared/programProfiles';
 
 interface QuietHoursScreenProps {
-  /** Denver wall-clock hours from the server status payload. */
+  /** Wall-clock hours from the server status payload. */
   startHour: number;
   endHour: number;
+  programConfig?: ProgramClientConfig;
 }
 
 function hourLabel(hour: number): string {
@@ -19,7 +21,12 @@ function hourLabel(hour: number): string {
   return `${h}:00 ${hour < 12 ? 'AM' : 'PM'}`;
 }
 
-export default function QuietHoursScreen({ startHour, endHour }: QuietHoursScreenProps) {
+export default function QuietHoursScreen({ startHour, endHour, programConfig }: QuietHoursScreenProps) {
+  const isResearch = programConfig ? programConfig.isResearchOrg : true;
+  const extraContacts = !isResearch
+    ? (programConfig?.crisisContacts ?? []).filter((c) => c.phone && c.phone !== '988' && c.phone !== '911')
+    : [];
+
   return (
     <>
       <div className="fixed inset-0 bg-black bg-opacity-50 z-[60]" aria-hidden="true" />
@@ -35,13 +42,14 @@ export default function QuietHoursScreen({ startHour, endHour }: QuietHoursScree
               <Moon size={22} className="text-indigo-600" aria-hidden="true" />
             </div>
             <h2 id="quiet-hours-title" className="text-lg font-semibold text-gray-800">
-              The app is resting overnight
+              {isResearch ? 'The app is resting overnight' : 'Outside scheduled support hours'}
             </h2>
           </div>
 
           <p className="text-sm text-gray-700 mb-4">
-            New sessions are paused between {hourLabel(startHour)} and {hourLabel(endHour)} Mountain Time as part of the
-            study design. The app will be available again at {hourLabel(endHour)}.
+            {isResearch
+              ? `New sessions are paused between ${hourLabel(startHour)} and ${hourLabel(endHour)} Mountain Time as part of the study design. The app will be available again at ${hourLabel(endHour)}.`
+              : `New conversations are paused between ${hourLabel(startHour)} and ${hourLabel(endHour)} (${programConfig?.quietHours.timezone || 'local time'}). Service resumes at ${hourLabel(endHour)}.`}
           </p>
 
           <div className="bg-red-50 rounded-xl p-4 mb-3">
@@ -67,15 +75,29 @@ export default function QuietHoursScreen({ startHour, endHour }: QuietHoursScree
                   </a>
                 </span>
               </li>
-              <li className="flex items-center gap-2">
-                <Phone size={14} className="text-red-500 flex-shrink-0" aria-hidden="true" />
-                <span>
-                  BYU CAPS after-hours crisis line via BYU Police:{' '}
-                  <a href="tel:8014222222" className="font-semibold underline py-4 px-3 -mx-3">
-                    801-422-2222
-                  </a>
-                </span>
-              </li>
+              {isResearch ? (
+                <li className="flex items-center gap-2">
+                  <Phone size={14} className="text-red-500 flex-shrink-0" aria-hidden="true" />
+                  <span>
+                    BYU CAPS after-hours crisis line via BYU Police:{' '}
+                    <a href="tel:8014222222" className="font-semibold underline py-4 px-3 -mx-3">
+                      801-422-2222
+                    </a>
+                  </span>
+                </li>
+              ) : (
+                extraContacts.slice(0, 3).map((c, i) => (
+                  <li key={i} className="flex items-center gap-2">
+                    <Phone size={14} className="text-red-500 flex-shrink-0" aria-hidden="true" />
+                    <span>
+                      {c.name}:{' '}
+                      <a href={`tel:${c.phone}`} className="font-semibold underline py-4 px-3 -mx-3">
+                        {c.phone}
+                      </a>
+                    </span>
+                  </li>
+                ))
+              )}
             </ul>
           </div>
 
@@ -84,11 +106,17 @@ export default function QuietHoursScreen({ startHour, endHour }: QuietHoursScree
             <a href="tel:911" className="font-semibold underline py-4 px-3 -mx-3">
               911
             </a>
-            . During the day, BYU Counseling and Psychological Services is at{' '}
-            <a href="tel:8014223035" className="font-semibold underline py-4 px-3 -mx-3">
-              801-422-3035
-            </a>
-            .
+            {isResearch ? (
+              <>
+                . During the day, BYU Counseling and Psychological Services is at{' '}
+                <a href="tel:8014223035" className="font-semibold underline py-4 px-3 -mx-3">
+                  801-422-3035
+                </a>
+                .
+              </>
+            ) : (
+              '. You can also dial 211 for 24/7 local community and human-services referrals.'
+            )}
           </p>
         </div>
       </div>

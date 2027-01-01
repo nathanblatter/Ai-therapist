@@ -433,9 +433,14 @@ export default function joinRoutes(): Router {
         });
 
       // 1. Fresh per-account sandbox org (C8: never shared across strangers).
+      const isWelfareSandbox = invite.seed_profile === 'welfare';
       let org;
       try {
-        org = await createOrganization({ name: `${username.trim()}'s Sandbox`, kind: 'sandbox' });
+        org = await createOrganization(
+          isWelfareSandbox
+            ? { name: `${username.trim()}'s Welfare Sandbox`, kind: 'sandbox', program_type: 'welfare' }
+            : { name: `${username.trim()}'s Sandbox`, kind: 'sandbox' },
+        );
       } catch (error) {
         log.error({ err: error }, 'Sandbox org creation failed');
         await release();
@@ -477,6 +482,7 @@ export default function joinRoutes(): Router {
           ownerRole: invite.invite_role,
           orgId: org.org_id,
           tokenHash: invite.token_hash,
+          ...(isWelfareSandbox ? { programType: 'welfare' as const } : {}),
         });
       } catch (seedErr) {
         log.error({ err: seedErr }, 'Sandbox seeding failed; rolling back signup');

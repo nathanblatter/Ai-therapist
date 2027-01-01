@@ -131,20 +131,26 @@ export interface EscalationListFilters {
    *  the detail auth (ai-therapist-144: reason free-text + client identity
    *  were leaking off-caseload). */
   memberId?: number | null;
-  /** Role of memberId; gates the org-unassigned disjunct (therapist only). */
+  /** Role of memberId; gates the org-unassigned disjunct (therapist, or caseworker in caseworker-led orgs). */
   memberRole?: 'therapist' | 'caseworker' | null;
+  /** When true, also include org-unassigned escalations for caseworkers (caseworker-led welfare orgs). */
+  includeOrgUnassigned?: boolean;
   limit?: number;
 }
 
 /** The member-visibility disjunction shared by list + count (see
  *  EscalationListFilters.memberId/memberRole docs). $n = member userid. */
-function memberVisibilityClause(n: number, memberRole: 'therapist' | 'caseworker' | null | undefined): string {
+function memberVisibilityClause(
+  n: number,
+  memberRole: 'therapist' | 'caseworker' | null | undefined,
+  includeOrgUnassigned = false,
+): string {
   const parts = [
     `e.assigned_to = $${n}`,
     `e.raised_by = $${n}`,
     `EXISTS (SELECT 1 FROM therapist_clients tc WHERE tc.therapist_id = $${n} AND tc.client_id = e.client_id)`,
   ];
-  if (memberRole === 'therapist') {
+  if (memberRole === 'therapist' || includeOrgUnassigned) {
     parts.push(`(e.assigned_to IS NULL AND e.org_id = (SELECT organization_id FROM users mu WHERE mu.userid = $${n}))`);
   }
   return `(\n        ${parts.join('\n        OR ')}\n      )`;
@@ -174,7 +180,7 @@ export async function listEscalations(
     where.push(`e.status <> 'resolved'`);
   }
   if (filters.memberId !== null && filters.memberId !== undefined) {
-    add((n) => memberVisibilityClause(n, filters.memberRole), filters.memberId);
+    add((n) => memberVisibilityClause(n, filters.memberRole, filters.includeOrgUnassigned === true), filters.memberId);
   }
 
   params.push(filters.limit ?? 200);
@@ -198,11 +204,12 @@ export async function listEscalations(
 export async function countOpenEscalationsForMember(
   memberId: number,
   memberRole: 'therapist' | 'caseworker' | null = null,
+  includeOrgUnassigned = false,
 ): Promise<number> {
   const result = await pool.query<{ total: string }>(
     `SELECT COUNT(*) AS total FROM escalations e
      WHERE e.status <> 'resolved'
-       AND ${memberVisibilityClause(1, memberRole)}`,
+       AND ${memberVisibilityClause(1, memberRole, includeOrgUnassigned)}`,
     [memberId],
   );
   return parseInt(result.rows[0]?.total ?? '0', 10);

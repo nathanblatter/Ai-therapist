@@ -5,7 +5,7 @@
 
 import { pool } from '../config/db.js';
 import { broadcastAdminEventForSession } from '../utils/adminBroadcast.js';
-import { PRACTICE_KINDS } from '../../shared/practice.js';
+import { PRACTICE_KINDS, THERAPY_PRACTICE_KINDS, WELFARE_PRACTICE_KINDS } from '../../shared/practice.js';
 import { runWithToolTimeout } from './toolTimeouts.js';
 import { CRISIS_READ_DEADLINE_MS, withReadDeadline } from '../utils/readDeadline.js';
 import { FORGET_SAFETY_EXCEPTION } from '../utils/memoryScreen.js';
@@ -78,7 +78,13 @@ const CHAT_CAPABLE_TOOLS = new Set([
   'create_custom_worksheet',
   'escalate_to_human',
   'run_risk_check',
+  'lookup_community_resources',
+  'request_caseworker_followup',
 ]);
+
+/** Tools registered for welfare/non-therapy organizations only; hidden from
+ *  therapy/IRB sessions so the study tool list stays untouched. */
+const WELFARE_ONLY_TOOLS = new Set(['lookup_community_resources', 'request_caseworker_followup']);
 
 // ---------------------------------------------------------------------------
 // Memory tool wording (ai-therapist-343, 340, 341). Built in code, like the
@@ -848,8 +854,9 @@ export class ToolRegistry {
    * Get all tool definitions for session configuration
    * @returns {ToolDefinition[]} Array of OpenAI function definitions
    */
-  getAllToolDefinitions(): ToolDefinition[] {
-    return Array.from(this.tools.values()).map((tool) => tool.definition);
+  getAllToolDefinitions(opts: { includeWelfareOnly?: boolean } = {}): ToolDefinition[] {
+    const all = Array.from(this.tools.values()).map((tool) => tool.definition);
+    return opts.includeWelfareOnly ? all : all.filter((def) => !WELFARE_ONLY_TOOLS.has(def.name));
   }
 
   /**
@@ -858,14 +865,50 @@ export class ToolRegistry {
    * text-safe tools (ai-therapist-118); 'realtime' excludes chat-only ones.
    * Omitting channel keeps the historical behavior (all enabled tools).
    */
-  async getEnabledToolDefinitions(opts: { channel?: 'realtime' | 'chat' } = {}): Promise<ToolDefinition[]> {
+  async getEnabledToolDefinitions(
+    opts: { channel?: 'realtime' | 'chat'; orgId?: number | null } = {},
+  ): Promise<ToolDefinition[]> {
     const disabled = await this.getDisabledTools();
-    return this.getAllToolDefinitions().filter((def) => {
-      if (disabled.includes(def.name)) return false;
-      if (!opts.channel) return true;
-      const ch = toolChannel(def);
-      return ch === 'both' || ch === opts.channel;
-    });
+    let orgDisabled: string[] = [];
+    let isWelfare = false;
+    if (typeof opts.orgId === 'number') {
+      const { getOrgConfig } = await import('../utils/orgConfig.js');
+      const orgCfg = await getOrgConfig(opts.orgId);
+      if (orgCfg) {
+        orgDisabled = orgCfg.disabledTools;
+        isWelfare = orgCfg.isWelfareProgram;
+      }
+    }
+    const disabledSet = new Set([...disabled, ...orgDisabled]);
+    return this.getAllToolDefinitions({ includeWelfareOnly: isWelfare })
+      .filter((def) => {
+        if (WELFARE_ONLY_TOOLS.has(def.name) && !isWelfare) return false;
+        if (disabledSet.has(def.name)) return false;
+        if (!opts.channel) return true;
+        const ch = toolChannel(def);
+        return ch === 'both' || ch === opts.channel;
+      })
+      .map((def) => {
+        if (isWelfare && def.name === 'assign_practice') {
+          return {
+            ...def,
+            description:
+              'Save a small, concrete next step or action item the client agreed to on their Action Plan (e.g., gathering documents, calling a local program, preparing for an appointment, or following up on a referral). Only after discussing it with them.',
+            parameters: {
+              ...(def.parameters as Record<string, unknown>),
+              properties: {
+                ...((def.parameters as { properties?: Record<string, unknown> }).properties ?? {}),
+                kind: {
+                  type: 'string',
+                  enum: [...WELFARE_PRACTICE_KINDS],
+                  description: 'What kind of action step this is.',
+                },
+              },
+            },
+          };
+        }
+        return def;
+      });
   }
 
   /**
@@ -975,11 +1018,30 @@ export class ToolRegistry {
           required: [],
         },
       },
-      async (args: Record<string, unknown>) => {
+      async (args: Record<string, unknown>, ctx: ToolContext) => {
         // A safety tool (SAFETY_TOOLS): a resource type that is not one of
         // the schema's gets every resource, never an error.
         const resolved = resolveResourceType(args['resource_type']);
         const resource_type = resolved.type;
+
+        // Include organization-configured local/regional crisis contacts when
+        // the participant belongs to an org with custom crisis_contacts.
+        let orgCrisisContacts: unknown[] | undefined;
+        if (ctx.sessionId) {
+          try {
+            const { getSession } = await import('../db/index.js');
+            const session = await getSession(ctx.sessionId);
+            if (session?.user_id) {
+              const { getOrgConfigForUser } = await import('../utils/orgConfig.js');
+              const orgCfg = await getOrgConfigForUser(session.user_id);
+              if (orgCfg && !orgCfg.isResearchOrg && orgCfg.welfareProfile.crisis_contacts.length > 0) {
+                orgCrisisContacts = orgCfg.welfareProfile.crisis_contacts;
+              }
+            }
+          } catch {
+            /* fail open with national resources below */
+          }
+        }
 
         const resources: Record<
           ResourceKey,
@@ -1020,6 +1082,7 @@ export class ToolRegistry {
           return {
             message: 'Here are crisis support resources available to you:',
             resources: resources,
+            ...(orgCrisisContacts ? { organization_crisis_contacts: orgCrisisContacts } : {}),
             important_note: 'If you are in immediate danger, please call 911 or go to your nearest emergency room.',
             ...(resolved.assumed
               ? { note: 'The resource_type given is not one this tool knows, so every resource is listed.' }
@@ -1712,11 +1775,43 @@ export class ToolRegistry {
         const { getSession, insertMemorySuppression } = await import('../db/index.js');
         const session = await getSession(ctx.sessionId);
         const userId = session?.user_id;
+        let nonResearchCore: string | null = null;
+        if (userId) {
+          try {
+            const { getOrgConfigForUser } = await import('../utils/orgConfig.js');
+            const orgCfg = await getOrgConfigForUser(userId);
+            if (orgCfg && !orgCfg.isResearchOrg) {
+              const steward = orgCfg.welfareProfile.steward_contact || 'your agency care team';
+              nonResearchCore =
+                "you cannot erase it: what they said in this conversation stays part of the agency's support record; " +
+                `and they can contact ${steward} to ask about data removal. ` +
+                'Do not say it is deleted, gone, forgotten or not stored, and do not repeat the thing back to them. ' +
+                FORGET_SAFETY_EXCEPTION;
+            }
+          } catch {
+            /* fall back to default wording */
+          }
+        }
         if (!userId) {
           // No account: nothing is carried between conversations anyway.
           return { recorded: false, tell_participant: FORGET_TELL_ANONYMOUS };
         }
         const recorded = await insertMemorySuppression(userId, ctx.sessionId, topic, 'tool');
+        if (nonResearchCore) {
+          return recorded
+            ? {
+                recorded: true,
+                tell_participant:
+                  'Recorded. Now tell the client all three things plainly, in your own warm words: you will not bring this ' +
+                  `up again in this or later conversations unless they raise it themselves; ${nonResearchCore}`,
+              }
+            : {
+                recorded: false,
+                tell_participant:
+                  'This could NOT be recorded, so do not promise that it will never come up again. Tell the client plainly, ' +
+                  `in your own warm words: you will not bring it up again in this conversation; ${nonResearchCore}`,
+              };
+        }
         return recorded
           ? { recorded: true, tell_participant: FORGET_TELL_RECORDED }
           : { recorded: false, tell_participant: FORGET_TELL_NOT_RECORDED };
@@ -2461,7 +2556,7 @@ export class ToolRegistry {
               type: 'string',
               description: 'What to actually do, phrased close to how you agreed on it together. One or two sentences.',
             },
-            kind: { type: 'string', enum: [...PRACTICE_KINDS], description: 'What kind of practice this is.' },
+            kind: { type: 'string', enum: [...THERAPY_PRACTICE_KINDS], description: 'What kind of practice this is.' },
             suggested_frequency: {
               type: 'string',
               description: 'How often, if you agreed on one (e.g. "daily", "when the worry shows up").',
@@ -2908,6 +3003,197 @@ export class ToolRegistry {
     // off") the platform can no longer honour, it is gone. The model was
     // steered to use it for safety messages, and a tool that silently fails to
     // do what it promises during a crisis disclosure is worse than no tool.
+
+    // Welfare Tool 1: Organization-scoped community & benefits resource lookup.
+    this.registerTool(
+      'lookup_community_resources',
+      {
+        type: 'function',
+        name: 'lookup_community_resources',
+        description:
+          'Look up vetted local community resources, programs, and benefits guides configured for this agency (housing, food, SNAP/Medicaid, utilities, employment, senior/family support, legal aid, transportation, childcare). Always call this before naming specific local programs or phone numbers.',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: {
+              type: 'string',
+              description:
+                'What the client needs help finding (e.g., "emergency rent assistance", "food pantry", "SNAP renewal").',
+            },
+            domain: {
+              type: 'string',
+              description:
+                'Optional welfare domain filter (e.g., "housing", "food_assistance", "benefits_navigation", "employment", "senior_services").',
+            },
+          },
+          required: ['query'],
+        },
+        channel: 'both',
+      },
+      async (args: Record<string, unknown>, ctx: ToolContext) => {
+        const query = typeof args['query'] === 'string' ? args['query'].trim().toLowerCase() : '';
+        const domain = typeof args['domain'] === 'string' ? args['domain'].trim().toLowerCase() : '';
+        if (!query) return { error: 'query is required' };
+
+        let agencyName = 'your agency';
+        let serviceRegion = '';
+        let orgId: number | null = null;
+        let matches: Array<Record<string, unknown>> = [];
+
+        if (ctx.sessionId) {
+          try {
+            const { getSession } = await import('../db/index.js');
+            const session = await getSession(ctx.sessionId);
+            if (session?.user_id) {
+              const { getOrgConfigForUser } = await import('../utils/orgConfig.js');
+              const orgCfg = await getOrgConfigForUser(session.user_id);
+              if (orgCfg) {
+                orgId = orgCfg.orgId;
+                agencyName = orgCfg.welfareProfile.agency_name || orgCfg.org.name;
+                serviceRegion = orgCfg.welfareProfile.service_region;
+                const tokens = query.split(/\s+/).filter((t) => t.length > 2);
+                const local = orgCfg.welfareProfile.local_resources;
+                matches = local
+                  .filter((res) => {
+                    if (domain && res.domain.toLowerCase() === domain) return true;
+                    const haystack =
+                      `${res.name} ${res.domain} ${res.eligibility ?? ''} ${res.notes ?? ''}`.toLowerCase();
+                    return tokens.length === 0 || tokens.some((t) => haystack.includes(t));
+                  })
+                  .slice(0, 6)
+                  .map((res) => ({
+                    source: 'agency_directory',
+                    name: res.name,
+                    domain: res.domain,
+                    phone: res.phone ?? null,
+                    address: res.address ?? null,
+                    url: res.url ?? null,
+                    eligibility: res.eligibility ?? null,
+                    notes: res.notes ?? null,
+                  }));
+              }
+            }
+          } catch {
+            /* fall through to KB / 211 */
+          }
+        }
+
+        // Also search org/welfare-scoped knowledge_chunks when embeddings are available.
+        if (matches.length < 4) {
+          try {
+            const [{ embedText }, { searchKnowledgeChunks }] = await Promise.all([
+              import('./embeddings.service.js'),
+              import('../db/index.js'),
+            ]);
+            const embedding = await embedText(query);
+            if (embedding) {
+              const kbRows = await searchKnowledgeChunks(embedding, { programType: 'welfare', orgId }, 4);
+              for (const row of kbRows) {
+                matches.push({
+                  source: row.source,
+                  name: row.title || row.topic || 'Community resource',
+                  domain: row.topic ?? row.kind,
+                  url: row.source_url,
+                  notes: row.content.slice(0, 500),
+                });
+              }
+            }
+          } catch {
+            /* embeddings optional */
+          }
+        }
+
+        return {
+          agency: agencyName,
+          service_region: serviceRegion || null,
+          resources: matches,
+          fallback_referral: {
+            name: '211 Community Resources',
+            phone: '211',
+            url: 'https://www.211.org',
+            notes:
+              'Free, confidential 24/7 local referral line for housing, food, utilities, healthcare, and social services.',
+          },
+          instruction:
+            matches.length > 0
+              ? 'Share only the verified details above; never invent extra phone numbers or guarantee eligibility.'
+              : 'No specific agency resource matched that query. Offer 211 and offer to request a follow-up from their human caseworker so they can send local referrals.',
+        };
+      },
+    );
+
+    // Welfare Tool 2: Structured non-crisis follow-up / referral request to human caseworker.
+    this.registerTool(
+      'request_caseworker_followup',
+      {
+        type: 'function',
+        name: 'request_caseworker_followup',
+        description:
+          'Send a structured non-emergency follow-up or referral request to the client’s human caseworker / care team (e.g., needs benefits enrollment help, housing referral, document review, or asked to speak with their caseworker). For immediate danger or crisis, use escalate_to_human instead.',
+        parameters: {
+          type: 'object',
+          properties: {
+            reason: {
+              type: 'string',
+              description: 'Concise summary of what the client needs the caseworker to follow up on.',
+            },
+            domain: {
+              type: 'string',
+              description:
+                'Relevant support domain (e.g., "housing", "benefits_navigation", "food_assistance", "employment").',
+            },
+            urgency: {
+              type: 'string',
+              enum: ['routine', 'urgent'],
+              description:
+                '"routine" for normal follow-up; "urgent" for time-sensitive needs like imminent eviction, utility shutoff, or empty pantry.',
+            },
+          },
+          required: ['reason'],
+        },
+        channel: 'both',
+      },
+      async (args: Record<string, unknown>, ctx: ToolContext) => {
+        const reason = typeof args['reason'] === 'string' ? args['reason'].trim().slice(0, 600) : '';
+        const domain = typeof args['domain'] === 'string' ? args['domain'].trim().slice(0, 60) : 'general';
+        const urgency = args['urgency'] === 'urgent' ? 'urgent' : 'routine';
+        if (!reason || !ctx.sessionId) return { error: 'reason and session context are required' };
+
+        const { getSession, getOrganizationIdForUser, getCaseworkerIdsForClient } = await import('../db/index.js');
+        const session = await getSession(ctx.sessionId);
+        const userId = session?.user_id ?? null;
+        if (!userId) {
+          return {
+            queued: false,
+            message:
+              'Client is not signed into a linked account; encourage them to call or message their agency office directly.',
+          };
+        }
+        const orgId = await getOrganizationIdForUser(userId);
+        const caseworkers = await getCaseworkerIdsForClient(userId);
+        const { enqueueWorkItem } = await import('./workQueue.service.js');
+        await enqueueWorkItem({
+          orgId: orgId ?? undefined,
+          clientId: userId,
+          assigneeId: caseworkers.length === 1 ? caseworkers[0] : null,
+          assigneeRole: 'caseworker',
+          itemType: 'escalation_inbound',
+          severity: urgency === 'urgent' ? 'warning' : 'info',
+          title: `Client follow-up requested (${domain})`,
+          detail: { domain, urgency, source: 'ai_caseworker_followup', reason_summary: reason.slice(0, 240) },
+          sourceTable: 'therapy_sessions',
+          sourceId: `${ctx.sessionId}:followup:${Date.now()}`,
+          sessionId: ctx.sessionId,
+        });
+        return {
+          queued: true,
+          urgency,
+          domain,
+          message:
+            'Follow-up request sent to the caseworker queue. Tell the client plainly that their caseworker team has been notified and will follow up during agency hours, without promising an exact callback time.',
+        };
+      },
+    );
 
     console.log('[ToolRegistry] Default tools registered');
   }
