@@ -118,9 +118,12 @@ export async function ensurePseudonyms(asOf: string): Promise<void> {
        WHERE u.role = 'participant'
          AND u.is_sandbox IS NOT TRUE
          AND ${NOT_HARNESS_ACCOUNT_SQL}
-         AND EXISTS (
-           SELECT 1 FROM organizations o
-           WHERE o.org_id = u.organization_id AND o.kind = 'research'
+         AND (
+           u.organization_id IS NULL
+           OR EXISTS (
+             SELECT 1 FROM organizations o
+             WHERE o.org_id = u.organization_id AND o.kind = 'research'
+           )
          )
          AND EXISTS (
            SELECT 1 FROM therapy_sessions ts
