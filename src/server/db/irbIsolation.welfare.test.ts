@@ -84,17 +84,19 @@ describe('IRB isolation for non-research welfare organizations', () => {
     mockGetOrgConfigForUser.mockReset();
   });
 
-  it('ensurePseudonyms restricts pseudonym minting to organizations.kind = research', async () => {
+  it('ensurePseudonyms excludes service/sandbox/welfare organizations from pseudonym minting', async () => {
     mockClientQuery.mockResolvedValue({ rows: [] });
     await ensurePseudonyms('2027-01-01T00:00:00Z');
     const allSql = mockClientQuery.mock.calls.map((c) => String(c[0] ?? '')).join('\n');
     expect(allSql).toMatch(/organizations/i);
-    expect(allSql).toMatch(/kind\s*=\s*'research'/i);
+    expect(allSql).toMatch(/NOT IN\s*\('service',\s*'sandbox'\)/i);
+    expect(allSql).toMatch(/program_type\s*<>\s*'welfare'/i);
   });
 
-  it('JUDGE_ELIGIBLE_SESSION_SQL excludes non-research orgs', () => {
+  it('JUDGE_ELIGIBLE_SESSION_SQL excludes service/sandbox/welfare orgs', () => {
     expect(JUDGE_ELIGIBLE_SESSION_SQL).toMatch(/organizations/i);
-    expect(JUDGE_ELIGIBLE_SESSION_SQL).toMatch(/kind\s*=\s*'research'/i);
+    expect(JUDGE_ELIGIBLE_SESSION_SQL).toMatch(/NOT IN\s*\('service',\s*'sandbox'\)/i);
+    expect(JUDGE_ELIGIBLE_SESSION_SQL).toMatch(/program_type\s*<>\s*'welfare'/i);
   });
 
   it('studyOps.queries restricts Study Ops summaries to research organizations', async () => {

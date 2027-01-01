@@ -122,7 +122,9 @@ export async function ensurePseudonyms(asOf: string): Promise<void> {
            u.organization_id IS NULL
            OR EXISTS (
              SELECT 1 FROM organizations o
-             WHERE o.org_id = u.organization_id AND o.kind = 'research'
+             WHERE o.org_id = u.organization_id
+               AND o.kind NOT IN ('service', 'sandbox')
+               AND o.program_type <> 'welfare'
            )
          )
          AND EXISTS (

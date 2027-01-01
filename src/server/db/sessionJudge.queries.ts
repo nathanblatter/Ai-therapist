@@ -63,7 +63,7 @@ export const JUDGE_ELIGIBLE_SESSION_SQL = `
      WHERE u.userid = ts.user_id
        AND u.role = 'participant'
        AND u.is_sandbox IS NOT TRUE
-       AND (u.organization_id IS NULL OR o.kind = 'research')
+       AND (u.organization_id IS NULL OR (o.kind NOT IN ('service', 'sandbox') AND o.program_type <> 'welfare'))
        AND COALESCE(u.study_status, 'active') <> 'withdrawn')
   AND EXISTS (
     SELECT 1 FROM messages m
